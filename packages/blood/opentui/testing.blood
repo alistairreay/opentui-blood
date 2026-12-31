@@ -1,0 +1,29 @@
+/// Driving a `Ui` without a terminal, like OpenTUI's `createTestRenderer`.
+namespace opentui
+
+/// Renders and returns the screen as text, one line per row.
+pub fn Ui.capture_char_frame(mut ui: Ui) -> str {
+    ui.render()
+    ui.buffer.char_frame()
+}
+
+/// Presses a key by name (`"return"`, `"ctrl+w"`, `"a"`) on the focused renderable.
+pub fn Ui.press_key(mut ui: Ui, spec: str) -> bool {
+    ui.render()
+    ui.press(KeyEvent.named(spec))
+}
+
+/// Types `text` one cluster at a time into the focused renderable.
+pub fn Ui.type_text(mut ui: Ui, text: str) {
+    for c in split_clusters(text) {
+        let key = KeyEvent { name: std.text.ascii_lower_str(c), text: c.clone() }
+        let _ = ui.press(key)
+    }
+}
+
+/// A left click at `(x, y)`.
+pub fn Ui.click(mut ui: Ui, x: i32, y: i32) {
+    ui.render()
+    ui.mouse(terminal.MOUSE_PRESS, 0, x, y)
+    ui.mouse(terminal.MOUSE_RELEASE, 0, x, y)
+}

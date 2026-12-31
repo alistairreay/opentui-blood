@@ -1,0 +1,50 @@
+/// Syntax highlighting for `Code`, with Blood's own lexer (`pkg/syntax`), which knows Blood, Rust,
+/// Swift, Kotlin, TypeScript/JavaScript, Python, shell, JSON, C, SQL, YAML/TOML and diff.
+namespace opentui
+
+/// The colour of each token kind (GitHub's dark theme, as OpenTUI's demos use).
+pub fn tone_color(tone: syntax.Tone) -> Rgba {
+    match tone {
+        .Keyword => rgb(0xff, 0x7b, 0x72),
+        .StringLit => rgb(0xa5, 0xd6, 0xff),
+        .Comment => rgb(0x8b, 0x94, 0x9e),
+        .Number | .Constant => rgb(0x79, 0xc0, 0xff),
+        .Type => rgb(0xff, 0xa6, 0x57),
+        .Function => rgb(0xd2, 0xa8, 0xff),
+        .Property => rgb(0x79, 0xc0, 0xff),
+        .Parameter | .Variable => rgb(0xe6, 0xed, 0xf3),
+        .Operator => rgb(0xff, 0x7b, 0x72),
+        .Punctuation => rgb(0xc9, 0xd1, 0xd9),
+        .Addition => rgb(0x56, 0xd3, 0x64),
+        .Deletion => rgb(0xf8, 0x51, 0x49),
+        .Info => rgb(0xd2, 0xa8, 0xff),
+        .Plain | .Space => rgb(0xe6, 0xed, 0xf3),
+    }
+}
+
+/// `content` as coloured runs.
+priv fn highlight(content: str, filetype: str) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let lexer = syntax.start(filetype)
+    let spans: Vec<syntax.Span> = []
+    let lines = content.split("\n")
+    for n in 0..lines.len() {
+        let line: str = lines[n].clone()
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let done: u64 = 0
+        for span in spans {
+            if span.start > done { runs.push(Run { text: line[done..span.start].clone(), fg: tone_color(.Plain), bg: TRANSPARENT }) }
+            if span.end > span.start {
+                runs.push(Run {
+                    text: line[span.start..span.end].clone(), fg: tone_color(span.tone), bg: TRANSPARENT,
+                    attrs: if span.tone == syntax.Tone.Comment { ITALIC } else { 0u16 },
+                })
+            }
+            done = std.num.max(done, span.end)
+        }
+        if done < line.len() { runs.push(Run { text: line[done..].clone(), fg: tone_color(.Plain), bg: TRANSPARENT }) }
+        if n + 1 < lines.len() { runs.push(Run { text: "\n", fg: tone_color(.Plain), bg: TRANSPARENT }) }
+    }
+    runs
+}

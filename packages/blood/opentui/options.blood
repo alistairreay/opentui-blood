@@ -1,0 +1,172 @@
+/// The option structs each renderable is created from. Field names follow OpenTUI's, in
+/// snake_case. Colours are CSS names or hex strings; an empty string takes OpenTUI's default.
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum BorderStyle { Unset, Single, Double, Rounded, Heavy }
+
+pub struct BoxOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub background_color: str = ""
+    pub border: bool = false
+    /// Naming any side draws only the named sides.
+    pub border_top: bool = false
+    pub border_right: bool = false
+    pub border_bottom: bool = false
+    pub border_left: bool = false
+    pub border_style: BorderStyle = BorderStyle.Unset
+    pub border_color: str = ""
+    pub focused_border_color: str = ""
+    pub title: str = ""
+    pub title_color: str = ""
+    pub title_alignment: TextAlign = TextAlign.Left
+    pub bottom_title: str = ""
+    pub bottom_title_alignment: TextAlign = TextAlign.Left
+    pub should_fill: bool = true
+    pub focusable: bool = false
+    pub z_index: i32 = 0
+    pub opacity: f64 = 1.0
+}
+
+pub struct TextOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub content: str = ""
+    /// Styled spans, drawn after `content`.
+    pub spans: Vec<Span> = []
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+    pub wrap_mode: WrapMode = WrapMode.Word
+    pub text_align: TextAlign = TextAlign.Left
+    pub truncate: bool = false
+    pub z_index: i32 = 0
+    pub opacity: f64 = 1.0
+}
+
+pub struct InputOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub value: str = ""
+    pub placeholder: str = ""
+    pub max_length: u64 = 1000
+    pub background_color: str = ""
+    pub text_color: str = ""
+    pub focused_background_color: str = ""
+    pub focused_text_color: str = ""
+    pub placeholder_color: str = ""
+}
+
+pub struct TextareaOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub initial_value: str = ""
+    pub placeholder: str = ""
+    pub wrap_mode: WrapMode = WrapMode.Word
+    pub background_color: str = ""
+    pub text_color: str = ""
+    pub focused_background_color: str = ""
+    pub focused_text_color: str = ""
+    pub placeholder_color: str = ""
+}
+
+/// One entry of a `Select` or `TabSelect`.
+pub struct Choice {
+    pub name: str
+    pub description: str = ""
+    pub value: str = ""
+}
+
+pub struct SelectOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub options: Vec<Choice> = []
+    pub selected_index: u64 = 0
+    pub background_color: str = ""
+    pub text_color: str = ""
+    pub focused_background_color: str = ""
+    pub focused_text_color: str = ""
+    pub selected_background_color: str = ""
+    pub selected_text_color: str = ""
+    pub description_color: str = ""
+    pub selected_description_color: str = ""
+    pub show_scroll_indicator: bool = false
+    pub wrap_selection: bool = false
+    pub show_description: bool = true
+    pub show_selection_indicator: bool = true
+    pub item_spacing: i32 = 0
+    pub fast_scroll_step: u64 = 5
+}
+
+pub struct TabSelectOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub options: Vec<Choice> = []
+    pub tab_width: i32 = 20
+    pub background_color: str = ""
+    pub text_color: str = ""
+    pub focused_background_color: str = ""
+    pub focused_text_color: str = ""
+    pub selected_background_color: str = ""
+    pub selected_text_color: str = ""
+    pub selected_description_color: str = ""
+    pub show_scroll_arrows: bool = true
+    pub show_description: bool = true
+    pub show_underline: bool = true
+    pub wrap_selection: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation { Horizontal, Vertical }
+
+pub struct SliderOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub orientation: Orientation = Orientation.Horizontal
+    pub value: f64 = 0.0
+    pub min: f64 = 0.0
+    pub max: f64 = 100.0
+    /// The thumb's share of the track; 0 takes a tenth of the range.
+    pub viewport_size: f64 = 0.0
+    pub background_color: str = ""
+    pub foreground_color: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum StickyStart { Off, Top, Bottom }
+
+pub struct ScrollBoxOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub background_color: str = ""
+    pub border: bool = false
+    pub border_style: BorderStyle = BorderStyle.Unset
+    pub border_color: str = ""
+    pub focused_border_color: str = ""
+    pub title: str = ""
+    /// Keeps the view at this end while it is there, as content grows.
+    pub sticky_start: StickyStart = StickyStart.Off
+}
+
+pub struct AsciiFontOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub text: str = ""
+    pub font: Font = Font.Tiny
+    pub color: str = ""
+    /// Colours for fonts with more than one (`<c2>`); `color` is used when empty.
+    pub colors: Vec<str> = []
+    pub background_color: str = ""
+}
+
+pub struct CodeOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub content: str = ""
+    /// A language name such as `"blood"`, `"rust"` or `"ts"`; empty draws plain text.
+    pub filetype: str = ""
+    pub wrap_mode: WrapMode = WrapMode.None
+    pub line_numbers: bool = false
+    pub background_color: str = ""
+}

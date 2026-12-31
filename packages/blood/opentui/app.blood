@@ -1,0 +1,129 @@
+/// Running a `Ui` on the real terminal: OpenTUI's `createCliRenderer` and its input loop.
+namespace opentui
+
+pub struct RunOptions {
+    pub mouse: bool = true
+    /// Sends `Event.Tick` this often; 0 sends none and the loop only wakes for input.
+    pub tick_ms: u64 = 0
+}
+
+priv fn terminal_color(c: Rgba) -> terminal.Color {
+    if c.a == 0 { terminal.Color.Default } else { terminal.Color.Rgb { r: c.r, g: c.g, b: c.b } }
+}
+
+priv fn terminal_attr(attrs: u16) -> terminal.Attr {
+    if attrs == 0 { return terminal.ATTR_NONE }
+    let bits: u16 = 0
+    if (attrs & BOLD) != 0 { bits |= terminal.ATTR_BOLD.bits }
+    if (attrs & DIM) != 0 { bits |= terminal.ATTR_DIM.bits }
+    if (attrs & ITALIC) != 0 { bits |= terminal.ATTR_ITALIC.bits }
+    if (attrs & UNDERLINE) != 0 { bits |= terminal.ATTR_UNDERLINE.bits }
+    if (attrs & BLINK) != 0 { bits |= terminal.ATTR_BLINK.bits }
+    if (attrs & INVERSE) != 0 { bits |= terminal.ATTR_REVERSE.bits }
+    if (attrs & HIDDEN) != 0 { bits |= terminal.ATTR_HIDDEN.bits }
+    if (attrs & STRIKETHROUGH) != 0 { bits |= terminal.ATTR_STRIKE.bits }
+    terminal.Attr { bits }
+}
+
+/// Copies the painted buffer into a terminal grid, which diffs it against the last frame.
+pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) {
+    let w = ui.buffer.width
+    let h = ui.buffer.height
+    for y in 0..h {
+        for x in 0..w {
+            let cell = ui.buffer.get(x, y)
+            if cell.ch == CH_CONT { continue }
+            let style = terminal.Style { fg: terminal_color(cell.fg), bg: terminal_color(cell.bg), attr: terminal_attr(cell.attrs) }
+            if (cell.ch & CH_CLUSTER) != 0 {
+                let text = ui.buffer.cell_text(cell)
+                terminal.put_grapheme(mut grid, x.to_u64(), y.to_u64(), text, style)
+            } else {
+                terminal.put_char(mut grid, x.to_u64(), y.to_u64(), std.text.Char(cell.ch), style)
+            }
+        }
+    }
+    if ui.cursor is .Some((cx, cy)) {
+        terminal.set_cursor(mut grid, cx.to_u64(), cy.to_u64(), true)
+    } else {
+        terminal.hide_cursor(mut grid)
+    }
+}
+
+/// Renders one frame into `screen` and returns the bytes it takes to show it.
+pub fn Ui.frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
+    ui.render()
+    ui.present_into(mut screen.grid)
+    screen.present(revision)
+}
+
+priv fn size_u32(v: u16) -> u32 { v.to_u32() }
+
+/// Opens the terminal (alternate screen, raw mode, mouse, Kitty keyboard), then renders and
+/// dispatches input until `on` returns `Quit`, Ctrl-C, or the terminal closes. Restores the
+/// terminal before returning 0, or an errno.
+pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> i32
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+{
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: options.mouse })
+    if !host.is_tty() { return terminal.Host.close(move host) }
+    let size = host.size()
+    let cols = if size.ws_col > 0 { size.ws_col } else { 80u16 }
+    let rows = if size.ws_row > 0 { size.ws_row } else { 24u16 }
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cols, rows)
+    screen.fit(cols, rows)
+    view.resize(size_u32(screen.cols), size_u32(screen.rows))
+    let _ = view.take_events()
+    let scratch: [u8; 4096] = [0; 4096]
+    let revision: u64 = 0
+    let start = std.perf.now_ns()
+    let tick_ns = options.tick_ms * 1_000_000
+    let next_tick = if tick_ns > 0 { start + tick_ns } else { 0u64 }
+    let quit = view.drain(on) == Action.Quit
+    while !quit && host.is_tty() {
+        revision += 1
+        let bytes = view.frame(mut screen, revision)
+        if !host.show(mut screen, bytes) { break }
+        let got = host.read(screen.wait_deadline(next_tick), mut scratch)
+        if got < 0 { break }
+        screen.keys_from_host(host)
+        loop {
+            let ev = screen.read_event(scratch[0..got.to_u64()])
+            match ev {
+                .None => break,
+                .Key { code, mods, kind, .. } => {
+                    if KeyEvent.from_terminal(code, mods, kind) is .Some(key) {
+                        if view.dispatch_key(key, on) == Action.Quit { quit = true }
+                    }
+                },
+                .Mouse { kind, button, col, row, .. } => {
+                    view.mouse(kind, button, col.to_i64().to_i32(), row.to_i64().to_i32())
+                    if view.drain(on) == Action.Quit { quit = true }
+                },
+                .Paste { span } => {
+                    let text = std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()])
+                    let _ = view.paste(text)
+                    if view.drain(on) == Action.Quit { quit = true }
+                },
+                _ => {},
+            }
+            if quit { break }
+            // The screen has already followed a resize; make the Ui match it.
+            if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
+                view.resize(size_u32(screen.cols), size_u32(screen.rows))
+                if view.drain(on) == Action.Quit { quit = true }
+            }
+        }
+        if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
+            view.resize(size_u32(screen.cols), size_u32(screen.rows))
+        }
+        if tick_ns > 0 {
+            let now = std.perf.now_ns()
+            if now >= next_tick {
+                next_tick = now + tick_ns
+                if on(mut view, Event.Tick((now - start) / 1_000_000)) == Action.Quit { quit = true }
+            }
+        }
+        if view.drain(on) == Action.Quit { quit = true }
+    }
+    terminal.Host.close(move host)
+}

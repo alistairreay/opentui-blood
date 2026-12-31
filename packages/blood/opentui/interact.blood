@@ -1,0 +1,318 @@
+/// Focus, keys, paste and mouse: how input reaches renderables.
+namespace opentui
+
+pub fn Ui.focused(ui: Ui) -> Option<NodeId> { ui.focused }
+
+pub fn Ui.is_focused(ui: Ui, id: NodeId) -> bool { ui.focused is .Some(f) && f == id }
+
+/// Takes focus from the focused renderable, committing a changed text field.
+pub fn Ui.blur(mut ui: Ui) {
+    let .Some(id) = ui.focused else { return }
+    ui.focused = .None
+    if ui.exists(id) { commit(mut ui, id) }
+}
+
+/// Emits `Change` if a text field's value moved since the last commit.
+priv fn commit(mut ui: Ui, id: NodeId) {
+    let i = id.index.to_u64()
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            let value = s.editor.value()
+            if value != s.committed {
+                s.committed = value.clone()
+                ui.events.push(Event.Change { node: id, value })
+            }
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+pub fn Ui.focus(mut ui: Ui, id: NodeId) {
+    if !ui.exists(id) || ui.is_focused(id) { return }
+    if !ui.nodes[id.index.to_u64()].focusable { return }
+    ui.blur()
+    ui.focused = .Some(id)
+}
+
+/// The focusable nodes in tree order.
+priv fn focus_order(ui: Ui) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let pending: Vec<u64> = []
+    pending.push(0)
+    while (try pending.pop()).ok() is .Some(i) {
+        if !ui.nodes[i].visible { continue }
+        if ui.nodes[i].focusable { out.push(id_of(ui, i)) }
+        let n = ui.nodes[i].children.len()
+        for k in 0..n { pending.push(ui.nodes[i].children[n - 1 - k].to_u64()) }
+    }
+    out
+}
+
+priv fn step_focus(mut ui: Ui, delta: i64) {
+    let order = focus_order(ui)
+    let n = order.len().to_i64()
+    if n == 0 { return }
+    let at: i64 = if delta > 0 { -1 } else { n }
+    if ui.focused is .Some(f) {
+        for k in 0..order.len() {
+            if order[k] == f { at = k.to_i64() }
+        }
+    }
+    let next = ((at + delta) % n + n) % n
+    ui.focus(order[next.to_u64()])
+}
+
+/// Focuses the next focusable renderable, wrapping at the end.
+pub fn Ui.focus_next(mut ui: Ui) { step_focus(mut ui, 1) }
+
+pub fn Ui.focus_prev(mut ui: Ui) { step_focus(mut ui, -1) }
+
+priv fn move_selection(mut selected: u64, delta: i64, count: u64, wrap: bool) -> bool {
+    if count == 0 { return false }
+    let next = selected.to_i64() + delta
+    let n = count.to_i64()
+    let target = if next >= 0 && next < n {
+        next
+    } else if next < 0 {
+        if wrap { n - 1 } else { 0 }
+    } else {
+        if wrap { 0 } else { n - 1 }
+    }
+    selected = target.to_u64()
+    true
+}
+
+priv fn editor_key(mut ui: Ui, id: NodeId, mut s: EditorState, key: KeyEvent) -> bool {
+    let width = std.num.max(ui.nodes[id.index.to_u64()].rect.w, 1)
+    let changed = false
+    let action = edit_action(key)
+    if action is .Some(a) {
+        let submit = a == EditAction.Submit || (a == EditAction.Newline && !s.editor.multiline)
+        if submit {
+            let value = s.editor.value()
+            if value != s.committed {
+                s.committed = value.clone()
+                ui.events.push(Event.Change { node: id, value: value.clone() })
+            }
+            ui.events.push(Event.Submit { node: id, value })
+            return true
+        }
+        changed = s.editor.apply(a, width, s.wrap)
+    } else if key.text.len() > 0 {
+        changed = s.editor.insert(key.text)
+    } else {
+        return false
+    }
+    if changed { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
+    true
+}
+
+priv fn scroll_key(mut s: ScrollState, name: str) -> bool {
+    let fifth = std.num.max(s.view_height / 5, 1)
+    let half = std.num.max(s.view_height / 2, 1)
+    let delta: i32 = match name {
+        "up" | "k" => 0 - fifth,
+        "down" | "j" => fifth,
+        "pageup" => 0 - half,
+        "pagedown" => half,
+        "home" => 0 - s.content_height,
+        "end" => s.content_height,
+        _ => 0,
+    }
+    if delta == 0 { return false }
+    scroll_state_by(mut s, delta)
+    true
+}
+
+priv fn scroll_state_by(mut s: ScrollState, delta: i32) {
+    let most = std.num.max(s.content_height - s.view_height, 0)
+    s.scroll = std.num.clamp(s.scroll + delta, 0, most)
+    s.stuck = (s.sticky == StickyStart.Bottom && s.scroll >= most) || (s.sticky == StickyStart.Top && s.scroll == 0)
+}
+
+/// Offers a key to the focused renderable. Returns whether it used it.
+pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
+    let .Some(id) = ui.focused else { return false }
+    if !ui.exists(id) { return false }
+    let i = id.index.to_u64()
+    let name: str = key.name.clone()
+    let plain = !key.ctrl && !key.meta && !key.super_key
+    let used = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            used = editor_key(mut ui, id, mut s, key)
+            Widget.Editor(move s)
+        },
+        .Select(state) => {
+            let s = move state
+            let step: i64 = if name == "up" { if key.shift { 0 - s.fast_step.to_i64() } else { -1 } }
+                else if name == "down" { if key.shift { s.fast_step.to_i64() } else { 1 } }
+                else if name == "k" && !key.shift { -1 }
+                else if name == "j" && !key.shift { 1 }
+                else { 0 }
+            if plain && step != 0 {
+                if move_selection(mut s.selected, step, s.options.len(), s.wrap) {
+                    ui.events.push(Event.SelectionChanged { node: id, index: s.selected })
+                }
+                used = true
+            } else if plain && (name == "return" || name == "kpenter" || name == "linefeed") {
+                if s.options.len() > 0 { ui.events.push(Event.ItemSelected { node: id, index: s.selected }) }
+                used = true
+            }
+            Widget.Select(move s)
+        },
+        .Tabs(state) => {
+            let s = move state
+            let step: i64 = if name == "left" || name == "[" { -1 } else if name == "right" || name == "]" { 1 } else { 0 }
+            if plain && step != 0 {
+                let before = s.selected
+                let _ = move_selection(mut s.selected, step, s.options.len(), s.wrap)
+                if s.selected != before { ui.events.push(Event.SelectionChanged { node: id, index: s.selected }) }
+                used = true
+            } else if plain && (name == "return" || name == "kpenter" || name == "linefeed") {
+                if s.options.len() > 0 { ui.events.push(Event.ItemSelected { node: id, index: s.selected }) }
+                used = true
+            }
+            Widget.Tabs(move s)
+        },
+        .ScrollBox(state) => {
+            let s = move state
+            if plain { used = scroll_key(mut s, name) }
+            Widget.ScrollBox(move s)
+        },
+        other => move other,
+    }
+    used
+}
+
+/// Pastes text into the focused text field. Returns whether it took it.
+pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
+    let .Some(id) = ui.focused else { return false }
+    if !ui.exists(id) { return false }
+    let i = id.index.to_u64()
+    let used = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            if s.editor.insert(text) { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
+            used = true
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+    used
+}
+
+/// The topmost renderable painted at `(x, y)`.
+pub fn Ui.hit(ui: Ui, x: i32, y: i32) -> Option<NodeId> {
+    let n = ui.hits.len()
+    for k in 0..n {
+        let h = ui.hits[n - 1 - k]
+        if h.rect.contains(x, y) && ui.nodes[h.node.to_u64()].alive { return .Some(id_of(ui, h.node.to_u64())) }
+    }
+    .None
+}
+
+/// The nearest of `id` and its ancestors that passes `want`.
+priv fn ancestor(ui: Ui, id: NodeId, want: (u64) -> bool) -> Option<NodeId> {
+    let i = id.index.to_u64()
+    loop {
+        if want(i) { return .Some(id_of(ui, i)) }
+        let p = ui.nodes[i].parent
+        if p == NO_NODE { break }
+        i = p.to_u64()
+    }
+    .None
+}
+
+priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    let i = id.index.to_u64()
+    let r = ui.nodes[i].rect
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Slider(state) => {
+            let s = move state
+            let horizontal = s.orientation == Orientation.Horizontal
+            let length = if horizontal { r.w } else { r.h }
+            let along = std.num.clamp(if horizontal { x - r.x } else { y - r.y }, 0, std.num.max(length - 1, 0))
+            let ratio = if length <= 1 { 0.0 } else { along.to_f64() / (length - 1).to_f64() }
+            let value = s.min + ratio * (s.max - s.min)
+            if value != s.value {
+                s.value = value
+                ui.events.push(Event.SliderChange { node: id, value })
+            }
+            Widget.Slider(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Delivers a mouse event: clicking focuses, the wheel scrolls, dragging moves sliders.
+/// `kind` is `terminal.MOUSE_*`.
+pub fn Ui.mouse(mut ui: Ui, kind: u8, button: u8, x: i32, y: i32) {
+    if kind == terminal.MOUSE_RELEASE { ui.dragging = .None }
+    if kind == terminal.MOUSE_DRAG && ui.dragging is .Some(d) && ui.exists(d) {
+        slider_drag(mut ui, d, x, y)
+        return
+    }
+    let .Some(id) = ui.hit(x, y) else { return }
+    ui.events.push(Event.Mouse { node: id, kind, button, x, y })
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        if ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
+        if ui.nodes[id.index.to_u64()].widget is .Slider(_) {
+            ui.dragging = .Some(id)
+            slider_drag(mut ui, id, x, y)
+        }
+    }
+    let wheel: i32 = if kind == terminal.MOUSE_SCROLL_UP { -1 } else if kind == terminal.MOUSE_SCROLL_DOWN { 1 } else { 0 }
+    if wheel == 0 { return }
+    let box = ancestor(ui, id, { i => ui.nodes[i].widget is .ScrollBox(_) })
+    if box is .Some(b) {
+        let i = b.index.to_u64()
+        let w = take_widget(mut ui, i)
+        ui.nodes[i].widget = match move w {
+            .ScrollBox(state) => {
+                let s = move state
+                scroll_state_by(mut s, wheel)
+                Widget.ScrollBox(move s)
+            },
+            other => move other,
+        }
+    }
+}
+
+pub fn Ui.resize(mut ui: Ui, width: u32, height: u32) {
+    if width == ui.buffer.width && height == ui.buffer.height { return }
+    ui.buffer.resize(width, height)
+    ui.events.push(Event.Resize { width, height })
+}
+
+/// Sends a key through the app first, then to the focused renderable, then hands the app what
+/// came of it. Ctrl-C quits unless the app handles it or `exit_on_ctrl_c` is off.
+pub fn Ui.dispatch_key(mut ui: Ui, key: KeyEvent, on: (mut Ui, Event) -> Action) -> Action {
+    let first = on(mut ui, Event.Key(key.clone()))
+    if first == Action.Quit { return .Quit }
+    if first == Action.Continue {
+        if ui.exit_on_ctrl_c && key.ctrl && key.name == "c" { return .Quit }
+        let _ = ui.press(key)
+    }
+    ui.drain(on)
+}
+
+/// Hands every queued event to the app.
+pub fn Ui.drain(mut ui: Ui, on: (mut Ui, Event) -> Action) -> Action {
+    loop {
+        let events = ui.take_events()
+        if events.len() == 0 { break }
+        for ev in move events {
+            if on(mut ui, ev) == Action.Quit { return .Quit }
+        }
+    }
+    .Continue
+}

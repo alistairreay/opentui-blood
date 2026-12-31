@@ -1,0 +1,14 @@
+/// `opentui`: OpenTUI for Blood. A terminal UI library with flexbox layout, boxes, text, inputs,
+/// selects, scroll boxes, ASCII fonts and syntax-highlighted code (`namespace opentui`).
+Package {
+    name: "opentui"
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "syntax", source: .Blood },
+    ]
+    // No C symbols of its own: `pkg/terminal` talks to the tty through the OS.
+    ffi: Ffi {}
+}

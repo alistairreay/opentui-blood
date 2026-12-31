@@ -1,0 +1,335 @@
+/// The cell buffer every renderable paints into: scissoring, opacity, alpha blending, text and
+/// boxes. Ported from `OptimizedBuffer` in `packages/native/src/buffer.zig`.
+namespace opentui
+
+/// Text attribute bits, the same values as OpenTUI's `TextAttributes`.
+pub const BOLD: u16 = 1
+pub const DIM: u16 = 2
+pub const ITALIC: u16 = 4
+pub const UNDERLINE: u16 = 8
+pub const BLINK: u16 = 16
+pub const INVERSE: u16 = 32
+pub const HIDDEN: u16 = 64
+pub const STRIKETHROUGH: u16 = 128
+
+/// Set in `Cell.ch` when the low bits index the buffer's cluster pool.
+pub const CH_CLUSTER: u32 = 0x8000_0000
+/// The right half of a wide cell.
+pub const CH_CONT: u32 = 0x4000_0000
+
+/// One terminal cell.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub ch: u32
+    pub fg: Rgba
+    pub bg: Rgba
+    pub attrs: u16 = 0
+}
+
+/// A rectangle in cells. It may start off screen.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.x + a.w, b.x + b.w)
+    let y1 = std.num.min(a.y + a.h, b.y + b.h)
+    Rect { x: x0, y: y0, w: std.num.max(x1 - x0, 0), h: std.num.max(y1 - y0, 0) }
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+
+pub struct Buffer {
+    pub width: u32
+    pub height: u32
+    cells: Vec<Cell>
+    clusters: Vec<str>
+    cluster_ids: Map<str, u32>
+    scissors: Vec<Rect>
+    opacities: Vec<u8>
+    /// What see-through colours blend with over an unpainted cell: the renderer's background.
+    pub backdrop: Rgba = BLACK
+}
+
+priv fn blank_cell(bg: Rgba) -> Cell { Cell { ch: ' ', fg: WHITE, bg, attrs: 0 } }
+
+pub fn Buffer.new(width: u32, height: u32) -> Buffer {
+    Buffer {
+        width, height,
+        cells: Vec.filled(width.to_u64() * height.to_u64(), blank_cell(TRANSPARENT)),
+        clusters: [], cluster_ids: Map.new(), scissors: [], opacities: [],
+    }
+}
+
+pub fn Buffer.resize(mut b: Buffer, width: u32, height: u32) {
+    if width == b.width && height == b.height { return }
+    b.width = width
+    b.height = height
+    b.cells = Vec.filled(width.to_u64() * height.to_u64(), blank_cell(TRANSPARENT))
+    b.scissors.clear()
+    b.opacities.clear()
+}
+
+/// Fills every cell with a space on `bg`, ignoring the scissor and opacity.
+pub fn Buffer.clear(mut b: Buffer, bg: Rgba) {
+    let cell = blank_cell(bg)
+    for i in 0..b.cells.len() { b.cells[i] = cell }
+    b.scissors.clear()
+    b.opacities.clear()
+}
+
+@inline
+priv fn index_of(width: u32, x: u32, y: u32) -> u64 { y.to_u64() * width.to_u64() + x.to_u64() }
+
+/// The cell at `(x, y)`, which must be inside the buffer.
+pub fn Buffer.get(b: Buffer, x: u32, y: u32) -> Cell { b.cells[index_of(b.width, x, y)] }
+
+/// The text a cell shows: empty for the right half of a wide cell.
+pub fn Buffer.cell_text(b: Buffer, cell: Cell) -> str {
+    if cell.ch == CH_CONT { return "" }
+    if (cell.ch & CH_CLUSTER) != 0 {
+        return b.clusters[(cell.ch & 0x3fff_ffff).to_u64()].clone()
+    }
+    let s = ""
+    push_scalar(mut s, cell.ch)
+    s
+}
+
+/// Appends the UTF-8 encoding of scalar `c`.
+pub fn push_scalar(mut s: str, c: u32) {
+    let bytes = std.bytes.Bytes.with_capacity(4)
+    if c < 0x80 {
+        bytes.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        bytes.push_byte((0xc0 | (c >> 6)).to_u8())
+        bytes.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x1_0000 {
+        bytes.push_byte((0xe0 | (c >> 12)).to_u8())
+        bytes.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        bytes.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        bytes.push_byte((0xf0 | (c >> 18)).to_u8())
+        bytes.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        bytes.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        bytes.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+    s.push(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// Terminal columns a stored cell code takes (0 for a continuation).
+pub fn Buffer.ch_width(b: Buffer, ch: u32) -> u32 {
+    if ch == CH_CONT { return 0 }
+    if (ch & CH_CLUSTER) != 0 {
+        let text: str = b.clusters[(ch & 0x3fff_ffff).to_u64()].clone()
+        return text.cluster_at(0).width.to_u32()
+    }
+    if ch < 0x300 { return 1 }
+    ui.tokens.scalar_width(ch).to_u32()
+}
+
+priv fn Buffer.intern(mut b: Buffer, cluster: str) -> u32 {
+    if b.cluster_ids.lookup(cluster) is .Some(id) { return id }
+    let id = b.clusters.len().to_u32() | CH_CLUSTER
+    b.clusters.push(cluster.clone())
+    b.cluster_ids.insert(cluster.clone(), id)
+    id
+}
+
+/// The code a single grapheme cluster is stored as, and its width.
+pub fn Buffer.encode(mut b: Buffer, cluster: str) -> (u32, u32) {
+    if cluster.len() == 1 {
+        let c = cluster.byte(0).to_u32()
+        return (if c < 0x20 || c == 0x7f { ' ' } else { c }, 1)
+    }
+    let info = cluster.cluster_at(0)
+    let width = info.width.to_u32()
+    let decoded = std.text.decode_char(cluster, 0)
+    if decoded.len == cluster.len() {
+        let first: u32 = decoded.c
+        return (first, width)
+    }
+    (b.intern(cluster), width)
+}
+
+/// Writes a cell as is, clearing the other half of any wide cell it splits. Ignores the scissor.
+pub fn Buffer.set_raw(mut b: Buffer, x: u32, y: u32, cell: Cell) {
+    if x >= b.width || y >= b.height { return }
+    let i = index_of(b.width, x, y)
+    let old = b.cells[i]
+    if old.ch == CH_CONT && x > 0 {
+        let left = b.cells[i - 1]
+        b.cells[i - 1] = Cell { ch: ' ', fg: left.fg, bg: left.bg, attrs: left.attrs }
+    }
+    if old.ch >= 0x300 && old.ch != CH_CONT && x + 1 < b.width && b.cells[i + 1].ch == CH_CONT {
+        let right = b.cells[i + 1]
+        b.cells[i + 1] = Cell { ch: ' ', fg: right.fg, bg: right.bg, attrs: right.attrs }
+    }
+    b.cells[i] = cell
+    if cell.ch >= 0x300 && cell.ch != CH_CONT && b.ch_width(cell.ch) == 2 {
+        if x + 1 < b.width {
+            if x + 2 < b.width && b.cells[i + 2].ch == CH_CONT {
+                let next = b.cells[i + 2]
+                b.cells[i + 2] = Cell { ch: ' ', fg: next.fg, bg: next.bg, attrs: next.attrs }
+            }
+            b.cells[i + 1] = Cell { ch: CH_CONT, fg: cell.fg, bg: cell.bg, attrs: cell.attrs }
+        } else {
+            b.cells[i] = Cell { ch: ' ', fg: cell.fg, bg: cell.bg, attrs: cell.attrs }
+        }
+    }
+}
+
+/// The rectangle drawing is clipped to.
+pub fn Buffer.scissor(b: Buffer) -> Rect {
+    if b.scissors.len() == 0 {
+        Rect { x: 0, y: 0, w: b.width.to_i32(), h: b.height.to_i32() }
+    } else {
+        b.scissors[b.scissors.len() - 1]
+    }
+}
+
+/// Clips later drawing to `r`, inside the current clip.
+pub fn Buffer.push_scissor(mut b: Buffer, r: Rect) {
+    let next = Rect.intersect(b.scissor(), r)
+    b.scissors.push(next)
+}
+
+pub fn Buffer.pop_scissor(mut b: Buffer) {
+    if b.scissors.len() > 0 { b.scissors.truncate(b.scissors.len() - 1) }
+}
+
+priv fn Buffer.opacity(b: Buffer) -> u8 {
+    if b.opacities.len() == 0 { 255 } else { b.opacities[b.opacities.len() - 1] }
+}
+
+/// Multiplies the opacity of later drawing by `opacity` (0 to 1).
+pub fn Buffer.push_opacity(mut b: Buffer, opacity: f64) {
+    let own: u32 = (std.num.clamp(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let next = (b.opacity().to_u32() * own + 127) / 255
+    b.opacities.push(next.to_u8())
+}
+
+pub fn Buffer.pop_opacity(mut b: Buffer) {
+    if b.opacities.len() > 0 { b.opacities.truncate(b.opacities.len() - 1) }
+}
+
+priv fn blend_cells(over: Cell, dest: Cell, backdrop: Rgba) -> Cell {
+    let bg_alpha = over.bg.a < 255
+    let fg_alpha = over.fg.a < 255
+    if !bg_alpha && !fg_alpha { return over }
+    let bg = if bg_alpha { blend_colors(over.bg, dest.bg, backdrop) } else { over.bg }
+    // A see-through space tints the glyph under it and leaves it in place.
+    let keep = over.ch == ' ' && dest.ch != 0 && dest.ch != ' '
+    let fg = if keep {
+        blend_colors(over.bg, dest.fg, backdrop)
+    } else if fg_alpha {
+        blend_colors(over.fg, bg, backdrop)
+    } else {
+        over.fg
+    }
+    Cell { ch: if keep { dest.ch } else { over.ch }, fg, bg, attrs: if keep { dest.attrs } else { over.attrs } }
+}
+
+/// Draws one cell with the scissor, opacity and alpha blending applied.
+pub fn Buffer.set_cell(mut b: Buffer, x: i32, y: i32, cell: Cell) {
+    if !b.scissor().contains(x, y) { return }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    let opacity = b.opacity()
+    if opacity == 0 || (cell.fg.a == 0 && cell.bg.a == 0) { return }
+    if opacity == 255 && cell.fg.a == 255 && cell.bg.a == 255 {
+        b.set_raw(ux, uy, cell)
+        return
+    }
+    let over = Cell {
+        ch: cell.ch,
+        fg: apply_opacity(cell.fg, opacity),
+        bg: apply_opacity(cell.bg, opacity),
+        attrs: cell.attrs,
+    }
+    let dest = b.get(ux, uy)
+    let out = blend_cells(over, dest, b.backdrop)
+    // Keeping the right half of a wide glyph: tint it without tearing the glyph apart.
+    if out.ch == CH_CONT {
+        b.cells[index_of(b.width, ux, uy)] = out
+        return
+    }
+    b.set_raw(ux, uy, out)
+}
+
+/// Fills a rectangle with `bg`. A see-through `bg` tints what is under it.
+pub fn Buffer.fill_rect(mut b: Buffer, r: Rect, bg: Rgba) {
+    let clip = Rect.intersect(b.scissor(), r)
+    if clip.is_empty() || bg.a == 0 || b.opacity() == 0 { return }
+    let cell = Cell { ch: ' ', fg: WHITE, bg, attrs: 0 }
+    for y in clip.y..clip.y + clip.h {
+        for x in clip.x..clip.x + clip.w {
+            b.set_cell(x, y, cell)
+        }
+    }
+}
+
+/// Draws one line of text at `(x, y)`, stopping after `max_width` columns or at the clip.
+/// Returns the columns it covered.
+pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, max_width: i32 = 1_000_000) -> i32 {
+    let at: u64 = 0
+    let col: i32 = 0
+    let n = text.len()
+    let clip = b.scissor()
+    while at < n {
+        let first = text.byte(at)
+        let code: u32 = 0
+        let width: i32 = 1
+        let next = at + 1
+        if first < 0x80 && (at + 1 >= n || text.byte(at + 1) < 0x80) {
+            code = if first < 0x20 || first == 0x7f { ' ' } else { first.to_u32() }
+        } else {
+            let info = text.cluster_at(at)
+            next = info.end
+            let piece: str = text[at..next].clone()
+            let (c, w) = b.encode(piece)
+            code = c
+            width = w.to_i32()
+        }
+        at = next
+        if width == 0 { continue }
+        if col + width > max_width { break }
+        if x + col >= clip.x + clip.w { break }
+        if width == 2 && (x + col + 1 >= clip.x + clip.w || x + col < clip.x) {
+            b.set_cell(x + col, y, Cell { ch: ' ', fg, bg, attrs })
+            b.set_cell(x + col + 1, y, Cell { ch: ' ', fg, bg, attrs })
+        } else {
+            b.set_cell(x + col, y, Cell { ch: code, fg, bg, attrs })
+        }
+        col += width
+    }
+    col
+}
+
+/// The buffer as plain text, one line per row, the way OpenTUI's `captureCharFrame` shows it.
+pub fn Buffer.char_frame(b: Buffer) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.cells.len() + b.height.to_u64())
+    for y in 0..b.height {
+        for x in 0..b.width {
+            let cell = b.get(x, y)
+            if cell.ch == CH_CONT { continue }
+            if cell.ch < 0x80 {
+                out.push_byte(cell.ch.to_u8())
+            } else {
+                let text = b.cell_text(cell)
+                out.push_str(text)
+            }
+        }
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

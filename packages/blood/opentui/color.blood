@@ -1,0 +1,136 @@
+/// RGBA colours and OpenTUI's alpha blending (ported from `packages/native/src/buffer.zig`).
+namespace opentui
+
+/// An 8-bit RGBA colour. `a == 0` is transparent.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255
+}
+
+pub const TRANSPARENT: Rgba = Rgba { r: 0, g: 0, b: 0, a: 0 }
+pub const BLACK: Rgba = Rgba { r: 0, g: 0, b: 0 }
+pub const WHITE: Rgba = Rgba { r: 255, g: 255, b: 255 }
+pub const MAGENTA: Rgba = Rgba { r: 255, g: 0, b: 255 }
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgba { Rgba { r, g, b } }
+
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba { Rgba { r, g, b, a } }
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn hex_pair(s: str, at: u64) -> Option<u8> {
+    let .Some(hi) = hex_digit(s.byte(at)) else { return .None }
+    let .Some(lo) = hex_digit(s.byte(at + 1)) else { return .None }
+    .Some(hi * 16 + lo)
+}
+
+priv fn hex_single(s: str, at: u64) -> Option<u8> {
+    let .Some(d) = hex_digit(s.byte(at)) else { return .None }
+    .Some(d * 17)
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, with or without the `#`.
+pub fn Rgba.from_hex(text: str) -> Option<Rgba> {
+    let at: u64 = if text.len() > 0 && text.byte(0) == '#' { 1 } else { 0 }
+    let n = text.len() - at
+    if n == 3 || n == 4 {
+        let .Some(r) = hex_single(text, at) else { return .None }
+        let .Some(g) = hex_single(text, at + 1) else { return .None }
+        let .Some(b) = hex_single(text, at + 2) else { return .None }
+        let a: u8 = if n == 4 { hex_single(text, at + 3) ?? return .None } else { 255 }
+        return .Some(Rgba { r, g, b, a })
+    }
+    if n == 6 || n == 8 {
+        let .Some(r) = hex_pair(text, at) else { return .None }
+        let .Some(g) = hex_pair(text, at + 2) else { return .None }
+        let .Some(b) = hex_pair(text, at + 4) else { return .None }
+        let a: u8 = if n == 8 { hex_pair(text, at + 6) ?? return .None } else { 255 }
+        return .Some(Rgba { r, g, b, a })
+    }
+    .None
+}
+
+priv fn named_color(name: str) -> Option<Rgba> {
+    match name {
+        "black" => .Some(rgb(0, 0, 0)),
+        "white" => .Some(rgb(255, 255, 255)),
+        "red" => .Some(rgb(255, 0, 0)),
+        "green" => .Some(rgb(0, 128, 0)),
+        "blue" => .Some(rgb(0, 0, 255)),
+        "yellow" => .Some(rgb(255, 255, 0)),
+        "cyan" | "aqua" => .Some(rgb(0, 255, 255)),
+        "magenta" | "fuchsia" => .Some(rgb(255, 0, 255)),
+        "silver" => .Some(rgb(192, 192, 192)),
+        "gray" | "grey" => .Some(rgb(128, 128, 128)),
+        "maroon" => .Some(rgb(128, 0, 0)),
+        "olive" => .Some(rgb(128, 128, 0)),
+        "lime" => .Some(rgb(0, 255, 0)),
+        "teal" => .Some(rgb(0, 128, 128)),
+        "navy" => .Some(rgb(0, 0, 128)),
+        "purple" => .Some(rgb(128, 0, 128)),
+        "orange" => .Some(rgb(255, 165, 0)),
+        "brightblack" => .Some(rgb(102, 102, 102)),
+        "brightred" => .Some(rgb(255, 102, 102)),
+        "brightgreen" => .Some(rgb(102, 255, 102)),
+        "brightblue" => .Some(rgb(102, 102, 255)),
+        "brightyellow" => .Some(rgb(255, 255, 102)),
+        "brightcyan" => .Some(rgb(102, 255, 255)),
+        "brightmagenta" => .Some(rgb(255, 102, 255)),
+        "brightwhite" => .Some(rgb(255, 255, 255)),
+        _ => .None,
+    }
+}
+
+/// A CSS colour name, `transparent`, or hex. Anything else is magenta, as in OpenTUI.
+pub fn parse_color(text: str) -> Rgba {
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "transparent" { return TRANSPARENT }
+    if named_color(lower) is .Some(c) { return c }
+    Rgba.from_hex(text) ?? MAGENTA
+}
+
+/// `parse_color`, but an empty string means `fallback`.
+pub fn color_or(text: str, fallback: Rgba) -> Rgba {
+    if text.len() == 0 { fallback } else { parse_color(text) }
+}
+
+priv fn mul_div_255(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
+
+/// Source-over blend of `src` onto `dst0`, or onto `backdrop` where `dst0` is see-through.
+pub fn blend_colors(src: Rgba, dst0: Rgba, backdrop: Rgba) -> Rgba {
+    let sa: u32 = src.a.to_u32()
+    if sa == 0 { return dst0 }
+    let dst = if dst0.a == 0 { backdrop } else { dst0 }
+    if sa == 255 { return Rgba { r: src.r, g: src.g, b: src.b, a: 255 } }
+    let da: u32 = dst.a.to_u32()
+    let inv: u32 = 255 - sa
+    let out_a: u32 = sa + mul_div_255(da, inv)
+    if out_a == 0 { return TRANSPARENT }
+    if da == 255 {
+        return Rgba {
+            r: ((src.r.to_u32() * sa + dst.r.to_u32() * inv + 127) / 255).to_u8(),
+            g: ((src.g.to_u32() * sa + dst.g.to_u32() * inv + 127) / 255).to_u8(),
+            b: ((src.b.to_u32() * sa + dst.b.to_u32() * inv + 127) / 255).to_u8(),
+            a: 255,
+        }
+    }
+    Rgba {
+        r: ((src.r.to_u32() * sa + mul_div_255(dst.r.to_u32() * da, inv) + out_a / 2) / out_a).to_u8(),
+        g: ((src.g.to_u32() * sa + mul_div_255(dst.g.to_u32() * da, inv) + out_a / 2) / out_a).to_u8(),
+        b: ((src.b.to_u32() * sa + mul_div_255(dst.b.to_u32() * da, inv) + out_a / 2) / out_a).to_u8(),
+        a: out_a.to_u8(),
+    }
+}
+
+/// `c` with its alpha scaled by `opacity / 255`.
+pub fn apply_opacity(c: Rgba, opacity: u8) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a: mul_div_255(c.a.to_u32(), opacity.to_u32()).to_u8() }
+}

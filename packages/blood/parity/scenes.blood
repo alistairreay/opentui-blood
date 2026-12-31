@@ -1,0 +1,185 @@
+namespace parity
+
+fn choices() -> Vec<opentui.Choice> {
+    let out: Vec<opentui.Choice> = []
+    for name in ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta"] {
+        out.push(opentui.Choice { name: name.clone(), description: "$name description" })
+    }
+    out
+}
+
+fn add_text(mut ui: opentui.Ui, parent: opentui.NodeId, content: str) {
+    let _ = ui.text(parent, .{ content: content.clone() })
+}
+
+fn scene(name: str, mut ui: opentui.Ui) {
+    let r = ui.root()
+    match name {
+        "box-title" => {
+            let b = ui.box(r, .{ border: true, title: "Settings", layout: .{ padding: 1, width: .Cells(24.0), height: .Cells(6.0) } })
+            add_text(mut ui, b, "Hello from OpenTUI")
+        },
+        "border-styles" => {
+            let row = ui.box(r, .{ layout: .{ flex_direction: .Row, gap: 1, height: .Cells(4.0) } })
+            let _ = ui.box(row, .{ border_style: .Single, title: "single", title_alignment: .Center, layout: .{ width: .Cells(10.0), height: .Cells(4.0) } })
+            let _ = ui.box(row, .{ border_style: .Double, title: "double", title_alignment: .Center, layout: .{ width: .Cells(10.0), height: .Cells(4.0) } })
+            let _ = ui.box(row, .{ border_style: .Rounded, title: "rounded", title_alignment: .Center, layout: .{ width: .Cells(10.0), height: .Cells(4.0) } })
+            let _ = ui.box(row, .{ border_style: .Heavy, title: "heavy", title_alignment: .Center, layout: .{ width: .Cells(10.0), height: .Cells(4.0) } })
+        },
+        "partial-sides" => {
+            let row = ui.box(r, .{ layout: .{ flex_direction: .Row, gap: 2, height: .Cells(5.0) } })
+            let _ = ui.box(row, .{ border_left: true, layout: .{ width: .Cells(5.0), height: .Cells(5.0) } })
+            let _ = ui.box(row, .{ border_top: true, border_bottom: true, layout: .{ width: .Cells(8.0), height: .Cells(5.0) } })
+            let _ = ui.box(row, .{ border_top: true, border_left: true, border_color: "#00ff00", layout: .{ width: .Cells(8.0), height: .Cells(5.0) } })
+        },
+        "flex-grow" => {
+            let row = ui.box(r, .{ layout: .{ flex_direction: .Row, width: .Percent(100.0), height: .Cells(3.0) } })
+            let _ = ui.box(row, .{ border: true, layout: .{ flex_grow: 1.0 } })
+            let _ = ui.box(row, .{ border: true, layout: .{ flex_grow: 2.0 } })
+            let _ = ui.box(row, .{ border: true, layout: .{ flex_grow: 1.0, flex_basis: .Cells(0.0) } })
+        },
+        "justify" => {
+            for j in 0..6u64 {
+                let justify: opentui.Justify = match j {
+                    0 => .FlexStart, 1 => .Center, 2 => .FlexEnd, 3 => .SpaceBetween, 4 => .SpaceAround, _ => .SpaceEvenly,
+                }
+                let row = ui.box(r, .{ layout: .{ flex_direction: .Row, justify_content: justify, height: .Cells(1.0), width: .Cells(30.0) } })
+                add_text(mut ui, row, "aa")
+                add_text(mut ui, row, "bbb")
+                add_text(mut ui, row, "c")
+            }
+        },
+        "align-center" => {
+            let b = ui.box(r, .{ border: true, layout: .{ width: .Cells(30.0), height: .Cells(9.0), align_items: .Center, justify_content: .Center } })
+            add_text(mut ui, b, "centered")
+            let _ = ui.box(b, .{ border: true, layout: .{ width: .Cells(12.0), height: .Cells(3.0), margin_top: 1 } })
+        },
+        "wrap-words" => add_text(mut ui, r, "The quick brown fox jumps over the lazy dog, twice-over: supercalifragilisticexpialidocious/path.ts end"),
+        "wrap-char" => {
+            let _ = ui.text(r, .{ content: "abcdefghij klmnopqrstuvwxyz  0123", wrap_mode: .Char })
+        },
+        "truncate" => {
+            let _ = ui.text(r, .{ content: "a-very-long-file-name.tsx", wrap_mode: .None, truncate: true })
+        },
+        "overlay" => {
+            add_text(mut ui, r, "background text here\nand a second line\nthird")
+            let _ = ui.box(r, .{
+                border: true, background_color: "#0000ff80", border_color: "#ffffff80",
+                layout: .{ position: .Absolute, left: .Cells(4.0), top: .Cells(1.0), width: .Cells(12.0), height: .Cells(3.0) },
+            })
+            let _ = ui.box(r, .{
+                background_color: "#ff0000", opacity: 0.5,
+                layout: .{ position: .Absolute, left: .Cells(14.0), top: .Cells(0.0), width: .Cells(8.0), height: .Cells(4.0) },
+            })
+        },
+        "wide-chars" => {
+            let b = ui.box(r, .{ border: true, layout: .{ width: .Cells(14.0), height: .Cells(4.0) } })
+            add_text(mut ui, b, "漢字テキスト café 👍")
+        },
+        "percent-minmax" => {
+            let row = ui.box(r, .{ layout: .{ flex_direction: .Row, width: .Percent(100.0), height: .Percent(50.0) } })
+            let _ = ui.box(row, .{ border: true, layout: .{ width: .Percent(25.0) } })
+            let _ = ui.box(row, .{ border: true, layout: .{ width: .Percent(25.0), min_width: .Cells(14.0) } })
+            let _ = ui.box(row, .{ border: true, layout: .{ flex_grow: 1.0, max_width: .Cells(6.0) } })
+        },
+        "flex-wrap" => {
+            let row = ui.box(r, .{ layout: .{ flex_direction: .Row, flex_wrap: .Wrap, gap: 1, width: .Cells(22.0) } })
+            for _ in 0..7u64 {
+                let _ = ui.box(row, .{ border: true, layout: .{ width: .Cells(6.0), height: .Cells(3.0) } })
+            }
+        },
+        "select" => {
+            let s = ui.select(r, .{ options: choices(), show_scroll_indicator: true, layout: .{ height: .Cells(8.0), width: .Cells(28.0) } })
+            ui.set_selected(s, 4)
+        },
+        "tab-select" => {
+            let s = ui.tab_select(r, .{ options: choices(), tab_width: 12, layout: .{ width: .Cells(40.0) } })
+            ui.set_selected(s, 1)
+        },
+        "input" => {
+            let _ = ui.input(r, .{ placeholder: "Your name", layout: .{ width: .Cells(20.0) } })
+            let _ = ui.input(r, .{ value: "Ada Lovelace", background_color: "#222222", text_color: "#eeeeee", layout: .{ width: .Cells(20.0) } })
+        },
+        "textarea" => {
+            let _ = ui.textarea(r, .{ initial_value: "first line is long enough to wrap\nsecond\nthird", layout: .{ width: .Cells(16.0), height: .Cells(5.0) } })
+        },
+        "slider" => {
+            let _ = ui.slider(r, .{ value: 33.0, layout: .{ width: .Cells(20.0), height: .Cells(1.0) } })
+            let _ = ui.slider(r, .{ value: 100.0, viewport_size: 40.0, layout: .{ width: .Cells(20.0), height: .Cells(1.0) } })
+            let _ = ui.slider(r, .{ orientation: .Vertical, value: 70.0, layout: .{ width: .Cells(2.0), height: .Cells(5.0) } })
+        },
+        "scrollbox" => {
+            let s = ui.scroll_box(r, .{ layout: .{ width: .Cells(20.0), height: .Cells(6.0) } })
+            for i in 0..20u64 {
+                add_text(mut ui, ui.content_of(s), "item number $i")
+            }
+        },
+        "font-tiny" => { let _ = ui.ascii_font(r, .{ text: "Blood 42" }) },
+        "font-block" => { let _ = ui.ascii_font(r, .{ text: "TUI!", font: .Block, colors: ["#ff0000", "#00ff00"] }) },
+        "font-slick" => { let _ = ui.ascii_font(r, .{ text: "OK", font: .Slick }) },
+        "font-shade" => { let _ = ui.ascii_font(r, .{ text: "OK", font: .Shade }) },
+        "font-huge" => { let _ = ui.ascii_font(r, .{ text: "Hi", font: .Huge }) },
+        "font-grid" => { let _ = ui.ascii_font(r, .{ text: "ab", font: .Grid }) },
+        "font-pallet" => { let _ = ui.ascii_font(r, .{ text: "ab", font: .Pallet }) },
+        _ => {},
+    }
+}
+
+struct Case { name: str, width: u32, height: u32 }
+
+const CASES: [(str, u32, u32); 27] = [
+    ("box-title", 30, 7), ("border-styles", 44, 5), ("partial-sides", 30, 6), ("flex-grow", 40, 4), ("justify", 30, 8),
+    ("align-center", 30, 9), ("wrap-words", 18, 10), ("wrap-char", 10, 6), ("truncate", 16, 2), ("overlay", 24, 6),
+    ("wide-chars", 14, 4), ("percent-minmax", 40, 8), ("flex-wrap", 22, 8), ("select", 30, 9), ("tab-select", 40, 4),
+    ("input", 24, 3), ("textarea", 16, 5), ("slider", 24, 7), ("scrollbox", 22, 7), ("font-tiny", 40, 3),
+    ("font-block", 60, 7), ("font-slick", 60, 7), ("font-shade", 60, 8), ("font-huge", 60, 12), ("font-grid", 60, 8),
+    ("font-pallet", 60, 8), ("", 1, 1),
+]
+
+fn hex2(mut out: str, v: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4).to_u64()
+    let lo = (v & 15).to_u64()
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+fn color(c: opentui.Rgba) -> str {
+    if c.a == 0 { return "none" }
+    let out = ""
+    hex2(mut out, c.r)
+    hex2(mut out, c.g)
+    hex2(mut out, c.b)
+    hex2(mut out, c.a)
+    out
+}
+
+fn dump(ui: opentui.Ui) -> str {
+    let out = ""
+    for y in 0..ui.height() {
+        let first = true
+        for x in 0..ui.width() {
+            let cell = ui.buffer.get(x, y)
+            if cell.ch == opentui.CH_CONT { continue }
+            let ch = ui.buffer.cell_text(cell)
+            let fg = if cell.ch == ' ' && (cell.attrs & (8 | 32 | 128)) == 0 { "-" } else { color(cell.fg) }
+            if !first { out.push("\t") }
+            first = false
+            out.push("$ch|$fg|${color(cell.bg)}|${cell.attrs}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for case in CASES {
+        let (name, width, height) = case
+        if name.len() == 0 { continue }
+        let ui = opentui.Ui.new(width, height)
+        scene(name, mut ui)
+        ui.render()
+        let out = "## $name\n${dump(ui)}"
+        std.sys.Stdio.write_out(out)?
+    }
+}

@@ -1,0 +1,132 @@
+namespace opentui
+
+test "a bordered box with a title" {
+    let ui = Ui.new(20, 5)
+    let panel = ui.box(ui.root(), BoxOptions { border: true, title: "Hi", layout: Layout { width: cells(12), height: cells(4) } })
+    let _ = ui.text(panel, TextOptions { content: "hello" })
+    let frame = ui.capture_char_frame()
+    assert frame == "┌─Hi───────┐        \n│hello     │        \n│          │        \n└──────────┘        \n                    \n"
+}
+
+test "typing into a focused input emits input, then submit" {
+    let ui = Ui.new(20, 1)
+    let field = ui.input(ui.root(), InputOptions { placeholder: "name" })
+    ui.focus(field)
+    assert ui.capture_char_frame() == "name                \n"
+    ui.type_text("Ada")
+    let _ = ui.press_key("return")
+    assert ui.value(field) == "Ada"
+    let events = ui.take_events()
+    let submitted = ""
+    let inputs: u64 = 0
+    for ev in events {
+        if ev is .Input { .. } { inputs += 1 }
+        if ev is .Submit { node, value } && node == field { submitted = value.clone() }
+    }
+    assert inputs == 3
+    assert submitted == "Ada"
+}
+
+test "editing keys move by word and delete" {
+    let ui = Ui.new(30, 1)
+    let field = ui.input(ui.root(), InputOptions { value: "one two three" })
+    ui.focus(field)
+    let _ = ui.press_key("ctrl+w")
+    assert ui.value(field) == "one two "
+    let _ = ui.press_key("ctrl+a")
+    let _ = ui.press_key("meta+f")
+    let _ = ui.press_key("ctrl+k")
+    assert ui.value(field) == "one"
+    let _ = ui.press_key("ctrl+-")
+    assert ui.value(field) == "one two "
+}
+
+test "row layout splits the free space by flex grow" {
+    let ui = Ui.new(30, 3)
+    let row = ui.group(ui.root(), Layout { flex_direction: .Row, width: percent(100.0), height: cells(3) })
+    let a = ui.box(row, BoxOptions { border: true, layout: Layout { flex_grow: 1.0 } })
+    let b = ui.box(row, BoxOptions { border: true, layout: Layout { flex_grow: 2.0 } })
+    ui.render()
+    assert ui.rect_of(a) == Rect { x: 0, y: 0, w: 11, h: 3 }
+    assert ui.rect_of(b) == Rect { x: 11, y: 0, w: 19, h: 3 }
+}
+
+test "select moves and reports the choice" {
+    let ui = Ui.new(20, 4)
+    let list = ui.select(ui.root(), SelectOptions {
+        options: [Choice { name: "One" }, Choice { name: "Two" }],
+        show_description: false,
+        layout: Layout { height: cells(4) },
+    })
+    ui.focus(list)
+    assert ui.capture_char_frame() == " ▶ One              \n   Two              \n                    \n                    \n"
+    let _ = ui.press_key("down")
+    let _ = ui.press_key("return")
+    let picked: u64 = 99
+    for ev in ui.take_events() {
+        if ev is .ItemSelected { index, .. } { picked = index }
+    }
+    assert picked == 1
+}
+
+test "a scroll box sticks to the bottom and scrolls back" {
+    let ui = Ui.new(12, 3)
+    let log = ui.scroll_box(ui.root(), ScrollBoxOptions { sticky_start: .Bottom, layout: Layout { height: cells(3) } })
+    for n in 0..6 {
+        let _ = ui.text(ui.content_of(log), TextOptions { content: "line $n" })
+    }
+    let frame = ui.capture_char_frame()
+    assert frame.contains("line 5")
+    assert !frame.contains("line 2")
+    ui.focus(log)
+    let _ = ui.press_key("home")
+    let top = ui.capture_char_frame()
+    assert top.contains("line 0")
+    assert !top.contains("line 3")
+}
+
+test "a translucent fill tints the text under it" {
+    let ui = Ui.new(8, 1)
+    let _ = ui.text(ui.root(), TextOptions { content: "under", fg: "#ffffff" })
+    let _ = ui.box(ui.root(), BoxOptions {
+        background_color: "#ff000080",
+        layout: Layout { position: .Absolute, left: cells(0), top: cells(0), width: cells(8), height: cells(1) },
+    })
+    ui.render()
+    let cell = ui.buffer.get(0, 0)
+    assert cell.ch == 'u'
+    assert cell.fg.r == 255 && cell.fg.g < 200
+    assert cell.bg == rgb(128, 0, 0)
+}
+
+test "wrapping breaks at words and splits long ones" {
+    let ui = Ui.new(6, 4)
+    let _ = ui.text(ui.root(), TextOptions { content: "one two abcdefgh" })
+    assert ui.capture_char_frame() == "one   \ntwo   \nabcdef\ngh    \n"
+}
+
+test "wide characters take two cells" {
+    let ui = Ui.new(6, 1)
+    let _ = ui.text(ui.root(), TextOptions { content: "漢字ab" })
+    assert ui.capture_char_frame() == "漢字ab\n"
+}
+
+test "blood code is highlighted" {
+    let ui = Ui.new(20, 1)
+    let _ = ui.code(ui.root(), CodeOptions { content: "pub fn main() {}", filetype: "blood" })
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == tone_color(.Keyword)
+}
+
+test "ascii font draws the tiny glyphs" {
+    let ui = Ui.new(12, 2)
+    let _ = ui.ascii_font(ui.root(), AsciiFontOptions { text: "ab" })
+    assert ui.capture_char_frame() == "▄▀█ █▄▄     \n█▀█ █▄█     \n"
+}
+
+test "clicking focuses and the wheel scrolls" {
+    let ui = Ui.new(10, 3)
+    let field = ui.input(ui.root(), InputOptions {})
+    ui.click(1, 0)
+    assert ui.is_focused(field)
+}

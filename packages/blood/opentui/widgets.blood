@@ -1,0 +1,132 @@
+/// The state each kind of renderable keeps, with colours already resolved.
+namespace opentui
+
+priv struct BoxState {
+    bg: Rgba = TRANSPARENT
+    border_color: Rgba = WHITE
+    focused_border_color: Rgba = WHITE
+    title_color: Option<Rgba> = Option<Rgba>.None
+    style: BorderStyle = BorderStyle.Single
+    top: bool = false
+    right: bool = false
+    bottom: bool = false
+    left: bool = false
+    should_fill: bool = true
+    title: str = ""
+    title_alignment: TextAlign = TextAlign.Left
+    bottom_title: str = ""
+    bottom_title_alignment: TextAlign = TextAlign.Left
+}
+
+priv struct TextState {
+    runs: Vec<Run> = []
+    fg: Rgba = WHITE
+    bg: Rgba = TRANSPARENT
+    attrs: u16 = 0
+    wrap: WrapMode = WrapMode.Word
+    align: TextAlign = TextAlign.Left
+    truncate: bool = false
+}
+
+priv struct EditorState {
+    editor: Editor
+    placeholder: str = ""
+    wrap: WrapMode = WrapMode.None
+    bg: Rgba = TRANSPARENT
+    fg: Rgba = WHITE
+    focused_bg: Rgba = TRANSPARENT
+    focused_fg: Rgba = WHITE
+    placeholder_color: Rgba = WHITE
+    /// The value at the last change event.
+    committed: str = ""
+}
+
+priv struct SelectState {
+    options: Vec<Choice> = []
+    selected: u64 = 0
+    offset: u64 = 0
+    bg: Rgba = TRANSPARENT
+    fg: Rgba = WHITE
+    focused_bg: Rgba = TRANSPARENT
+    focused_fg: Rgba = WHITE
+    selected_bg: Rgba = TRANSPARENT
+    selected_fg: Rgba = WHITE
+    description: Rgba = WHITE
+    selected_description: Rgba = WHITE
+    scroll_indicator: bool = false
+    wrap: bool = false
+    show_description: bool = true
+    show_indicator: bool = true
+    spacing: i32 = 0
+    fast_step: u64 = 5
+}
+
+priv struct TabsState {
+    options: Vec<Choice> = []
+    selected: u64 = 0
+    offset: u64 = 0
+    tab_width: i32 = 20
+    bg: Rgba = TRANSPARENT
+    fg: Rgba = WHITE
+    focused_bg: Rgba = TRANSPARENT
+    focused_fg: Rgba = WHITE
+    selected_bg: Rgba = TRANSPARENT
+    selected_fg: Rgba = WHITE
+    selected_description: Rgba = WHITE
+    arrows: bool = true
+    show_description: bool = true
+    underline: bool = true
+    wrap: bool = false
+}
+
+priv struct SliderState {
+    orientation: Orientation = Orientation.Horizontal
+    value: f64 = 0.0
+    min: f64 = 0.0
+    max: f64 = 100.0
+    viewport: f64 = 10.0
+    bg: Rgba = TRANSPARENT
+    fg: Rgba = WHITE
+}
+
+priv struct ScrollState {
+    frame: BoxState
+    content: u64
+    scroll: i32 = 0
+    content_height: i32 = 0
+    view_height: i32 = 0
+    bar: bool = false
+    sticky: StickyStart = StickyStart.Off
+    /// Still at the sticky end, so new content keeps it there.
+    stuck: bool = true
+}
+
+priv struct FontState {
+    text: str = ""
+    font: Font = Font.Tiny
+    colors: Vec<Rgba> = []
+    bg: Rgba = TRANSPARENT
+}
+
+priv struct CodeState {
+    content: str = ""
+    filetype: str = ""
+    wrap: WrapMode = WrapMode.None
+    line_numbers: bool = false
+    bg: Rgba = TRANSPARENT
+    /// The highlighted content, one run per token.
+    runs: Vec<Run> = []
+}
+
+priv enum Widget {
+    Group
+    Box { state: BoxState }
+    Text { state: TextState }
+    Editor { state: EditorState }
+    Select { state: SelectState }
+    Tabs { state: TabsState }
+    Slider { state: SliderState }
+    ScrollBox { state: ScrollState }
+    Font { state: FontState }
+    Code { state: CodeState }
+}

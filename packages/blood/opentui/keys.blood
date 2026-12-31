@@ -1,0 +1,79 @@
+/// Key events with OpenTUI's key names (`return`, `escape`, `up`, `a`, ...).
+namespace opentui
+
+/// One key press. `meta` is Alt/Option, `super_key` is Cmd/Win (reported under the Kitty
+/// keyboard protocol), and `text` is what the key types, empty for a key that types nothing.
+pub struct KeyEvent {
+    pub name: str
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+    pub super_key: bool = false
+    pub text: str = ""
+}
+
+priv fn special_name(code: u32) -> Option<str> {
+    if code == terminal.KEY_ENTER { return .Some("return") }
+    if code == terminal.KEY_TAB { return .Some("tab") }
+    if code == terminal.KEY_ESCAPE { return .Some("escape") }
+    if code == terminal.KEY_BACKSPACE { return .Some("backspace") }
+    if code == terminal.KEY_INSERT { return .Some("insert") }
+    if code == terminal.KEY_DELETE { return .Some("delete") }
+    if code == terminal.KEY_LEFT { return .Some("left") }
+    if code == terminal.KEY_RIGHT { return .Some("right") }
+    if code == terminal.KEY_UP { return .Some("up") }
+    if code == terminal.KEY_DOWN { return .Some("down") }
+    if code == terminal.KEY_PAGE_UP { return .Some("pageup") }
+    if code == terminal.KEY_PAGE_DOWN { return .Some("pagedown") }
+    if code == terminal.KEY_HOME { return .Some("home") }
+    if code == terminal.KEY_END { return .Some("end") }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { return .Some("f${code - terminal.KEY_F1 + 1}") }
+    .None
+}
+
+/// The event for a decoded terminal key, or `None` for a release or a key with no name.
+pub fn KeyEvent.from_terminal(code: u32, mods: u8, kind: u8) -> Option<KeyEvent> {
+    if kind == terminal.KEY_RELEASE { return .None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let meta = (mods & terminal.MOD_ALT) != 0 || (mods & terminal.MOD_META) != 0
+    let super_key = (mods & terminal.MOD_SUPER) != 0
+    if special_name(code) is .Some(name) {
+        return .Some(KeyEvent { name: name.clone(), ctrl, shift, meta, super_key })
+    }
+    if code < 0x20 || (code >= 0xd800 && code < 0xe000) || code > 0x10_ffff { return .None }
+    let typed = ""
+    push_scalar(mut typed, code)
+    let name = if code == ' ' { "space" } else { std.text.ascii_lower_str(typed) }
+    let text = if ctrl || meta || super_key { "" } else { typed.clone() }
+    .Some(KeyEvent { name, ctrl, shift: shift || (code >= 'A' && code <= 'Z'), meta, super_key, text })
+}
+
+/// A key by name, for tests and scripted input: `"a"`, `"return"`, `"ctrl+w"`, `"shift+left"`.
+pub fn KeyEvent.named(spec: str) -> KeyEvent {
+    let ctrl = false
+    let shift = false
+    let meta = false
+    let super_key = false
+    let rest = spec.clone()
+    loop {
+        if rest.starts_with("ctrl+") {
+            ctrl = true
+            rest = rest[5..].clone()
+        } else if rest.starts_with("shift+") {
+            shift = true
+            rest = rest[6..].clone()
+        } else if rest.starts_with("meta+") || rest.starts_with("alt+") {
+            meta = true
+            rest = rest[(if rest.starts_with("alt+") { 4u64 } else { 5 })..].clone()
+        } else if rest.starts_with("super+") {
+            super_key = true
+            rest = rest[6..].clone()
+        } else {
+            break
+        }
+    }
+    let printable = !ctrl && !meta && !super_key && rest.len() == rest.cluster_at(0).end
+    let text = if rest == "space" && !ctrl && !meta { " " } else if printable { rest.clone() } else { "" }
+    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, text }
+}

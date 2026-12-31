@@ -1,0 +1,179 @@
+/// Styled text and OpenTUI's wrapping rules.
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum WrapMode { None, Char, Word }
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign { Left, Center, Right }
+
+/// A stretch of text with its own colours and attributes. Empty colours take the text's.
+pub struct Span {
+    pub text: str
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attrs: u16 = 0
+}
+
+/// A span with its colours resolved.
+pub struct Run {
+    pub text: str
+    pub fg: Rgba
+    pub bg: Rgba
+    pub attrs: u16 = 0
+}
+
+/// What a cluster means to the wrapper.
+pub const GLYPH: u8 = 0
+pub const SPACE: u8 = 1
+pub const PUNCT: u8 = 2
+pub const BREAK: u8 = 3
+
+pub fn break_kind(cluster: str) -> u8 {
+    if cluster.len() == 0 { return GLYPH }
+    let b = cluster.byte(0)
+    if b == '\n' || b == '\r' { return BREAK }
+    if cluster.len() > 1 { return GLYPH }
+    if b == ' ' || b == '\t' { return SPACE }
+    if b == '-' || b == '/' || b == '\\' || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' { return PUNCT }
+    GLYPH
+}
+
+/// Where clusters of the given widths and kinds wrap: each row's first and end index. A row
+/// ends before its newline, and a space that does not fit is dropped.
+pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = widths.len()
+    let start: u64 = 0
+    let used: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        if kinds[i] == BREAK {
+            out.push((start, i))
+            i += 1
+            start = i
+            used = 0
+            continue
+        }
+        if mode == WrapMode.None || width <= 0 {
+            i += 1
+            continue
+        }
+        if mode == WrapMode.Char {
+            if used + widths[i] > width && i > start {
+                out.push((start, i))
+                start = i
+                used = 0
+            }
+            used += widths[i]
+            i += 1
+            continue
+        }
+        if kinds[i] == SPACE {
+            if used + widths[i] > width && i > start {
+                out.push((start, i))
+                i += 1
+                start = i
+                used = 0
+                continue
+            }
+            used += widths[i]
+            i += 1
+            continue
+        }
+        // A word runs to the next space or newline, or through its first punctuation mark.
+        let end = i
+        let size: i32 = 0
+        while end < n && kinds[end] != SPACE && kinds[end] != BREAK {
+            size += widths[end]
+            end += 1
+            if kinds[end - 1] == PUNCT { break }
+        }
+        if used + size > width && used > 0 {
+            out.push((start, i))
+            start = i
+            used = 0
+        }
+        if used + size <= width {
+            used += size
+            i = end
+            continue
+        }
+        while i < end {
+            if used + widths[i] > width && i > start {
+                out.push((start, i))
+                start = i
+                used = 0
+            }
+            used += widths[i]
+            i += 1
+        }
+    }
+    out.push((start, n))
+    out
+}
+
+/// A part of one visual line drawn with one run's style.
+pub struct Piece {
+    pub run: u64
+    pub text: str
+    pub width: i32
+}
+
+pub struct Line {
+    pub pieces: Vec<Piece> = []
+    pub width: i32 = 0
+}
+
+/// The runs broken into visual lines `width` columns wide.
+pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
+    let clusters: Vec<str> = []
+    let owners: Vec<u64> = []
+    let widths: Vec<i32> = []
+    let kinds: Vec<u8> = []
+    for r in 0..runs.len() {
+        let text: str = runs[r].text.clone()
+        let at: u64 = 0
+        while at < text.len() {
+            let info = text.cluster_at(at)
+            let c: str = text[at..info.end].clone()
+            at = info.end
+            let kind = break_kind(c)
+            widths.push(if kind == BREAK { 0 } else if c == "\t" { 2 } else { cluster_width(c) })
+            kinds.push(kind)
+            clusters.push(if c == "\t" { "  " } else { c.clone() })
+            owners.push(r)
+        }
+    }
+    let rows = wrap_rows(widths, kinds, width, mode)
+    let lines: Vec<Line> = []
+    for row in rows {
+        let line = Line {}
+        let piece = ""
+        let piece_width: i32 = 0
+        let owner: u64 = 0
+        for i in row.0..row.1 {
+            if owners[i] != owner && piece.len() > 0 {
+                line.pieces.push(Piece { run: owner, text: piece.clone(), width: piece_width })
+                piece = ""
+                piece_width = 0
+            }
+            owner = owners[i]
+            piece.push(clusters[i])
+            piece_width += widths[i]
+            line.width += widths[i]
+        }
+        if piece.len() > 0 { line.pieces.push(Piece { run: owner, text: piece, width: piece_width }) }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// The columns and rows the text wants when it may be at most `limit` wide (negative: no limit).
+pub fn measure_runs(runs: [Run], limit: i32, mode: WrapMode) -> (i32, i32) {
+    let lines = wrap_runs(runs, limit, mode)
+    let widest: i32 = 0
+    for line in lines { widest = std.num.max(widest, line.width) }
+    (widest, lines.len().to_i32())
+}

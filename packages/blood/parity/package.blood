@@ -1,0 +1,7 @@
+/// The scenes of `scenes.ts`, built with the Blood port, for comparing the two cell by cell.
+Package {
+    name: "parity"
+    caps: [.Env, .Stdio]
+    entry: "parity.main"
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

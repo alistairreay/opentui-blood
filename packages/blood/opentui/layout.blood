@@ -1,0 +1,621 @@
+/// Flexbox layout in terminal cells: the part of Yoga that OpenTUI uses, with Yoga's defaults
+/// (column direction, stretch alignment, no automatic minimum size).
+namespace opentui
+
+/// A length: the content decides, a number of cells, or a percentage of the parent.
+@derive(Copy, Eq, Show)
+pub enum Size {
+    Auto
+    Cells { n: f64 }
+    Percent { pct: f64 }
+}
+
+/// `n` cells.
+pub fn cells(n: i32) -> Size { .Cells(n.to_f64()) }
+
+/// A percentage of the parent's content box.
+pub fn percent(pct: f64) -> Size { .Percent(pct) }
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Row, Column, RowReverse, ColumnReverse }
+
+@derive(Copy, Eq, Show)
+pub enum Justify { FlexStart, Center, FlexEnd, SpaceBetween, SpaceAround, SpaceEvenly }
+
+@derive(Copy, Eq, Show)
+pub enum Align { Auto, Stretch, FlexStart, Center, FlexEnd }
+
+@derive(Copy, Eq, Show)
+pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
+
+@derive(Copy, Eq, Show)
+pub enum Position { Relative, Absolute }
+
+@derive(Copy, Eq, Show)
+pub enum Overflow { Visible, Hidden }
+
+/// A padding or margin side left to the shorthand above it.
+pub const UNSET: i32 = -1_000_000
+/// A margin that takes up free space.
+pub const AUTO: i32 = -1_000_001
+
+/// Where a renderable sits and how big it is: OpenTUI's layout options.
+@derive(Copy)
+pub struct Layout {
+    pub width: Size = Size.Auto
+    pub height: Size = Size.Auto
+    pub min_width: Size = Size.Auto
+    pub min_height: Size = Size.Auto
+    pub max_width: Size = Size.Auto
+    pub max_height: Size = Size.Auto
+    pub flex_basis: Size = Size.Auto
+    pub flex_grow: f64 = 0.0
+    /// Negative means OpenTUI's default: 0 with a fixed width or height, else 1.
+    pub flex_shrink: f64 = -1.0
+    pub flex_direction: Direction = Direction.Column
+    pub flex_wrap: FlexWrap = FlexWrap.NoWrap
+    pub justify_content: Justify = Justify.FlexStart
+    pub align_items: Align = Align.Stretch
+    pub align_self: Align = Align.Auto
+    pub position: Position = Position.Relative
+    pub left: Size = Size.Auto
+    pub top: Size = Size.Auto
+    pub right: Size = Size.Auto
+    pub bottom: Size = Size.Auto
+    pub margin: i32 = 0
+    pub margin_x: i32 = UNSET
+    pub margin_y: i32 = UNSET
+    pub margin_top: i32 = UNSET
+    pub margin_right: i32 = UNSET
+    pub margin_bottom: i32 = UNSET
+    pub margin_left: i32 = UNSET
+    pub padding: i32 = 0
+    pub padding_x: i32 = UNSET
+    pub padding_y: i32 = UNSET
+    pub padding_top: i32 = UNSET
+    pub padding_right: i32 = UNSET
+    pub padding_bottom: i32 = UNSET
+    pub padding_left: i32 = UNSET
+    pub gap: i32 = 0
+    pub row_gap: i32 = UNSET
+    pub column_gap: i32 = UNSET
+    pub overflow: Overflow = Overflow.Visible
+}
+
+/// Four sides, in cells.
+@derive(Copy, Eq, Show)
+pub struct Edges {
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+}
+
+priv fn pick(side: i32, axis: i32, all: i32) -> i32 {
+    if side != UNSET { side } else if axis != UNSET { axis } else { all }
+}
+
+pub fn Layout.margins(l: Layout) -> Edges {
+    Edges {
+        top: pick(l.margin_top, l.margin_y, l.margin),
+        right: pick(l.margin_right, l.margin_x, l.margin),
+        bottom: pick(l.margin_bottom, l.margin_y, l.margin),
+        left: pick(l.margin_left, l.margin_x, l.margin),
+    }
+}
+
+pub fn Layout.paddings(l: Layout) -> Edges {
+    Edges {
+        top: pick(l.padding_top, l.padding_y, l.padding),
+        right: pick(l.padding_right, l.padding_x, l.padding),
+        bottom: pick(l.padding_bottom, l.padding_y, l.padding),
+        left: pick(l.padding_left, l.padding_x, l.padding),
+    }
+}
+
+priv fn Layout.shrink(l: Layout) -> f64 {
+    if l.flex_shrink >= 0.0 { return l.flex_shrink }
+    if l.width is .Cells(_) || l.height is .Cells(_) { 0.0 } else { 1.0 }
+}
+
+/// No length: the content or the parent decides.
+pub const UNDEFINED: f64 = -1.0e18
+
+priv fn defined(v: f64) -> bool { v > UNDEFINED / 2.0 }
+
+priv fn resolve(size: Size, base: f64) -> f64 {
+    match size {
+        .Auto => UNDEFINED,
+        .Cells(n) => n,
+        .Percent(p) => if defined(base) { base * p / 100.0 } else { UNDEFINED },
+    }
+}
+
+priv fn bound(v: f64, lo: Size, hi: Size, base: f64) -> f64 {
+    let out = v
+    let max = resolve(hi, base)
+    if defined(max) && out > max { out = max }
+    let min = resolve(lo, base)
+    if defined(min) && out < min { out = min }
+    out
+}
+
+/// One box in the layout pass. `x`/`y` are relative to the parent; `w`/`h` are the border box.
+pub struct LayoutNode {
+    pub layout: Layout
+    pub border: Edges
+    pub children: Vec<u32>
+    /// Leaves take their content size from the measure callback.
+    pub leaf: bool
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    cache: Vec<Cached> = []
+}
+
+@derive(Copy)
+priv struct Cached { w: f64, h: f64, pw: f64, ph: f64, out_w: f64, out_h: f64 }
+
+pub fn LayoutNode.new(layout: Layout, border: Edges, leaf: bool) -> LayoutNode {
+    LayoutNode { layout, border, children: [], leaf }
+}
+
+/// One flex item while its line is being solved.
+@derive(Copy)
+priv struct Item {
+    id: u32
+    basis: f64
+    main: f64
+    cross: f64
+    lead: i32
+    trail: i32
+    cross_lead: i32
+    cross_trail: i32
+    grow: f64
+    shrink: f64
+    min: f64
+    max: f64
+    frozen: bool
+}
+
+priv fn is_row(d: Direction) -> bool { d == Direction.Row || d == Direction.RowReverse }
+
+priv fn is_reverse(d: Direction) -> bool { d == Direction.RowReverse || d == Direction.ColumnReverse }
+
+priv fn margin_px(m: i32) -> f64 { if m == AUTO { 0.0 } else { m.to_f64() } }
+
+/// Lays out the tree under `root` in a `width` by `height` area. `measure(node, max_width)`
+/// answers a leaf's content size, `max_width` being `UNDEFINED` when unbounded.
+pub fn compute_layout(mut nodes: Vec<LayoutNode>, root: u32, width: f64, height: f64, measure: (u32, f64) -> (f64, f64)) {
+    let (w, h) = layout_node(mut nodes, root, width, height, width, height, true, measure)
+    let r = root.to_u64()
+    nodes[r].x = 0.0
+    nodes[r].y = 0.0
+    nodes[r].w = w
+    nodes[r].h = h
+}
+
+/// Sizes node `id`. `set_w`/`set_h` force its border box; `pw`/`ph` are the parent's content box,
+/// for percentages and as the most the content may want. With `place`, positions the children.
+priv fn layout_node(mut nodes: Vec<LayoutNode>, id: u32, set_w: f64, set_h: f64, pw: f64, ph: f64, place: bool, measure: (u32, f64) -> (f64, f64)) -> (f64, f64) {
+    let i = id.to_u64()
+    if !place {
+        for c in nodes[i].cache {
+            if c.w == set_w && c.h == set_h && c.pw == pw && c.ph == ph { return (c.out_w, c.out_h) }
+        }
+    }
+    let l = nodes[i].layout
+    let border = nodes[i].border
+    let pad = l.paddings()
+    let inset_x = (pad.left + pad.right + border.left + border.right).to_f64()
+    let inset_y = (pad.top + pad.bottom + border.top + border.bottom).to_f64()
+
+    let width = if defined(set_w) { set_w } else {
+        let own = resolve(l.width, pw)
+        if defined(own) { bound(own, l.min_width, l.max_width, pw) } else { UNDEFINED }
+    }
+    let height = if defined(set_h) { set_h } else {
+        let own = resolve(l.height, ph)
+        if defined(own) { bound(own, l.min_height, l.max_height, ph) } else { UNDEFINED }
+    }
+
+    let out_w = width
+    let out_h = height
+    if nodes[i].leaf {
+        if !defined(out_w) || !defined(out_h) {
+            let limit = if defined(width) {
+                std.num.max(width - inset_x, 0.0)
+            } else {
+                let most = resolve(l.max_width, pw)
+                let avail = if defined(most) { most } else { pw }
+                if defined(avail) { std.num.max(avail - inset_x, 0.0) } else { UNDEFINED }
+            }
+            let (cw, ch) = measure(id, limit)
+            if !defined(out_w) {
+                let want = cw + inset_x
+                let capped = if defined(pw) && want > pw { pw } else { want }
+                out_w = bound(capped, l.min_width, l.max_width, pw)
+            }
+            if !defined(out_h) { out_h = bound(ch + inset_y, l.min_height, l.max_height, ph) }
+        }
+    } else {
+        let (w, h) = layout_children(mut nodes, id, width, height, pw, ph, inset_x, inset_y, place, measure)
+        out_w = w
+        out_h = h
+    }
+    out_w = std.num.max(out_w, inset_x)
+    out_h = std.num.max(out_h, inset_y)
+    if !place {
+        if nodes[i].cache.len() >= 8 { nodes[i].cache.clear() }
+        nodes[i].cache.push(Cached { w: set_w, h: set_h, pw, ph, out_w, out_h })
+    }
+    (out_w, out_h)
+}
+
+priv fn layout_children(mut nodes: Vec<LayoutNode>, id: u32, width: f64, height: f64, pw: f64, ph: f64, inset_x: f64, inset_y: f64, place: bool, measure: (u32, f64) -> (f64, f64)) -> (f64, f64) {
+    let i = id.to_u64()
+    let l = nodes[i].layout
+    let row = is_row(l.flex_direction)
+    let inner_w = if defined(width) { std.num.max(width - inset_x, 0.0) } else { UNDEFINED }
+    let inner_h = if defined(height) { std.num.max(height - inset_y, 0.0) } else { UNDEFINED }
+    let avail_w = if defined(inner_w) { inner_w } else if defined(pw) { std.num.max(pw - inset_x, 0.0) } else { UNDEFINED }
+    let inner_main = if row { inner_w } else { inner_h }
+    let inner_cross = if row { inner_h } else { inner_w }
+    let row_gap = if l.row_gap != UNSET { l.row_gap } else { l.gap }
+    let column_gap = if l.column_gap != UNSET { l.column_gap } else { l.gap }
+    let main_gap = (if row { column_gap } else { row_gap }).to_f64()
+    let cross_gap = (if row { row_gap } else { column_gap }).to_f64()
+
+    let items: Vec<Item> = []
+    let absolute: Vec<u32> = []
+    let count = nodes[i].children.len()
+    for k in 0..count {
+        let child = nodes[i].children[k]
+        let c = nodes[child.to_u64()].layout
+        if c.position == Position.Absolute {
+            absolute.push(child)
+            continue
+        }
+        let m = c.margins()
+        let (lead, trail, cross_lead, cross_trail) = if row {
+            (m.left, m.right, m.top, m.bottom)
+        } else {
+            (m.top, m.bottom, m.left, m.right)
+        }
+        let align = if c.align_self == Align.Auto { l.align_items } else { c.align_self }
+        let main_size = if row { c.width } else { c.height }
+        let cross_size = if row { c.height } else { c.width }
+        let cross_known = resolve(cross_size, inner_cross)
+        // A stretched child of a box with a known cross size is measured at that size.
+        let stretch = align == Align.Stretch && !defined(cross_known) && cross_lead != AUTO && cross_trail != AUTO
+            && l.flex_wrap == FlexWrap.NoWrap && defined(inner_cross)
+        let cross_set = if stretch {
+            std.num.max(inner_cross - margin_px(cross_lead) - margin_px(cross_trail), 0.0)
+        } else if defined(cross_known) {
+            cross_known
+        } else {
+            UNDEFINED
+        }
+        let basis = {
+            let explicit = resolve(c.flex_basis, inner_main)
+            let sized = resolve(main_size, inner_main)
+            if defined(explicit) {
+                explicit
+            } else if defined(sized) {
+                sized
+            } else {
+                let (w, h) = layout_node(mut nodes, child,
+                    if row { UNDEFINED } else { cross_set },
+                    if row { cross_set } else { UNDEFINED },
+                    avail_w, inner_h, false, measure)
+                if row { w } else { h }
+            }
+        }
+        let min = if row { resolve(c.min_width, inner_main) } else { resolve(c.min_height, inner_main) }
+        let max = if row { resolve(c.max_width, inner_main) } else { resolve(c.max_height, inner_main) }
+        // Yoga never lets a basis go under the child's own padding and border.
+        let pad = c.paddings()
+        let own = nodes[child.to_u64()].border
+        let floor = (if row { pad.left + pad.right + own.left + own.right } else { pad.top + pad.bottom + own.top + own.bottom }).to_f64()
+        let basis = std.num.max(basis, floor)
+        let main = bound(basis, if row { c.min_width } else { c.min_height }, if row { c.max_width } else { c.max_height }, inner_main)
+        items.push(Item {
+            id: child, basis, main, cross: cross_set, lead, trail, cross_lead, cross_trail,
+            grow: c.flex_grow, shrink: c.shrink(),
+            min: if defined(min) { min } else { 0.0 },
+            max: if defined(max) { max } else { 1.0e18 },
+            frozen: false,
+        })
+    }
+
+    // Split into lines.
+    let starts: Vec<u64> = []
+    starts.push(0)
+    let wrapping = l.flex_wrap != FlexWrap.NoWrap
+    let limit_main = if defined(inner_main) { inner_main } else if row { avail_w } else { UNDEFINED }
+    if wrapping && defined(limit_main) {
+        let used = 0.0
+        for k in 0..items.len() {
+            let it = items[k]
+            let outer = it.main + margin_px(it.lead) + margin_px(it.trail)
+            let first = k == starts[starts.len() - 1]
+            let next = if first { outer } else { used + main_gap + outer }
+            if !first && next > limit_main + 0.001 {
+                starts.push(k)
+                used = outer
+            } else {
+                used = next
+            }
+        }
+    }
+
+    let content_main = 0.0
+    let line_crosses: Vec<f64> = []
+    for line in 0..starts.len() {
+        let from = starts[line]
+        let to = if line + 1 < starts.len() { starts[line + 1] } else { items.len() }
+        let gaps = if to > from { main_gap * (to - from - 1).to_f64() } else { 0.0 }
+        let used = gaps
+        for k in from..to {
+            used += items[k].main + margin_px(items[k].lead) + margin_px(items[k].trail)
+        }
+        // With no fixed main size the box hugs its items, within its own min and max.
+        let target = if defined(inner_main) {
+            inner_main
+        } else {
+            let lo = if row { l.min_width } else { l.min_height }
+            let hi = if row { l.max_width } else { l.max_height }
+            let inset = if row { inset_x } else { inset_y }
+            let base = if row { pw } else { ph }
+            let outer = bound(used + inset, lo, hi, base)
+            let capped = if row && defined(pw) && outer > pw && !(l.width is .Cells(_)) { pw } else { outer }
+            std.num.max(capped - inset, 0.0)
+        }
+        resolve_flexible(mut items, from, to, target - gaps)
+
+        let line_used = gaps
+        for k in from..to {
+            line_used += items[k].main + margin_px(items[k].lead) + margin_px(items[k].trail)
+        }
+        content_main = std.num.max(content_main, if defined(inner_main) { line_used } else { std.num.max(line_used, target) })
+
+        // Cross sizes at the solved main sizes.
+        let line_cross = 0.0
+        for k in from..to {
+            let it = items[k]
+            let c = nodes[it.id.to_u64()].layout
+            let cross = it.cross
+            if !defined(cross) {
+                let (w, h) = layout_node(mut nodes, it.id,
+                    if row { it.main } else { UNDEFINED },
+                    if row { UNDEFINED } else { it.main },
+                    avail_w, inner_h, false, measure)
+                cross = if row { h } else { w }
+            }
+            cross = bound(cross, if row { c.min_height } else { c.min_width }, if row { c.max_height } else { c.max_width }, inner_cross)
+            items[k].cross = cross
+            line_cross = std.num.max(line_cross, cross + margin_px(it.cross_lead) + margin_px(it.cross_trail))
+        }
+        line_crosses.push(line_cross)
+    }
+
+    let content_cross = 0.0
+    for k in 0..line_crosses.len() {
+        content_cross += line_crosses[k]
+        if k > 0 { content_cross += cross_gap }
+    }
+
+    let final_w = if defined(width) { width } else {
+        let want = (if row { content_main } else { content_cross }) + inset_x
+        let capped = if defined(pw) && want > pw { pw } else { want }
+        bound(capped, l.min_width, l.max_width, pw)
+    }
+    let final_h = if defined(height) { height } else {
+        let want = (if row { content_cross } else { content_main }) + inset_y
+        bound(want, l.min_height, l.max_height, ph)
+    }
+    if !place { return (final_w, final_h) }
+
+    let box_w = std.num.max(final_w - inset_x, 0.0)
+    let box_h = std.num.max(final_h - inset_y, 0.0)
+    let box_main = if row { box_w } else { box_h }
+    let box_cross = if row { box_h } else { box_w }
+    let border = nodes[i].border
+    let pad = l.paddings()
+    let origin_x = (border.left + pad.left).to_f64()
+    let origin_y = (border.top + pad.top).to_f64()
+
+    let cross_at = 0.0
+    let single = !wrapping
+    for line in 0..starts.len() {
+        let from = starts[line]
+        let to = if line + 1 < starts.len() { starts[line + 1] } else { items.len() }
+        let line_cross = if single { box_cross } else { line_crosses[line] }
+        let used = if to > from { main_gap * (to - from - 1).to_f64() } else { 0.0 }
+        let autos = 0u64
+        for k in from..to {
+            let it = items[k]
+            used += it.main + margin_px(it.lead) + margin_px(it.trail)
+            if it.lead == AUTO { autos += 1 }
+            if it.trail == AUTO { autos += 1 }
+        }
+        let free = box_main - used
+        let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
+        let n = (to - from).to_f64()
+        let at = 0.0
+        let between = main_gap
+        if autos == 0 {
+            match l.justify_content {
+                .FlexStart => {},
+                .Center => { at = free / 2.0 },
+                .FlexEnd => { at = free },
+                .SpaceBetween => { if to - from > 1 && free > 0.0 { between += free / (n - 1.0) } },
+                .SpaceAround => {
+                    if to > from && free > 0.0 {
+                        at = free / n / 2.0
+                        between += free / n
+                    } else {
+                        at = free / 2.0
+                    }
+                },
+                .SpaceEvenly => {
+                    if free > 0.0 {
+                        at = free / (n + 1.0)
+                        between += free / (n + 1.0)
+                    } else {
+                        at = free / 2.0
+                    }
+                },
+            }
+        }
+        for k in from..to {
+            let it = items[k]
+            let c = nodes[it.id.to_u64()].layout
+            let lead = if it.lead == AUTO { share } else { it.lead.to_f64() }
+            let trail = if it.trail == AUTO { share } else { it.trail.to_f64() }
+            let align = if c.align_self == Align.Auto { l.align_items } else { c.align_self }
+            let cross = it.cross
+            let cross_size = if row { c.height } else { c.width }
+            if align == Align.Stretch && !defined(resolve(cross_size, inner_cross)) && it.cross_lead != AUTO && it.cross_trail != AUTO {
+                let stretched = std.num.max(line_cross - margin_px(it.cross_lead) - margin_px(it.cross_trail), 0.0)
+                cross = bound(stretched, if row { c.min_height } else { c.min_width }, if row { c.max_height } else { c.max_width }, inner_cross)
+            }
+            let spare = line_cross - cross - margin_px(it.cross_lead) - margin_px(it.cross_trail)
+            let offset = if it.cross_lead == AUTO && it.cross_trail == AUTO {
+                spare / 2.0
+            } else if it.cross_lead == AUTO {
+                spare
+            } else if it.cross_trail == AUTO {
+                0.0
+            } else {
+                match align {
+                    .Center => spare / 2.0,
+                    .FlexEnd => spare,
+                    _ => 0.0,
+                }
+            }
+            at += lead
+            let main_pos = if is_reverse(l.flex_direction) { box_main - at - it.main } else { at }
+            let cross_pos = if l.flex_wrap == FlexWrap.WrapReverse {
+                box_cross - cross_at - line_cross + offset + margin_px(it.cross_lead)
+            } else {
+                cross_at + offset + margin_px(it.cross_lead)
+            }
+            let x = origin_x + (if row { main_pos } else { cross_pos })
+            let y = origin_y + (if row { cross_pos } else { main_pos })
+            let w = if row { it.main } else { cross }
+            let h = if row { cross } else { it.main }
+            let (_, _) = layout_node(mut nodes, it.id, w, h, box_w, box_h, true, measure)
+            // A relative child moves by its offsets without moving its siblings.
+            let dx = if defined(resolve(c.left, box_w)) { resolve(c.left, box_w) } else if defined(resolve(c.right, box_w)) { 0.0 - resolve(c.right, box_w) } else { 0.0 }
+            let dy = if defined(resolve(c.top, box_h)) { resolve(c.top, box_h) } else if defined(resolve(c.bottom, box_h)) { 0.0 - resolve(c.bottom, box_h) } else { 0.0 }
+            let j = it.id.to_u64()
+            nodes[j].x = x + dx
+            nodes[j].y = y + dy
+            nodes[j].w = w
+            nodes[j].h = h
+            at += it.main + trail + between
+        }
+        cross_at += line_cross + cross_gap
+    }
+
+    // Absolute children sit against the border box, or where alignment puts them.
+    let edge_w = std.num.max(final_w - (border.left + border.right).to_f64(), 0.0)
+    let edge_h = std.num.max(final_h - (border.top + border.bottom).to_f64(), 0.0)
+    for child in absolute {
+        let j = child.to_u64()
+        let c = nodes[j].layout
+        let m = c.margins()
+        let left = resolve(c.left, edge_w)
+        let right = resolve(c.right, edge_w)
+        let top = resolve(c.top, edge_h)
+        let bottom = resolve(c.bottom, edge_h)
+        let w = resolve(c.width, edge_w)
+        if !defined(w) && defined(left) && defined(right) {
+            w = std.num.max(edge_w - left - right - margin_px(m.left) - margin_px(m.right), 0.0)
+        }
+        let h = resolve(c.height, edge_h)
+        if !defined(h) && defined(top) && defined(bottom) {
+            h = std.num.max(edge_h - top - bottom - margin_px(m.top) - margin_px(m.bottom), 0.0)
+        }
+        if defined(w) { w = bound(w, c.min_width, c.max_width, edge_w) }
+        if defined(h) { h = bound(h, c.min_height, c.max_height, edge_h) }
+        let (cw, ch) = layout_node(mut nodes, child, w, h, edge_w, edge_h, true, measure)
+        let align = if c.align_self == Align.Auto { l.align_items } else { c.align_self }
+        let cross_shift = match align {
+            .Center => ((if row { box_h - ch } else { box_w - cw })) / 2.0,
+            .FlexEnd => if row { box_h - ch } else { box_w - cw },
+            _ => 0.0,
+        }
+        let main_shift = match l.justify_content {
+            .Center => ((if row { box_w - cw } else { box_h - ch })) / 2.0,
+            .FlexEnd => if row { box_w - cw } else { box_h - ch },
+            _ => 0.0,
+        }
+        let x = if defined(left) {
+            border.left.to_f64() + left + margin_px(m.left)
+        } else if defined(right) {
+            border.left.to_f64() + edge_w - right - cw - margin_px(m.right)
+        } else {
+            origin_x + (if row { main_shift } else { cross_shift }) + margin_px(m.left)
+        }
+        let y = if defined(top) {
+            border.top.to_f64() + top + margin_px(m.top)
+        } else if defined(bottom) {
+            border.top.to_f64() + edge_h - bottom - ch - margin_px(m.bottom)
+        } else {
+            origin_y + (if row { cross_shift } else { main_shift }) + margin_px(m.top)
+        }
+        nodes[j].x = x
+        nodes[j].y = y
+        nodes[j].w = cw
+        nodes[j].h = ch
+    }
+    (final_w, final_h)
+}
+
+/// Grows or shrinks items `from..to` to fill `space`, freezing any that hit a bound.
+priv fn resolve_flexible(mut items: Vec<Item>, from: u64, to: u64, space: f64) {
+    let outer = 0.0
+    for k in from..to {
+        outer += items[k].main + margin_px(items[k].lead) + margin_px(items[k].trail)
+    }
+    let growing = space > outer
+    for k in from..to {
+        let factor = if growing { items[k].grow } else { items[k].shrink }
+        items[k].frozen = factor == 0.0
+    }
+    loop (round: u64 = 0) {
+        let free = space
+        let total = 0.0
+        for k in from..to {
+            let it = items[k]
+            free -= margin_px(it.lead) + margin_px(it.trail)
+            if it.frozen {
+                free -= it.main
+            } else {
+                free -= it.basis
+                total += if growing { it.grow } else { it.shrink * it.basis }
+            }
+        }
+        if total <= 0.0 { break }
+        // Factors summing to less than 1 only hand out that share of the space.
+        if growing && total < 1.0 { free = free * total }
+        let clamped = false
+        for k in from..to {
+            let it = items[k]
+            if it.frozen { continue }
+            let weight = if growing { it.grow } else { it.shrink * it.basis }
+            let want = it.basis + free * weight / total
+            let got = std.num.max(std.num.min(want, it.max), it.min)
+            items[k].main = std.num.max(got, 0.0)
+            if got != want {
+                items[k].frozen = true
+                clamped = true
+            }
+        }
+        if !clamped || round > 16 { break }
+        continue(round + 1)
+    }
+}
