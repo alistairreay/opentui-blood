@@ -45,7 +45,7 @@ blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
-blood test
+blood test                # every package; needs a C compiler, libssh-dev and ffmpeg
 ```
 
 ## Start your own app
