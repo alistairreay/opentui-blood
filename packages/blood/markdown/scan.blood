@@ -1,0 +1,463 @@
+/// The scanners of `inline.blood`. Those that answer an `i64` give the end offset, `MISS`, or `MORE`
+/// when the text ends before the answer and may go on; the others give 0 for no match.
+namespace markdown
+
+priv fn ran_out(final: bool) -> i64 { if final { MISS } else { MORE } }
+
+/// Past spaces and at most one line ending.
+priv fn skip_space(s: str, at: u64, final: bool) -> i64 {
+    let i = at
+    let lines: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\n' {
+            lines += 1
+            if lines > 1 { return MISS }
+        } else if c != ' ' && c != '\t' {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    if final { i.to_i64() } else { MORE }
+}
+
+/// `(url "title")` at `at`: its end, and where the URL lies.
+priv fn inline_target(s: str, at: u64, final: bool) -> (i64, u64, u64) {
+    let n = s.len()
+    if at >= n { return (ran_out(final), 0, 0) }
+    if s.byte(at) != '(' { return (MISS, 0, 0) }
+    let first = skip_space(s, at + 1, final)
+    if first < 0 { return (first, 0, 0) }
+    let i = first.to_u64()
+    let from = i
+    let to = i
+    if i < n && s.byte(i) != ')' {
+        let (end, a, z) = scan_destination(s, i, final)
+        if end < 0 { return (end, 0, 0) }
+        i = end.to_u64()
+        from = a
+        to = z
+    }
+    let gap = skip_space(s, i, final)
+    if gap < 0 { return (gap, 0, 0) }
+    let spaced = gap.to_u64() > i
+    i = gap.to_u64()
+    if spaced && i < n && (s.byte(i) == '"' || s.byte(i) == '\'' || s.byte(i) == '(') {
+        let end = scan_title(s, i, final)
+        if end == MORE { return (MORE, 0, 0) }
+        if end != MISS {
+            let next = skip_space(s, end.to_u64(), final)
+            if next < 0 { return (next, 0, 0) }
+            i = next.to_u64()
+        }
+    }
+    if i >= n { return (ran_out(final), 0, 0) }
+    if s.byte(i) == ')' { return ((i + 1).to_i64(), from, to) }
+    (MISS, 0, 0)
+}
+
+/// A link's destination: its end, and where the URL lies.
+priv fn scan_destination(s: str, at: u64, final: bool) -> (i64, u64, u64) {
+    let n = s.len()
+    if at >= n { return (ran_out(final), 0, 0) }
+    let i = at
+    if s.byte(at) == '<' {
+        i += 1
+        while i < n {
+            let c = s.byte(i)
+            if c == '\\' {
+                if i + 1 >= n { return (ran_out(final), 0, 0) }
+                if is_ascii_punctuation(s.byte(i + 1)) { i += 1 }
+            } else if c == '\n' || c == '<' {
+                return (MISS, 0, 0)
+            } else if c == '>' {
+                return ((i + 1).to_i64(), at + 1, i)
+            }
+            i += 1
+        }
+        return (ran_out(final), 0, 0)
+    }
+    let depth: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' {
+            if i + 1 >= n { return (ran_out(final), 0, 0) }
+            if is_ascii_punctuation(s.byte(i + 1)) {
+                i += 2
+                continue
+            }
+        }
+        if c == '(' {
+            depth += 1
+            if depth > 32 { return (MISS, 0, 0) }
+        } else if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        } else if c <= ' ' || c == 0x7f {
+            break
+        }
+        i += 1
+    }
+    if i >= n && !final { return (MORE, 0, 0) }
+    if i == at || depth != 0 { return (MISS, 0, 0) }
+    (i.to_i64(), at, i)
+}
+
+/// The end of a title that opens at `at`.
+priv fn scan_title(s: str, at: u64, final: bool) -> i64 {
+    let n = s.len()
+    if at >= n { return ran_out(final) }
+    let open = s.byte(at)
+    if open != '"' && open != '\'' && open != '(' { return MISS }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let i = at + 1
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' {
+            if i + 1 >= n { return ran_out(final) }
+            if is_ascii_punctuation(s.byte(i + 1)) {
+                i += 2
+                continue
+            }
+        }
+        if c == close { return (i + 1).to_i64() }
+        if close == ')' && c == '(' { return MISS }
+        if c == '\n' && i + 1 < n && s.byte(i + 1) == '\n' { return MISS }
+        i += 1
+    }
+    ran_out(final)
+}
+
+/// The length of `[label]` at `at`; 2 for `[]`, 0 for none.
+priv fn scan_label(s: str, at: u64, final: bool) -> i64 {
+    let n = s.len()
+    if at >= n { return if final { 0 } else { MORE } }
+    if s.byte(at) != '[' { return 0 }
+    let i = at + 1
+    let count: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < n && is_ascii_punctuation(s.byte(i + 1)) {
+            count += 2
+            i += 2
+            continue
+        }
+        if c == '[' { return 0 }
+        if c == ']' { return (i + 1 - at).to_i64() }
+        if (c & 0xc0) != 0x80 { count += 1 }
+        if count > LABEL_MAX { return 0 }
+        i += 1
+    }
+    if final { 0 } else { MORE }
+}
+
+priv fn valid_label(label: str) -> bool {
+    let count: u64 = 0
+    let ink = false
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if (c & 0xc0) != 0x80 { count += 1 }
+        if !is_ascii_space(c) { ink = true }
+    }
+    ink && count <= LABEL_MAX
+}
+
+/// The end of `<scheme:...>` or `<name@host>` at `at`, and whether it is an email.
+priv fn scan_autolink(s: str, at: u64) -> (u64, bool) {
+    let n = s.len()
+    let from = at + 1
+    if from < n && std.text.is_ascii_alpha(s.byte(from)) {
+        let j = from + 1
+        while j < n && (std.text.is_ascii_alnum(s.byte(j)) || s.byte(j) == '+' || s.byte(j) == '.' || s.byte(j) == '-') { j += 1 }
+        if j - from >= 2 && j - from <= 32 && j < n && s.byte(j) == ':' {
+            let k = j + 1
+            while k < n && s.byte(k) != '>' && s.byte(k) != '<' && s.byte(k) > ' ' { k += 1 }
+            if k < n && s.byte(k) == '>' { return (k + 1, false) }
+        }
+    }
+    let i = from
+    while i < n && is_email_local(s.byte(i)) { i += 1 }
+    if i == from || i >= n || s.byte(i) != '@' { return (0, false) }
+    i += 1
+    loop {
+        let start = i
+        while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-') { i += 1 }
+        if i == start || i - start > 63 || s.byte(start) == '-' || s.byte(i - 1) == '-' { return (0, false) }
+        if i < n && s.byte(i) == '.' {
+            i += 1
+            continue
+        }
+        break
+    }
+    if i < n && s.byte(i) == '>' { (i + 1, true) } else { (0, false) }
+}
+
+priv fn is_email_local(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || match c {
+        '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true,
+        _ => false,
+    }
+}
+
+priv fn find_after(s: str, from: u64, needle: str, final: bool) -> i64 {
+    let hit = (std.text.find_from(s, needle, std.num.min(from, s.len()))) catch { NotFound { .. } => return ran_out(final) }
+    (hit + needle.len()).to_i64()
+}
+
+/// Raw inline HTML at `at` (CommonMark 6.6).
+priv fn scan_html_tag(s: str, at: u64, final: bool) -> i64 {
+    let n = s.len()
+    let i = at + 1
+    if i >= n { return ran_out(final) }
+    let c = s.byte(i)
+    if std.text.is_ascii_alpha(c) { return scan_open_tag(s, at, final) }
+    if c == '/' {
+        i += 1
+        if i >= n { return ran_out(final) }
+        if !std.text.is_ascii_alpha(s.byte(i)) { return MISS }
+        while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-') { i += 1 }
+        while i < n && is_ascii_space(s.byte(i)) { i += 1 }
+        if i >= n { return ran_out(final) }
+        return if s.byte(i) == '>' { (i + 1).to_i64() } else { MISS }
+    }
+    if c == '?' { return find_after(s, i + 1, "?>", final) }
+    if c != '!' { return MISS }
+    i += 1
+    if i >= n { return ran_out(final) }
+    for opener in ["--", "[CDATA["] {
+        if starts_at(s, i, opener) {
+            let body = i + opener.len()
+            if opener != "--" { return find_after(s, body, "]]>", final) }
+            if body >= n { return ran_out(final) }
+            if s.byte(body) == '>' { return (body + 1).to_i64() }
+            if s.byte(body) == '-' {
+                if body + 1 >= n { return ran_out(final) }
+                if s.byte(body + 1) == '>' { return (body + 2).to_i64() }
+            }
+            return find_after(s, body, "-->", final)
+        }
+        if opener.starts_with(s[i..]) { return ran_out(final) }
+    }
+    if std.text.is_ascii_alpha(s.byte(i)) { find_after(s, i, ">", final) } else { MISS }
+}
+
+priv fn scan_open_tag(s: str, at: u64, final: bool) -> i64 {
+    let n = s.len()
+    let i = at + 1
+    while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-') { i += 1 }
+    loop {
+        let gap = i
+        while i < n && is_ascii_space(s.byte(i)) { i += 1 }
+        if i >= n { return ran_out(final) }
+        let c = s.byte(i)
+        if c == '>' { return (i + 1).to_i64() }
+        if c == '/' {
+            if i + 1 >= n { return ran_out(final) }
+            return if s.byte(i + 1) == '>' { (i + 2).to_i64() } else { MISS }
+        }
+        if i == gap || !(std.text.is_ascii_alpha(c) || c == '_' || c == ':') { return MISS }
+        while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == '.' || s.byte(i) == ':' || s.byte(i) == '-') { i += 1 }
+        let name_end = i
+        while i < n && is_ascii_space(s.byte(i)) { i += 1 }
+        if i >= n { return ran_out(final) }
+        if s.byte(i) != '=' {
+            i = name_end
+            continue
+        }
+        i += 1
+        while i < n && is_ascii_space(s.byte(i)) { i += 1 }
+        if i >= n { return ran_out(final) }
+        let q = s.byte(i)
+        if q == '"' || q == '\'' {
+            i += 1
+            while i < n && s.byte(i) != q { i += 1 }
+            if i >= n { return ran_out(final) }
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && !is_ascii_space(s.byte(i)) && !is_unquoted_end(s.byte(i)) { i += 1 }
+        if i == start { return MISS }
+    }
+    MISS
+}
+
+priv fn is_unquoted_end(c: u8) -> bool { c == '"' || c == '\'' || c == '=' || c == '<' || c == '>' || c == '`' }
+
+/// The end of the character reference at `at`.
+priv fn scan_entity(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let i = at + 1
+    if i >= n { return 0 }
+    if s.byte(i) == '#' {
+        i += 1
+        let hex = i < n && (s.byte(i) == 'x' || s.byte(i) == 'X')
+        if hex { i += 1 }
+        let start = i
+        while i < n && (if hex { std.text.is_ascii_hexdigit(s.byte(i)) } else { std.text.is_ascii_digit(s.byte(i)) }) { i += 1 }
+        let digits = i - start
+        if digits == 0 || digits > (if hex { 6 } else { 7 }) || i >= n || s.byte(i) != ';' { return 0 }
+        return i + 1
+    }
+    let start = i
+    while i < n && std.text.is_ascii_alnum(s.byte(i)) && i - start < 32 { i += 1 }
+    if i == start || i >= n || s.byte(i) != ';' { return 0 }
+    let out: [u8; 8] = [0; 8]
+    if html.named_entity_into(s[start..i], mut out) == 0 { 0 } else { i + 1 }
+}
+
+/// Appends what the reference `&...;` stands for.
+priv fn push_entity(mut out: str, reference: str) {
+    let n = reference.len()
+    if reference.byte(1) != '#' {
+        let bytes: [u8; 8] = [0; 8]
+        let length = html.named_entity_into(reference[1..n - 1], mut bytes)
+        out.push(std.text.from_utf8_lossy(bytes[0..length]))
+        return
+    }
+    let hex = reference.byte(2) == 'x' || reference.byte(2) == 'X'
+    let value: u32 = 0
+    for i in (if hex { 3u64 } else { 2u64 })..n - 1 {
+        let c = reference.byte(i)
+        let digit = if c <= '9' { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 }
+        value = value * (if hex { 16 } else { 10 }) + digit.to_u32()
+    }
+    if value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { value = 0xfffd }
+    std.text.push_scalar(mut out, value)
+}
+
+/// Backslash escapes and character references resolved, as in a URL.
+priv fn decode_text(raw: str) -> str {
+    if !raw.contains("\\") && !raw.contains("&") { return raw.clone() }
+    let out = ""
+    let i: u64 = 0
+    let done: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < raw.len() && is_ascii_punctuation(raw.byte(i + 1)) {
+            out.push(raw[done..i])
+            done = i + 1
+            i += 2
+            continue
+        }
+        if c == '&' {
+            let end = scan_entity(raw, i)
+            if end > 0 {
+                out.push(raw[done..i])
+                push_entity(mut out, raw[i..end])
+                done = end
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(raw[done..])
+    out
+}
+
+priv fn bare_boundary(c: u8) -> bool { is_ascii_space(c) || c == '*' || c == '_' || c == '~' || c == '(' }
+
+/// Whether a bare URL may start at `at`: `www.` or a scheme and `://`, after a boundary.
+priv fn bare_link_start(s: str, at: u64) -> bool {
+    if at > 0 && !bare_boundary(s.byte(at - 1)) { return false }
+    if starts_at(s, at, "www.") { return true }
+    for name in ["https", "http", "ftp"] {
+        let end = at + name.len()
+        if starts_at(s, end, "://") && s.is_char_boundary(end) && s[at..end].eq_ignore_ascii_case(name) { return true }
+    }
+    false
+}
+
+priv fn is_domain_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 0x80 }
+
+/// The end of a bare URL whose domain starts at `at`.
+priv fn scan_bare_url(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let i = at
+    let segments: u64 = 0
+    let marked = false
+    let marked_before = false
+    while i < n {
+        let start = i
+        let underscore = false
+        while i < n && is_domain_byte(s.byte(i)) {
+            if s.byte(i) == '_' { underscore = true }
+            i += 1
+        }
+        if i == start { break }
+        segments += 1
+        marked_before = marked
+        marked = underscore
+        if i + 1 < n && s.byte(i) == '.' && is_domain_byte(s.byte(i + 1)) { i += 1 } else { break }
+    }
+    if segments == 0 || marked || marked_before { return 0 }
+    if starts_at(s, at, "www.") && segments < 2 { return 0 }
+    while i < n && !is_ascii_space(s.byte(i)) && s.byte(i) != '<' { i += 1 }
+    trim_bare_end(s, at, i)
+}
+
+/// Without the punctuation, unmatched parentheses and references that GFM leaves out.
+priv fn trim_bare_end(s: str, start: u64, stop: u64) -> u64 {
+    let end = stop
+    while end > start {
+        let c = s.byte(end - 1)
+        match c {
+            '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~' | '\'' | '"' => end -= 1,
+            ')' => {
+                let open: u64 = 0
+                let close: u64 = 0
+                for i in start..end {
+                    if s.byte(i) == '(' { open += 1 }
+                    if s.byte(i) == ')' { close += 1 }
+                }
+                if close <= open { return end }
+                end -= 1
+            },
+            ';' => {
+                let j = end - 1
+                while j > start && std.text.is_ascii_alnum(s.byte(j - 1)) { j -= 1 }
+                if j == start || s.byte(j - 1) != '&' || j == end - 1 { return end }
+                end = j - 1
+            },
+            _ => return end,
+        }
+    }
+    end
+}
+
+priv fn is_local_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_' || c == '+' }
+
+/// The email address around the `@` at `at`, inside `from..to`.
+priv fn scan_email(s: str, from: u64, to: u64, at: u64) -> Option<(u64, u64)> {
+    let start = at
+    while start > from && is_local_byte(s.byte(start - 1)) { start -= 1 }
+    if start == at { return .None }
+    let i = at + 1
+    let periods: u64 = 0
+    while i < to && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '_' || s.byte(i) == '.') {
+        if s.byte(i) == '.' && i + 1 < to && std.text.is_ascii_alnum(s.byte(i + 1)) { periods += 1 }
+        i += 1
+    }
+    while i > at + 1 && s.byte(i - 1) == '.' { i -= 1 }
+    if i == at + 1 || periods == 0 || s.byte(i - 1) == '-' || s.byte(i - 1) == '_' { return .None }
+    .Some((start, i))
+}
+
+/// The end of `mailto:` or `xmpp:` and an address, the scheme at `start` and its colon at `at`.
+priv fn scan_email_url(s: str, start: u64, at: u64, xmpp: bool) -> u64 {
+    if start > 0 && !bare_boundary(s.byte(start - 1)) { return 0 }
+    let n = s.len()
+    let i = at + 1
+    while i < n && is_local_byte(s.byte(i)) { i += 1 }
+    if i == at + 1 || i >= n || s.byte(i) != '@' { return 0 }
+    let .Some((from, end)) = scan_email(s, at + 1, n, i) else { return 0 }
+    if from != at + 1 { return 0 }
+    if xmpp && end < n && s.byte(end) == '/' {
+        let j = end + 1
+        while j < n && (std.text.is_ascii_alnum(s.byte(j)) || s.byte(j) == '@' || s.byte(j) == '.') { j += 1 }
+        while j > end + 1 && s.byte(j - 1) == '.' { j -= 1 }
+        if j > end + 1 { return j }
+    }
+    end
+}

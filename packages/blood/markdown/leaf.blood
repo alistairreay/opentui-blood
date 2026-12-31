@@ -1,0 +1,435 @@
+/// What a paragraph, heading or cell shows: its inline tokens as chunks of one style each, with the
+/// source's markers hidden or shown (`TokenStyler` and `renderPending` in the original).
+namespace markdown
+
+/// The Markdown scopes of a chunk; the low three bits are a heading's level.
+priv const STRONG: u16 = 8
+priv const EMPHASIS: u16 = 16
+priv const STRUCK: u16 = 32
+priv const RAW: u16 = 64
+priv const LINK: u16 = 128
+priv const MATH: u16 = 256
+priv const ESCAPE: u16 = 512
+/// A link's brackets and parentheses.
+priv const LINK_GAP: u16 = 1024
+/// A link's URL as text.
+priv const LINK_URL: u16 = 2048
+
+@derive(Eq)
+priv struct Chunk {
+    text: str
+    scope: u16 = 0
+    code: bool = false
+    math: bool = false
+    url: str = ""
+}
+
+priv struct Writer {
+    chunks: Vec<Chunk> = []
+    base: u16 = 0
+    /// The target of the link around what is written.
+    url: str = ""
+    linked: bool = false
+    conceal: bool
+    hyperlinks: bool
+    strong: i32 = 0
+    emphasis: i32 = 0
+    struck: i32 = 0
+    /// The outermost open link, and how much text there was before its label.
+    owner: u64 = 0
+    label: str = ""
+    image: bool = false
+}
+
+priv fn write(mut w: Writer, text: str, extra: u16 = 0) {
+    if text.len() == 0 { return }
+    let scope = w.base | extra | (if w.linked { LINK } else { 0u16 })
+        | (if w.strong > 0 { STRONG } else { 0u16 }) | (if w.emphasis > 0 { EMPHASIS } else { 0u16 }) | (if w.struck > 0 { STRUCK } else { 0u16 })
+    let code = (scope & RAW) != 0
+    let math = (scope & MATH) != 0
+    let n = w.chunks.len()
+    if w.owner > 0 { w.label.push(text) }
+    if n > 0 && !code && !math && w.chunks[n - 1].scope == scope && w.chunks[n - 1].url == w.url {
+        w.chunks[n - 1].text.push(text)
+        return
+    }
+    w.chunks.push(Chunk { text: text.clone(), scope, code, math, url: w.url.clone() })
+}
+
+/// Text that is not part of the link around it.
+priv fn write_unlinked(mut w: Writer, text: str) {
+    let url = std.mem.replace(mut w.url, "")
+    w.linked = false
+    write(mut w, text)
+    w.url = url
+    w.linked = true
+}
+
+/// Source text `from..to`, with the email addresses in it linked.
+priv fn write_plain(mut w: Writer, p: Inline, from: u64, to: u64) {
+    let at = from
+    for (a, z) in p.emails {
+        if z <= at || a >= to { continue }
+        if at < a { write(mut w, p.text[at..a].clone()) }
+        let stop = std.num.min(to, z)
+        if w.linked {
+            write(mut w, p.text[std.num.max(at, a)..stop].clone())
+        } else {
+            w.linked = true
+            w.url = "mailto:${p.text[a..z]}"
+            write(mut w, p.text[std.num.max(at, a)..stop].clone())
+            w.linked = false
+            w.url = ""
+        }
+        at = stop
+    }
+    if at < to { write(mut w, p.text[at..to].clone()) }
+}
+
+priv fn count_kind(mut w: Writer, kind: MatchKind, delta: i32) {
+    match kind {
+        .Strong => w.strong += delta,
+        .Emphasis => w.emphasis += delta,
+        .Strike => w.struck += delta,
+    }
+}
+
+/// A code span's text without its line endings and the space around it.
+priv fn code_text(raw: str) -> str {
+    let n = raw.len()
+    let from: u64 = 0
+    let to = n
+    if n >= 2 && (raw.byte(0) == ' ' || raw.byte(0) == '\n') && (raw.byte(n - 1) == ' ' || raw.byte(n - 1) == '\n') {
+        let ink = false
+        for i in 0..n { if raw.byte(i) != ' ' && raw.byte(i) != '\n' { ink = true } }
+        if ink {
+            from = 1
+            to = n - 1
+        }
+    }
+    raw[from..to].clone().replace("\n", " ")
+}
+
+priv fn write_token(mut w: Writer, p: Inline, index: u64) {
+    let t = p.tokens[index]
+    let raw = p.text[t.start..t.end].clone()
+    let n = raw.len()
+    match t.kind {
+        .Text => write_plain(mut w, p, t.start, t.end),
+        .Delimiter => write_delimiter(mut w, p, index, raw),
+        .BracketOpen => {
+            if t.aux == 0 {
+                write(mut w, raw)
+                return
+            }
+            if w.owner == 0 {
+                w.owner = t.aux
+                w.url = p.links[t.aux - 1].url.clone()
+                w.image = p.links[t.aux - 1].image
+                w.linked = true
+                w.label = ""
+            }
+            if !w.conceal { write(mut w, raw, LINK_GAP) }
+        },
+        .BracketClose => {
+            if t.aux == 0 {
+                write(mut w, "]")
+                return
+            }
+            let owner = t.aux == w.owner
+            let label = w.label.clone()
+            if !w.conceal {
+                if n >= 3 && raw.starts_with("](") && raw.ends_with(")") {
+                    write_unlinked(mut w, "]")
+                    write(mut w, "(", LINK_GAP)
+                    write(mut w, raw[2..n - 1].clone(), LINK_URL)
+                    write(mut w, ")", LINK_GAP)
+                } else {
+                    write(mut w, raw, LINK_GAP)
+                }
+            }
+            if !owner { return }
+            if w.conceal && !w.hyperlinks && !w.image && label != w.url {
+                let url = w.url.clone()
+                write_unlinked(mut w, " ")
+                write(mut w, "(", LINK_GAP)
+                write(mut w, url, LINK_URL)
+                write(mut w, ")", LINK_GAP)
+            }
+            w.owner = 0
+            w.linked = false
+            w.url = ""
+        },
+        .Autolink | .AutolinkEmail | .Bare => {
+            let bare = t.kind == TokenKind.Bare
+            let target = if bare { raw.clone() } else { raw[1..n - 1].clone() }
+            let inside = w.linked
+            if !inside {
+                w.linked = true
+                w.url = if t.kind == TokenKind.AutolinkEmail { "mailto:$target" } else if t.aux == 1 { "http://$target" } else { target.clone() }
+            }
+            let angled = !w.conceal && !bare
+            if angled { write(mut w, "<", LINK_GAP) }
+            write(mut w, target)
+            if angled { write(mut w, ">", LINK_GAP) }
+            if !inside {
+                w.linked = false
+                w.url = ""
+            }
+        },
+        .Code => write(mut w, if w.conceal { code_text(raw[t.aux..n - t.aux]) } else { raw.clone() }, RAW),
+        .Math => write(mut w, if w.conceal { raw[t.aux..n - t.aux].clone() } else { raw.clone() }, MATH),
+        .Escape => write(mut w, if w.conceal { raw[1..].clone() } else { raw.clone() }, ESCAPE),
+        .Entity => {
+            let out = ""
+            if w.conceal { push_entity(mut out, raw) } else { out = raw.clone() }
+            write(mut w, out)
+        },
+        .SoftBreak | .HardBreak => write(mut w, if w.conceal { "\n" } else { raw.clone() }),
+        .Html => write(mut w, raw),
+    }
+}
+
+/// A run may close spans, show what is left of it, and open others.
+priv fn write_delimiter(mut w: Writer, p: Inline, index: u64, raw: str) {
+    let t = p.tokens[index]
+    let .Some(k) = delimiter_of(p, index) else {
+        write_plain(mut w, p, t.start, t.end)
+        return
+    }
+    let d = p.delimiters[k]
+    let closed: u64 = 0
+    for m in d.closes_from..d.closes_from + d.closes { closed += p.matches[m].count }
+    if !w.conceal { write(mut w, raw[0..closed].clone()) }
+    for m in d.closes_from..d.closes_from + d.closes { count_kind(mut w, p.matches[m].kind, -1) }
+    // One that may still match shows as if it had.
+    let hidden = w.conceal && (d.on_stack || (d.expired && !p.final))
+    let literal = if hidden { 0 } else { d.count }
+    write_plain(mut w, p, t.start + closed, t.start + closed + literal)
+    let next = d.opens
+    while next is .Some(m) {
+        count_kind(mut w, p.matches[m].kind, 1)
+        next = p.matches[m].older
+    }
+    if !w.conceal { write(mut w, raw[closed + literal..].clone()) }
+}
+
+/// A run of `*`, `_` or `~` hidden at byte `at` of what is drawn.
+@derive(Copy)
+priv struct PendingRun { at: u64, ch: u8, count: u64, original: u64, open: bool, close: bool }
+
+/// Whether a bare URL may have started in the word before `at`.
+priv fn word_has_link(s: str, word: u64, at: u64) -> bool {
+    for k in word..at { if (s.byte(k) & 0xc0) != 0x80 && bare_link_start(s, k) { return true } }
+    false
+}
+
+/// Draws the text from `from` that is not parsed yet: as it is, but with what may be a marker hidden,
+/// and stopping where the next bytes decide. `code` is the backtick run of an open code span.
+priv fn draw_pending(s: str, from: u64, code: Option<u64>, mut runs: Vec<PendingRun>) -> str {
+    let out = ""
+    let n = s.len()
+    let i = from
+    let opener = code
+    let tag = false
+    let word = from
+    while i < n {
+        if opener is .Some(at) {
+            let length = run_length(s, at, '`')
+            if i == at { i += length }
+            if i == at + length && i < n && (s.byte(i) == ' ' || s.byte(i) == '\n') { i += 1 }
+            let end = i
+            let drawn = i
+            let closed = false
+            while end < n {
+                if s.byte(end) != '`' {
+                    end += 1
+                    if !is_ascii_space(s.byte(end - 1)) { drawn = end }
+                    continue
+                }
+                let run = run_length(s, end, '`')
+                if end + run == n { break }
+                if run == length {
+                    closed = true
+                    break
+                }
+                end += run
+                drawn = end
+            }
+            out.push(s[i..drawn].clone().replace("\n", " "))
+            if !closed { return out }
+            i = end + length
+            opener = .None
+            continue
+        }
+        let c = s.byte(i)
+        match c {
+            '*' | '_' | '~' => {
+                let run = run_length(s, i, c)
+                if i + run == n { return out }
+                let (open, close) = flanking(s, i, run, c)
+                if open || close {
+                    runs.push(PendingRun { at: out.len(), ch: c, count: run, original: run, open, close })
+                } else {
+                    out.push(s[i..i + run])
+                }
+                i += run
+            },
+            '`' => {
+                if i + run_length(s, i, c) == n { return out }
+                opener = .Some(i)
+            },
+            ' ' | '\t' | '\n' => {
+                let j = i
+                while j < n && is_ascii_space(s.byte(j)) { j += 1 }
+                if j >= n { return out }
+                out.push(s[i..j])
+                i = j
+                word = j
+            },
+            '\\' => {
+                let j = i + 1
+                while j < n && is_ascii_space(s.byte(j)) { j += 1 }
+                if j >= n { return out }
+                let next = s.byte(i + 1)
+                if is_ascii_punctuation(next) || next == '\n' {
+                    if next != '\n' && word_has_link(s, word, i) { return out }
+                    out.push(s[i + 1..i + 2])
+                    i += 2
+                } else {
+                    out.push("\\")
+                    i += 1
+                }
+            },
+            '&' => {
+                if tag || word_has_link(s, word, i) { return out }
+                let j = i + 1
+                while j < n && (std.text.is_ascii_alnum(s.byte(j)) || s.byte(j) == '#') { j += 1 }
+                if j >= n { return out }
+                let end = if s.byte(j) == ';' { scan_entity(s, i) } else { 0 }
+                if end > 0 {
+                    push_entity(mut out, s[i..end])
+                    i = end
+                } else {
+                    out.push("&")
+                    i += 1
+                }
+            },
+            '<' => {
+                let j = i + 1
+                while j < n && s.byte(j) != '>' && !is_ascii_space(s.byte(j)) { j += 1 }
+                if j >= n { return out }
+                let (end, _) = scan_autolink(s, i)
+                if end > 0 {
+                    out.push(s[i + 1..end - 1])
+                    i = end
+                } else {
+                    let next = s.byte(i + 1)
+                    tag = std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?'
+                    out.push("<")
+                    i += 1
+                }
+            },
+            ']' => {
+                if i + 1 >= n || s.byte(i + 1) == '(' || s.byte(i + 1) == '[' { return out }
+                out.push("]")
+                i += 1
+            },
+            '!' => {
+                if i + 1 >= n { return out }
+                if s.byte(i + 1) != '[' { out.push("!") }
+                i += 1
+            },
+            _ => {
+                if c == '>' { tag = false }
+                let j = i + 1
+                while j < n && ((s.byte(j) & 0xc0) == 0x80 || std.text.is_ascii_alnum(s.byte(j))) { j += 1 }
+                out.push(s[i..j])
+                i = j
+            },
+        }
+    }
+    out
+}
+
+/// The style bits over each drawn byte that the hidden runs make, each closer with the nearest opener.
+priv fn pending_kinds(runs: [PendingRun], length: u64) -> Vec<u16> {
+    let kinds: Vec<u16> = Vec.filled(length, 0)
+    let openers: Vec<PendingRun> = []
+    for run in runs {
+        let count = run.count
+        let i = openers.len()
+        while run.close && count > 0 && i > 0 {
+            i -= 1
+            let o = openers[i]
+            if o.ch != run.ch || (run.ch == '~' && o.original != run.count) { continue }
+            if run.ch != '~' && (run.open || o.close) && run.count % 3 != 0 && (o.original + run.count) % 3 == 0 { continue }
+            let used = if run.ch == '~' { count } else if count >= 2 && o.count >= 2 { 2 } else { 1 }
+            let bit = if run.ch == '~' { STRUCK } else if used == 2 { STRONG } else { EMPHASIS }
+            for k in o.at..run.at { kinds[k] = kinds[k] | bit }
+            openers[i].count -= used
+            count -= used
+            openers.truncate(i + 1)
+            if openers[i].count == 0 { openers.truncate(i) } else { i += 1 }
+        }
+        if run.open && count > 0 { openers.push(PendingRun { at: run.at, ch: run.ch, count, original: run.count, open: true, close: run.close }) }
+    }
+    kinds
+}
+
+priv fn write_pending(mut w: Writer, text: str, from: u64, code: Option<u64>) {
+    let runs: Vec<PendingRun> = []
+    let drawn = draw_pending(text, from, code, mut runs)
+    let extra = if code is .Some(_) { RAW } else { 0u16 }
+    if runs.len() == 0 {
+        write(mut w, drawn, extra)
+        return
+    }
+    let kinds = pending_kinds(runs, drawn.len())
+    let at: u64 = 0
+    while at < drawn.len() {
+        let next = at + 1
+        while next < drawn.len() && kinds[next] == kinds[at] { next += 1 }
+        write(mut w, drawn[at..next].clone(), extra | kinds[at])
+        at = next
+    }
+}
+
+/// The chunks of a parsed leaf. An unfinished one shows no further than `cut`, and what follows its
+/// tokens as far as that is decided.
+priv fn leaf_chunks(p: Inline, move w: Writer, cut: u64) -> Vec<Chunk> {
+    for i in 0..p.tokens.len() {
+        let t = p.tokens[i]
+        if t.end <= cut {
+            write_token(mut w, p, i)
+            continue
+        }
+        // The token reaches past the cut: show what there was of it before.
+        if t.start < cut {
+            let code = t.kind == TokenKind.Code
+            if !w.conceal {
+                write(mut w, p.text[t.start..cut].clone(), if code { RAW } else { 0u16 })
+            } else if code || t.kind == TokenKind.Math {
+                write_pending(mut w, p.text[0..cut], t.start, if code { .Some(t.start) } else { .None })
+            } else if t.kind == TokenKind.Text || t.kind == TokenKind.Bare {
+                write(mut w, p.text[t.start..cut].clone())
+            }
+        }
+        return w.chunks
+    }
+    if p.final || p.at >= cut { return w.chunks }
+    w.linked = false
+    w.url = ""
+    w.owner = 0
+    w.strong = 0
+    w.emphasis = 0
+    w.struck = 0
+    let end = std.num.min(cut, p.text.len())
+    if !w.conceal {
+        write(mut w, p.text[p.at..end].clone())
+    } else if p.at < end {
+        let code: Option<u64> = if p.open_code && p.text.byte(p.at) == '`' { .Some(p.at) } else { .None }
+        write_pending(mut w, p.text[0..end], p.at, code)
+    }
+    w.chunks
+}

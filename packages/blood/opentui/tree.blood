@@ -429,10 +429,12 @@ pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> N
 }
 
 pub fn Ui.code(mut ui: Ui, parent: NodeId, options: CodeOptions) -> NodeId {
+    let plain = color_or(options.fg, tone_color(.Plain))
     let state = CodeState {
         content: options.content.clone(), filetype: options.filetype.clone(), wrap: options.wrap_mode,
         line_numbers: options.line_numbers, bg: color_or(options.background_color, TRANSPARENT),
-        runs: highlight(options.content, options.filetype),
+        plain, theme: options.theme.clone(),
+        runs: highlight(options.content, options.filetype, plain, options.theme),
     }
     ui.attach(parent, Node { name: options.id.clone(), layout: options.layout, parent: 0, widget: Widget.Code(move state) })
 }
@@ -492,7 +494,7 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
         .Code(state) => {
             let s = move state
             s.content = value.clone()
-            s.runs = highlight(value, s.filetype)
+            s.runs = highlight(value, s.filetype, s.plain, s.theme)
             s.cache = WrapCache {}
             Widget.Code(move s)
         },

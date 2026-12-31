@@ -5,6 +5,7 @@ Workspace {
         "qrcode",
         "keymap",
         "post",
+        "markdown",
         "three",
         "images",
         "audio",

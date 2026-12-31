@@ -114,7 +114,9 @@ priv struct CodeState {
     filetype: str = ""
     wrap: WrapMode = WrapMode.None
     line_numbers: bool = false
+    plain: Rgba = WHITE
     bg: Rgba = TRANSPARENT
+    theme: Vec<ToneStyle> = []
     /// The highlighted content, one run per token.
     runs: Vec<Run> = []
     cache: WrapCache = WrapCache {}

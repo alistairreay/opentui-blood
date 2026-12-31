@@ -1,0 +1,150 @@
+namespace markdown_parity
+
+/// `text` without the blanks at its end, no-break spaces included.
+fn trimmed(text: str) -> str {
+    let out = text.trim_end()
+    while out.ends_with("\u{a0}") { out = out[0..out.len() - 2].trim_end() }
+    out
+}
+
+/// The screen as text, without the blanks at the ends of lines and of the screen.
+fn plain_frame(ui: opentui.Ui) -> str {
+    let out = ""
+    for line in ui.buffer.char_frame().split("\n") { out.push("${trimmed(line)}\n") }
+    out.trim_end()
+}
+
+/// The style of every cell of the first `rows` lines, as the letters `theme.styles` names them.
+fn style_letters(ui: opentui.Ui, letters: Map<str, str>, rows: u64) -> str {
+    let names = ["bold", "dim", "italic", "underline", "blink", "inverse", "hidden", "strikethrough"]
+    let out = ""
+    for y in 0..rows.to_u32() {
+        let line = ""
+        for x in 0..ui.width() {
+            let cell = ui.buffer.get(x, y)
+            if cell.ch == opentui.CH_CONT { continue }
+            let style = "#${std.enc.hex_str([cell.fg.r, cell.fg.g, cell.fg.b])}"
+            if cell.bg.a > 0 { style.push(" on #${std.enc.hex_str([cell.bg.r, cell.bg.g, cell.bg.b])}") }
+            for i in 0..names.len() { if (cell.attrs >> i.to_u16()) & 1 == 1 { style.push(" ${names[i]}") } }
+            if cell.ch == ' ' && cell.bg.a == 0 && (cell.attrs & (8 | 32 | 128)) == 0 { style = "blank" }
+            line.push(letters.lookup(style) ?? "?")
+        }
+        out.push("${line.trim_end()}\n")
+    }
+    out[0..out.len() - 1].clone()
+}
+
+fn strings(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let rest = list
+    while rest.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    out
+}
+
+/// Draws the rows of `markdown.conformance.json` that have frames, and names those that differ.
+fn check_corpus(json: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(json)
+    let theme = doc.field("theme")?
+    let style = markdown.SyntaxStyle.new()
+    let scopes = theme.field("scopes")?
+    while scopes.next_field()? is .Some(f) {
+        let attributes: u16 = 0
+        if f.value.bool_or("bold", false)? { attributes |= opentui.BOLD }
+        if f.value.bool_or("italic", false)? { attributes |= opentui.ITALIC }
+        if f.value.bool_or("underline", false)? { attributes |= opentui.UNDERLINE }
+        if f.value.bool_or("strikethrough", false)? { attributes |= opentui.STRIKETHROUGH }
+        style.set(std.text.from_utf8_lossy(f.key_raw), .{ fg: f.value.str_or("fg", "")?, bg: f.value.str_or("bg", "")?, attributes })
+    }
+    let letters: Map<str, str> = Map.new()
+    let named = theme.field("styles")?
+    while named.next_field()? is .Some(f) { letters.insert(f.value.as_str()?, std.text.from_utf8_lossy(f.key_raw)) }
+    let text = theme.field("text")?.as_str()?
+    let frames: u64 = 0
+    let styled: u64 = 0
+    let wrong: u64 = 0
+    let rows = doc.field("rows")?
+    while rows.next_elem()? is .Some(row) {
+        let cells: Vec<std.json.Cursor> = []
+        let rest = row
+        while rest.next_elem()? is .Some(c) { cells.push(c) }
+        if cells.len() < 5 { continue }
+        let name = cells[0].as_str()?
+        let chunks = strings(cells[1])?
+        let wanted = strings(cells[4])?
+        // The frames the original's own renderable is known to draw otherwise.
+        let known = strings(cells[3])?
+        let ui = opentui.Ui.new(60, 40)
+        let root = ui.root()
+        let view = markdown.Markdown.new(mut ui, root, .{
+            syntax_style: style.clone(), fg: text.clone(), conceal: !name.starts_with("source "), math: name.starts_with("math "),
+            streaming: chunks.len() > 1, table_options: .{ width_mode: .Some(opentui.ColumnWidthMode.Content) },
+        })
+        for i in 0..chunks.len() {
+            view.append(mut ui, chunks[i])
+            if i + 1 == chunks.len() { view.set_streaming(mut ui, false) }
+            ui.render()
+            frames += 1
+            let got = plain_frame(ui)
+            let differs = known.contains("core-text:${i + 1}")
+            if (got != wanted[i]) != differs {
+                wrong += 1
+                out.push_str("## $name, frame ${i + 1}\n$got\n-- wanted\n${wanted[i]}\n")
+            }
+        }
+        if cells.len() < 6 { continue }
+        styled += 1
+        let got = style_letters(ui, letters, wanted[wanted.len() - 1].split("\n").len())
+        let letters_wanted = cells[5].as_str()?
+        if got != letters_wanted {
+            wrong += 1
+            out.push_str("## $name, styles\n$got\n-- wanted\n$letters_wanted\n")
+        }
+    }
+    out.push_str("$frames frames and $styled styled frames checked, $wrong wrong\n")
+}
+
+fn set_boxes(mut view: markdown.Markdown, mut ui: opentui.Ui, boxes: std.json.Cursor) fails { std.json.Bad } {
+    let unchecked = boxes.field("unchecked")?.as_str()?
+    let checked = boxes.field("checked")?.as_str()?
+    view.set_task_markers(mut ui, unchecked, checked)
+}
+
+/// The same for `markdown-task-markers.conformance.json`.
+fn check_tasks(json: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(json).field("rows")?
+    let checked: u64 = 0
+    let wrong: u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        let name = row.index(0)?.as_str()?
+        let ui = opentui.Ui.new(row.index(1)?.as_u64()?.to_u32(), 12)
+        let root = ui.root()
+        let later: Option<std.json.Cursor> = .None
+        let rest = row
+        let count: u64 = 0
+        while rest.next_elem()? is .Some(c) {
+            if count == 6 { later = .Some(c) }
+            count += 1
+        }
+        let view = markdown.Markdown.new(mut ui, root, .{ conceal: row.index(2)?.as_bool()?, streaming: later is .Some(_) })
+        let boxes = row.index(3)?
+        if boxes.kind()? != std.json.Kind.Null { set_boxes(mut view, mut ui, boxes)? }
+        view.set_content(mut ui, row.index(4)?.as_str()?)
+        ui.render()
+        let got = [plain_frame(ui)].to_vec()
+        let wanted = [row.index(5)?.as_str()?].to_vec()
+        if later is .Some(change) {
+            set_boxes(mut view, mut ui, change.index(0)?)?
+            ui.render()
+            got.push(plain_frame(ui))
+            wanted.push(change.index(1)?.as_str()?)
+        }
+        for i in 0..got.len() {
+            checked += 1
+            if got[i] != wanted[i] {
+                wrong += 1
+                out.push_str("## $name\n${got[i]}\n-- wanted\n${wanted[i]}\n")
+            }
+        }
+    }
+    out.push_str("$checked task frames checked, $wrong wrong\n")
+}

@@ -1,0 +1,402 @@
+/// A Markdown document: its source, and the blocks Blood's `md` parser finds in it. Text still being
+/// written keeps showing what is decided, as `markdown.zig` does.
+namespace markdown
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { Paragraph, Heading, Code, Html, Rule, Table, Quote, List, Item }
+
+/// Where cut text ends when nothing is cut.
+priv const WHOLE: u64 = std.u64.MAX
+
+@derive(Eq)
+priv struct Block {
+    kind: BlockKind
+    parent: Option<u64>
+    /// Byte offsets into the source.
+    start: u64
+    end: u64
+    /// A heading's level or a list's first number.
+    number: u64 = 0
+    ordered: bool = false
+    tight: bool = true
+    task: bool = false
+    checked: bool = false
+    /// A code block's info string, and whether its closing fence came.
+    info: str = ""
+    closed: bool = true
+    math: bool = false
+    /// What a paragraph, heading, code or HTML block shows.
+    chunks: Vec<Chunk> = []
+    /// A table's cells, header first, each row as wide as the header.
+    rows: Vec<Vec<Vec<Chunk>>> = []
+    align: Vec<opentui.TextAlign> = []
+}
+
+@derive(Copy, Eq)
+priv struct Shape {
+    conceal: bool = true
+    hyperlinks: bool = false
+    math: bool = false
+}
+
+priv struct Document {
+    source: str = ""
+    streaming: bool = false
+    show: Shape = Shape {}
+    blocks: Vec<Block> = []
+    /// Whether the source may hold link definitions, which can change any block.
+    definitions: bool = false
+    /// Top-level blocks that later text cannot change.
+    committed: u64 = 0
+}
+
+/// Sets the source, and answers the first block that may show something else. A source that only grew
+/// is parsed again from its last top-level block.
+priv fn write_source(mut d: Document, source: str, streaming: bool) -> u64 {
+    let grew = source.starts_with(d.source) && d.blocks.len() > 0
+    let added = source[if grew { d.source.len() } else { 0u64 }..]
+    d.definitions = (grew && (d.definitions || (d.source.ends_with("]") && added.starts_with(":")))) || added.contains("]:")
+    d.source = source.clone()
+    d.streaming = streaming
+    let first: u64 = 0
+    let from: u64 = 0
+    if grew && !d.definitions {
+        first = d.blocks.len() - 1
+        while d.blocks[first].parent is .Some(_) { first -= 1 }
+        from = line_start_of(source, d.blocks[first].start)
+    }
+    d.blocks.truncate(first)
+    parse_blocks(mut d, from)
+    d.committed = committed_blocks(d)
+    first
+}
+
+/// Parses everything again, after `show` changed.
+priv fn reparse(mut d: Document) {
+    d.blocks.clear()
+    parse_blocks(mut d, 0)
+}
+
+priv fn line_start_of(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end_of(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Appends the blocks of the source from byte `from`, where a top-level block starts.
+priv fn parse_blocks(mut d: Document, from: u64) {
+    let end = d.source.len()
+    if d.streaming {
+        let line = line_start_of(d.source, end)
+        let pending = d.source[line..].clone()
+        let (content, _) = line_content(pending)
+        let closer = d.show.math && content < pending.len() && (pending.byte(content) == '$' || pending.byte(content) == '\\')
+        if pending.len() > 0 && (closer || held_line(pending, false)) {
+            // The line's kind is open unless what it continues says otherwise.
+            let mark = d.blocks.len()
+            read_blocks(mut d, from, line)
+            if pending_held(d, mark, line) { return }
+            d.blocks.truncate(mark)
+        }
+    }
+    read_blocks(mut d, from, end)
+}
+
+/// Where the lines at the end of `s`, from byte `from` on, start that no blank line follows.
+priv fn open_paragraph(s: str, from: u64) -> u64 {
+    let at = s.len()
+    let i = from
+    while i < s.len() {
+        let end = line_end_of(s, i)
+        let blank = true
+        for k in i..end { if !is_ascii_space(s.byte(k)) { blank = false } }
+        if blank && end < s.len() { at = s.len() } else if !blank && at == s.len() { at = i }
+        i = end + 1
+    }
+    at
+}
+
+/// The URL of a reference label, which `md` keeps to itself: ask for `[label]`.
+priv fn find_label(mut inlines: md.Inlines, label: str) -> Option<str> {
+    let found: Option<str> = .None
+    inlines.parse("[$label]") { ev =>
+        if found is .None && ev is .Link { dest, .. } { found = .Some(std.text.from_utf8_lossy(dest)) }
+    }
+    found
+}
+
+/// Appends the blocks of source bytes `from..to`.
+priv fn read_blocks(mut d: Document, from: u64, to: u64) {
+    let mark = d.blocks.len()
+    let patch = Patch {}
+    if d.show.math {
+        patch = patch_math(d.source, from, to, d.streaming)
+    } else {
+        copy_source(mut patch, d.source, from, to)
+    }
+    read_patched(mut d, patch)
+    if !d.streaming || !d.definitions { return }
+    // The definitions of a paragraph count once it ends. Until then neither they nor a last line that
+    // may still be one shows.
+    let tops: Vec<u64> = []
+    for i in mark..d.blocks.len() { if d.blocks[i].parent is .None { tops.push(i) } }
+    let after = from
+    let prose = tops.len() > 0 && d.blocks[tops[tops.len() - 1]].kind == BlockKind.Paragraph
+    let others = if prose { tops.len() - 1 } else { tops.len() }
+    if others > 0 { after = line_end_of(d.source, d.blocks[tops[others - 1]].end) + 1 }
+    let start = open_paragraph(d.source[0..to], after)
+    let ink = start
+    while ink < to && (d.source.byte(ink) == ' ' || d.source.byte(ink) == '\t') { ink += 1 }
+    if ink >= to || d.source.byte(ink) != '[' { return }
+    let lines = line_start_of(d.source[0..to], to)
+    let shown = if lines > ink { prose_start(d.source[ink..lines]) } else { Option<u64>.None }
+    if shown is .Some(0) { return }
+    d.blocks.truncate(mark)
+    let cut = Patch {}
+    copy_source(mut cut, d.source, from, start)
+    if shown is .Some(at) { copy_source(mut cut, d.source, ink + at, to) }
+    read_patched(mut d, cut)
+}
+
+priv fn read_patched(mut d: Document, patch: Patch) {
+    let blocks: Vec<Block> = []
+    let base = d.blocks.len()
+    let show = d.show
+    let streaming = d.streaming
+    let definitions = d.definitions
+    md.parse_events(patch.text, .Gfm) { batch, mut inlines =>
+        read_batch(batch, mut inlines, patch.text, show, streaming, definitions, base, mut blocks)
+    }
+    for i in 0..blocks.len() {
+        blocks[i].start = source_place(patch, blocks[i].start)
+        blocks[i].end = source_place(patch, blocks[i].end)
+    }
+    let taken = std.mem.replace(mut d.blocks, [])
+    taken.append_move(move blocks)
+    d.blocks = taken
+}
+
+priv fn close_top(mut open: Vec<u64>, mut blocks: Vec<Block>, base: u64, end: u64) {
+    if (try open.pop()).ok() is .Some(i) { blocks[i - base].end = end }
+}
+
+priv fn read_batch(
+    batch: md.Batch, mut inlines: md.Inlines, source: str, show: Shape, streaming: bool, definitions: bool, base: u64, mut blocks: Vec<Block>,
+) {
+    let open: Vec<u64> = []
+    for k in 0..batch.events.len() {
+        let span = batch.sources[k]
+        let parent: Option<u64> = if open.len() > 0 { .Some(open[open.len() - 1]) } else { .None }
+        let index = base + blocks.len()
+        let b = Block { kind: .Paragraph, parent, start: span.start, end: span.end }
+        match batch.events[k] {
+            .Quote { count } => {
+                for i in 0..count {
+                    blocks.push(Block { kind: .Quote, parent: if open.len() > 0 { .Some(open[open.len() - 1]) } else { .None }, start: span.start, end: span.end })
+                    open.push(index + i)
+                }
+                continue
+            },
+            .EndQuote { count } => {
+                for _ in 0..count { close_top(mut open, mut blocks, base, span.start) }
+                continue
+            },
+            .Item { kind, position, task } => {
+                if position is .First { fit } {
+                    b.kind = .List
+                    b.tight = fit == md.Fit.Tight
+                    if kind is .Ordered { start } {
+                        b.ordered = true
+                        b.number = start
+                    }
+                    blocks.push(move b)
+                    open.push(index)
+                }
+                let list: Option<u64> = if open.len() > 0 { .Some(open[open.len() - 1]) } else { .None }
+                open.push(base + blocks.len())
+                blocks.push(Block {
+                    kind: .Item, parent: list, start: span.start, end: span.end,
+                    task: task != md.TaskState.None, checked: task == md.TaskState.Checked,
+                })
+                continue
+            },
+            .EndItem => {
+                close_top(mut open, mut blocks, base, span.start)
+                continue
+            },
+            .EndList { count, .. } => {
+                for _ in 0..count * 2 { close_top(mut open, mut blocks, base, span.start) }
+                continue
+            },
+            .Heading { level, text } => {
+                b.kind = .Heading
+                b.number = level
+                let raw = source[span.start..span.end].trim()
+                let setext = raw.contains("\n")
+                let last_line = !source[span.end..].contains("\n")
+                let marker = if setext || show.conceal { "" } else { "${"#".repeat(level)} " }
+                b.chunks = read_leaf(mut inlines, text.slice(batch.text), show, definitions, streaming && !setext && last_line, WHOLE, marker, level.to_u16())
+                if setext {
+                    let line = raw[line_start_of(raw, raw.len())..].clone()
+                    let at: u64 = 0
+                    while at < line.len() && line.byte(at) != '=' && line.byte(at) != '-' { at += 1 }
+                    b.chunks.push(Chunk { text: "\n${line[at..]}", scope: level.to_u16() })
+                }
+            },
+            .Para { text, .. } => read_paragraph(mut b, mut inlines, text.slice(batch.text), source, show, streaming, definitions),
+            .Rule => b.kind = .Rule,
+            .Code { info, text } => {
+                b.kind = .Code
+                b.info = std.text.from_utf8_lossy(info.slice(batch.text)).trim()
+                b.closed = fence_closed(source, span)
+                if b.info == MATH_INFO {
+                    b.math = true
+                    b.info = "math"
+                }
+                let code = std.text.from_utf8_lossy(text.slice(batch.text))
+                if code.ends_with("\n") { code = code[0..code.len() - 1].clone() }
+                b.chunks.push(Chunk { text: move code })
+            },
+            .Raw { text } => {
+                b.kind = .Html
+                b.chunks.push(Chunk { text: std.text.from_utf8_lossy(text.slice(batch.text)).trim_end() })
+            },
+            .Table { text, layout } => read_table(mut b, mut inlines, batch, text, layout, source, show, streaming, definitions),
+        }
+        blocks.push(move b)
+    }
+}
+
+priv fn read_leaf(mut inlines: md.Inlines, bytes: [u8], show: Shape, definitions: bool, unfinished: bool, cut: u64, marker: str = "", base: u16 = 0) -> Vec<Chunk> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let p = parse_inline(text, !unfinished, show.math, { label => if definitions { find_label(mut inlines, label) } else { .None } })
+    let w = Writer { base, conceal: show.conceal, hyperlinks: show.hyperlinks }
+    write(mut w, marker)
+    leaf_chunks(p, move w, cut)
+}
+
+priv fn read_paragraph(mut b: Block, mut inlines: md.Inlines, bytes: [u8], source: str, show: Shape, streaming: bool, definitions: bool) {
+    let rest = source[b.end..]
+    let lines: u64 = 0
+    let ink = false
+    for i in 0..rest.len() {
+        if rest.byte(i) == '\n' { lines += 1 } else if !is_ascii_space(rest.byte(i)) { ink = true }
+    }
+    if !streaming || lines > 1 || ink {
+        b.chunks = read_leaf(mut inlines, bytes, show, definitions, false, WHOLE)
+        return
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let last = line_start_of(text, text.len())
+    // What may still be a link definition waits.
+    let complete = if lines > 0 { "$text\n" } else { text[0..last].clone() }
+    if text.starts_with("[") && (complete.len() == 0 || may_define(complete)) { return }
+    // A last line with a pipe may be a table's header: it shows up to the pipe.
+    let cut = WHOLE
+    if text.len() - last <= 4096 {
+        let at = (try text.find_from("|", last)).ok()
+        if at is .Some(pipe) { cut = pipe }
+    }
+    let shown = "$text${rest[0..line_end_of(rest, 0)]}${if lines > 0 { "\n" } else { "" }}"
+    b.chunks = read_leaf(mut inlines, std.bytes.of_str(shown), show, definitions, true, cut)
+}
+
+/// Whether the whole lines `c`, which start with `[`, may still become a link definition.
+priv fn may_define(c: str) -> bool {
+    let label = scan_label(c, 0, false)
+    if label == MORE { return true }
+    if label < 3 { return false }
+    let i = label.to_u64()
+    if i >= c.len() { return true }
+    if c.byte(i) != ':' { return false }
+    let from = skip_space(c, i + 1, false)
+    if from == MORE { return true }
+    if from == MISS { return false }
+    let (end, _, _) = scan_destination(c, from.to_u64(), false)
+    if end == MORE { return true }
+    if end == MISS { return false }
+    let title = skip_space(c, end.to_u64(), false)
+    if title == MORE { return true }
+    title > end && scan_title(c, title.to_u64(), false) == MORE
+}
+
+/// Whether a code block's last line closes its fence.
+priv fn fence_closed(source: str, span: md.Span) -> bool {
+    let raw = source[span.start..span.end].trim_end()
+    let at = line_start_of(raw, raw.len())
+    if at == 0 || raw.len() == 0 { return false }
+    let mark = raw.byte(raw.len() - 1)
+    if mark != '`' && mark != '~' { return false }
+    let first = raw.trim_start()
+    let opener = run_length(first, 0, mark)
+    let closer: u64 = 0
+    while raw.len() - closer > at && raw.byte(raw.len() - closer - 1) == mark { closer += 1 }
+    for i in at..raw.len() - closer { if raw.byte(i) != ' ' && raw.byte(i) != '>' && raw.byte(i) != '\t' { return false } }
+    opener >= 3 && closer >= opener
+}
+
+priv fn read_table(
+    mut b: Block, mut inlines: md.Inlines, batch: md.Batch, text: md.Span, layout: md.TableLayout, source: str, show: Shape, streaming: bool, definitions: bool,
+) {
+    b.kind = .Table
+    let bytes = text.slice(batch.text)
+    let columns = layout.end - layout.start
+    let header: Vec<Vec<Chunk>> = []
+    for c in layout.start..layout.end {
+        let column = batch.columns[c]
+        b.align.push(match column.align { .Right => .Right, .Center => .Center, _ => .Left })
+        header.push(read_cell(mut inlines, column.cell.slice(bytes), show, definitions, false))
+    }
+    b.rows.push(move header)
+    let last_row = streaming && !source[b.end..].contains("\n")
+    let at = layout.body
+    let cells: Vec<md.Span> = []
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        cells.clear()
+        let line = bytes[at..end]
+        md.split_table_row(line, mut cells)
+        let row: Vec<Vec<Chunk>> = []
+        for c in 0..columns {
+            if c < cells.len() {
+                row.push(read_cell(mut inlines, cells[c].slice(line), show, definitions, last_row && end + 1 >= bytes.len))
+            } else {
+                row.push([])
+            }
+        }
+        b.rows.push(move row)
+        at = end + 1
+    }
+}
+
+priv fn read_cell(mut inlines: md.Inlines, bytes: [u8], show: Shape, definitions: bool, unfinished: bool) -> Vec<Chunk> {
+    let text = std.text.from_utf8_lossy(bytes).trim().replace("\\|", "|")
+    read_leaf(mut inlines, std.bytes.of_str(text), show, definitions, unfinished, WHOLE)
+}
+
+priv fn committed_blocks(d: Document) -> u64 {
+    let tops: u64 = 0
+    let last: u64 = 0
+    for i in 0..d.blocks.len() {
+        if d.blocks[i].parent is .None {
+            tops += 1
+            last = i
+        }
+    }
+    if !d.streaming || tops == 0 { return tops }
+    let rest = d.source[d.blocks[last].end..]
+    let blank = rest.starts_with("\n") && rest[1..].contains("\n")
+    let done = match d.blocks[last].kind {
+        .Heading | .Rule => rest.contains("\n"),
+        .Paragraph | .Table | .Quote => blank,
+        .Code => d.blocks[last].closed && rest.contains("\n"),
+        _ => false,
+    }
+    if done { tops } else { tops - 1 }
+}

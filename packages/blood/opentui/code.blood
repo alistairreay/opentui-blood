@@ -22,8 +22,23 @@ pub fn tone_color(tone: syntax.Tone) -> Rgba {
     }
 }
 
+/// How one kind of token looks. An empty `fg` keeps the text's colour.
+pub struct ToneStyle {
+    pub tone: syntax.Tone
+    pub fg: str = ""
+    pub attrs: u16 = 0
+}
+
+/// The colour and attributes of a token: `theme`'s, or OpenTUI's own dark ones when it is empty.
+priv fn tone_look(tone: syntax.Tone, plain: Rgba, theme: [ToneStyle]) -> (Rgba, u16) {
+    if tone == syntax.Tone.Plain || tone == syntax.Tone.Space { return (plain, 0) }
+    for t in theme { if t.tone == tone { return (color_or(t.fg, plain), t.attrs) } }
+    if theme.len() > 0 { return (plain, 0) }
+    (tone_color(tone), if tone == syntax.Tone.Comment { ITALIC } else { 0u16 })
+}
+
 /// `content` as coloured runs.
-priv fn highlight(content: str, filetype: str) -> Vec<Run> {
+priv fn highlight(content: str, filetype: str, plain: Rgba, theme: [ToneStyle] = []) -> Vec<Run> {
     let runs: Vec<Run> = []
     let lexer = syntax.start(filetype)
     let spans: Vec<syntax.Span> = []
@@ -34,17 +49,15 @@ priv fn highlight(content: str, filetype: str) -> Vec<Run> {
         syntax.lex_line(mut lexer, line, mut spans)
         let done: u64 = 0
         for span in spans {
-            if span.start > done { runs.push(Run { text: line[done..span.start].clone(), fg: tone_color(.Plain), bg: TRANSPARENT }) }
+            if span.start > done { runs.push(Run { text: line[done..span.start].clone(), fg: plain, bg: TRANSPARENT }) }
             if span.end > span.start {
-                runs.push(Run {
-                    text: line[span.start..span.end].clone(), fg: tone_color(span.tone), bg: TRANSPARENT,
-                    attrs: if span.tone == syntax.Tone.Comment { ITALIC } else { 0u16 },
-                })
+                let (color, attrs) = tone_look(span.tone, plain, theme)
+                runs.push(Run { text: line[span.start..span.end].clone(), fg: color, bg: TRANSPARENT, attrs })
             }
             done = std.num.max(done, span.end)
         }
-        if done < line.len() { runs.push(Run { text: line[done..].clone(), fg: tone_color(.Plain), bg: TRANSPARENT }) }
-        if n + 1 < lines.len() { runs.push(Run { text: "\n", fg: tone_color(.Plain), bg: TRANSPARENT }) }
+        if done < line.len() { runs.push(Run { text: line[done..].clone(), fg: plain, bg: TRANSPARENT }) }
+        if n + 1 < lines.len() { runs.push(Run { text: "\n", fg: plain, bg: TRANSPARENT }) }
     }
     runs
 }

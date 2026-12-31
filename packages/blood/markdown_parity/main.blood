@@ -28,6 +28,9 @@ pub fn main() -> u8 {
         let done = try {
             match args[0] {
                 "tables" => replay_tables(script, mut out)?,
+                "docs" => replay_docs(script, mut out)?,
+                "corpus" => check_corpus(script, mut out)?,
+                "tasks" => check_tasks(script, mut out)?,
                 _ => return 2,
             }
         } catch { std.json.Bad { .. } => return 5 }

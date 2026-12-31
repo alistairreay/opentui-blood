@@ -1,0 +1,194 @@
+/// The line still being written: whether its kind can still change, so that it waits to show.
+namespace markdown
+
+priv fn only(rest: str, from: u64, set: str) -> bool {
+    for i in from..rest.len() {
+        let c = rest.byte(i)
+        let hit = false
+        for k in 0..set.len() { if set.byte(k) == c { hit = true } }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Whether `[`, `[x` or `[x] ` may still be a task's box.
+priv fn task_prefix(rest: str) -> bool {
+    let n = rest.len()
+    if n >= 2 && rest.byte(1) != ' ' && rest.byte(1) != 'x' && rest.byte(1) != 'X' { return false }
+    if n >= 3 && rest.byte(2) != ']' { return false }
+    n <= 3 || only(rest, 3, " \t")
+}
+
+/// Whether a line of `text`, read past the containers it continues, may still become another kind of
+/// block (`heldPrefix`).
+priv fn held_line(text: str, in_table: bool) -> bool {
+    if only(text, 0, " \t") { return true }
+    if !in_table {
+        let at: u64 = 0
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '>') { at += 1 }
+        if at < text.len() && only(text, at, " \t:-|") { return true }
+    }
+    let at: u64 = 0
+    let after_item = false
+    for _ in 0..33u64 {
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+        let rest = text[at..].clone()
+        let n = rest.len()
+        if n == 0 { return true }
+        let c = rest.byte(0)
+        if after_item && c == '[' { return task_prefix(rest) }
+        match c {
+            '>' => at += 1,
+            '-' | '*' | '+' | '_' | '=' => {
+                if only(rest, 0, "${rest[0..1]} \t") { return true }
+                if c == '_' || c == '=' { return false }
+                if rest.byte(1) != ' ' && rest.byte(1) != '\t' { return false }
+                after_item = true
+                at += 1
+            },
+            x if std.text.is_ascii_digit(x) => {
+                let i: u64 = 0
+                while i < n && i < 10 && std.text.is_ascii_digit(rest.byte(i)) { i += 1 }
+                if i >= n { return i <= 9 }
+                if i > 9 || (rest.byte(i) != '.' && rest.byte(i) != ')') { return false }
+                if i + 1 >= n { return true }
+                if rest.byte(i + 1) != ' ' && rest.byte(i + 1) != '\t' { return false }
+                after_item = true
+                at += i + 1
+            },
+            '#' => {
+                let i = run_length(rest, 0, '#')
+                return i <= 6 && (i >= n || only(rest, i, " \t"))
+            },
+            '`' | '~' => {
+                let i = run_length(rest, 0, c)
+                return i >= 3 || i == n
+            },
+            '<' => return true,
+            '|' => return !in_table,
+            ':' => return only(rest, 0, ":-| \t"),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The column of byte `to` of the line that starts at `from`, with tabs every four columns.
+priv fn column_of(s: str, from: u64, to: u64) -> u64 {
+    let column: u64 = 0
+    for i in from..to { column = if s.byte(i) == '\t' { column / 4 * 4 + 4 } else { column + 1 } }
+    column
+}
+
+/// The column where an item's content starts, from its marker at `at`.
+priv fn item_column(s: str, at: u64) -> u64 {
+    let line = line_start_of(s, at)
+    let i = at
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i += 1
+    let marker = column_of(s, line, i)
+    let k = i
+    while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') { k += 1 }
+    let content = column_of(s, line, k)
+    if k >= s.len() || s.byte(k) == '\n' || content > marker + 4 { marker + 1 } else { content }
+}
+
+/// Whether an HTML block goes on with the next line. Most end at a blank one, some at a marker.
+priv fn html_open(raw: str, blank: bool) -> bool {
+    let text = std.text.ascii_lower_str(raw.trim_start())
+    for (start, end) in [("<!--", "-->"), ("<?", "?>"), ("<![cdata[", "]]>")] {
+        if text.starts_with(start) { return !text.contains(end) }
+    }
+    if text.starts_with("<!") { return !text.contains(">") }
+    for name in ["script", "pre", "style", "textarea"] {
+        let n = name.len() + 1
+        if text.len() < n || text[1..].starts_with(name) == false { continue }
+        if text.len() == n || is_ascii_space(text.byte(n)) || text.byte(n) == '>' {
+            return !(text.contains("</script>") || text.contains("</pre>") || text.contains("</style>") || text.contains("</textarea>"))
+        }
+    }
+    !blank
+}
+
+/// Whether the line at `line` waits, given the blocks from `first` that were parsed before it.
+priv fn pending_held(d: Document, first: u64, line: u64) -> bool {
+    let s: str = d.source.clone()
+    let at = line
+    if d.blocks.len() > first {
+        // The last block and those around it, outermost first.
+        let chain: Vec<u64> = []
+        let next: Option<u64> = .Some(d.blocks.len() - 1)
+        while next is .Some(i) {
+            chain.push(i)
+            next = d.blocks[i].parent
+        }
+        // A blank line before this one ends quotes, paragraphs, tables and most HTML.
+        let before = line_start_of(s, line.saturating_sub(1))
+        let blank = line > 0 && only(s[before..line - 1], 0, " \t\r")
+        let gap = line > 0 && only(s[before..line - 1], 0, " \t\r>")
+        let k = chain.len()
+        while k > 0 {
+            k -= 1
+            let b = chain[k]
+            let from = at
+            while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') { at += 1 }
+            let column = column_of(s, line, at)
+            let indent = column - column_of(s, line, from)
+            match d.blocks[b].kind {
+                .List => at = from,
+                .Quote => {
+                    if blank || indent > 3 || at >= s.len() || s.byte(at) != '>' {
+                        at = from
+                        break
+                    }
+                    at += 1
+                    if at < s.len() && s.byte(at) == ' ' { at += 1 }
+                },
+                .Item => {
+                    let wanted = item_column(s, d.blocks[b].start)
+                    if at < s.len() && column < wanted {
+                        at = from
+                        break
+                    }
+                    at = from
+                    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') && column_of(s, line, at) < wanted { at += 1 }
+                },
+                .Code => {
+                    let opener = s.byte(d.blocks[b].start)
+                    if d.blocks[b].math {
+                        if s[d.blocks[b].start..line].trim_end().len() > 2 && d.blocks[b].closed { break }
+                        return (if opener == '$' { "$$$$" } else { "\\]" }).starts_with(s[at..].trim_end())
+                    }
+                    if d.blocks[b].closed || (opener != '`' && opener != '~') {
+                        at = from
+                        break
+                    }
+                    // A fence takes the line, unless it may still be the closer.
+                    let rest = s[at..].clone()
+                    if rest.len() == 0 { return true }
+                    if indent > 3 { return false }
+                    let run = run_length(rest, 0, opener)
+                    return run > 0 && only(rest, run, " \t")
+                },
+                .Html => {
+                    at = from
+                    if !html_open(s[d.blocks[b].start..line], gap) { break }
+                    return only(s[at..], 0, " \t")
+                },
+                .Table => {
+                    at = from
+                    if gap { break }
+                    return held_line(s[at..], true)
+                },
+                _ => {
+                    at = from
+                    break
+                },
+            }
+        }
+    }
+    let i = at
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    if i < s.len() && column_of(s, line, i) - column_of(s, line, at) >= 4 { return false }
+    held_line(s[at..], false)
+}

@@ -1,0 +1,13 @@
+/// `markdown`: OpenTUI's Markdown renderable for Blood. Blood's `md` package reads the blocks; the
+/// inline parser is here, since showing source markers and unfinished text needs more than `md` reports.
+Package {
+    name: "markdown"
+    caps: [.Env]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "html", source: .Blood },
+        Dep { name: "md", source: .Blood },
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "syntax", source: .Blood },
+    ]
+}

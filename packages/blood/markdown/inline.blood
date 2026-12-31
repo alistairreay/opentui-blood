@@ -1,0 +1,639 @@
+/// CommonMark's inline text with GFM strikethrough and autolinks, and math when asked for: a port of
+/// `markdown-inline.zig`. It makes tokens that keep their place in the source, so a renderer can show
+/// or hide the markers, and it can stop where a text still being written is not decided yet.
+namespace markdown
+
+/// Runs that may still open or close; past it the oldest is text.
+priv const DELIMITERS_MAX: u64 = 32
+priv const BRACKETS_MAX: u64 = 64
+priv const LABEL_MAX: u64 = 999
+
+/// What a scan answers besides an end offset: no match, or not enough text to tell.
+priv const MISS: i64 = -1
+priv const MORE: i64 = -2
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Text
+    /// A backslash and the character it makes literal.
+    Escape
+    Entity
+    SoftBreak
+    /// The two spaces or backslash that make it, too.
+    HardBreak
+    /// Both backtick runs, too; `aux` is a run's length.
+    Code
+    Autolink
+    AutolinkEmail
+    Html
+    Delimiter
+    /// `[` or `![`; `aux` is the link's index + 1, or 0 for text.
+    BracketOpen
+    /// `]` and the target after it; `aux` as for the opener.
+    BracketClose
+    /// Both delimiters, too; `aux` is an opener's length.
+    Math
+    /// A bare URL; `aux` is 1 for `www.`.
+    Bare
+}
+
+@derive(Copy)
+priv struct Token {
+    start: u64
+    end: u64
+    kind: TokenKind
+    aux: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum MatchKind { Emphasis, Strong, Strike }
+
+@derive(Copy)
+priv struct Match {
+    kind: MatchKind
+    count: u64
+    /// The next older match of the same opener.
+    older: Option<u64>
+}
+
+@derive(Copy)
+priv struct Delimiter {
+    token: u64
+    ch: u8
+    original: u64
+    count: u64
+    can_open: bool
+    can_close: bool
+    on_stack: bool = true
+    processed: bool
+    /// It matches nothing more, but shows as if it could until the text ends.
+    expired: bool = false
+    /// The newest match it opens.
+    opens: Option<u64> = Option<u64>.None
+    /// The matches it closes, which follow each other.
+    closes_from: u64 = 0
+    closes: u64 = 0
+}
+
+@derive(Copy)
+priv struct Bracket {
+    token: u64
+    image: bool
+    active: bool = true
+    bracket_after: bool = false
+    /// The delimiter below it on the stack.
+    floor: Option<u64>
+}
+
+/// A link's or an image's target, with escapes and entities decoded.
+priv struct Target {
+    image: bool
+    url: str
+}
+
+/// A parse, and the text it is of.
+priv struct Inline {
+    text: str
+    final: bool
+    math: bool
+    /// Tokens stop here until the text is final: before its last word.
+    limit: u64 = 0
+    at: u64 = 0
+    tokens: Vec<Token> = []
+    delimiters: Vec<Delimiter> = []
+    matches: Vec<Match> = []
+    links: Vec<Target> = []
+    brackets: Vec<Bracket> = []
+    /// Indices of the delimiters that may still match, bottom first.
+    stack: Vec<u64> = []
+    /// Email addresses found in plain text.
+    emails: Vec<(u64, u64)> = []
+    /// The backtick run whose end has not come.
+    open_code: bool = false
+    /// The last start of a backtick run of each length up to 80, once a search failed.
+    backticks: Vec<u64> = []
+}
+
+/// Reads `text`. `find` gives a reference label's URL. Unless `final`, more text may follow: parsing
+/// stops at `at`, before what later text can change.
+priv fn parse_inline(text: str, final: bool, math: bool, find: (str) -> Option<str>) -> Inline {
+    let p = Inline { text: text.clone(), final, math }
+    let n = text.len()
+    if final {
+        p.limit = n
+    } else {
+        let i = n
+        while i > 0 && is_ascii_space(text.byte(i - 1)) { i -= 1 }
+        if i == n { while i > 0 && !is_ascii_space(text.byte(i - 1)) { i -= 1 } }
+        p.limit = i
+    }
+    while p.at < p.limit {
+        if !step(mut p, find) { break }
+    }
+    if !final {
+        // With math, the last word shows as far as it is plain or a whole `$` span.
+        if math && p.at == p.limit && p.at < n && !is_ascii_space(text.byte(n - 1)) {
+            p.limit = n - 1
+            while p.at < p.limit {
+                let c = text.byte(p.at)
+                let next = text.byte(p.at + 1)
+                if if c == '$' { next == '$' } else if c == '!' { next == '[' } else { is_special(true, c) } { break }
+                if !step(mut p, find) { break }
+            }
+        }
+        return p
+    }
+    p.brackets.clear()
+    catch_up(mut p)
+    for d in p.stack { p.delimiters[d].on_stack = false }
+    p.stack.clear()
+    find_emails(mut p)
+    p
+}
+
+priv fn run_length(s: str, at: u64, c: u8) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == c { i += 1 }
+    i - at
+}
+
+priv fn starts_at(s: str, at: u64, needle: str) -> bool { std.text.matches_at(s, at, needle) }
+
+priv fn is_special(math: bool, c: u8) -> bool {
+    match c {
+        '\n' | '\\' | '`' | '*' | '_' | '~' | '[' | '!' | ']' | '<' | '&' | ':' | 'w' => true,
+        '$' => math,
+        _ => false,
+    }
+}
+
+/// Reads one token at `p.at`, or answers false when it needs text that has not come.
+priv fn step(mut p: Inline, find: (str) -> Option<str>) -> bool {
+    let at = p.at
+    let c = p.text.byte(at)
+    match c {
+        '\n' => newline(mut p),
+        '\\' => return backslash(mut p),
+        '`' => return backticks(mut p),
+        '*' | '_' | '~' => delimiter(mut p, c),
+        '[' => open_bracket(mut p, 1),
+        '!' => {
+            if at + 1 < p.text.len() && p.text.byte(at + 1) == '[' { open_bracket(mut p, 2) } else { push_text(mut p, at + 1) }
+        },
+        ']' => return close_bracket(mut p, find),
+        '<' => return less_than(mut p),
+        '&' => {
+            let end = scan_entity(p.text, at)
+            if end > 0 { push_token(mut p, end, .Entity) } else { push_text(mut p, at + 1) }
+        },
+        '$' => return dollar(mut p),
+        ':' => scheme(mut p),
+        'w' => {
+            if starts_at(p.text, at, "www.") && bare_link_start(p.text, at) {
+                let end = scan_bare_url(p.text, at)
+                if end > 0 {
+                    push_token(mut p, end, .Bare, 1)
+                    return true
+                }
+            }
+            plain(mut p)
+        },
+        _ => plain(mut p),
+    }
+    true
+}
+
+priv fn plain(mut p: Inline) {
+    let i = p.at + 1
+    while i < p.limit && !is_special(p.math, p.text.byte(i)) { i += 1 }
+    push_text(mut p, i)
+}
+
+/// Literal text up to `end`, joined to text right before it.
+priv fn push_text(mut p: Inline, end: u64) {
+    let start = p.at
+    p.at = end
+    let n = p.tokens.len()
+    if n > 0 && p.tokens[n - 1].kind == TokenKind.Text && p.tokens[n - 1].end == start {
+        p.tokens[n - 1].end = end
+        return
+    }
+    p.tokens.push(Token { start, end, kind: .Text })
+}
+
+priv fn push_token(mut p: Inline, end: u64, kind: TokenKind, aux: u64 = 0) {
+    p.tokens.push(Token { start: p.at, end, kind, aux })
+    p.at = end
+}
+
+priv fn newline(mut p: Inline) {
+    let at = p.at
+    let spaces: u64 = 0
+    let n = p.tokens.len()
+    if n > 0 && p.tokens[n - 1].kind == TokenKind.Text && p.tokens[n - 1].end == at {
+        let start = p.tokens[n - 1].start
+        while at - spaces > start && p.text.byte(at - spaces - 1) == ' ' { spaces += 1 }
+        p.tokens[n - 1].end = at - spaces
+        if at - spaces == start { p.tokens.truncate(n - 1) }
+    }
+    let next = at + 1
+    while next < p.text.len() && (p.text.byte(next) == ' ' || p.text.byte(next) == '\t') { next += 1 }
+    p.at = at - spaces
+    push_token(mut p, next, if spaces >= 2 { .HardBreak } else { .SoftBreak })
+}
+
+priv fn backslash(mut p: Inline) -> bool {
+    let at = p.at
+    let n = p.text.len()
+    if at + 1 >= n {
+        push_text(mut p, at + 1)
+        return true
+    }
+    let c = p.text.byte(at + 1)
+    if c == '\n' {
+        if at + 2 == n && !p.final { return false }
+        let next = at + 2
+        while next < n && (p.text.byte(next) == ' ' || p.text.byte(next) == '\t') { next += 1 }
+        push_token(mut p, next, .HardBreak)
+        return true
+    }
+    if p.math && c == '(' {
+        let i = at + 2
+        while i + 1 < n && !(p.text.byte(i) == '\\' && p.text.byte(i + 1) == ')') { i += if p.text.byte(i) == '\\' { 2 } else { 1 } }
+        if i + 1 < n {
+            if i > at + 2 {
+                push_token(mut p, i + 2, .Math, 2)
+                return true
+            }
+        } else if !p.final {
+            return false
+        }
+    }
+    if is_ascii_punctuation(c) { push_token(mut p, at + 2, .Escape) } else { push_text(mut p, at + 1) }
+    true
+}
+
+priv fn backticks(mut p: Inline) -> bool {
+    let at = p.at
+    let count = run_length(p.text, at, '`')
+    let after = at + count
+    if p.backticks.len() > count && p.backticks[count] < after {
+        push_text(mut p, after)
+        return true
+    }
+    let n = p.text.len()
+    let last: Vec<u64> = Vec.filled(81, 0)
+    let i = after
+    while i < n {
+        if p.text.byte(i) != '`' {
+            i += 1
+            continue
+        }
+        let run = run_length(p.text, i, '`')
+        // A run at the end may still grow.
+        if i + run == n && !p.final { break }
+        if run == count {
+            push_token(mut p, i + run, .Code, count)
+            return true
+        }
+        if run < last.len() { last[run] = i }
+        i += run
+    }
+    if !p.final {
+        p.open_code = true
+        return false
+    }
+    p.backticks = last
+    push_text(mut p, after)
+    true
+}
+
+/// Whether a run of `count` delimiters can open and can close (CommonMark 6.2).
+priv fn flanking(s: str, start: u64, count: u64, c: u8) -> (bool, bool) {
+    let before = code_point_before(s, start)
+    let after = code_point_at(s, start + count)
+    let space_before = is_unicode_space(before)
+    let space_after = is_unicode_space(after)
+    let mark_before = is_unicode_punctuation(before)
+    let mark_after = is_unicode_punctuation(after)
+    let left = !space_after && (!mark_after || space_before || mark_before)
+    let right = !space_before && (!mark_before || space_after || mark_after)
+    if c == '~' && count > 2 { return (false, false) }
+    if c == '_' { return (left && (!right || mark_before), right && (!left || mark_after)) }
+    (left, right)
+}
+
+priv fn delimiter(mut p: Inline, c: u8) {
+    let start = p.at
+    let count = run_length(p.text, start, c)
+    let (can_open, can_close) = flanking(p.text, start, count, c)
+    let token = p.tokens.len()
+    push_token(mut p, start + count, .Delimiter)
+    if !can_open && !can_close { return }
+    let index = p.delimiters.len()
+    p.delimiters.push(Delimiter { token, ch: c, original: count, count, can_open, can_close, processed: !can_close })
+    p.stack.push(index)
+    // A bracket that may become a link holds its closers back.
+    if can_close && !active_bracket(p) { match_from(mut p, index, .None) }
+    if p.stack.len() > DELIMITERS_MAX {
+        let oldest = p.stack[0]
+        p.delimiters[oldest].expired = true
+        unstack(mut p, oldest)
+    }
+}
+
+priv fn active_bracket(p: Inline) -> bool {
+    for b in p.brackets { if b.active { return true } }
+    false
+}
+
+priv fn stack_place(p: Inline, index: u64) -> Option<u64> {
+    let k = p.stack.len()
+    while k > 0 {
+        k -= 1
+        if p.stack[k] == index { return .Some(k) }
+    }
+    .None
+}
+
+priv fn unstack(mut p: Inline, index: u64) {
+    let .Some(k) = stack_place(p, index) else { return }
+    let below: Option<u64> = if k > 0 { .Some(p.stack[k - 1]) } else { .None }
+    for i in 0..p.brackets.len() {
+        if p.brackets[i].floor is .Some(f) && f == index { p.brackets[i].floor = below }
+    }
+    let _ = try p.stack.remove(k)
+    p.delimiters[index].on_stack = false
+}
+
+/// "Process emphasis" for the closers from `first` up the stack, with openers above `bottom`.
+priv fn match_from(mut p: Inline, first: u64, bottom: Option<u64>) {
+    let .Some(k) = stack_place(p, first) else { return }
+    while k < p.stack.len() {
+        let c = p.stack[k]
+        let closer = p.delimiters[c]
+        if !closer.can_close {
+            k += 1
+            continue
+        }
+        let found: Option<u64> = .None
+        let i = k
+        while i > 0 {
+            i -= 1
+            let o = p.stack[i]
+            if bottom is .Some(b) && b == o { break }
+            let opener = p.delimiters[o]
+            if opener.ch != closer.ch || !opener.can_open { continue }
+            let fits = if closer.ch == '~' {
+                opener.count == closer.count
+            } else {
+                !((closer.can_open || opener.can_close) && closer.original % 3 != 0 && (opener.original + closer.original) % 3 == 0)
+            }
+            if fits {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(place) = found else {
+            p.delimiters[c].processed = true
+            if closer.can_open { k += 1 } else { unstack(mut p, c) }
+            continue
+        }
+        let o = p.stack[place]
+        let used = if closer.ch == '~' { closer.count } else if closer.count >= 2 && p.delimiters[o].count >= 2 { 2 } else { 1 }
+        let kind: MatchKind = if closer.ch == '~' { .Strike } else if used == 2 { .Strong } else { .Emphasis }
+        let index = p.matches.len()
+        p.matches.push(Match { kind, count: used, older: p.delimiters[o].opens })
+        p.delimiters[o].opens = .Some(index)
+        p.delimiters[o].count -= used
+        if closer.closes == 0 { p.delimiters[c].closes_from = index }
+        p.delimiters[c].closes += 1
+        p.delimiters[c].count -= used
+        // What lies between is text.
+        while p.stack.len() > place + 1 && p.stack[place + 1] != c {
+            let between = p.stack[place + 1]
+            unstack(mut p, between)
+        }
+        if p.delimiters[o].count == 0 { unstack(mut p, o) }
+        k = stack_place(p, c) ?? p.stack.len()
+        if p.delimiters[c].count == 0 { unstack(mut p, c) }
+    }
+}
+
+priv fn open_bracket(mut p: Inline, length: u64) {
+    let token = p.tokens.len()
+    push_token(mut p, p.at + length, .BracketOpen)
+    let n = p.brackets.len()
+    if n >= BRACKETS_MAX { return }
+    if n > 0 { p.brackets[n - 1].bracket_after = true }
+    let floor: Option<u64> = if p.stack.len() > 0 { .Some(p.stack[p.stack.len() - 1]) } else { .None }
+    p.brackets.push(Bracket { token, image: length == 2, floor })
+}
+
+priv fn literal_close(mut p: Inline) {
+    push_token(mut p, p.at + 1, .BracketClose)
+    catch_up(mut p)
+}
+
+priv fn close_bracket(mut p: Inline, find: (str) -> Option<str>) -> bool {
+    let at = p.at
+    let after = at + 1
+    let n = p.brackets.len()
+    if n == 0 {
+        literal_close(mut p)
+        return true
+    }
+    let bracket = p.brackets[n - 1]
+    if !bracket.active {
+        p.brackets.truncate(n - 1)
+        literal_close(mut p)
+        return true
+    }
+    let url: Option<str> = .None
+    let end = after
+    let (tail, from, to) = inline_target(p.text, after, p.final)
+    if tail == MORE { return false }
+    if tail != MISS {
+        let raw = p.text[from..to].clone()
+        url = .Some(decode_text(raw))
+        end = tail.to_u64()
+    } else {
+        let label: Option<(u64, u64)> = .None
+        let length = scan_label(p.text, after, p.final)
+        if length == MORE { return false }
+        if length > 2 {
+            label = .Some((after + 1, after + length.to_u64() - 1))
+            end = after + length.to_u64()
+        } else if !bracket.bracket_after {
+            label = .Some((p.tokens[bracket.token].end, at))
+            if length == 2 { end = after + 2 }
+        }
+        if label is .Some((a, z)) {
+            let name = p.text[a..z].clone()
+            if valid_label(name) { url = find(name) }
+        }
+        if url is .None { end = after }
+    }
+    p.brackets.truncate(n - 1)
+    let .Some(target) = url else {
+        literal_close(mut p)
+        return true
+    }
+    p.links.push(Target { image: bracket.image, url: target.clone() })
+    let aux = p.links.len()
+    p.tokens[bracket.token].aux = aux
+    push_token(mut p, end, .BracketClose, aux)
+    // Emphasis inside the link's text is settled now.
+    let bottom: u64 = if bracket.floor is .Some(f) { (stack_place(p, f) ?? 0) + 1 } else { 0 }
+    if p.stack.len() > bottom {
+        let first = p.stack[bottom]
+        match_from(mut p, first, bracket.floor)
+    }
+    while p.stack.len() > bottom {
+        let top = p.stack[p.stack.len() - 1]
+        unstack(mut p, top)
+    }
+    // Links hold no links.
+    if !bracket.image {
+        for i in 0..p.brackets.len() { if !p.brackets[i].image { p.brackets[i].active = false } }
+    }
+    catch_up(mut p)
+    true
+}
+
+/// Matches the closers a bracket held back, once none can become a link.
+priv fn catch_up(mut p: Inline) {
+    if active_bracket(p) { return }
+    for d in p.stack {
+        if !p.delimiters[d].processed {
+            match_from(mut p, d, .None)
+            return
+        }
+    }
+}
+
+priv fn less_than(mut p: Inline) -> bool {
+    let at = p.at
+    let (end, email) = scan_autolink(p.text, at)
+    if end > 0 {
+        push_token(mut p, end, if email { .AutolinkEmail } else { .Autolink })
+        return true
+    }
+    let tag = scan_html_tag(p.text, at, p.final)
+    if tag == MORE { return false }
+    if tag == MISS { push_text(mut p, at + 1) } else { push_token(mut p, tag.to_u64(), .Html) }
+    true
+}
+
+priv fn dollar(mut p: Inline) -> bool {
+    let start = p.at
+    let n = p.text.len()
+    let dollars = run_length(p.text, start, '$')
+    if dollars != 1 {
+        push_text(mut p, start + dollars)
+        return true
+    }
+    let i = start + 1
+    let digit_before = start > 0 && std.text.is_ascii_digit(p.text.byte(start - 1))
+    if digit_before || i >= n || is_ascii_space(p.text.byte(i)) {
+        push_text(mut p, i)
+        return true
+    }
+    // The next `$` closes it if text comes right before it and no digit after.
+    while i < n {
+        let c = p.text.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '`' || (c == '\n' && i + 1 < n && p.text.byte(i + 1) == '\n') { break }
+        if c != '$' {
+            i += 1
+            continue
+        }
+        if i + 1 >= n && !p.final { return false }
+        let glued = i + 1 < n && (std.text.is_ascii_digit(p.text.byte(i + 1)) || p.text.byte(i + 1) == '$')
+        if is_ascii_space(p.text.byte(i - 1)) || glued { break }
+        push_token(mut p, i + 1, .Math, 1)
+        return true
+    }
+    if i >= n && !p.final { return false }
+    push_text(mut p, start + 1)
+    true
+}
+
+/// A bare URL: at `:`, the scheme is the end of the text before it.
+priv fn scheme(mut p: Inline) {
+    let at = p.at
+    let n = p.tokens.len()
+    if n > 0 && p.tokens[n - 1].kind == TokenKind.Text && p.tokens[n - 1].end == at {
+        let from = p.tokens[n - 1].start
+        for name in ["https", "http", "ftp", "mailto", "xmpp"] {
+            if at - from < name.len() { continue }
+            let start = at - name.len()
+            if !p.text[start..at].eq_ignore_ascii_case(name) { continue }
+            let end: u64 = if name == "mailto" || name == "xmpp" {
+                scan_email_url(p.text, start, at, name == "xmpp")
+            } else if bare_link_start(p.text, start) {
+                scan_bare_url(p.text, at + 3)
+            } else {
+                0
+            }
+            if end == 0 { continue }
+            // The scheme was text: take it back.
+            p.tokens[n - 1].end = start
+            if start == from { p.tokens.truncate(n - 1) }
+            p.at = start
+            push_token(mut p, end, .Bare)
+            return
+        }
+    }
+    push_text(mut p, at + 1)
+}
+
+/// Email addresses in runs of plain text.
+priv fn find_emails(mut p: Inline) {
+    if !p.text.contains("@") { return }
+    let i: u64 = 0
+    let n = p.tokens.len()
+    while i < n {
+        if !is_plain(p, i) {
+            i += 1
+            continue
+        }
+        let j = i
+        while j + 1 < n && is_plain(p, j + 1) && p.tokens[j + 1].start == p.tokens[j].end { j += 1 }
+        let from = p.tokens[i].start
+        let to = p.tokens[j].end
+        let k = from
+        while k < to {
+            if p.text.byte(k) == '@' && scan_email(p.text, from, to, k) is .Some((a, z)) && !(a > from && p.text.byte(a - 1) == ':') {
+                p.emails.push((a, z))
+                k = z
+            }
+            k += 1
+        }
+        i = j + 1
+    }
+}
+
+/// Text, or a delimiter run that matched nothing.
+priv fn is_plain(p: Inline, index: u64) -> bool {
+    match p.tokens[index].kind {
+        .Text => true,
+        .Delimiter => if delimiter_of(p, index) is .Some(d) { p.delimiters[d].opens is .None && p.delimiters[d].closes == 0 } else { true },
+        _ => false,
+    }
+}
+
+/// The delimiter that token `index` made, if it could open or close.
+priv fn delimiter_of(p: Inline, index: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = p.delimiters.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if p.delimiters[mid].token == index { return .Some(mid) }
+        if p.delimiters[mid].token < index { low = mid + 1 } else { high = mid }
+    }
+    .None
+}

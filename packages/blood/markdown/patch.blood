@@ -1,0 +1,177 @@
+/// What `md` is given instead of the source, where they must differ: display math becomes fences, and
+/// link definitions that do not count yet are blanked. `Patch` maps the places in it back.
+namespace markdown
+
+/// The info string that marks a fence made from display math.
+priv const MATH_INFO: str = "$$$$math"
+priv const MATH_FENCE: str = "~~~~~~~~"
+
+priv struct Patch {
+    text: str = ""
+    /// Places in `text` and in the source that match, in order.
+    marks: Vec<(u64, u64)> = []
+}
+
+/// The source byte that byte `at` of the patched text stands for.
+priv fn source_place(p: Patch, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.marks.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if p.marks[mid].0 <= at { low = mid } else { high = mid }
+    }
+    let limit = if low + 1 < p.marks.len() { p.marks[low + 1].1 } else { std.u64.MAX }
+    std.num.min(p.marks[low].1 + (at - p.marks[low].0), limit)
+}
+
+/// Appends source bytes `from..to` as they are.
+priv fn copy_source(mut p: Patch, source: str, from: u64, to: u64) {
+    p.marks.push((p.text.len(), from))
+    p.text.push(source[from..to])
+}
+
+/// Where a line's content starts after its indentation, quote and list markers, and how many quote
+/// markers there are.
+priv fn line_content(line: str) -> (u64, u64) {
+    let at: u64 = 0
+    let quotes: u64 = 0
+    loop {
+        while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+        if at >= line.len() { break }
+        let c = line.byte(at)
+        if c == '>' {
+            quotes += 1
+            at += 1
+            continue
+        }
+        let end = at
+        while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+        let marker = if end > at { end < line.len() && (line.byte(end) == '.' || line.byte(end) == ')') } else { c == '-' || c == '*' || c == '+' }
+        if !marker || end + 1 >= line.len() || line.byte(end + 1) != ' ' { break }
+        at = end + 1
+    }
+    (at, quotes)
+}
+
+/// `line` up to `end` as the prefix of a line that goes on in the same containers.
+priv fn continued_prefix(line: str, end: u64) -> str {
+    let out = ""
+    for i in 0..end { out.push(if line.byte(i) == '>' { ">" } else { " " }) }
+    out
+}
+
+/// The body of `$$x$$` or `\[x\]` on one line.
+priv fn one_line_math(rest: str) -> Option<str> {
+    let n = rest.len()
+    if n <= 4 { return .None }
+    let close = if rest.starts_with("$$$$") { "$$$$" } else { "\\]" }
+    if !rest.ends_with(close) { return .None }
+    let body = rest[2..n - 2].clone()
+    if body.contains(rest[0..2]) || body.contains(close) { return .None }
+    .Some(body)
+}
+
+/// Source bytes `from..to` with display math as fences. While `streaming`, the last line opens none
+/// before it ends.
+priv fn patch_math(source: str, from: u64, to: u64, streaming: bool) -> Patch {
+    let p = Patch {}
+    let at = from
+    // The fence, or the math block, the line is in.
+    let fence: u8 = 0
+    let fence_length: u64 = 0
+    let math: u8 = 0
+    let quotes: u64 = 0
+    let column: u64 = 0
+    while at < to {
+        let end = std.num.min(line_end_of(source, at), to)
+        let next = std.num.min(end + 1, to)
+        let line = source[at..end].clone()
+        let (content, depth) = line_content(line)
+        let rest = line[content..].trim()
+        let opener: u8 = if rest.len() > 0 { rest.byte(0) } else { 0 }
+        if math != 0 || fence != 0 {
+            // A block ends with the quote or item around it.
+            if depth < quotes || (rest.len() > 0 && content < column) {
+                math = 0
+                fence = 0
+            }
+        }
+        if math != 0 {
+            if rest == (if math == '$' { "$$$$" } else { "\\]" }) {
+                p.marks.push((p.text.len(), at))
+                p.text.push("${line[0..content]}$MATH_FENCE")
+                copy_source(mut p, source, end, next)
+                math = 0
+            } else {
+                copy_source(mut p, source, at, next)
+            }
+        } else if fence != 0 {
+            let run = run_length(rest, 0, fence)
+            if run >= fence_length && run == rest.len() { fence = 0 }
+            copy_source(mut p, source, at, next)
+        } else if (opener == '`' || opener == '~') && run_length(rest, 0, opener) >= 3 {
+            fence = opener
+            fence_length = run_length(rest, 0, opener)
+            quotes = depth
+            column = content
+            copy_source(mut p, source, at, next)
+        } else if (!streaming || end < to) && (rest.starts_with("$$$$") || rest.starts_with("\\[")) {
+            let body = one_line_math(rest)
+            p.marks.push((p.text.len(), at))
+            if body is .Some(tex) {
+                let prefix = continued_prefix(line, content)
+                p.text.push("${line[0..content]}$MATH_FENCE$MATH_INFO\n$prefix$tex\n$prefix$MATH_FENCE")
+                copy_source(mut p, source, end, next)
+            } else if rest.len() == 2 {
+                p.text.push("${line[0..content]}$MATH_FENCE$MATH_INFO")
+                copy_source(mut p, source, end, next)
+                math = opener
+                quotes = depth
+                column = content
+            } else {
+                p.text.push(source[at..next])
+            }
+        } else {
+            copy_source(mut p, source, at, next)
+        }
+        at = next
+    }
+    if p.marks.len() == 0 { p.marks.push((0, from)) }
+    p
+}
+
+/// The end of the link definition at `at` in the whole lines `c`, if there is one (CommonMark 4.7).
+priv fn scan_definition(c: str, at: u64) -> Option<u64> {
+    let length = scan_label(c, at, true)
+    if length < 3 { return .None }
+    let i = at + length.to_u64()
+    if !valid_label(c[at + 1..i - 1]) || i >= c.len() || c.byte(i) != ':' { return .None }
+    let from = skip_space(c, i + 1, true)
+    if from < 0 { return .None }
+    let (end, _, _) = scan_destination(c, from.to_u64(), true)
+    if end < 0 { return .None }
+    let after = end.to_u64()
+    let line = line_end_of(c, after)
+    let bare = c[after..line].trim().len() == 0
+    let gap = skip_space(c, after, true)
+    if gap > end {
+        let title = scan_title(c, gap.to_u64(), true)
+        if title > 0 {
+            let stop = line_end_of(c, title.to_u64())
+            if c[title.to_u64()..stop].trim().len() == 0 { return .Some(std.num.min(stop + 1, c.len())) }
+        }
+    }
+    if bare { .Some(std.num.min(line + 1, c.len())) } else { .None }
+}
+
+/// Where the prose of an unfinished paragraph starts after its link definitions, given its whole
+/// lines; `None` while the last of them may still belong to one.
+priv fn prose_start(c: str) -> Option<u64> {
+    if c.len() == 0 { return .None }
+    let at: u64 = 0
+    while at < c.len() && c.byte(at) == '[' && scan_definition(c, at) is .Some(end) { at = end }
+    if at >= c.len() { return .None }
+    if at > 0 && scan_title(c, at, false) == MORE { return .None }
+    if c.byte(at) == '[' && may_define(c[at..]) { return .None }
+    .Some(at)
+}

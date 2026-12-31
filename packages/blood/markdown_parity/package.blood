@@ -6,6 +6,7 @@ Package {
     entry: "markdown_parity.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "markdown", caps: [.Env], allow_ffi: true },
         Dep { name: "opentui", caps: [.Env], allow_ffi: true },
     ]
 }
