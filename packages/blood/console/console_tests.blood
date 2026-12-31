@@ -1,0 +1,82 @@
+namespace opentui.console
+
+priv fn opened(mut ui: opentui.Ui, options: ConsoleOptions) -> Console {
+    let c = Console.new(mut ui, options)
+    c.show()
+    c.sync(mut ui)
+    c
+}
+
+/// Delivers what the mouse just did.
+priv fn deliver(mut c: Console, mut ui: opentui.Ui) -> str {
+    let copied = ""
+    for ev in ui.take_events() { if c.handle(mut ui, ev) is .Copied { text } { copied = text.clone() } }
+    copied
+}
+
+test "lines logged before it opens show, wrapped and coloured by level" {
+    let ui = opentui.Ui.new(24, 6)
+    let c = Console.new(mut ui, .{ size_percent: 100 })
+    c.add(.Warn, "01:02:03", "disk\tnearly full\x07\nreally")
+    assert !ui.capture_char_frame().contains("disk")
+    c.toggle()
+    c.sync(mut ui)
+    let frame = ui.capture_char_frame()
+    assert frame.contains(" [01:02:03] [WARN] disk \n") && frame.contains("    nearly full\\x07") && frame.contains(">  really")
+    assert ui.buffer.get(1, 1).fg == opentui.rgb(255, 255, 0)
+    assert c.logs() == "[01:02:03] [WARN] disk\tnearly full\\x07\nreally"
+}
+
+test "keys move it round the screen and resize it, only while focused" {
+    let ui = opentui.Ui.new(40, 20)
+    let c = opened(mut ui, .{})
+    assert c.bounds() == opentui.Rect { x: 0, y: 14, w: 40, h: 6 }
+    let _ = c.handle(mut ui, .Key(opentui.KeyEvent.named("ctrl+o")))
+    let _ = c.handle(mut ui, .Key(opentui.KeyEvent.named("+")))
+    assert c.bounds() == opentui.Rect { x: 0, y: 0, w: 14, h: 20 }
+    let _ = c.handle(mut ui, .Resize { width: 60, height: 10 })
+    assert c.bounds() == opentui.Rect { x: 0, y: 0, w: 21, h: 10 }
+    let _ = c.handle(mut ui, .Key(opentui.KeyEvent.named("escape")))
+    assert c.handle(mut ui, .Key(opentui.KeyEvent.named("up"))) is .Ignored
+    c.toggle()
+    assert c.is_focused()
+    c.toggle()
+    assert !c.is_visible()
+}
+
+test "dragging copies, on the button or a key at the same place on another layout" {
+    let ui = opentui.Ui.new(60, 8)
+    let c = opened(mut ui, .{ size_percent: 100 })
+    c.add(.Log, "00:00:00", "Hello World")
+    c.sync(mut ui)
+    ui.render()
+    // The text starts after the cursor column and "[00:00:00] [LOG] ".
+    ui.mouse(.Press, 0, 18, 1)
+    ui.mouse(.Drag, 0, 23, 1)
+    ui.mouse(.Release, 0, 23, 1)
+    assert deliver(mut c, mut ui) == "" && c.selected_text() == "Hello"
+    let key = opentui.KeyEvent.named("ctrl+shift+с")
+    key.base_code = .Some('c')
+    assert c.handle(mut ui, .Key(key)) is .Copied { .. }
+    ui.mouse(.Press, 0, 18, 1)
+    ui.mouse(.Release, 0, 29, 1)
+    ui.mouse(.Press, 0, 50, 0)
+    assert deliver(mut c, mut ui) == "Hello World"
+    // The app's own selection is left alone.
+    assert !ui.has_selection()
+}
+
+test "a drag held at the top edge scrolls line by line" {
+    let ui = opentui.Ui.new(40, 6)
+    ui.clock = .Some(1000)
+    let c = opened(mut ui, .{ size_percent: 100 })
+    for i in 0..20u64 { c.add(.Log, "00:00:00", "Line $i") }
+    c.sync(mut ui)
+    ui.render()
+    ui.mouse(.Press, 0, 5, 3)
+    ui.mouse(.Drag, 0, 5, 1)
+    let _ = deliver(mut c, mut ui)
+    ui.clock = .Some(1100)
+    let _ = c.handle(mut ui, .Tick(100))
+    assert ui.capture_char_frame().contains("Line 13") && !ui.capture_char_frame().contains("Line 18")
+}

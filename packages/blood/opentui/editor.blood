@@ -13,6 +13,15 @@ pub enum EditAction {
     Backspace, Delete, Newline, Submit, Undo, Redo, SelectAll,
 }
 
+/// Whether the action moves the cursor and takes the selection with it.
+pub fn EditAction.selects(a: EditAction) -> bool {
+    match a {
+        .SelectLeft | .SelectRight | .SelectUp | .SelectDown | .SelectBufferHome | .SelectBufferEnd | .SelectLineHome
+        | .SelectLineEnd | .SelectWordForward | .SelectWordBackward | .SelectAll => true,
+        _ => false,
+    }
+}
+
 /// The default binding for `key`, as OpenTUI's textarea has it.
 pub fn edit_action(key: KeyEvent) -> Option<EditAction> {
     let name: str = key.name.clone()
@@ -82,6 +91,10 @@ pub struct Editor {
     pub text: Vec<str>
     pub cursor: u64 = 0
     pub anchor: Option<u64> = Option<u64>.None
+    /// What a word or line click selected; without it the selection runs from `anchor` to `cursor`.
+    pub range: Option<(u64, u64)> = Option<(u64, u64)>.None
+    /// Whether scrolling keeps the cursor in view, which a mouse selection turns off.
+    pub follow: bool = true
     pub multiline: bool = false
     /// The most clusters it holds.
     pub max_length: u64 = 1_000_000
@@ -128,7 +141,7 @@ pub fn Editor.set_value(mut e: Editor, value: str) {
     }
     e.text = next
     e.cursor = e.text.len()
-    e.anchor = .None
+    e.unselect()
     e.goal = .None
     e.scroll_x = 0
     e.scroll_y = 0
@@ -140,11 +153,34 @@ priv fn Editor.snapshot(mut e: Editor) {
     e.redo_stack.clear()
 }
 
-/// The selected range, ordered, or `None` when nothing is selected.
+/// The selected range, ordered, or `None` when nothing is selected. As in OpenTUI, it takes in the
+/// characters at both ends: the one under the cursor too.
 pub fn Editor.selection(e: Editor) -> Option<(u64, u64)> {
+    if e.range is .Some(r) { return if r.0 < r.1 { .Some(r) } else { .None } }
     let .Some(a) = e.anchor else { return .None }
     if a == e.cursor { return .None }
-    .Some((std.num.min(a, e.cursor), std.num.max(a, e.cursor)))
+    let last = std.num.max(a, e.cursor)
+    let end = if last < e.text.len() && e.text[last] != "\n" { last + 1 } else { last }
+    .Some((std.num.min(a, e.cursor), end))
+}
+
+/// A copy with the cursor elsewhere, for asking where that is.
+fn Editor.clone_at(e: Editor, cursor: u64) -> Editor { Editor { text: e.text.clone(), cursor, multiline: e.multiline } }
+
+/// Drops the selection and leaves the cursor where it is.
+pub fn Editor.unselect(mut e: Editor) {
+    e.anchor = .None
+    e.range = .None
+    e.follow = true
+}
+
+/// Turns a word or line selection into one from an anchor to the cursor, ready to be extended.
+priv fn Editor.settle_range(mut e: Editor) {
+    let .Some((from, to)) = e.range else { return }
+    e.range = .None
+    if from >= to { return }
+    e.anchor = .Some(from)
+    e.cursor = to - 1
 }
 
 pub fn Editor.selected_text(e: Editor) -> str {
@@ -163,7 +199,7 @@ priv fn Editor.remove_range(mut e: Editor, from: u64, to: u64) {
     }
     e.text = next
     e.cursor = from
-    e.anchor = .None
+    e.unselect()
 }
 
 /// Types or pastes `s` over the selection. Returns whether the text changed.
@@ -195,7 +231,7 @@ pub fn Editor.insert(mut e: Editor, s: str) -> bool {
     for i in e.cursor..e.text.len() { next.push(e.text[i].clone()) }
     e.text = next
     e.cursor += added
-    e.anchor = .None
+    e.unselect()
     e.goal = .None
     true
 }
@@ -247,7 +283,7 @@ pub fn Editor.rows(e: Editor, width: i32, wrap: WrapMode) -> Vec<(u64, u64)> {
         widths.push(cluster_width(c))
         kinds.push(break_kind(c))
     }
-    wrap_rows(widths, kinds, width, if e.multiline { wrap } else { WrapMode.None })
+    wrap_rows(widths, kinds, width, if e.multiline { wrap } else { WrapMode.None }, true)
 }
 
 /// The row and column of the cursor among `rows`.
@@ -278,9 +314,10 @@ pub fn Editor.index_at(e: Editor, rows: [(u64, u64)], row: i32, col: i32) -> u64
 
 priv fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
     if select {
-        if e.anchor.is_none() { e.anchor = .Some(e.cursor) }
+        if e.selection() is .None { e.anchor = .Some(e.cursor) }
+        e.follow = true
     } else {
-        e.anchor = .None
+        e.unselect()
     }
     e.cursor = std.num.min(at, e.text.len())
 }
@@ -289,7 +326,8 @@ priv fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wra
     let rows = e.rows(width, wrap)
     let (row, col) = e.position(rows)
     let goal = e.goal ?? col
-    let target = e.index_at(rows, row + delta, goal)
+    let next = row + delta
+    let target = if next < 0 || next >= rows.len().to_i32() { e.cursor } else { e.index_at(rows, next, goal) }
     e.move_to(target, select)
     e.goal = .Some(goal)
 }
@@ -301,14 +339,23 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         e.goal = .None
     }
     let n = e.text.len()
+    if action.selects() { e.settle_range() }
+    if e.selection() is .Some((a, b)) {
+        // Moving along the text from a selection goes to its edge and no further.
+        let edge: Option<u64> = match action {
+            .MoveLeft | .LineHome | .BufferHome | .WordBackward => .Some(a),
+            .MoveRight | .LineEnd | .BufferEnd | .WordForward => .Some(b),
+            _ => .None,
+        }
+        if edge is .Some(to) {
+            e.move_to(to, false)
+            return false
+        }
+    }
     let at = e.cursor
     match action {
-        .MoveLeft => {
-            if e.selection() is .Some((a, _)) { e.move_to(a, false) } else { e.move_to(at.saturating_sub(1), false) }
-        },
-        .MoveRight => {
-            if e.selection() is .Some((_, b)) { e.move_to(b, false) } else { e.move_to(at + 1, false) }
-        },
+        .MoveLeft => e.move_to(at.saturating_sub(1), false),
+        .MoveRight => e.move_to(at + 1, false),
         .SelectLeft => e.move_to(at.saturating_sub(1), true),
         .SelectRight => e.move_to(at + 1, true),
         .MoveUp => e.vertical(-1, false, width, wrap),
@@ -328,13 +375,15 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         .SelectWordForward => e.move_to(e.word_right(at), true),
         .SelectWordBackward => e.move_to(e.word_left(at), true),
         .SelectAll => {
+            e.unselect()
             e.anchor = .Some(0)
             e.cursor = n
         },
         .Backspace | .Delete | .DeleteWordBackward | .DeleteWordForward | .DeleteLine | .DeleteToLineEnd | .DeleteToLineStart => {
             let from: u64 = at
             let to: u64 = at
-            if e.selection() is .Some((a, b)) && (action == EditAction.Backspace || action == EditAction.Delete) {
+            if e.selection() is .Some((a, b)) && (action == EditAction.Backspace || action == EditAction.Delete
+                || action == EditAction.DeleteWordBackward || action == EditAction.DeleteWordForward) {
                 from = a
                 to = b
             } else if action == EditAction.Backspace {
@@ -368,7 +417,7 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
                 e.redo_stack.push(Snapshot { text: e.text.clone(), cursor: e.cursor })
                 e.text = snap.text.clone()
                 e.cursor = snap.cursor
-                e.anchor = .None
+                e.unselect()
                 return true
             }
         },
@@ -377,7 +426,7 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
                 e.undo_stack.push(Snapshot { text: e.text.clone(), cursor: e.cursor })
                 e.text = snap.text.clone()
                 e.cursor = snap.cursor
-                e.anchor = .None
+                e.unselect()
                 return true
             }
         },

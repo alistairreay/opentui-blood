@@ -250,3 +250,21 @@ test "a program runs in the pane: output, input, size and exit code" {
         assert status.code() == .Some(3)
     }
 }
+
+test "mouse modifiers, key repeats and releases reach a program that asked for them" {
+    let view = opentui.Ui.new(10, 3)
+    let t = pane(mut view, 10, 3)
+    view.focus(t.node)
+    t.write_str("\x1b[?1000h\x1b[?1006h")
+    let _ = t.handle(mut view, .Mouse { node: t.node, kind: .Press, button: 0, x: 1, y: 1, modifiers: opentui.MouseModifiers { ctrl: true } })
+    assert sent(mut t) == "^[<16;2;2M"
+    let a = opentui.KeyEvent.named("a")
+    let _ = t.handle(mut view, .KeyRelease(a.clone()))
+    assert sent(mut t) == ""
+    t.write_str("\x1b[>11u")
+    let _ = t.handle(mut view, .KeyRelease(a.clone()))
+    assert sent(mut t) == "^[97;1:3u"
+    a.repeated = true
+    let _ = t.handle(mut view, .Key(a))
+    assert sent(mut t) == "^[97;1:2u"
+}

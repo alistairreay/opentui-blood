@@ -1,0 +1,12 @@
+/// Text to select and copy, over a console that shows what happened.
+Package {
+    name: "selecting"
+    caps: [.Env, .Process, .Clock, .Fs]
+    entry: "selecting.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.clipboard", caps: [.Env, .Process], allow_ffi: true },
+        Dep { name: "opentui.console", caps: [.Env, .Clock, .Fs], allow_ffi: true },
+    ]
+}

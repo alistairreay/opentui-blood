@@ -1,0 +1,34 @@
+/// The terminal's clipboard, through the OSC 52 sequence. It reaches the clipboard of the person at
+/// the terminal, also over SSH and inside tmux; the `clipboard` package has this machine's own.
+namespace opentui
+
+/// Which of the terminal's selections to write.
+@derive(Copy, Eq, Show)
+pub enum ClipboardTarget { Clipboard, Primary, Select, Secondary }
+
+/// Whether the terminal may take a copy. Only one that said it cannot counts as not.
+pub fn Ui.can_copy(ui: Ui) -> bool {
+    if ui.caps is .Some(caps) { caps.can_write_clipboard() } else { true }
+}
+
+priv fn Ui.push_clipboard(mut ui: Ui, text: str, target: ClipboardTarget) -> bool {
+    let to: terminal.ClipboardTarget = match target {
+        .Clipboard => .Clipboard, .Primary => .Primary, .Select => .Select, .Secondary => .Secondary,
+    }
+    let mux = if ui.caps is .Some(caps) { caps.mux } else { terminal.Mux.None }
+    let out = std.bytes.Bytes.new()
+    if !terminal.write_clipboard_target(mut out, to, text, mux) { return false }
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    true
+}
+
+/// Copies `text` to the terminal's clipboard with the next frame. Returns whether it was sent: not
+/// for empty text, more than 16 MiB, or a terminal that said it has no OSC 52. Terminals do not
+/// answer, so `true` does not mean that the terminal took it.
+pub fn Ui.copy_to_clipboard(mut ui: Ui, text: str, target: ClipboardTarget = .Clipboard) -> bool {
+    if text.len() == 0 || text.len() > terminal.CLIPBOARD_MAX_BYTES || !ui.can_copy() { return false }
+    ui.push_clipboard(text, target)
+}
+
+/// Empties the terminal's clipboard, on terminals that let it be.
+pub fn Ui.clear_clipboard(mut ui: Ui, target: ClipboardTarget = .Clipboard) -> bool { ui.push_clipboard("", target) }

@@ -41,8 +41,9 @@ pub fn break_kind(cluster: str) -> u8 {
 }
 
 /// Where clusters of the given widths and kinds wrap: each row's first and end index. A row
-/// ends before its newline, and a space that does not fit is dropped.
-pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode) -> Vec<(u64, u64)> {
+/// ends before its newline, and a space that does not fit is dropped, or with `keep_spaces` starts
+/// the next row, as in text being edited.
+pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_spaces: bool = false) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let n = widths.len()
     let start: u64 = 0
@@ -73,9 +74,11 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode) -> Vec<
         if kinds[i] == SPACE {
             if used + widths[i] > width && i > start {
                 out.push((start, i))
-                i += 1
                 start = i
                 used = 0
+                if keep_spaces { continue }
+                i += 1
+                start = i
                 continue
             }
             used += widths[i]
@@ -124,6 +127,10 @@ pub struct Piece {
 pub struct Line {
     pub pieces: Vec<Piece> = []
     pub width: i32 = 0
+    /// Columns of text before this line, counting one for each newline.
+    pub offset: i32 = 0
+    /// The text ran on into the next line, with no newline between.
+    pub wrapped: bool = false
 }
 
 /// The runs broken into visual lines `width` columns wide.
@@ -148,8 +155,14 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
     }
     let rows = wrap_rows(widths, kinds, width, mode)
     let lines: Vec<Line> = []
+    let offset: i32 = 0
+    let counted: u64 = 0
     for row in rows {
-        let line = Line {}
+        while counted < row.0 {
+            offset += if kinds[counted] == BREAK { 1 } else { widths[counted] }
+            counted += 1
+        }
+        let line = Line { offset, wrapped: row.1 < kinds.len() && kinds[row.1] != BREAK }
         let piece = ""
         let piece_width: i32 = 0
         let owner: u64 = 0

@@ -25,6 +25,11 @@ priv struct Node {
     opacity: f64 = 1.0
     translate_x: i32 = 0
     translate_y: i32 = 0
+    selectable: bool = false
+    selection_bg: Option<Rgba> = Option<Rgba>.None
+    selection_fg: Option<Rgba> = Option<Rgba>.None
+    /// Mouse events on it skip focus and selection.
+    overlay: bool = false
     /// Screen position, set by the last `render`.
     rect: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
     widget: Widget
@@ -32,6 +37,14 @@ priv struct Node {
 
 @derive(Copy, Eq, Show)
 pub enum MouseKind { Press, Release, Drag, Move, ScrollUp, ScrollDown, ScrollLeft, ScrollRight, Leave }
+
+/// The keys held during a mouse event, as far as the terminal reports them.
+@derive(Copy, Eq, Show)
+pub struct MouseModifiers {
+    pub shift: bool = false
+    pub alt: bool = false
+    pub ctrl: bool = false
+}
 
 /// What happened, in the order it happened.
 pub enum Event {
@@ -48,8 +61,13 @@ pub enum Event {
     SelectionChanged { node: NodeId, index: u64 }
     ItemSelected { node: NodeId, index: u64 }
     SliderChange { node: NodeId, value: f64 }
+    /// A key came up, with `RunOptions.key_releases`.
+    KeyRelease { key: KeyEvent }
     /// A mouse event on the topmost renderable under the pointer; `button` 0 is the left one.
-    Mouse { node: NodeId, kind: MouseKind, button: u8, x: i32, y: i32 }
+    Mouse { node: NodeId, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {} }
+    /// The mouse button came up after a press on selectable text; `text` is what it selected, empty
+    /// for a plain click.
+    Selection { text: str }
     Resize { width: u32, height: u32 }
     /// Sent before the first frame, and when the terminal's replies change `Ui.caps`.
     Capabilities
@@ -88,6 +106,13 @@ pub struct Ui {
     cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
     dragging: Option<NodeId> = Option<NodeId>.None
     raw: str = ""
+    selecting: Selecting = Selecting {}
+    /// The time in milliseconds that multiple clicks and scrolling go by; `None` asks the system.
+    pub clock: Option<u64> = Option<u64>.None
+    /// Whether key releases reach the app as `Event.KeyRelease`.
+    pub key_releases: bool = false
+    /// When `run` should next send a tick on its own, 0 for never.
+    wake: u64 = 0
     /// What the terminal said it can do; `None` without a terminal.
     pub caps: Option<terminal.Caps> = Option<terminal.Caps>.None
     /// The terminal's size in pixels, 0 when it does not say.
@@ -249,6 +274,7 @@ pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
     }
     ui.attach(parent, Node {
         name: options.id.clone(), layout: options.layout, parent: 0, z_index: options.z_index,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
         opacity: options.opacity, widget: Widget.Text(move state),
     })
 }
@@ -269,12 +295,15 @@ pub fn Ui.input(mut ui: Ui, parent: NodeId, options: InputOptions) -> NodeId {
     let layout = options.layout
     layout.height = Size.Cells(1.0)
     ui.attach(parent, Node {
-        name: options.id.clone(), layout, parent: 0, focusable: true, widget: Widget.Editor(move state),
+        name: options.id.clone(), layout, parent: 0, focusable: true,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
+        widget: Widget.Editor(move state),
     })
 }
 
 pub fn Ui.textarea(mut ui: Ui, parent: NodeId, options: TextareaOptions) -> NodeId {
     let editor = Editor.new(options.initial_value, true, 1_000_000)
+    editor.cursor = 0
     let committed = editor.value()
     let state = EditorState {
         editor,
@@ -288,7 +317,9 @@ pub fn Ui.textarea(mut ui: Ui, parent: NodeId, options: TextareaOptions) -> Node
         committed,
     }
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0, focusable: true, widget: Widget.Editor(move state),
+        name: options.id.clone(), layout: options.layout, parent: 0, focusable: true,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
+        widget: Widget.Editor(move state),
     })
 }
 
@@ -425,7 +456,11 @@ pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> N
     layout.height = cells(std.num.max(h, 1))
     if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
     let state = FontState { text: options.text.clone(), font: options.font, colors, bg: color_or(options.background_color, TRANSPARENT) }
-    ui.attach(parent, Node { name: options.id.clone(), layout, parent: 0, widget: Widget.Font(move state) })
+    ui.attach(parent, Node {
+        name: options.id.clone(), layout, parent: 0,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
+        widget: Widget.Font(move state),
+    })
 }
 
 pub fn Ui.code(mut ui: Ui, parent: NodeId, options: CodeOptions) -> NodeId {
@@ -434,7 +469,11 @@ pub fn Ui.code(mut ui: Ui, parent: NodeId, options: CodeOptions) -> NodeId {
         line_numbers: options.line_numbers, bg: color_or(options.background_color, TRANSPARENT),
         runs: highlight(options.content, options.filetype),
     }
-    ui.attach(parent, Node { name: options.id.clone(), layout: options.layout, parent: 0, widget: Widget.Code(move state) })
+    ui.attach(parent, Node {
+        name: options.id.clone(), layout: options.layout, parent: 0,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
+        widget: Widget.Code(move state),
+    })
 }
 
 pub fn Ui.layout_of(ui: Ui, id: NodeId) -> Layout {
@@ -499,6 +538,7 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
         .Editor(state) => {
             let s = move state
             s.editor.set_value(value)
+            ui.drop_pick(id)
             Widget.Editor(move s)
         },
         .Font(state) => {

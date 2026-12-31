@@ -1,0 +1,121 @@
+namespace selection_parity
+
+fn number(text: str) -> i32 { ((std.num.parse_i64(text)) ?? 0).to_i32() }
+
+fn size(text: str) -> opentui.Size { .Cells(number(text).to_f64()) }
+
+fn unescape(text: str) -> str { text.replace("\\n", "\n").replace("\\t", "\t") }
+
+fn escape(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
+
+fn wrap_mode(text: str) -> opentui.WrapMode { match text { "word" => .Word, "char" => .Char, _ => .None } }
+
+fn hex(c: opentui.Rgba) -> str {
+    if c.a == 0 { return "none" }
+    std.enc.hex_str([c.r, c.g, c.b, c.a])
+}
+
+fn dump(ui: opentui.Ui, mut out: std.bytes.Bytes) {
+    for y in 0..ui.height() {
+        let first = true
+        for x in 0..ui.width() {
+            let cell = ui.buffer.get(x, y)
+            if cell.ch == opentui.CH_CONT { continue }
+            if !first { out.push_byte('\t') }
+            first = false
+            if cell.ch == ' ' {
+                out.push_str(" |-|${hex(cell.bg)}")
+            } else {
+                out.push_str("${ui.buffer.cell_text(cell)}|${hex(cell.fg)}|${hex(cell.bg)}")
+            }
+        }
+        out.push_byte('\n')
+    }
+}
+
+struct Player {
+    view: opentui.Ui
+    nodes: Vec<opentui.NodeId>
+    held: bool = false
+}
+
+fn add(mut p: Player, w: [str]) {
+    let host = p.view.content_of(p.nodes[number(w[1]).to_u64()])
+    let id = match w[0] {
+        "box" => p.view.box(host, .{ border: w[3] == "1", layout: .{ flex_shrink: 0.0, flex_direction: if w[2] == "row" { .Row } else { .Column } } }),
+        "text" => p.view.text(host, .{
+            content: unescape(w[10]), wrap_mode: wrap_mode(w[2]), truncate: w[4] == "1", selectable: w[5] == "1",
+            text_align: match w[3] { "center" => .Center, "right" => .Right, _ => .Left },
+            selection_bg: w[6].clone(), selection_fg: w[7].clone(), fg: w[8].clone(), bg: w[9].clone(), layout: .{ flex_shrink: 0.0 },
+        }),
+        "code" => p.view.code(host, .{ content: unescape(w[3]), wrap_mode: wrap_mode(w[2]), layout: .{ flex_shrink: 0.0 } }),
+        "font" => p.view.ascii_font(host, .{
+            text: w[5].clone(), font: if w[2] == "tiny" { .Tiny } else { .Block }, selection_bg: w[3].clone(), selection_fg: w[4].clone(),
+        }),
+        "area" => p.view.textarea(host, .{
+            initial_value: unescape(w[5]), background_color: w[4].clone(), layout: .{ width: size(w[2]), height: size(w[3]), flex_shrink: 0.0 },
+        }),
+        _ => p.view.scroll_box(host, .{ layout: .{ height: size(w[2]), flex_shrink: 0.0 } }),
+    }
+    p.nodes.push(id)
+}
+
+fn show(mut p: Player, mut out: std.bytes.Bytes) {
+    p.view.render()
+    for ev in p.view.take_events() {
+        if ev is .Selection { text } { out.push_str("event ${escape(text)}\n") }
+    }
+    out.push_str(if p.view.has_selection() { "selected ${escape(p.view.selected_text())}\n" } else { "nothing\n" })
+    if p.view.focused() is .Some(id) && p.view.cursor_offset(id) is .Some(at) { out.push_str("cursor $at\n") }
+    dump(p.view, mut out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 { return 2 }
+        let script = std.sys.Fs.read_text(args[0]) catch { _ => return 3 }
+        let out = std.bytes.Bytes.new()
+        if script.starts_with("console") {
+            replay_console(script, mut out)
+            std.sys.Stdio.write_out(out.view_of()) catch { _ => return 4 }
+            return 0
+        }
+        let p = Player { view: opentui.Ui.new(1, 1), nodes: [] }
+        let scene: u64 = 0
+        let last = ""
+        for line in script.split("\n") {
+            if line.len() == 0 { continue }
+            let w = line.split("|")
+            match w[0] {
+                "scene" => {
+                    p = Player { view: opentui.Ui.new(number(w[1]).to_u32(), number(w[2]).to_u32()), nodes: [] }
+                    p.view.clock = .Some(1000)
+                    p.nodes.push(p.view.root())
+                    out.push_str("## scene $scene\n")
+                    scene += 1
+                    last = ""
+                },
+                "show" => {
+                    if last.len() > 0 { out.push_str("# $last\n") }
+                    show(mut p, mut out)
+                },
+                "clock" => p.view.clock = .Some((p.view.clock ?? 0) + number(w[1]).to_u64()),
+                "press" => p.view.mouse(.Press, 0, number(w[1]), number(w[2]), .{ ctrl: w[3] == "1" }),
+                "drag" => p.view.mouse(.Drag, 0, number(w[1]), number(w[2])),
+                "release" => p.view.mouse(.Release, 0, number(w[1]), number(w[2])),
+                "wheel" => p.view.mouse(if w[3] == "up" { .ScrollUp } else { .ScrollDown }, 0, number(w[1]), number(w[2])),
+                "colors" => p.view.set_selection_colors(w[1], w[2]),
+                "focus" => p.view.focus(p.nodes[number(w[1]).to_u64()]),
+                "key" => { let _ = p.view.press(opentui.KeyEvent.named(w[1])) },
+                _ => add(mut p, w),
+            }
+            match w[0] {
+                "clock" | "press" | "drag" | "release" | "wheel" | "colors" | "focus" | "key" => last = line.clone(),
+                _ => {},
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 4 }
+        0
+    }
+}

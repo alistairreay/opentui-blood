@@ -1,0 +1,614 @@
+/// The console: a log the app writes to, shown as a panel over everything else. Blood has no
+/// `console.log` to listen in on, so lines come through `log`, `info`, `warn`, `error` and `debug`.
+namespace opentui.console
+
+/// One thing logged.
+priv struct Entry {
+    time: str
+    level: Level
+    text: str
+    caller: str
+}
+
+/// One row of the log. A continued row is drawn two cells in.
+priv struct Row {
+    text: str
+    level: Level
+    indent: bool
+}
+
+/// What came of an event given to `Console.handle`.
+pub enum Outcome {
+    /// Not for the console: go on with it.
+    Ignored
+    Handled
+    /// The person copied this text; `Ui.copy_to_clipboard` puts it on their clipboard.
+    Copied { text: str }
+    /// The person asked for the logs in a file; `save_logs` writes one.
+    SaveLogs
+}
+
+@derive(Copy)
+priv struct Spot { line: i64, col: i32 }
+
+pub struct Console {
+    /// The panel, a frame buffer over the whole tree.
+    pub node: opentui.NodeId
+    options: ConsoleOptions
+    bindings: Vec<ConsoleBinding>
+    debug: bool
+    visible: bool = false
+    focused: bool = false
+    /// What was logged while hidden and not shown yet, then what was.
+    waiting: Vec<Entry> = []
+    entries: Vec<Entry> = []
+    rows: Vec<Row> = []
+    area: opentui.Rect
+    screen_width: i32
+    screen_height: i32
+    top: i64 = 0
+    at_bottom: bool = true
+    /// The cursor's row in the view.
+    cursor: i64 = 0
+    from: Option<Spot> = Option<Spot>.None
+    to: Option<Spot> = Option<Spot>.None
+    dragging: bool = false
+    /// -1 or 1 while a drag at the edge scrolls, and when it next does.
+    scrolling: i64 = 0
+    scroll_at: u64 = 0
+    dirty: bool = false
+    placed: bool = false
+}
+
+priv const INDENT: i32 = 2
+/// The most lines kept while the console is hidden.
+priv const MAX_WAITING: u64 = 1000
+/// How often a drag held at the edge scrolls a line.
+priv const SCROLL_MS: u64 = 50
+
+/// A hidden console. Create it after the app's own renderables or before, it stays on top.
+pub fn Console.new(mut ui: opentui.Ui, options: ConsoleOptions) -> Console {
+    let node = ui.frame_buffer(ui.root(), .{ overlay: true, z_index: options.z_index, layout: .{ position: .Absolute } })
+    ui.set_visible(node, false)
+    let c = Console {
+        node, bindings: merge_bindings(options.key_bindings), debug: options.start_in_debug_mode, options: options.clone(),
+        area: opentui.Rect { x: 0, y: 0, w: 1, h: 1 }, screen_width: ui.width().to_i32(), screen_height: ui.height().to_i32(),
+    }
+    c.measure()
+    c
+}
+
+/// Works out the panel's place from its side and size.
+priv fn Console.measure(mut c: Console) {
+    let w = c.screen_width
+    let h = c.screen_height
+    let share = c.options.size_percent
+    let tall = std.num.max(h * share / 100, 1)
+    let wide = std.num.max(w * share / 100, 1)
+    c.area = match c.options.position {
+        .Top => opentui.Rect { x: 0, y: 0, w, h: tall },
+        .Bottom => opentui.Rect { x: 0, y: h - tall, w, h: tall },
+        .Left => opentui.Rect { x: 0, y: 0, w: wide, h },
+        .Right => opentui.Rect { x: w - wide, y: 0, w: wide, h },
+    }
+    c.cursor = std.num.clamp(c.cursor, 0, c.area.h.to_i64() - 1)
+    c.placed = false
+}
+
+/// The rows of log in view.
+priv fn Console.view_rows(c: Console) -> i64 { std.num.max(c.area.h.to_i64() - 1, 1) }
+
+priv fn Console.last_top(c: Console) -> i64 { std.num.max(c.rows.len().to_i64() - c.view_rows(), 0) }
+
+priv fn Console.place(mut c: Console) {
+    c.measure()
+    let last = c.last_top()
+    c.top = std.num.min(c.top, last)
+    c.at_bottom = c.top == last
+    let shown = std.num.min(c.view_rows(), c.rows.len().to_i64() - c.top)
+    c.cursor = std.num.max(std.num.min(c.cursor, shown - 1), 0)
+    c.dirty = true
+}
+
+/// Fits the console to a new screen size. `handle` does it on `Event.Resize`.
+pub fn Console.resize(mut c: Console, width: u32, height: u32) {
+    c.screen_width = width.to_i32()
+    c.screen_height = height.to_i32()
+    c.place()
+}
+
+pub fn Console.set_position(mut c: Console, position: Position) {
+    c.options.position = position
+    c.place()
+}
+
+/// Sets the console's share of the screen, 10 to 100 percent.
+pub fn Console.set_size(mut c: Console, percent: i32) {
+    c.options.size_percent = std.num.clamp(percent, 10, 100)
+    c.place()
+}
+
+pub fn Console.set_key_bindings(mut c: Console, bindings: [ConsoleBinding]) {
+    c.bindings = merge_bindings(bindings)
+    c.dirty = true
+}
+
+/// Shows where lines were logged, from the next line on.
+pub fn Console.set_debug_mode(mut c: Console, on: bool) {
+    c.debug = on
+    c.dirty = true
+}
+
+pub fn Console.toggle_debug_mode(mut c: Console) { c.set_debug_mode(!c.debug) }
+
+pub fn Console.is_visible(c: Console) -> bool { c.visible }
+
+/// Whether the console takes keys.
+pub fn Console.is_focused(c: Console) -> bool { c.focused }
+
+/// Where the console is, or will be when shown.
+pub fn Console.bounds(c: Console) -> opentui.Rect { c.area }
+
+priv fn level_name(level: Level) -> str {
+    match level { .Log => "LOG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR", .Debug => "DEBUG" }
+}
+
+/// Text safe to draw: control characters other than newlines and tabs as `\x1b`.
+priv fn clean(text: str) -> str {
+    let plain = text.replace("\r\n", "\n")
+    let out = ""
+    for ch in plain.chars() {
+        let code: u32 = ch
+        if (code < 0x20 && code != '\n' && code != '\t') || (code >= 0x7f && code < 0xa0) {
+            out.push("\\x${std.enc.hex_str([code.to_u8()])}")
+        } else {
+            opentui.push_scalar(mut out, code)
+        }
+    }
+    out
+}
+
+/// `text` cut between characters into pieces of at most `first` cells, then `rest`.
+priv fn cut_cells(text: str, first: i32, rest: i32) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece = ""
+    let used: i32 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.cluster_at(at).end
+        let c: str = text[at..end].clone()
+        let w = opentui.cluster_width(c)
+        if piece.len() > 0 && used + w > (if out.len() == 0 { first } else { rest }) {
+            out.push(piece)
+            piece = ""
+            used = 0
+        }
+        piece.push(c)
+        used += w
+        at = end
+    }
+    out.push(piece)
+    out
+}
+
+priv fn Console.line_of(c: Console, e: Entry) -> str {
+    let caller = if e.caller.len() > 0 { e.caller.clone() } else { "unknown" }
+    let origin = if c.debug { " [$caller]" } else { "" }
+    "[${e.time}] [${level_name(e.level)}]$origin ${e.text}"
+}
+
+priv fn Console.append_rows(mut c: Console, e: Entry) {
+    let whole = std.num.max(c.area.w - 1, 1)
+    let inner = std.num.max(c.area.w - 1 - INDENT, 1)
+    let lines = c.line_of(e).replace("\t", "  ").split("\n")
+    for i in 0..lines.len() {
+        let pieces = cut_cells(lines[i], if i == 0 { whole } else { inner }, inner)
+        for k in 0..pieces.len() { c.rows.push(Row { text: pieces[k].clone(), level: e.level, indent: i > 0 || k > 0 }) }
+    }
+}
+
+/// Drops the oldest entries and rows over the limits.
+priv fn Console.trim(mut c: Console) {
+    if c.entries.len() > c.options.max_stored_logs { drop_first(mut c.entries, c.entries.len() - c.options.max_stored_logs) }
+    if c.rows.len() > c.options.max_display_lines {
+        let extra = c.rows.len() - c.options.max_display_lines
+        drop_first(mut c.rows, extra)
+        c.top = std.num.max(c.top - extra.to_i64(), 0)
+        c.shift_selection(extra.to_i64())
+    }
+}
+
+priv fn drop_first<T>(mut list: Vec<T>, n: u64) {
+    let seen: u64 = 0
+    list.retain { _ =>
+        seen += 1
+        seen > n
+    }
+}
+
+/// Keeps the selection on its text after rows above it went.
+priv fn Console.shift_selection(mut c: Console, rows: i64) {
+    if c.from is .Some(a) { c.from = .Some(Spot { line: a.line - rows, col: a.col }) }
+    if c.to is .Some(b) { c.to = .Some(Spot { line: b.line - rows, col: b.col }) }
+}
+
+/// Logs a line with the time and place given. The other methods take the time from the clock.
+pub fn Console.add(mut c: Console, level: Level, time: str, text: str, caller: str = "") {
+    let e = Entry { time: time.clone(), level, text: clean(text), caller: caller.clone() }
+    if !c.visible {
+        c.waiting.push(e)
+        if c.waiting.len() > MAX_WAITING { drop_first(mut c.waiting, c.waiting.len() - MAX_WAITING) }
+        return
+    }
+    c.append_rows(e)
+    c.entries.push(e)
+    c.trim()
+    if c.at_bottom { c.to_bottom(false) }
+    c.dirty = true
+}
+
+priv fn time_now() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let civil = std.time.local(now) catch { _ => std.time.utc(now) }
+    std.time.format_civil(civil, "%H:%M:%S")
+}
+
+pub fn Console.log(mut c: Console, text: str, caller: str = "") needs { std.sys.Clock } { c.add(.Log, time_now(), text, caller) }
+
+pub fn Console.info(mut c: Console, text: str, caller: str = "") needs { std.sys.Clock } { c.add(.Info, time_now(), text, caller) }
+
+pub fn Console.warn(mut c: Console, text: str, caller: str = "") needs { std.sys.Clock } { c.add(.Warn, time_now(), text, caller) }
+
+pub fn Console.error(mut c: Console, text: str, caller: str = "") needs { std.sys.Clock } { c.add(.Error, time_now(), text, caller) }
+
+pub fn Console.debug(mut c: Console, text: str, caller: str = "") needs { std.sys.Clock } { c.add(.Debug, time_now(), text, caller) }
+
+/// Everything logged that is still kept, one entry a line, as `save_logs` writes it.
+pub fn Console.logs(c: Console) -> str {
+    let lines: Vec<str> = []
+    for e in c.entries { lines.push(c.line_of(e)) }
+    for e in c.waiting { lines.push(c.line_of(e)) }
+    std.text.join(lines, "\n")
+}
+
+/// Writes the logs to `_console_<time>.log` in `folder`, says so in the log, and returns the path.
+pub fn Console.save_logs(mut c: Console, folder: str = ".") -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let name = "_console_${std.sys.Clock.wall().ns / 1_000_000}.log"
+    let path = std.path.join(folder, name)
+    std.sys.write_text(path, c.logs()) catch {
+        std.sys.IoError { kind, path: p } => {
+            c.error("Failed to save console logs: ${kind.message()}")
+            fail std.sys.IoError { kind, path: p }
+        },
+    }
+    c.info("Console logs saved to: $name")
+    path
+}
+
+/// Forgets every line.
+pub fn Console.clear(mut c: Console) {
+    c.waiting.clear()
+    c.entries.clear()
+    c.rows.clear()
+    c.top = 0
+    c.cursor = 0
+    c.at_bottom = true
+    c.unselect()
+    c.dirty = true
+}
+
+/// Shows the console with everything logged so far, and gives it the keys.
+pub fn Console.show(mut c: Console) {
+    if c.visible { return }
+    c.visible = true
+    for e in move std.mem.replace(mut c.waiting, []) {
+        c.append_rows(e)
+        c.entries.push(e)
+    }
+    c.trim()
+    c.focus()
+}
+
+pub fn Console.hide(mut c: Console) {
+    c.visible = false
+    c.scrolling = 0
+    c.blur()
+}
+
+/// Takes the keys, and goes to the last line.
+pub fn Console.focus(mut c: Console) {
+    c.focused = true
+    c.to_bottom(true)
+    c.dirty = true
+}
+
+pub fn Console.blur(mut c: Console) {
+    c.focused = false
+    c.dirty = true
+}
+
+/// Shows a hidden console, focuses one that is only shown, and hides a focused one.
+pub fn Console.toggle(mut c: Console) {
+    if !c.visible { c.show() } else if c.focused { c.hide() } else { c.focus() }
+}
+
+priv fn Console.to_bottom(mut c: Console, move_cursor: bool) {
+    c.top = c.last_top()
+    c.at_bottom = true
+    let shown = std.num.min(c.view_rows(), c.rows.len().to_i64() - c.top)
+    if move_cursor || c.cursor >= shown { c.cursor = std.num.max(shown - 1, 0) }
+}
+
+priv fn Console.up(mut c: Console) {
+    if c.cursor > 0 {
+        c.cursor -= 1
+    } else if c.top > 0 {
+        c.top -= 1
+        c.at_bottom = false
+    }
+    c.dirty = true
+}
+
+priv fn Console.down(mut c: Console) {
+    if c.cursor < c.view_rows() - 1 && c.top + c.cursor < c.rows.len().to_i64() - 1 {
+        c.cursor += 1
+    } else if c.top < c.last_top() {
+        c.top += 1
+        c.at_bottom = c.top == c.last_top()
+    }
+    c.dirty = true
+}
+
+/// Goes round the sides clockwise from the top, or back.
+priv fn Console.turn(mut c: Console, step: u64) {
+    let sides: [Position; 4] = [.Top, .Right, .Bottom, .Left]
+    for i in 0..4u64 {
+        if sides[i] == c.options.position {
+            c.set_position(sides[(i + step) % 4])
+            return
+        }
+    }
+}
+
+/// Does what a key binding does.
+pub fn Console.act(mut c: Console, action: ConsoleAction) -> Outcome {
+    match action {
+        .ScrollUp => c.up(),
+        .ScrollDown => c.down(),
+        .ScrollToTop => {
+            c.top = 0
+            c.cursor = 0
+            c.at_bottom = c.last_top() == 0
+            c.dirty = true
+        },
+        .ScrollToBottom => {
+            if c.top < c.last_top() || !c.at_bottom { c.to_bottom(true) }
+            c.dirty = true
+        },
+        .PositionPrevious => c.turn(3),
+        .PositionNext => c.turn(1),
+        .SizeIncrease => c.set_size(std.num.min(c.options.size_percent + 5, 100)),
+        .SizeDecrease => c.set_size(std.num.max(c.options.size_percent - 5, 10)),
+        .SaveLogs => return .SaveLogs,
+        .CopySelection => return c.take_copy(),
+    }
+    .Handled
+}
+
+priv fn Console.unselect(mut c: Console) {
+    c.from = .None
+    c.to = .None
+    c.dragging = false
+    c.scrolling = 0
+}
+
+/// The selection's ends in reading order.
+priv fn Console.selected(c: Console) -> Option<(Spot, Spot)> {
+    let .Some(a) = c.from else { return .None }
+    let .Some(b) = c.to else { return .None }
+    if a.line == b.line && a.col == b.col { return .None }
+    if a.line < b.line || (a.line == b.line && a.col < b.col) { .Some((a, b)) } else { .Some((b, a)) }
+}
+
+priv fn row_text(row: Row) -> str { if row.indent { "  ${row.text}" } else { row.text.clone() } }
+
+/// The part of `text` from cell `from` up to cell `to`.
+priv fn cells_between(text: str, from: i32, to: i32) -> str {
+    let out = ""
+    let col: i32 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.cluster_at(at).end
+        let c: str = text[at..end].clone()
+        if col >= from && col < to { out.push(c) }
+        col += opentui.cluster_width(c)
+        at = end
+    }
+    out
+}
+
+/// The cells selected in row `line`, or `None`.
+priv fn Console.selected_in(c: Console, line: i64) -> Option<(i32, i32)> {
+    let .Some((a, b)) = c.selected() else { return .None }
+    if line < a.line || line > b.line { return .None }
+    .Some((if line == a.line { a.col } else { 0 }, if line == b.line { b.col } else { 1_000_000 }))
+}
+
+/// The selected text, empty when there is none.
+pub fn Console.selected_text(c: Console) -> str {
+    let lines: Vec<str> = []
+    if c.selected() is .Some((a, b)) {
+        for i in std.num.max(a.line, 0)..std.num.min(b.line + 1, c.rows.len().to_i64()) {
+            let .Some((from, to)) = c.selected_in(i) else { continue }
+            lines.push(cells_between(row_text(c.rows[i.to_u64()]), from, to))
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn Console.take_copy(mut c: Console) -> Outcome {
+    let text = c.selected_text()
+    if text.len() == 0 { return .Handled }
+    c.unselect()
+    c.dirty = true
+    .Copied(text)
+}
+
+priv fn Console.copy_label(c: Console) -> str {
+    let label = "[Copy]"
+    for b in c.bindings { if b.action == ConsoleAction.CopySelection { label = "[Copy (${binding_text(b)})]" } }
+    label
+}
+
+priv fn Console.mouse(mut c: Console, ui: opentui.Ui, kind: opentui.MouseKind, button: u8, x: i32, y: i32) -> Outcome {
+    let col = x - c.area.x
+    let row = y - c.area.y
+    if kind == opentui.MouseKind.ScrollUp { c.up() }
+    if kind == opentui.MouseKind.ScrollDown { c.down() }
+    if kind != opentui.MouseKind.Press && kind != opentui.MouseKind.Drag && kind != opentui.MouseKind.Release { return .Handled }
+    if row == 0 {
+        let width = opentui.split_clusters(c.copy_label()).len().to_i32()
+        let from = c.area.w - width - 1
+        if kind == opentui.MouseKind.Press && button == 0 && from >= 0 && col >= from && col < from + width { return c.take_copy() }
+        return .Handled
+    }
+    let spot = Spot { line: c.top + row.to_i64() - 1, col: std.num.max(col - 1, 0) }
+    if kind == opentui.MouseKind.Press && button == 0 {
+        c.unselect()
+        c.from = .Some(spot)
+        c.to = .Some(spot)
+        c.dragging = true
+    } else if kind == opentui.MouseKind.Drag && c.dragging {
+        c.to = .Some(spot)
+        let at = row.to_i64() - 1
+        c.scrolling = if at <= 0 { -1 } else if at >= c.view_rows() - 1 { 1 } else { 0 }
+        c.scroll_at = ui.now_ms() + SCROLL_MS
+    } else if kind == opentui.MouseKind.Release && c.dragging {
+        c.to = .Some(spot)
+        c.dragging = false
+        c.scrolling = 0
+    }
+    c.dirty = true
+    .Handled
+}
+
+/// Scrolls under a drag held at the edge, for as long as it was held.
+priv fn Console.scroll_drag(mut c: Console, ui: opentui.Ui) {
+    let now = ui.now_ms()
+    while c.scrolling != 0 && now >= c.scroll_at {
+        c.scroll_at += SCROLL_MS
+        let next = c.top + c.scrolling
+        if next < 0 || next > c.last_top() {
+            c.scrolling = 0
+            break
+        }
+        c.top = next
+        c.at_bottom = c.top == c.last_top()
+        if c.to is .Some(end) {
+            let line = if c.scrolling < 0 { c.top } else { std.num.min(c.top + c.view_rows() - 1, c.rows.len().to_i64() - 1) }
+            c.to = .Some(Spot { line, col: end.col })
+        }
+        c.dirty = true
+    }
+}
+
+/// Offers an event to the console, first thing in the app's handler. Keys count only while it has
+/// the focus, and Escape gives that up.
+pub fn Console.handle(mut c: Console, mut ui: opentui.Ui, ev: opentui.Event) -> Outcome {
+    let out: Outcome = match ev {
+        .Key(key) => {
+            if !c.visible || !c.focused {
+                .Ignored
+            } else if key.name == "escape" {
+                c.blur()
+                .Handled
+            } else if action_of(c.bindings, c.options.key_aliases, key) is .Some(action) {
+                c.act(action)
+            } else {
+                .Ignored
+            }
+        },
+        .Mouse { node, kind, button, x, y, .. } => if node == c.node { c.mouse(ui, kind, button, x, y) } else { .Ignored },
+        .Resize { width, height } => {
+            c.resize(width, height)
+            .Ignored
+        },
+        .Tick(_) => {
+            c.scroll_drag(ui)
+            .Ignored
+        },
+        _ => .Ignored,
+    }
+    c.sync(mut ui)
+    out
+}
+
+/// Brings the panel up to date. Call it last in the app's handler, so that what was logged there
+/// shows.
+pub fn Console.sync(mut c: Console, mut ui: opentui.Ui) {
+    ui.set_visible(c.node, c.visible)
+    if !c.visible { return }
+    if c.scrolling != 0 { ui.wake_after(SCROLL_MS) }
+    if !c.placed {
+        ui.set_layout(c.node, .{
+            position: .Absolute, left: .Cells(c.area.x.to_f64()), top: .Cells(c.area.y.to_f64()),
+            width: .Cells(c.area.w.to_f64()), height: .Cells(c.area.h.to_f64()),
+        })
+        // Layout gives the frame buffer its size, which drawing needs.
+        ui.render()
+        c.placed = true
+        c.dirty = true
+    }
+    if c.dirty {
+        ui.draw(c.node) { mut b => c.paint(mut b) }
+        c.dirty = false
+    }
+}
+
+priv fn Console.level_color(c: Console, level: Level) -> opentui.Rgba {
+    opentui.parse_color(match level {
+        .Log => c.options.color_default.clone(), .Info => c.options.color_info.clone(), .Warn => c.options.color_warn.clone(),
+        .Error => c.options.color_error.clone(), .Debug => c.options.color_debug.clone(),
+    })
+}
+
+priv fn Console.paint(c: Console, mut b: opentui.Buffer) {
+    let bg = opentui.parse_color(c.options.background_color)
+    let bar = opentui.parse_color(c.options.title_bar_color)
+    b.clear(bg)
+    b.fill_rect(opentui.Rect { x: 0, y: 0, w: c.area.w, h: 1 }, bar)
+    let title = "${c.options.title}${if c.focused { " (Focused)" } else { "" }}"
+    let title_width = opentui.split_clusters(title).len().to_i32()
+    let _ = b.draw_text(std.num.max((c.area.w - title_width) / 2, 0), 0, title, opentui.parse_color(c.options.title_bar_text_color), bar, 0)
+    let label = c.copy_label()
+    let label_x = c.area.w - opentui.split_clusters(label).len().to_i32() - 1
+    if label_x >= 0 {
+        let color = if c.selected() is .Some(_) { opentui.parse_color(c.options.copy_button_color) } else { opentui.rgb(100, 100, 100) }
+        let _ = b.draw_text(label_x, 0, label, color, bar, 0)
+    }
+    let chosen = opentui.parse_color(c.options.selection_color)
+    for k in 0..c.view_rows() {
+        let line = c.top + k
+        let y = k.to_i32() + 1
+        if line >= c.rows.len().to_i64() || y >= c.area.h { break }
+        let color = c.level_color(c.rows[line.to_u64()].level)
+        if c.focused && k == c.cursor {
+            let _ = b.draw_text(0, y, ">", opentui.parse_color(c.options.cursor_color), bg, 0)
+        } else {
+            let _ = b.draw_text(0, y, " ", opentui.WHITE, bg, 0)
+        }
+        let text = row_text(c.rows[line.to_u64()])
+        // Text lays the background down once more, which makes a see-through one denser behind it.
+        if c.selected_in(line) is .Some((from, to)) {
+            let x = 1 + b.draw_text(1, y, cells_between(text, 0, from), color, bg, 0)
+            let middle = cells_between(text, from, to)
+            let width: i32 = 0
+            for cluster in opentui.split_clusters(middle) { width += opentui.cluster_width(cluster) }
+            b.fill_rect(opentui.Rect { x, y, w: width, h: 1 }, chosen)
+            x += b.draw_text(x, y, middle, color, chosen, 0)
+            let _ = b.draw_text(x, y, cells_between(text, to, 1_000_000), color, bg, 0, c.area.w - x)
+        } else {
+            let _ = b.draw_text(1, y, text, color, bg, 0, c.area.w - 1)
+        }
+    }
+}

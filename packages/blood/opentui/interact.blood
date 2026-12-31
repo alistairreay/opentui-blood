@@ -85,7 +85,7 @@ priv fn move_selection(mut selected: u64, delta: i64, count: u64, wrap: bool) ->
     true
 }
 
-priv fn editor_key(mut ui: Ui, id: NodeId, mut s: EditorState, key: KeyEvent) -> bool {
+priv fn editor_key(mut ui: Ui, id: NodeId, mut s: EditorState, key: KeyEvent, mut moved: KeySelection) -> bool {
     let width = std.num.max(ui.nodes[id.index.to_u64()].rect.w, 1)
     let changed = false
     let action = edit_action(key)
@@ -100,8 +100,11 @@ priv fn editor_key(mut ui: Ui, id: NodeId, mut s: EditorState, key: KeyEvent) ->
             ui.events.push(Event.Submit { node: id, value })
             return true
         }
+        moved = if !a.selects() { .Clears } else if a != EditAction.SelectAll && s.editor.selection() is .Some(_) { .Extends } else { .Starts }
+        if a == EditAction.SelectAll { ui.clear_selection() }
         changed = s.editor.apply(a, width, s.wrap)
     } else if key.text.len() > 0 {
+        if s.editor.selection() is .Some(_) { moved = .Clears }
         changed = s.editor.insert(key.text)
     } else {
         return false
@@ -141,11 +144,12 @@ pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
     let name: str = key.name.clone()
     let plain = !key.ctrl && !key.meta && !key.super_key
     let used = false
+    let moved = KeySelection.Keeps
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Editor(state) => {
             let s = move state
-            used = editor_key(mut ui, id, mut s, key)
+            used = editor_key(mut ui, id, mut s, key, mut moved)
             Widget.Editor(move s)
         },
         .Select(state) => {
@@ -187,6 +191,7 @@ pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
         },
         other => move other,
     }
+    ui.follow_editor(id, moved)
     used
 }
 
@@ -197,10 +202,12 @@ pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
     if !ui.exists(id) { return false }
     let i = id.index.to_u64()
     let used = false
+    let replaces = false
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Editor(state) => {
             let s = move state
+            replaces = s.editor.selection() is .Some(_)
             if s.editor.insert(text) { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
             used = true
             Widget.Editor(move s)
@@ -212,6 +219,7 @@ pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
         },
         other => move other,
     }
+    if replaces { ui.clear_selection() }
     used
 }
 
@@ -259,22 +267,33 @@ priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32) {
     }
 }
 
-/// Delivers a mouse event: clicking focuses, the wheel scrolls, dragging moves sliders.
-pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32) {
+/// Delivers a mouse event: clicking focuses, dragging over text selects it, the wheel scrolls and
+/// sliders follow the pointer.
+pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {}) {
+    let press = kind == MouseKind.Press && button == 0
+    ui.selecting.pointer_x = x
+    ui.selecting.pointer_y = y
     if kind == MouseKind.Release { ui.dragging = .None }
     if kind == MouseKind.Drag && ui.dragging is .Some(d) && ui.exists(d) {
         slider_drag(mut ui, d, x, y)
         return
     }
-    let .Some(id) = ui.hit(x, y) else { return }
-    ui.events.push(Event.Mouse { node: id, kind, button, x, y })
-    if kind == MouseKind.Press && button == 0 {
-        if ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
-        if ui.nodes[id.index.to_u64()].widget is .Slider(_) {
-            ui.dragging = .Some(id)
-            slider_drag(mut ui, id, x, y)
-        }
+    let under = ui.hit(x, y)
+    if under is .Some(id) && ui.nodes[id.index.to_u64()].overlay {
+        ui.events.push(Event.Mouse { node: id, kind, button, x, y, modifiers })
+        return
     }
+    let selects = ui.select_with_mouse(kind, button, x, y, modifiers.ctrl, under)
+    if under is .Some(id) && !(selects && press && modifiers.ctrl) {
+        ui.events.push(Event.Mouse { node: id, kind, button, x, y, modifiers })
+        if press { ui.press_on(id, x, y) }
+    }
+    if selects {
+        if kind == MouseKind.Release { ui.finish_selection() }
+        return
+    }
+    if press { ui.clear_selection() }
+    let .Some(id) = under else { return }
     let wheel: i32 = if kind == MouseKind.ScrollUp { -1 } else if kind == MouseKind.ScrollDown { 1 } else { 0 }
     if wheel == 0 { return }
     let box = ancestor(ui, id, { i => ui.nodes[i].widget is .ScrollBox(_) })
@@ -289,6 +308,16 @@ pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32) {
             },
             other => move other,
         }
+    }
+}
+
+/// A left press on `id`: focus goes to it or the nearest ancestor that takes it, and a slider starts
+/// following the mouse.
+priv fn Ui.press_on(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    if ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
+    if ui.nodes[id.index.to_u64()].widget is .Slider(_) {
+        ui.dragging = .Some(id)
+        slider_drag(mut ui, id, x, y)
     }
 }
 

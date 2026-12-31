@@ -102,6 +102,11 @@ pub fn color_or(text: str, fallback: Rgba) -> Rgba {
     if text.len() == 0 { fallback } else { parse_color(text) }
 }
 
+/// The colour `text` names, or `None` when it is empty.
+pub fn color_opt(text: str) -> Option<Rgba> {
+    if text.len() == 0 { .None } else { .Some(parse_color(text)) }
+}
+
 priv fn mul_div_255(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
 
 /// Source-over blend of `src` onto `dst0`, or onto `backdrop` where `dst0` is see-through.

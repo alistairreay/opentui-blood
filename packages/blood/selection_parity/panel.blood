@@ -1,0 +1,81 @@
+/// Replays `console.ts`.
+namespace selection_parity
+
+priv fn level(text: str) -> opentui.console.Level {
+    match text { "info" => .Info, "warn" => .Warn, "error" => .Error, "debug" => .Debug, _ => .Log }
+}
+
+priv struct Session {
+    view: opentui.Ui
+    con: opentui.console.Console
+}
+
+priv fn session(w: [str]) -> Session {
+    let view = opentui.Ui.new(number(w[1]).to_u32(), number(w[2]).to_u32())
+    view.clock = .Some(1000)
+    let back = view.box(view.root(), .{ border: true, background_color: "#203040", layout: .{ width: .Percent(100.0), height: .Percent(100.0) } })
+    let words = ""
+    for _ in 0..40u64 { words.push("behind the console ") }
+    let _ = view.text(back, .{ content: words, fg: "#ffcc00", selectable: false })
+    let con = opentui.console.Console.new(mut view, .{
+        position: match w[3] { "top" => .Top, "left" => .Left, "right" => .Right, _ => .Bottom }, size_percent: number(w[4]),
+    })
+    view.render()
+    Session { view: move view, con: move con }
+}
+
+/// Hands the console every event there is.
+priv fn deliver(mut s: Session, mut out: std.bytes.Bytes) {
+    for ev in s.view.take_events() { offer(mut s, ev, mut out) }
+}
+
+priv fn offer(mut s: Session, ev: opentui.Event, mut out: std.bytes.Bytes) {
+    if s.con.handle(mut s.view, ev) is .Copied { text } { out.push_str("copied ${escape(text)}\n") }
+}
+
+fn replay_console(script: str, mut out: std.bytes.Bytes) {
+    let s = session(["console", "10", "10", "top", "50"])
+    let count: u64 = 0
+    let last = ""
+    let news = std.bytes.Bytes.new()
+    for line in script.split("\n") {
+        if line.len() == 0 { continue }
+        let w = line.split("|")
+        match w[0] {
+            "console" => {
+                s = session(w)
+                out.push_str("## scene $count\n")
+                count += 1
+            },
+            "show" => {
+                s.con.sync(mut s.view)
+                s.view.render()
+                out.push_str("# $last\n")
+                out.push_bytes(news.view_of())
+                news.clear()
+                out.push_str("visible ${s.con.is_visible()}\n")
+                dump(s.view, mut out)
+            },
+            "toggle" => s.con.toggle(),
+            "log" => s.con.add(level(w[1]), "12:34:56", unescape(w[2]).replace("\\e", "\x1b")),
+            "key" => offer(mut s, .Key(opentui.KeyEvent.named(w[1])), mut news),
+            "resize" => {
+                s.view.resize(number(w[1]).to_u32(), number(w[2]).to_u32())
+                deliver(mut s, mut news)
+            },
+            "scroll" => {
+                s.view.mouse(if w[3] == "up" { .ScrollUp } else { .ScrollDown }, 0, number(w[1]), number(w[2]))
+                deliver(mut s, mut news)
+            },
+            "clock" => {
+                s.view.clock = .Some((s.view.clock ?? 0) + number(w[1]).to_u64())
+                offer(mut s, .Tick(0), mut news)
+            },
+            _ => {
+                s.view.mouse(match w[0] { "press" => .Press, "drag" => .Drag, _ => .Release }, 0, number(w[1]), number(w[2]))
+                deliver(mut s, mut news)
+            },
+        }
+        last = line.clone()
+    }
+}

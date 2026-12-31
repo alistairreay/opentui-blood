@@ -7,6 +7,9 @@ pub struct RunOptions {
     pub tick_ms: u64 = 0
     /// Sends `Event.Frame` after each frame is painted and before it is shown.
     pub frame_events: bool = false
+    /// Sends `Event.KeyRelease` where the terminal reports keys coming up (the Kitty keyboard
+    /// protocol). The same as setting `Ui.key_releases`.
+    pub key_releases: bool = false
 }
 
 priv fn terminal_color(c: Rgba) -> terminal.Color {
@@ -58,6 +61,13 @@ pub fn Ui.frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
     screen.present(revision)
 }
 
+/// Asks `run` for one `Event.Tick` this many milliseconds from now, for what moves only at times and
+/// needs no steady `tick_ms`.
+pub fn Ui.wake_after(mut view: Ui, ms: u64) { view.wake = sooner(view.wake, std.perf.now_ns() + ms * 1_000_000) }
+
+/// The earlier of two times, where 0 is no time.
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
 priv fn size_u32(v: u16) -> u32 { v.to_u32() }
 
 priv fn mouse_kind(kind: u8) -> MouseKind {
@@ -98,13 +108,22 @@ pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut 
         let quit = false
         match ev {
             .None => break,
-            .Key { code, mods, kind, .. } => {
-                if KeyEvent.from_terminal(code, mods, kind) is .Some(key) {
+            .Key { code, mods, kind, key: unshifted, us_key } => {
+                if kind == terminal.KEY_RELEASE {
+                    // A release types nothing, so it goes by the key itself.
+                    if view.key_releases && KeyEvent.from_terminal(if unshifted != 0 { unshifted } else { code }, mods, terminal.KEY_PRESS, us_key) is .Some(key) {
+                        key.text = ""
+                        if on(mut view, Event.KeyRelease(key)) == Action.Quit || view.drain(on) == Action.Quit { quit = true }
+                    }
+                } else if KeyEvent.from_terminal(code, mods, kind, us_key) is .Some(key) {
                     if view.dispatch_key(key, on) == Action.Quit { quit = true }
                 }
             },
-            .Mouse { kind, button, col, row, .. } => {
-                view.mouse(mouse_kind(kind), button, col.to_i64().to_i32(), row.to_i64().to_i32())
+            .Mouse { kind, button, col, row, mods, .. } => {
+                let modifiers = MouseModifiers {
+                    shift: (mods & terminal.MOD_SHIFT) != 0, alt: (mods & terminal.MOD_ALT) != 0, ctrl: (mods & terminal.MOD_CTRL) != 0,
+                }
+                view.mouse(mouse_kind(kind), button, col.to_i64().to_i32(), row.to_i64().to_i32(), modifiers)
                 if view.drain(on) == Action.Quit { quit = true }
             },
             .Paste { span } => {
@@ -139,8 +158,9 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
     let rows = if size.ws_row > 0 { size.ws_row } else { 24u16 }
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cols, rows)
     screen.fit(cols, rows)
-    view.resize(size_u32(screen.cols), size_u32(screen.rows))
+    if options.key_releases { view.key_releases = true }
     let _ = view.take_events()
+    view.resize(size_u32(screen.cols), size_u32(screen.rows))
     view.set_pixels(size)
     let _ = view.sync_caps(screen)
     if !screen.caps.in_screen && screen.caps.mux is .None && !screen.caps.graphics_disabled {
@@ -168,7 +188,10 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
             out.push_str(extra)
             if !host.write(out.view_of()) { break }
         }
-        let got = host.read(screen.wait_deadline(next_tick), mut scratch)
+        let wake = sooner(next_tick, view.wake)
+        // A drag held at the edge of a text field scrolls it with no more input.
+        if view.drag_scrolling() { wake = sooner(wake, std.perf.now_ns() + 33_000_000) }
+        let got = host.read(screen.wait_deadline(wake), mut scratch)
         if got < 0 { break }
         screen.keys_from_host(host)
         view.set_pixels(host.size())
@@ -182,6 +205,10 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
                 next_tick = now + tick_ns
                 if on(mut view, Event.Tick((now - start) / 1_000_000)) == Action.Quit { quit = true }
             }
+        }
+        if view.wake > 0 && std.perf.now_ns() >= view.wake {
+            view.wake = 0
+            if on(mut view, Event.Tick((std.perf.now_ns() - start) / 1_000_000)) == Action.Quit { quit = true }
         }
         if view.drain(on) == Action.Quit { quit = true }
     }

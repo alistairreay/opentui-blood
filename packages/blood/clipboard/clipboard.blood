@@ -1,0 +1,297 @@
+/// The host's clipboard goes through the programs that own it there: `pbcopy` and `pbpaste` on
+/// macOS, `wl-copy` and `wl-paste` under Wayland, `xclip` or `xsel` under X11.
+namespace opentui.clipboard
+
+/// The standard clipboard, or the one X11 and Wayland fill by selecting and paste with the middle
+/// mouse button.
+@derive(Copy, Eq, Show)
+pub enum Selection { Clipboard, Primary }
+
+/// Where a copy goes.
+@derive(Copy, Eq, Show)
+pub enum Destination {
+    /// OSC 52 alone.
+    TerminalOnly
+    /// This machine's clipboard alone.
+    HostOnly
+    /// This machine's, or the terminal's when that fails or the terminal is remote.
+    BestAvailable
+    /// Both, the terminal last.
+    AllAvailable
+}
+
+/// How writing or clearing this machine's clipboard went.
+@derive(Eq, Show)
+pub enum HostStatus {
+    NotAttempted
+    Done
+    /// No clipboard here, or no program for it is installed.
+    Unsupported
+    TimedOut
+    Failed { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TerminalStatus {
+    NotAttempted
+    /// Sent. Terminals do not say whether they took it.
+    Attempted
+}
+
+@derive(Eq, Show)
+pub struct WriteResult {
+    pub host: HostStatus = HostStatus.NotAttempted
+    pub terminal: TerminalStatus = TerminalStatus.NotAttempted
+}
+
+pub enum ReadResult {
+    Read { mime: str, bytes: std.bytes.Bytes }
+    /// None of the types asked for is there.
+    Empty
+    Unsupported
+    TimedOut
+    /// More than `Options.max_read_bytes`.
+    TooLarge
+    Failed { message: str }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// How long a clipboard program may take.
+    pub timeout_ms: u64 = 2000
+    pub max_read_bytes: u64 = 67_108_864
+    pub max_write_bytes: u64 = 16_777_216
+}
+
+priv struct Tool {
+    program: str
+    args: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum Job { Write, Read, Clear, Types }
+
+priv fn has_env(name: str) -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty(name) is .Some(_) }
+
+/// The programs to try for a job, best first.
+priv fn tools(job: Job, selection: Selection, mime: str) -> Vec<Tool> needs { std.sys.Env } {
+    let out: Vec<Tool> = []
+    let primary = selection == Selection.Primary
+    if std.os.target() is .MacOs {
+        if primary { return out }
+        if job == Job.Write { out.push(Tool { program: "pbcopy", args: [] }) }
+        if job == Job.Read && mime.starts_with("text/") { out.push(Tool { program: "pbpaste", args: [] }) }
+        return out
+    }
+    if has_env("WAYLAND_DISPLAY") {
+        let args: Vec<str> = []
+        if primary { args.push("--primary") }
+        match job {
+            .Write => {
+                args.push("--type")
+                args.push("text/plain;charset=utf-8")
+            },
+            .Read => for a in ["--no-newline", "--type", mime.clone()] { args.push(a.clone()) },
+            .Clear => args.push("--clear"),
+            .Types => args.push("--list-types"),
+        }
+        out.push(Tool { program: if job == Job.Write || job == Job.Clear { "wl-copy" } else { "wl-paste" }, args })
+    }
+    if has_env("DISPLAY") {
+        let name = if primary { "primary" } else { "clipboard" }
+        match job {
+            .Write => {
+                out.push(Tool { program: "xclip", args: ["-selection", name.clone(), "-in"] })
+                out.push(Tool { program: "xsel", args: ["--$name", "--input"] })
+            },
+            .Read => {
+                out.push(Tool { program: "xclip", args: ["-selection", name.clone(), "-out", "-target", mime.clone()] })
+                if mime.starts_with("text/") || mime == "UTF8_STRING" { out.push(Tool { program: "xsel", args: ["--$name", "--output"] }) }
+            },
+            .Clear => out.push(Tool { program: "xsel", args: ["--$name", "--clear"] }),
+            .Types => out.push(Tool { program: "xclip", args: ["-selection", name.clone(), "-out", "-target", "TARGETS"] }),
+        }
+    }
+    out
+}
+
+/// What one program came to. `Missing` is a program that is not installed.
+priv enum Ran {
+    Missing
+    Ended { ok: bool, output: std.bytes.Bytes }
+    TimedOut
+    TooLarge
+    Broke { message: str }
+}
+
+priv fn run(tool: Tool, input: Option<str>, keep: u64, options: Options) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(tool.program)
+    for a in tool.args { std.sys.arg(mut cmd, a) }
+    let reads = keep > 0
+    // Writers stay behind to serve the clipboard, so they must not hold a pipe of ours open.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if input is .Some(_) { .Pipe } else { .Null }, stdout: if reads { .Capture } else { .Null }, stderr: .Null,
+        own_group: true, reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Missing } else { .Broke(kind.message()) },
+    }
+    let output = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000
+    let trouble: Option<Ran> = .None
+    if input is .Some(text) {
+        child.write_all(text) catch { std.sys.IoError { kind, .. } => trouble = .Some(.Broke(kind.message())) }
+        child.close_stdin()
+    }
+    while reads && trouble is .None {
+        let n = child.read_stdout_within(mut output, deadline.saturating_sub(std.perf.now_ns())) catch {
+            std.sys.IoError { kind, .. } => {
+                trouble = .Some(if kind is .TimedOut { .TimedOut } else { .Broke(kind.message()) })
+                0
+            },
+        }
+        if output.len() > keep { trouble = .Some(.TooLarge) }
+        if n == 0 { break }
+    }
+    if trouble is .None {
+        let exit = child.wait_within(deadline.saturating_sub(std.perf.now_ns())) catch { _ => .None }
+        let .Some(status) = exit else {
+            child.abort()
+            return .TimedOut
+        }
+        let _ = try child.close_exit()
+        return .Ended { ok: status is .Code { code: 0 }, output }
+    }
+    child.abort()
+    trouble ?? .TimedOut
+}
+
+/// Runs the first program for the job that is installed. A clipboard program that fails usually
+/// has nothing to serve, so the next one is not tried.
+priv fn first(job: Job, selection: Selection, mime: str, input: Option<str>, keep: u64, options: Options) -> Ran needs { std.sys.Process, std.sys.Env } {
+    for tool in tools(job, selection, mime) {
+        let ran = run(tool, input, keep, options)
+        if !(ran is .Missing) { return ran }
+    }
+    .Missing
+}
+
+priv fn status_of(move ran: Ran) -> HostStatus {
+    match move ran {
+        .Missing => .Unsupported,
+        .Ended { ok, .. } => if ok { .Done } else { .Failed("the clipboard program failed") },
+        .TimedOut => .TimedOut,
+        .TooLarge => .Failed("too large"),
+        .Broke { message } => .Failed(message),
+    }
+}
+
+/// Puts `text` on this machine's clipboard. Empty text and text with NUL characters are refused.
+pub fn write_text(text: str, selection: Selection = .Clipboard, options: Options = Options {}) -> HostStatus needs { std.sys.Process, std.sys.Env } {
+    if refused(text, options) is .Some(message) { return .Failed(message) }
+    status_of(first(.Write, selection, "", .Some(text.clone()), 0, options))
+}
+
+priv fn refused(text: str, options: Options) -> Option<str> {
+    if text.len() == 0 { return .Some("clipboard text must not be empty") }
+    if text.contains("\0") { return .Some("clipboard text must not contain NUL characters") }
+    if text.len() > options.max_write_bytes { return .Some("clipboard text is too large") }
+    .None
+}
+
+/// Empties this machine's clipboard, where a program can (`wl-copy`, `xsel`).
+pub fn clear(selection: Selection = .Clipboard, options: Options = Options {}) -> HostStatus needs { std.sys.Process, std.sys.Env } {
+    status_of(first(.Clear, selection, "", .None, 0, options))
+}
+
+/// Names under which a clipboard may offer a type.
+priv fn names_of(mime: str) -> Vec<str> {
+    if mime == "text/plain" { ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] } else { [mime.clone()] }
+}
+
+/// Reads this machine's clipboard: the first of `preferred_types`, such as `"image/png"` and
+/// `"text/plain"`, that it holds. Over SSH that is the far machine's, not the user's.
+pub fn read(preferred_types: [str], selection: Selection = .Clipboard, options: Options = Options {}) -> ReadResult needs { std.sys.Process, std.sys.Env } {
+    let offered: Option<Vec<str>> = .None
+    match first(.Types, selection, "", .None, 1_048_576, options) {
+        .Ended { ok, output } => {
+            // A clipboard that nothing owns makes the programs fail.
+            if !ok { return .Empty }
+            offered = .Some(std.text.from_utf8_lossy(output.view_of()).split("\n"))
+        },
+        .TimedOut => return .TimedOut,
+        // `pbpaste` and `xsel` cannot list, so just ask.
+        _ => {},
+    }
+    let asked = false
+    for mime in preferred_types {
+        for name in names_of(mime) {
+            if offered is .Some(list) && !list.contains(name) { continue }
+            match first(.Read, selection, name, .None, options.max_read_bytes, options) {
+                .Missing => {},
+                .Ended { ok, output } => {
+                    asked = true
+                    if ok && output.len() > 0 { return .Read { mime: mime.clone(), bytes: output.clone() } }
+                },
+                .TimedOut => return .TimedOut,
+                .TooLarge => return .TooLarge,
+                .Broke { message } => return .Failed(message.clone()),
+            }
+        }
+    }
+    if asked || offered is .Some(_) { .Empty } else { .Unsupported }
+}
+
+/// This machine's clipboard as text; empty when it has none.
+pub fn read_text(selection: Selection = .Clipboard) -> str needs { std.sys.Process, std.sys.Env } {
+    match read(["text/plain"], selection) {
+        .Read { bytes, .. } => std.text.from_utf8_lossy(bytes.view_of()),
+        _ => "",
+    }
+}
+
+/// Whether the person is at another machine's terminal, so that this one's clipboard is not theirs.
+/// Unknown counts as remote.
+priv fn is_remote(view: opentui.Ui) -> bool { if view.caps is .Some(caps) { caps.remote } else { true } }
+
+priv fn terminal_target(selection: Selection) -> opentui.ClipboardTarget { if selection == Selection.Primary { .Primary } else { .Clipboard } }
+
+/// Whether to use this machine's clipboard and the terminal's.
+priv fn plan(view: opentui.Ui, destination: Destination, allow_remote_host: bool) -> (bool, bool) {
+    let remote = is_remote(view)
+    let host = !remote || allow_remote_host
+    match destination {
+        .TerminalOnly => (false, true),
+        .HostOnly => (host, false),
+        .BestAvailable => (!remote, remote),
+        .AllAvailable => (host, true),
+    }
+}
+
+/// Copies `text`. This machine's clipboard is left alone in a remote terminal, unless
+/// `allow_remote_host`. The terminal comes last: under X11 and Wayland the last writer owns the
+/// clipboard.
+pub fn copy(
+    mut view: opentui.Ui, text: str, destination: Destination = .BestAvailable, selection: Selection = .Clipboard,
+    allow_remote_host: bool = false, options: Options = Options {},
+) -> WriteResult needs { std.sys.Process, std.sys.Env } {
+    if refused(text, options) is .Some(message) { return WriteResult { host: .Failed(message) } }
+    let (host, sends) = plan(view, destination, allow_remote_host)
+    let out = WriteResult {}
+    if host { out.host = write_text(text, selection, options) }
+    if destination == Destination.BestAvailable && host { sends = out.host is .Unsupported | .Failed { .. } }
+    if sends && view.copy_to_clipboard(text, terminal_target(selection)) { out.terminal = .Attempted }
+    out
+}
+
+/// Clears the clipboards that `copy` with the same arguments would write.
+pub fn clear_all(
+    mut view: opentui.Ui, destination: Destination = .BestAvailable, selection: Selection = .Clipboard,
+    allow_remote_host: bool = false, options: Options = Options {},
+) -> WriteResult needs { std.sys.Process, std.sys.Env } {
+    let (host, sends) = plan(view, destination, allow_remote_host)
+    let out = WriteResult {}
+    if host { out.host = clear(selection, options) }
+    if destination == Destination.BestAvailable && host { sends = out.host is .Unsupported | .Failed { .. } }
+    if sends && view.can_copy() && view.clear_clipboard(terminal_target(selection)) { out.terminal = .Attempted }
+    out
+}
