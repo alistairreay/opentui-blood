@@ -1,0 +1,82 @@
+/// A sign-up form: two inputs and a select, Tab to move, Enter to send.
+namespace form
+
+const BACKGROUND: str = "#1a1b26"
+
+struct Fields {
+    name: opentui.NodeId
+    email: opentui.NodeId
+    plan: opentui.NodeId
+    status: opentui.NodeId
+}
+
+fn field(mut ui: opentui.Ui, parent: opentui.NodeId, title: str, placeholder: str) -> opentui.NodeId {
+    let frame = ui.box(parent, .{ border: true, title: title.clone(), layout: .{ height: .Cells(3.0) } })
+    ui.input(frame, .{ placeholder: placeholder.clone(), focused_background_color: "#24283b" })
+}
+
+fn build(mut ui: opentui.Ui) -> Fields {
+    ui.background = opentui.parse_color(BACKGROUND)
+    let card = ui.box(ui.root(), .{
+        border: true, border_style: .Rounded, title: " Sign up ", title_alignment: .Center, border_color: "#7aa2f7",
+        layout: .{ width: .Cells(44.0), padding_x: 1 },
+    })
+    let name = field(mut ui, card, "Name", "Ada Lovelace")
+    let email = field(mut ui, card, "Email", "ada@example.com")
+    let plans = ui.box(card, .{ border: true, title: "Plan", layout: .{ height: .Cells(8.0) } })
+    let plan = ui.select(plans, .{
+        options: [
+            opentui.Choice { name: "Free", description: "One terminal at a time" },
+            opentui.Choice { name: "Team", description: "Shared sessions" },
+            opentui.Choice { name: "Company", description: "Single sign-on" },
+        ],
+        layout: .{ height: .Cells(6.0) },
+    })
+    let status = ui.text(card, .{ content: "Tab moves, Enter sends, Ctrl-C quits.", fg: "#565f89" })
+    ui.focus(name)
+    Fields { name, email, plan, status }
+}
+
+fn submit(mut ui: opentui.Ui, f: Fields) {
+    let name = ui.value(f.name)
+    let email = ui.value(f.email)
+    if name.len() == 0 || !email.contains("@") {
+        ui.set_text(f.status, "Enter a name and an email address.")
+        return
+    }
+    let plan = match ui.selected(f.plan) { 0 => "Free", 1 => "Team", _ => "Company" }
+    ui.set_text(f.status, "Signed up $name on $plan.")
+}
+
+fn on(mut ui: opentui.Ui, f: Fields, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Key(key) => {
+            if key.name == "tab" {
+                if key.shift { ui.focus_prev() } else { ui.focus_next() }
+                return .Handled
+            }
+        },
+        .Submit { .. } | .ItemSelected { .. } => submit(mut ui, f),
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let fields = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { mut ui, ev => on(mut ui, fields, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "sending the form reports the sign-up" {
+    let ui = opentui.Ui.new(60, 30)
+    let f = build(mut ui)
+    ui.type_text("Ada")
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("tab")) { mut ui, ev => on(mut ui, f, ev) }
+    ui.type_text("ada@example.com")
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("return")) { mut ui, ev => on(mut ui, f, ev) }
+    assert ui.capture_char_frame().contains("Signed up Ada on Free.")
+}

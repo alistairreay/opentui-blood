@@ -30,6 +30,9 @@ priv struct Node {
     widget: Widget
 }
 
+@derive(Copy, Eq, Show)
+pub enum MouseKind { Press, Release, Drag, Move, ScrollUp, ScrollDown, ScrollLeft, ScrollRight, Leave }
+
 /// What happened, in the order it happened.
 pub enum Event {
     /// A key press, offered to the app before the focused renderable sees it.
@@ -43,8 +46,8 @@ pub enum Event {
     SelectionChanged { node: NodeId, index: u64 }
     ItemSelected { node: NodeId, index: u64 }
     SliderChange { node: NodeId, value: f64 }
-    /// A mouse event on the topmost renderable under the pointer. `kind` is `terminal.MOUSE_*`.
-    Mouse { node: NodeId, kind: u8, button: u8, x: i32, y: i32 }
+    /// A mouse event on the topmost renderable under the pointer; `button` 0 is the left one.
+    Mouse { node: NodeId, kind: MouseKind, button: u8, x: i32, y: i32 }
     Resize { width: u32, height: u32 }
     /// Sent every `RunOptions.tick_ms`, for animation; `elapsed_ms` counts from the start of `run`.
     Tick { elapsed_ms: u64 }

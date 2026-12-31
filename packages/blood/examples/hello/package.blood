@@ -1,0 +1,7 @@
+Package {
+    name: "hello"
+    caps: [.Env]
+    entry: "hello.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

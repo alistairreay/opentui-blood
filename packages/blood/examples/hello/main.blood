@@ -1,0 +1,15 @@
+/// The smallest OpenTUI app in Blood: a box, some text, and `q` to quit.
+namespace hello
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let panel = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: "Hello", layout: .{ padding: 1, width: .Cells(40.0) } })
+    let _ = ui.text(panel, .{ content: "OpenTUI, written in Blood.", fg: "#7aa2f7", attributes: opentui.BOLD })
+    let _ = ui.text(panel, .{ content: "Press q to quit." })
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { _, ev =>
+            if ev is .Key(key) && key.name == "q" { .Quit } else { .Continue }
+        }
+    }
+    if status == 0 { 0 } else { 1 }
+}

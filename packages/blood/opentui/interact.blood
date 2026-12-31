@@ -254,23 +254,22 @@ priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32) {
 }
 
 /// Delivers a mouse event: clicking focuses, the wheel scrolls, dragging moves sliders.
-/// `kind` is `terminal.MOUSE_*`.
-pub fn Ui.mouse(mut ui: Ui, kind: u8, button: u8, x: i32, y: i32) {
-    if kind == terminal.MOUSE_RELEASE { ui.dragging = .None }
-    if kind == terminal.MOUSE_DRAG && ui.dragging is .Some(d) && ui.exists(d) {
+pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32) {
+    if kind == MouseKind.Release { ui.dragging = .None }
+    if kind == MouseKind.Drag && ui.dragging is .Some(d) && ui.exists(d) {
         slider_drag(mut ui, d, x, y)
         return
     }
     let .Some(id) = ui.hit(x, y) else { return }
     ui.events.push(Event.Mouse { node: id, kind, button, x, y })
-    if kind == terminal.MOUSE_PRESS && button == 0 {
+    if kind == MouseKind.Press && button == 0 {
         if ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
         if ui.nodes[id.index.to_u64()].widget is .Slider(_) {
             ui.dragging = .Some(id)
             slider_drag(mut ui, id, x, y)
         }
     }
-    let wheel: i32 = if kind == terminal.MOUSE_SCROLL_UP { -1 } else if kind == terminal.MOUSE_SCROLL_DOWN { 1 } else { 0 }
+    let wheel: i32 = if kind == MouseKind.ScrollUp { -1 } else if kind == MouseKind.ScrollDown { 1 } else { 0 }
     if wheel == 0 { return }
     let box = ancestor(ui, id, { i => ui.nodes[i].widget is .ScrollBox(_) })
     if box is .Some(b) {

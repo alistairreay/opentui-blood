@@ -79,6 +79,11 @@ async function downloadLanguage(
   const languageFilename = path.basename(languageUrl)
   const languagePath = path.join(languageDir, languageFilename)
 
+  // A "./" path is a parser checked into the assets directory.
+  if (languageUrl.startsWith("./")) {
+    return "./" + path.relative(path.dirname(outputPath), languagePath).replaceAll(path.sep, "/")
+  }
+
   const result = await DownloadUtils.downloadToPath(languageUrl, languagePath)
 
   if (result.error) {

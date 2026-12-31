@@ -82,6 +82,7 @@ export const extensionToFiletype: Map<string, string> = new Map([
   ["xsl", "xsl"],
   ["yaml", "yaml"],
   ["yml", "yaml"],
+  ["blood", "blood"],
   ["zig", "zig"],
   ["zon", "zig"],
   ["zsh", "bash"],

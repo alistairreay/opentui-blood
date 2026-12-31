@@ -88,5 +88,13 @@ export default {
         ],
       },
     },
+    {
+      filetype: "blood",
+      // Built from anomalyco/blood's editors/tree-sitter (see assets/blood/README.md).
+      wasm: "./assets/blood/tree-sitter-blood.wasm",
+      queries: {
+        highlights: ["./assets/blood/highlights.scm"],
+      },
+    },
   ],
 }

@@ -24,6 +24,6 @@ pub fn Ui.type_text(mut ui: Ui, text: str) {
 /// A left click at `(x, y)`.
 pub fn Ui.click(mut ui: Ui, x: i32, y: i32) {
     ui.render()
-    ui.mouse(terminal.MOUSE_PRESS, 0, x, y)
-    ui.mouse(terminal.MOUSE_RELEASE, 0, x, y)
+    ui.mouse(.Press, 0, x, y)
+    ui.mouse(.Release, 0, x, y)
 }

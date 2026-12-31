@@ -58,6 +58,18 @@ pub fn Ui.frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
 
 priv fn size_u32(v: u16) -> u32 { v.to_u32() }
 
+priv fn mouse_kind(kind: u8) -> MouseKind {
+    if kind == terminal.MOUSE_PRESS { .Press }
+    else if kind == terminal.MOUSE_RELEASE { .Release }
+    else if kind == terminal.MOUSE_DRAG { .Drag }
+    else if kind == terminal.MOUSE_SCROLL_UP { .ScrollUp }
+    else if kind == terminal.MOUSE_SCROLL_DOWN { .ScrollDown }
+    else if kind == terminal.MOUSE_SCROLL_LEFT { .ScrollLeft }
+    else if kind == terminal.MOUSE_SCROLL_RIGHT { .ScrollRight }
+    else if kind == terminal.MOUSE_LEAVE { .Leave }
+    else { .Move }
+}
+
 /// Opens the terminal (alternate screen, raw mode, mouse, Kitty keyboard), then renders and
 /// dispatches input until `on` returns `Quit`, Ctrl-C, or the terminal closes. Restores the
 /// terminal before returning 0, or an errno.
@@ -96,7 +108,7 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
                     }
                 },
                 .Mouse { kind, button, col, row, .. } => {
-                    view.mouse(kind, button, col.to_i64().to_i32(), row.to_i64().to_i32())
+                    view.mouse(mouse_kind(kind), button, col.to_i64().to_i32(), row.to_i64().to_i32())
                     if view.drain(on) == Action.Quit { quit = true }
                 },
                 .Paste { span } => {
@@ -127,3 +139,6 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
     }
     terminal.Host.close(move host)
 }
+
+/// Everything `run` needs from the host: `provide { opentui.Live } { opentui.run(..) }`.
+pub layer Live = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys }

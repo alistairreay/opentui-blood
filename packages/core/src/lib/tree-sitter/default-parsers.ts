@@ -65,6 +65,11 @@ const defaultParserDescriptors: readonly DefaultParserDescriptor[] = [
     "filetype": "zig",
     "queries": { "highlights": ["assets/zig/highlights.scm"] },
     "wasm": "assets/zig/tree-sitter-zig.wasm"
+  },
+  {
+    "filetype": "blood",
+    "queries": { "highlights": ["assets/blood/highlights.scm"] },
+    "wasm": "assets/blood/tree-sitter-blood.wasm"
   }
 ]
 

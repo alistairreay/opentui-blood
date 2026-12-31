@@ -33,6 +33,10 @@ const bundledAssetLoaders: Record<string, () => Promise<FileImportModule>> = {
   "assets/zig/highlights.scm": () => import("./assets/zig/highlights.scm" as string, { with: { type: "file" } }),
   "assets/zig/tree-sitter-zig.wasm": () =>
     import("./assets/zig/tree-sitter-zig.wasm" as string, { with: { type: "file" } }),
+  "assets/blood/highlights.scm": () =>
+    import("./assets/blood/highlights.scm" as string, { with: { type: "file" } }),
+  "assets/blood/tree-sitter-blood.wasm": () =>
+    import("./assets/blood/tree-sitter-blood.wasm" as string, { with: { type: "file" } }),
 }
 
 export function resolveBundledDefaultParserAsset(relativePath: string, fallbackPath: URL): Promise<string> {

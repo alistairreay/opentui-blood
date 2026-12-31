@@ -1,0 +1,96 @@
+/// A tour: ASCII font, tabs, highlighted Blood code, a slider and a sticky log.
+/// Tab moves focus, `[` `]` switch tabs, q quits.
+namespace showcase
+
+const SAMPLE: str = r#"/// Greets through OpenTUI.
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let _ = ui.text(ui.root(), .{ content: "hi", fg: "green" })
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { _, _ => .Continue }
+    }
+    if status == 0 { 0 } else { 1 }
+}"#
+
+struct Parts {
+    tabs: opentui.NodeId
+    code_page: opentui.NodeId
+    log_page: opentui.NodeId
+    log: opentui.NodeId
+    speed: opentui.NodeId
+    label: opentui.NodeId
+}
+
+fn build(mut ui: opentui.Ui) -> Parts {
+    ui.background = opentui.parse_color("#16161e")
+    let page = ui.group(ui.root(), .{ padding_x: 2, padding_y: 1, gap: 1, flex_grow: 1.0 })
+    let _ = ui.ascii_font(page, .{ text: "OpenTUI", font: .Tiny, color: "#7aa2f7" })
+    let tabs = ui.tab_select(page, .{
+        options: [
+            opentui.Choice { name: "Code", description: "Blood, highlighted" },
+            opentui.Choice { name: "Log", description: "A sticky scroll box" },
+        ],
+        tab_width: 14,
+    })
+    let code_page = ui.box(page, .{ border: true, title: "main.blood", layout: .{ flex_grow: 1.0, padding_x: 1 } })
+    let _ = ui.code(code_page, .{ content: SAMPLE, filetype: "blood", line_numbers: true })
+    let log_page = ui.group(page, .{ flex_grow: 1.0 })
+    let log = ui.scroll_box(log_page, .{ border: true, title: "events", sticky_start: .Bottom, layout: .{ flex_grow: 1.0, padding_x: 1 } })
+    ui.set_visible(log_page, false)
+    let row = ui.group(page, .{ flex_direction: .Row, gap: 2, height: .Cells(1.0) })
+    let speed = ui.slider(row, .{ value: 40.0, foreground_color: "#bb9af7", layout: .{ width: .Cells(30.0), height: .Cells(1.0) } })
+    let label = ui.text(row, .{ content: "speed 40" })
+    ui.focus(tabs)
+    Parts { tabs, code_page, log_page, log, speed, label }
+}
+
+fn record(mut ui: opentui.Ui, p: Parts, line: str) {
+    let _ = ui.text(ui.content_of(p.log), .{ content: line.clone() })
+}
+
+fn on(mut ui: opentui.Ui, p: Parts, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Key(key) => {
+            if key.name == "q" { return .Quit }
+            if key.name == "tab" {
+                ui.focus_next()
+                return .Handled
+            }
+            record(mut ui, p, "key ${key.name}")
+        },
+        .SelectionChanged { index, .. } => {
+            ui.set_visible(p.code_page, index == 0)
+            ui.set_visible(p.log_page, index == 1)
+        },
+        .SliderChange { value, .. } => {
+            let shown = value.to_i64()
+            ui.set_text(p.label, "speed $shown")
+            record(mut ui, p, "slider $shown")
+        },
+        .Mouse { kind, x, y, .. } => {
+            if kind == opentui.MouseKind.Press { record(mut ui, p, "click $x,$y") }
+        },
+        .Resize { width, height } => record(mut ui, p, "resize ${width}x$height"),
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let parts = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { mut ui, ev => on(mut ui, parts, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "switching tabs shows the log" {
+    let ui = opentui.Ui.new(60, 20)
+    let p = build(mut ui)
+    assert ui.capture_char_frame().contains("main.blood")
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("]")) { mut ui, ev => on(mut ui, p, ev) }
+    let frame = ui.capture_char_frame()
+    assert frame.contains("events")
+    assert !frame.contains("main.blood")
+}

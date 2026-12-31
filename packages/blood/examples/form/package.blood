@@ -1,0 +1,7 @@
+Package {
+    name: "form"
+    caps: [.Env]
+    entry: "form.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}
