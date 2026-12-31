@@ -91,7 +91,9 @@ Package {
 - Extmarks in inputs and textareas (`Ui.create_extmark`), a debug overlay (`Ui.toggle_debug_overlay`) and
   `Ui.time_to_first_draw`.
 - `plugins/`: slots that plugins fill, and the slot tree. Plugins are compiled in; Blood cannot load code at run time.
-- `parity/` compares 30 scenes cell by cell with `@opentui/core`; `bench/` times both.
+- `render` and `frame` redo only what changed since the last call: nothing, a text's rows, the painting, or layout and
+  painting. `Ui.touch` forces all of it. `retained/` checks this against full redraws over random changes.
+- `parity/` compares 30 scenes cell by cell with `@opentui/core`; [`bench/`](bench/README.md) times both.
   `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
 
 ## Not ported

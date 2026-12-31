@@ -217,12 +217,16 @@ fn SplitFooter.leave(s: SplitFooter, clear: bool) -> str {
 pub fn Ui.screen_mode(ui: Ui) -> ScreenMode { ui.term.mode ?? ui.split.mode }
 
 /// Changes how the app uses the terminal while it runs. It takes effect after the event.
-pub fn Ui.set_screen_mode(mut ui: Ui, mode: ScreenMode) { if ui.screen_mode() != mode { ui.term.mode = .Some(mode) } }
+pub fn Ui.set_screen_mode(mut ui: Ui, mode: ScreenMode) { ui.touch()
+    if ui.screen_mode() != mode { ui.term.mode = .Some(mode) }
+}
 
 pub fn Ui.footer_height(ui: Ui) -> u32 { ui.split.footer }
 
 /// Changes the footer's height, at least 1. `Event.Resize` follows if it shows.
-pub fn Ui.set_footer_height(mut ui: Ui, height: u32) { ui.split.footer = std.num.max(height, 1) }
+pub fn Ui.set_footer_height(mut ui: Ui, height: u32) { ui.touch()
+    ui.split.footer = std.num.max(height, 1)
+}
 
 /// Where the next printed row starts, in cells: past 0 when the last one has not ended.
 pub fn Ui.tail_column(ui: Ui) -> u32 {
@@ -361,6 +365,7 @@ fn Ui.flush_print(mut ui: Ui) { if ui.split.held.len() > 0 { ui.capture("", fals
 /// starts the row over, escape sequences are dropped. Returns false, printing nothing, outside
 /// `ScreenMode.SplitFooter`.
 pub fn Ui.print(mut ui: Ui, text: str) -> bool {
+    ui.touch()
     if !ui.split.takes_output() { return false }
     ui.capture(text, true)
     true
@@ -452,6 +457,7 @@ priv fn Ui.indent_first_text(mut ui: Ui, columns: i32) {
 /// Sends the rows `from..to` of the last `render` above the footer. Returns false, sending nothing,
 /// outside `ScreenMode.SplitFooter`, before a `render` at this width, or for rows it does not have.
 pub fn ScrollbackSurface.commit_rows(mut s: ScrollbackSurface, mut view: Ui, from: u32, to: u32, options: ScrollbackOptions) -> bool {
+    view.touch()
     if !view.split.takes_output() || !s.rendered || s.width != view.split.cols || from > to || to > s.height { return false }
     if from == to { return true }
     view.flush_print()
@@ -482,6 +488,7 @@ priv fn Buffer.adopt(mut b: Buffer, from: Buffer, cell: Cell) -> Cell {
 /// Draws renderables once and sends them above the footer: `build` adds them to the node it is given.
 /// Returns false, drawing nothing, outside `ScreenMode.SplitFooter`.
 pub fn Ui.write_to_scrollback(mut ui: Ui, options: ScrollbackOptions, build: (mut Ui, NodeId) -> ()) -> bool {
+    ui.touch()
     if !ui.split.takes_output() { return false }
     let s = ui.scrollback_surface(options.start_on_new_line)
     build(mut s.ui, s.root)
@@ -493,6 +500,7 @@ pub fn Ui.write_to_scrollback(mut ui: Ui, options: ScrollbackOptions, build: (mu
 /// Wipes the screen, and with `clear_saved_lines` the scrollback too, and starts again with the footer at
 /// the top, for an app that then writes its output again. What waited to be written is dropped.
 pub fn Ui.reset_split_footer(mut ui: Ui, clear_saved_lines: bool = false) {
+    ui.touch()
     if !ui.split.takes_output() { return }
     ui.split.queue.clear()
     ui.split.held = ""

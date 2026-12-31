@@ -63,6 +63,8 @@ pub struct Buffer {
     links: Vec<str> = []
     /// What see-through colours blend with over an unpainted cell: the renderer's background.
     pub backdrop: Rgba = BLACK
+    /// Set by every write, so that `Ui.render` knows when something else drew on its buffer.
+    scribbled: bool = true
 }
 
 priv fn blank_cell(bg: Rgba) -> Cell { Cell { ch: ' ', fg: WHITE, bg, attrs: 0 } }
@@ -82,6 +84,7 @@ pub fn Buffer.resize(mut b: Buffer, width: u32, height: u32) {
     b.cells = Vec.filled(width.to_u64() * height.to_u64(), blank_cell(TRANSPARENT))
     b.scissors.clear()
     b.opacities.clear()
+    b.scribbled = true
 }
 
 /// Fills every cell with a space on `bg`, ignoring the scissor and opacity.
@@ -91,11 +94,21 @@ pub fn Buffer.clear(mut b: Buffer, bg: Rgba) {
     b.links.clear()
     b.scissors.clear()
     b.opacities.clear()
+    b.scribbled = true
+}
+
+/// Fills rows `from..to` with a space on `bg`, keeping the links of the other rows.
+fn Buffer.clear_rows(mut b: Buffer, from: u32, to: u32, bg: Rgba) {
+    let cell = blank_cell(bg)
+    let start = from.to_u64() * b.width.to_u64()
+    for i in start..to.to_u64() * b.width.to_u64() { b.cells[i] = cell }
+    b.scribbled = true
 }
 
 /// Makes every cell one that nothing was drawn on, which reads as a space.
 fn Buffer.clear_unwritten(mut b: Buffer) {
     for i in 0..b.cells.len() { b.cells[i].ch = 0 }
+    b.scribbled = true
 }
 
 @inline
@@ -193,6 +206,7 @@ pub fn Buffer.encode(mut b: Buffer, cluster: str) -> (u32, u32) {
 /// Writes a cell as is, clearing the other half of any wide cell it splits. Ignores the scissor.
 pub fn Buffer.set_raw(mut b: Buffer, x: u32, y: u32, cell: Cell) {
     if x >= b.width || y >= b.height { return }
+    b.scribbled = true
     let i = index_of(b.width, x, y)
     let old = b.cells[i]
     if old.ch == CH_CONT && x > 0 {
@@ -268,6 +282,26 @@ priv fn blend_cells(over: Cell, dest: Cell, backdrop: Rgba) -> Cell {
     Cell { ch: if keep { dest.ch } else { over.ch }, fg, bg, attrs: if keep { dest.attrs } else { over.attrs }, link: if keep { dest.link } else { over.link } }
 }
 
+/// Whether a cell's code is one column wide without looking it up: ASCII, box drawing and blocks.
+@inline
+priv fn surely_narrow(ch: u32) -> bool { ch < 0x80 || (ch >= 0x2500 && ch < 0x25a0) }
+
+/// Writes a narrow cell with an opaque foreground and a background that is opaque or fully see-through
+/// where no wide cell is in the way, which needs no blending. Returns false where one is.
+@inline(always)
+priv fn Buffer.write_narrow(mut b: Buffer, x: u32, i: u64, cell: Cell) -> bool {
+    let old = b.cells[i]
+    if old.ch >= 0x300 && (old.ch == CH_CONT || (x + 1 < b.width && b.cells[i + 1].ch == CH_CONT)) { return false }
+    b.scribbled = true
+    if cell.bg.a == 255 {
+        b.cells[i] = cell
+    } else if cell.ch != ' ' || old.ch == 0 || old.ch == ' ' {
+        // A see-through space over text leaves it in place.
+        b.cells[i] = Cell { ch: cell.ch, fg: cell.fg, bg: old.bg, attrs: cell.attrs, link: cell.link }
+    }
+    true
+}
+
 /// Draws one cell with the scissor, opacity and alpha blending applied.
 pub fn Buffer.set_cell(mut b: Buffer, x: i32, y: i32, cell: Cell) {
     if !b.scissor().contains(x, y) { return }
@@ -275,6 +309,9 @@ pub fn Buffer.set_cell(mut b: Buffer, x: i32, y: i32, cell: Cell) {
     let uy = y.to_u32()
     let opacity = b.opacity()
     if opacity == 0 || (cell.fg.a == 0 && cell.bg.a == 0) { return }
+    if opacity == 255 && cell.fg.a == 255 && (cell.bg.a == 255 || cell.bg.a == 0) && surely_narrow(cell.ch) {
+        if b.write_narrow(ux, index_of(b.width, ux, uy), cell) { return }
+    }
     if opacity == 255 && cell.fg.a == 255 && cell.bg.a == 255 {
         b.set_raw(ux, uy, cell)
         return
@@ -290,6 +327,7 @@ pub fn Buffer.set_cell(mut b: Buffer, x: i32, y: i32, cell: Cell) {
     let out = blend_cells(over, dest, b.backdrop)
     // Keeping the right half of a wide glyph: tint it without tearing the glyph apart.
     if out.ch == CH_CONT {
+        b.scribbled = true
         b.cells[index_of(b.width, ux, uy)] = out
         return
     }
@@ -301,6 +339,18 @@ pub fn Buffer.fill_rect(mut b: Buffer, r: Rect, bg: Rgba) {
     let clip = Rect.intersect(b.scissor(), r)
     if clip.is_empty() || bg.a == 0 || b.opacity() == 0 { return }
     let cell = Cell { ch: ' ', fg: WHITE, bg, attrs: 0 }
+    if bg.a == 255 && b.opacity() == 255 {
+        // Only the two ends of a row can cut a wide cell in half.
+        let left = clip.x.to_u32()
+        let right = (clip.x + clip.w - 1).to_u32()
+        for y in clip.y.to_u32()..(clip.y + clip.h).to_u32() {
+            b.set_raw(left, y, cell)
+            if right == left { continue }
+            b.set_raw(right, y, cell)
+            for i in index_of(b.width, left + 1, y)..index_of(b.width, right, y) { b.cells[i] = cell }
+        }
+        return
+    }
     for y in clip.y..clip.y + clip.h {
         for x in clip.x..clip.x + clip.w {
             b.set_cell(x, y, cell)
@@ -314,13 +364,17 @@ pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: 
     let at: u64 = 0
     let col: i32 = 0
     let n = text.len()
+    let bytes: [u8] = text
     let clip = b.scissor()
+    // Plain ASCII in an opaque colour can be written straight into its row.
+    let direct = y >= clip.y && y < clip.y + clip.h && fg.a == 255 && (bg.a == 255 || bg.a == 0) && b.opacity() == 255
+    let row_start = if direct { index_of(b.width, 0, y.to_u32()) } else { 0 }
     while at < n {
-        let first = text.byte(at)
+        let first = bytes[at]
         let code: u32 = 0
         let width: i32 = 1
         let next = at + 1
-        if first < 0x80 && (at + 1 >= n || text.byte(at + 1) < 0x80) {
+        if first < 0x80 && (at + 1 >= n || bytes[at + 1] < 0x80) {
             code = if first < 0x20 || first == 0x7f { ' ' } else { first.to_u32() }
         } else {
             let info = text.cluster_at(at)
@@ -334,6 +388,13 @@ pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: 
         if width == 0 { continue }
         if col + width > max_width { break }
         if x + col >= clip.x + clip.w { break }
+        if direct && code < 0x80 && x + col >= clip.x {
+            let ux = (x + col).to_u32()
+            if b.write_narrow(ux, row_start + ux.to_u64(), Cell { ch: code, fg, bg, attrs, link }) {
+                col += width
+                continue
+            }
+        }
         if width == 2 && (x + col + 1 >= clip.x + clip.w || x + col < clip.x) {
             b.set_cell(x + col, y, Cell { ch: ' ', fg, bg, attrs, link })
             b.set_cell(x + col + 1, y, Cell { ch: ' ', fg, bg, attrs, link })

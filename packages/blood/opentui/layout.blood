@@ -154,6 +154,14 @@ pub struct LayoutNode {
     pub w: f64 = 0.0
     pub h: f64 = 0.0
     cache: Vec<Cached> = []
+    /// The sizes its children were last placed for. Their places still hold for the same ones.
+    placed: Option<Cached> = Option<Cached>.None
+}
+
+/// Drops what was worked out for this box, after something under it changed size.
+pub fn LayoutNode.forget(mut n: LayoutNode) {
+    n.cache.clear()
+    n.placed = .None
 }
 
 @derive(Copy)
@@ -208,6 +216,8 @@ priv fn layout_node(mut nodes: Vec<LayoutNode>, id: u32, set_w: f64, set_h: f64,
         for c in nodes[i].cache {
             if c.w == set_w && c.h == set_h && c.pw == pw && c.ph == ph { return (c.out_w, c.out_h) }
         }
+    } else if nodes[i].placed is .Some(c) && c.w == set_w && c.h == set_h && c.pw == pw && c.ph == ph {
+        return (c.out_w, c.out_h)
     }
     let l = nodes[i].layout
     let border = nodes[i].border
@@ -253,6 +263,8 @@ priv fn layout_node(mut nodes: Vec<LayoutNode>, id: u32, set_w: f64, set_h: f64,
     if !place {
         if nodes[i].cache.len() >= 8 { nodes[i].cache.clear() }
         nodes[i].cache.push(Cached { w: set_w, h: set_h, pw, ph, out_w, out_h })
+    } else {
+        nodes[i].placed = .Some(Cached { w: set_w, h: set_h, pw, ph, out_w, out_h })
     }
     (out_w, out_h)
 }

@@ -4,10 +4,17 @@ namespace opentui
 priv fn round_cell(v: f64) -> i32 { (v + 1000000.5).to_i32() - 1000000 }
 
 /// The layout tree for the visible renderables, and which node each box came from.
-priv struct Frame {
+struct Frame {
     boxes: Vec<LayoutNode> = []
     owners: Vec<u64> = []
+    /// Each node's box, or `NO_BOX` for a node that has none.
+    box_of: Vec<u32> = []
+    /// The size of the buffer it was solved for.
+    width: u32 = 0
+    height: u32 = 0
 }
+
+priv const NO_BOX: u32 = 0xffff_ffff
 
 priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
     let n = ui.nodes[i].layout
@@ -28,6 +35,7 @@ priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
     item.fill = ui.nodes[i].widget is .ScrollBox(_)
     frame.boxes.push(move item)
     frame.owners.push(i)
+    frame.box_of[i] = index
     for c in ui.nodes[i].children {
         let child = c.to_u64()
         if !ui.nodes[child].visible { continue }
@@ -114,12 +122,37 @@ priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
 /// Runs flexbox and gives every visible node its screen rectangle.
 priv fn Ui.arrange(mut ui: Ui) {
     let frame = Frame {}
+    frame.box_of = Vec.filled(ui.nodes.len(), NO_BOX)
     let _ = ui.collect(0, mut frame)
+    ui.frame = move frame
+    ui.solve()
+}
+
+/// Runs flexbox again after only the `resized` texts changed size: everything outside their
+/// ancestors keeps what was worked out for it.
+priv fn Ui.rearrange(mut ui: Ui) {
+    for node in ui.resized {
+        let i = node
+        loop {
+            let box = ui.frame.box_of[i.to_u64()]
+            if box != NO_BOX { ui.frame.boxes[box.to_u64()].forget() }
+            i = ui.nodes[i.to_u64()].parent
+            if i == NO_NODE { break }
+        }
+    }
+    ui.solve()
+}
+
+priv fn Ui.solve(mut ui: Ui) {
+    let frame = std.mem.replace(mut ui.frame, Frame {})
     let w = ui.buffer.width.to_f64()
     let h = ui.buffer.height.to_f64()
     let owners = std.mem.replace(mut frame.owners, [])
     compute_layout(mut frame.boxes, 0, w, h, { id, limit => ui.measure_leaf(owners[id.to_u64()], limit) })
-    for i in 0..ui.nodes.len() { ui.nodes[i].rect = Rect { x: 0, y: 0, w: 0, h: 0 } }
+    for i in 0..ui.nodes.len() {
+        ui.nodes[i].rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+        ui.nodes[i].laid = Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
     let pending: Vec<(u64, f64, f64)> = []
     pending.push((0, 0.0, 0.0))
     while (try pending.pop()).ok() is .Some(entry) {
@@ -134,8 +167,13 @@ priv fn Ui.arrange(mut ui: Ui) {
             w: round_cell(x + frame.boxes[k].w) - left,
             h: round_cell(y + frame.boxes[k].h) - top,
         }
+        ui.nodes[i].laid = ui.nodes[i].rect
         for c in frame.boxes[k].children { pending.push((c.to_u64(), x, y)) }
     }
+    frame.owners = move owners
+    frame.width = ui.buffer.width
+    frame.height = ui.buffer.height
+    ui.frame = move frame
 }
 
 /// Fits scroll offsets and list windows to the sizes layout gave. Returns whether a scrollbar
@@ -144,6 +182,8 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
     let relayout = false
     for i in 0..ui.nodes.len() {
         if !ui.nodes[i].alive { continue }
+        // Only these have anything to fit, and moving a widget out and back is not free.
+        if !(ui.nodes[i].widget is .ScrollBox(_) | .Canvas(_) | .Select(_) | .Tabs(_) | .Editor(_)) { continue }
         let rect = ui.nodes[i].rect
         let w = take_widget(mut ui, i)
         ui.nodes[i].widget = match move w {
@@ -220,13 +260,46 @@ priv fn select_item_rows(s: SelectState) -> i32 {
     std.num.max(1 + (if s.show_description { 1 } else { 0 }) + s.spacing, 1)
 }
 
-/// Lays out and paints the tree into `ui.buffer`.
+/// Makes the next `render` lay out and paint everything again. Every method that changes the view
+/// does this itself where it has to.
+pub fn Ui.touch(mut ui: Ui) { ui.stale = STALE_LAYOUT }
+
+/// Makes the next `render` paint everything again, keeping every node's size and place.
+fn Ui.repaint(mut ui: Ui) { if ui.stale < STALE_PAINT { ui.stale = STALE_PAINT } }
+
+/// Lays out and paints the tree into `ui.buffer`. It redoes only what changed since the last call:
+/// nothing, the rows of some texts, the painting, or layout and painting.
 pub fn Ui.render(mut ui: Ui) {
+    if ui.drag_scrolling() { ui.touch() }
     ui.scroll_drag()
-    // Bars, wrapping and gutters change each other's room; a few rounds settle them.
-    for _ in 0..4 {
-        ui.arrange()
-        if !ui.settle() { break }
+    if ui.frame.width != ui.buffer.width || ui.frame.height != ui.buffer.height { ui.touch() }
+    // Writing to `buffer` or `background` directly also calls for a new painting.
+    let recolor = ui.background != ui.painted_background || ui.buffer.scribbled
+    if ui.stale == STALE_NOTHING && !recolor {
+        if ui.damaged.len() == 0 { return }
+        let damaged = std.mem.replace(mut ui.damaged, [])
+        for i in damaged {
+            let r = ui.nodes[i.to_u64()].rect
+            ui.repair(r.y, r.y + r.h)
+        }
+        ui.buffer.scribbled = false
+        return
+    }
+    let layout = if ui.stale == STALE_LAYOUT {
+        true
+    } else if ui.stale == STALE_SIZES {
+        ui.rearrange()
+        ui.settle()
+    } else {
+        ui.stale == STALE_PAINT && ui.settle()
+    }
+    ui.resized.clear()
+    if layout {
+        // Bars, wrapping and gutters change each other's room; a few rounds settle them.
+        for _ in 0..4 {
+            ui.arrange()
+            if !ui.settle() { break }
+        }
     }
     ui.buffer.clear(ui.background)
     if ui.unwritten { ui.buffer.clear_unwritten() }
@@ -234,6 +307,32 @@ pub fn Ui.render(mut ui: Ui) {
     ui.hits.clear()
     ui.cursor = .None
     ui.paint(0, 0, 0)
+    ui.stale = STALE_NOTHING
+    ui.damaged.clear()
+    ui.painted_background = ui.background
+    ui.buffer.scribbled = false
+    ui.unshown_from = 0
+    ui.unshown_to = ui.buffer.height
+}
+
+/// Repaints rows `from..to`, leaving the rest of the buffer as it is.
+priv fn Ui.repair(mut ui: Ui, from: i32, to: i32) {
+    let top = std.num.max(from, 0)
+    let bottom = std.num.min(to, ui.buffer.height.to_i32())
+    if bottom <= top { return }
+    ui.buffer.clear_rows(top.to_u32(), bottom.to_u32(), ui.background)
+    ui.buffer.push_scissor(Rect { x: 0, y: top, w: ui.buffer.width.to_i32(), h: bottom - top })
+    ui.repairing = true
+    ui.paint(0, 0, 0)
+    ui.repairing = false
+    ui.buffer.pop_scissor()
+    if ui.unshown_to <= ui.unshown_from {
+        ui.unshown_from = top.to_u32()
+        ui.unshown_to = bottom.to_u32()
+    } else {
+        ui.unshown_from = std.num.min(ui.unshown_from, top.to_u32())
+        ui.unshown_to = std.num.max(ui.unshown_to, bottom.to_u32())
+    }
 }
 
 /// The terminal cursor's place after the last `render`, when a text field has focus.
@@ -243,17 +342,22 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     if !ui.nodes[i].visible { return }
     let shift_x = dx + ui.nodes[i].translate_x
     let shift_y = dy + ui.nodes[i].translate_y
-    let base = ui.nodes[i].rect
+    let base = ui.nodes[i].laid
     let r = Rect { x: base.x + shift_x, y: base.y + shift_y, w: base.w, h: base.h }
     // `rect_of` and slider drags want the place on screen; `arrange` starts from layout again.
     ui.nodes[i].rect = r
     let opacity = ui.nodes[i].opacity
     if opacity < 1.0 { ui.buffer.push_opacity(opacity) }
     let focused = ui.focused is .Some(f) && f == id_of(ui, i)
-    let visible_part = Rect.intersect(ui.buffer.scissor(), r)
-    if !visible_part.is_empty() { ui.hits.push(Hit { rect: visible_part, node: i.to_u32() }) }
-
-    ui.paint_self(i, r, focused)
+    let clipped = ui.buffer.scissor()
+    let visible_part = Rect.intersect(clipped, r)
+    // A repair keeps the hits of the whole frame, and only nodes on its rows have anything to draw.
+    if !ui.repairing {
+        if !visible_part.is_empty() { ui.hits.push(Hit { rect: visible_part, node: i.to_u32() }) }
+        ui.paint_self(i, r, focused)
+    } else if r.y < clipped.y + clipped.h && r.y + r.h > clipped.y {
+        ui.paint_self(i, r, focused)
+    }
 
     let clip = ui.nodes[i].layout.overflow == Overflow.Hidden
     let scroll: Option<(Rect, i32, bool, i32)> = match ui.nodes[i].widget {
@@ -269,7 +373,40 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
         _ => .None,
     }
 
-    // Children paint by z-index, ties in the order they were added.
+    if scroll is .Some((inner, top, bar, content)) {
+        ui.buffer.push_scissor(inner)
+        ui.paint_children(i, shift_x, shift_y - top)
+        ui.buffer.pop_scissor()
+        if bar { ui.paint_scrollbar(Rect { x: inner.x + inner.w - 1, y: inner.y, w: 1, h: inner.h }, top, content) }
+    } else {
+        if clip { ui.buffer.push_scissor(r) }
+        ui.paint_children(i, shift_x, shift_y)
+        if clip { ui.buffer.pop_scissor() }
+    }
+    if opacity < 1.0 { ui.buffer.pop_opacity() }
+}
+
+/// Paints the children of `i` by z-index, ties in the order they were added.
+priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
+    let count = ui.nodes[i].children.len()
+    let sorted = true
+    let last: i32 = -2_147_483_647
+    for c in ui.nodes[i].children {
+        let z = ui.nodes[c.to_u64()].z_index
+        if z < last {
+            sorted = false
+            break
+        }
+        last = z
+    }
+    // Mostly they are in order already, and there is nothing to sort.
+    if sorted {
+        for k in 0..count {
+            let child = ui.nodes[i].children[k].to_u64()
+            ui.paint(child, dx, dy)
+        }
+        return
+    }
     let order: Vec<(i32, u64)> = []
     for c in ui.nodes[i].children {
         let child = c.to_u64()
@@ -285,18 +422,7 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
             k -= 1
         }
     }
-
-    if scroll is .Some((inner, top, bar, content)) {
-        ui.buffer.push_scissor(inner)
-        for entry in order { ui.paint(entry.1, shift_x, shift_y - top) }
-        ui.buffer.pop_scissor()
-        if bar { ui.paint_scrollbar(Rect { x: inner.x + inner.w - 1, y: inner.y, w: 1, h: inner.h }, top, content) }
-    } else {
-        if clip { ui.buffer.push_scissor(r) }
-        for entry in order { ui.paint(entry.1, shift_x, shift_y) }
-        if clip { ui.buffer.pop_scissor() }
-    }
-    if opacity < 1.0 { ui.buffer.pop_opacity() }
+    for entry in order { ui.paint(entry.1, dx, dy) }
 }
 
 priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
@@ -306,6 +432,7 @@ priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
 }
 
 priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
+    if ui.nodes[i].widget is .Group { return }
     let layout = ui.nodes[i].layout
     let chosen = ui.highlight_of(i)
     let w = take_widget(mut ui, i)
@@ -659,9 +786,15 @@ priv fn paint_select(mut b: Buffer, r: Rect, s: SelectState, focused: bool) {
         let name_color = if chosen { s.selected_fg } else { base }
         let text_x = r.x + 1 + (if s.show_indicator { 2 } else { 0 })
         let label = if s.show_indicator { if chosen { "\u{25b6} " } else { "  " } } else { "" }
-        let line = "$label${s.options[index].name}"
         let end_x = r.x + r.w
-        draw_until(mut b, r.x + 1, item_y, if item_y == indicator_y { end_x - 1 } else { end_x }, line, name_color)
+        let stop = if item_y == indicator_y { end_x - 1 } else { end_x }
+        // Without a marker to join on, the name is drawn as it is.
+        if label.len() == 0 {
+            draw_until(mut b, r.x + 1, item_y, stop, s.options[index].name, name_color)
+        } else {
+            let line = "$label${s.options[index].name}"
+            draw_until(mut b, r.x + 1, item_y, stop, line, name_color)
+        }
         if s.show_description && item_y + 1 < r.y + r.h {
             let color = if chosen { s.selected_description } else { s.description }
             draw_until(mut b, text_x, item_y + 1, if item_y + 1 == indicator_y { end_x - 1 } else { end_x }, s.options[index].description, color)

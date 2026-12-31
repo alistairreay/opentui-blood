@@ -1,0 +1,13 @@
+/// `retained`: checks that redrawing only what changed gives the same screen as redrawing all of it.
+Package {
+    name: "retained"
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "vt", source: .Blood },
+    ]
+    ffi: Ffi {}
+}

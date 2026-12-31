@@ -9,6 +9,8 @@ const FRAMES: u64 = 2000
 
 struct Scene {
     status: opentui.NodeId
+    title: opentui.NodeId
+    logs: opentui.NodeId
 }
 
 fn label(mut ui: opentui.Ui, parent: opentui.NodeId, content: str) -> opentui.NodeId {
@@ -18,7 +20,7 @@ fn label(mut ui: opentui.Ui, parent: opentui.NodeId, content: str) -> opentui.No
 fn build(mut ui: opentui.Ui) -> Scene {
     let root = ui.root()
     let header = ui.box(root, .{ border: true, border_style: .Rounded, title: "Dashboard", layout: .{ height: .Cells(3.0) } })
-    let _ = label(mut ui, header, "OpenTUI benchmark")
+    let title = label(mut ui, header, "OpenTUI benchmark")
     let body = ui.box(root, .{ layout: .{ flex_direction: .Row, flex_grow: 1.0 } })
     let side = ui.box(body, .{ border: true, title: "Services", layout: .{ width: .Cells(24.0) } })
     let options: Vec<opentui.Choice> = []
@@ -33,7 +35,7 @@ fn build(mut ui: opentui.Ui) -> Scene {
         let _ = label(mut ui, content, "line $i: the quick brown fox jumps over the lazy dog")
     }
     let status = ui.text(root, .{ content: "tick 0", layout: .{ height: .Cells(1.0), flex_shrink: 0.0 } })
-    Scene { status }
+    Scene { status, title, logs }
 }
 
 priv fn env_number(name: str, fallback: u32) -> u32 needs { std.sys.Env } {
@@ -58,6 +60,12 @@ fn time_frames(change: str, cols: u32, rows: u32) -> str needs { std.sys.Env } {
         }
         if change == "all" {
             view.background = opentui.parse_color(if i % 2 == 0 { "#101020" } else { "#201010" })
+        }
+        if change == "scroll" {
+            view.scroll_by(scene.logs, if i % 2 == 0 { -1 } else { 1 })
+        }
+        if change == "layout" {
+            view.set_text(scene.title, if i % 2 == 0 { "OpenTUI benchmark, resized" } else { "OpenTUI benchmark" })
         }
         let n = view.frame(mut screen, i + 1)
         let took = std.perf.now_ns() - start
@@ -87,7 +95,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
         std.sys.Stdio.write_out(out)?
         return
     }
-    for change in ["none", "line", "all"] {
+    for change in ["none", "line", "all", "scroll", "layout"] {
         std.sys.Stdio.write_out("${time_frames(change.clone(), cols, rows)}\n")?
     }
 }

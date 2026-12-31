@@ -12,27 +12,45 @@ cd /tmp/bench && bun add @opentui/core@0.9.19 && bun run.ts /tmp/bench-blood
 
 ## Results
 
-31 December 2026, after porting the rest of the features: 4-core Intel Xeon 2.10 GHz cloud VM, Linux x64, Blood 0.0.28
+31 December 2026, after speeding up drawing: 4-core Intel Xeon 2.10 GHz cloud VM, Linux x64, Blood 0.0.28
 `--release`, Bun 1.4.5, `@opentui/core` 0.9.19. Frames are drawn to memory, so no terminal's speed is included.
+Each figure is the middle of three runs.
 
-| Median time per frame          | Blood 80x24 | Original 80x24 | Blood 200x60 | Original 200x60 |
-| ------------------------------ | ----------- | -------------- | ------------ | --------------- |
-| Nothing changed                | 156 µs      | 66 µs          | 333 µs       | 173 µs          |
-| One line changed               | 158 µs      | 105-110 µs     | 336 µs       | 234-242 µs      |
-| Every cell changed             | 180 µs      | 100-105 µs     | 438 µs       | 313 µs          |
+| Median time per frame           | Blood 80x24 | Original 80x24 |       | Blood 200x60 | Original 200x60 |       |
+| ------------------------------- | ----------- | -------------- | ----- | ------------ | --------------- | ----- |
+| Nothing changed                 | under 1 µs  | 65 µs          | 65x+  | under 1 µs   | 170 µs          | 170x+ |
+| One line changed                | 3 µs        | 90 µs          | 30x   | 4 µs         | 231 µs          | 58x   |
+| Log scrolled by a line          | 38 µs       | 117 µs         | 3.1x  | 148 µs       | 355 µs          | 2.4x  |
+| A title changed size            | 40 µs       | 90 µs          | 2.3x  | 118 µs       | 224 µs          | 1.9x  |
+| Every cell changed (background) | 50 µs       | 96 µs          | 1.9x  | 174 µs       | 312 µs          | 1.8x  |
 
 | Cost of running it             | Blood       | Original      |
 | ------------------------------ | ----------- | ------------- |
-| Launch to first frame, 30 runs | 3 ms        | 135-137 ms    |
-| Peak memory                    | 25-32 MiB   | 70-100 MiB    |
+| Launch to first frame, 30 runs | 3 ms        | 132-138 ms    |
+| Peak memory                    | 28-33 MiB   | 70-109 MiB    |
 | What you ship                  | 0.8 MiB     | Bun (103 MiB) plus 27 MiB of packages |
 
-Why frames are slower here: the port lays out the whole tree every frame, where the original only does so when
-something changed, and it copies every cell into the terminal grid each time. Both are the next things to improve.
+## Where the speed comes from
+
+The first two rows are far ahead because the port now redoes only what changed, not because the same work runs that
+much faster. `bench.ts` asks the original for a frame each time (`renderOnce`), as `main.blood` does with `frame`.
+
+- **Nothing changed:** `render` returns at once and nothing is copied or encoded.
+- **Text that keeps its size:** only that text's rows are repainted and copied to the terminal grid.
+- **Text that changes size:** layout runs again for it and its ancestors; other subtrees keep their places.
+- **Scrolling, colours, focus:** everything is repainted, without running layout.
+- **Anything else** (adding or removing nodes, layout options, input): layout and painting start over, as before.
+
+Every cell changing is the case that gains least. Encoding the frame in Blood's `terminal` package alone takes about
+17 µs at 80x24 and 64 µs at 200x60, which is more than a tenth of the original's whole frame.
+
+Blood's `requires` clauses are checked when the program runs, not proved ahead of it. Adding them to the per-cell and
+per-row functions made no measurable difference, and neither did `--opt 3` or `--lto thin`.
 
 ## The other parts
 
-Each has its own benchmark and notes beside it. Same machine and date; `<` means faster than the original.
+Each has its own benchmark and notes beside it. Same machine and date, measured before the drawing speed-up; `<` means
+faster than the original.
 
 | Work                                    | Blood    | Original |    | Details |
 | --------------------------------------- | -------- | -------- | -- | ------- |

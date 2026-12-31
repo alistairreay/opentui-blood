@@ -122,6 +122,7 @@ priv fn sign_color(c: str) -> Option<Rgba> { if c.len() > 0 { .Some(parse_color(
 
 /// A gutter for the first `code`, `text` or `textarea` added to the returned node.
 pub fn Ui.line_numbers(mut ui: Ui, parent: NodeId, options: LineNumberOptions) -> NodeId {
+    ui.touch()
     let outer = options.layout
     outer.flex_direction = Direction.Row
     outer.height = Size.Auto
@@ -161,12 +162,14 @@ priv fn Ui.edit_lines(mut ui: Ui, id: NodeId, change: (mut LinesState) -> ()) {
 
 /// Colours the row of one line, gutter and text.
 pub fn Ui.set_line_color(mut ui: Ui, id: NodeId, line: i64, color: LineColor) {
+    ui.touch()
     ui.highlight_lines(id, line, line, color)
 }
 
 pub fn Ui.clear_line_color(mut ui: Ui, id: NodeId, line: i64) { ui.clear_highlight_lines(id, line, line) }
 
 pub fn Ui.clear_all_line_colors(mut ui: Ui, id: NodeId) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         s.styles.gutter.clear()
         s.styles.content.clear()
@@ -175,12 +178,14 @@ pub fn Ui.clear_all_line_colors(mut ui: Ui, id: NodeId) {
 
 /// Colours every line from `first` to `last`, both included.
 pub fn Ui.highlight_lines(mut ui: Ui, id: NodeId, first: i64, last: i64, color: LineColor) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         for line in first..last + 1 { s.styles.put_color(line, color) }
     }
 }
 
 pub fn Ui.clear_highlight_lines(mut ui: Ui, id: NodeId, first: i64, last: i64) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         for line in first..last + 1 {
             let _ = s.styles.gutter.remove(line)
@@ -199,6 +204,7 @@ pub fn Ui.line_colors(ui: Ui, id: NodeId, line: i64) -> (Option<Rgba>, Option<Rg
 }
 
 pub fn Ui.set_line_sign(mut ui: Ui, id: NodeId, line: i64, sign: LineSign) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         s.styles.signs.insert(line, Sign {
             before: sign.before.clone(), before_color: sign_color(sign.before_color),
@@ -208,15 +214,18 @@ pub fn Ui.set_line_sign(mut ui: Ui, id: NodeId, line: i64, sign: LineSign) {
 }
 
 pub fn Ui.clear_line_sign(mut ui: Ui, id: NodeId, line: i64) {
+    ui.touch()
     ui.edit_lines(id) { s => { let _ = s.styles.signs.remove(line) } }
 }
 
 pub fn Ui.clear_all_line_signs(mut ui: Ui, id: NodeId) {
+    ui.touch()
     ui.edit_lines(id) { s => s.styles.signs.clear() }
 }
 
 /// Shows other numbers than the lines' own: pairs of a line and its number.
 pub fn Ui.set_line_numbers(mut ui: Ui, id: NodeId, numbers: [(i64, i64)]) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         s.styles.numbers.clear()
         for pair in numbers { s.styles.numbers.insert(pair.0, pair.1) }
@@ -224,6 +233,7 @@ pub fn Ui.set_line_numbers(mut ui: Ui, id: NodeId, numbers: [(i64, i64)]) {
 }
 
 pub fn Ui.set_hide_line_numbers(mut ui: Ui, id: NodeId, lines: [i64]) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         s.styles.hidden.clear()
         for line in lines { let _ = s.styles.hidden.insert(line) }
@@ -232,6 +242,7 @@ pub fn Ui.set_hide_line_numbers(mut ui: Ui, id: NodeId, lines: [i64]) {
 
 /// Replaces every line's colours, signs, number and hidden mark at once.
 pub fn Ui.set_line_styles(mut ui: Ui, id: NodeId, move styles: LineStyles) {
+    ui.touch()
     let next = Option<LineStyles>.Some(move styles)
     ui.edit_lines(id) { s =>
         if std.mem.replace(mut next, .None) is .Some(all) { s.styles = move all }
@@ -239,10 +250,12 @@ pub fn Ui.set_line_styles(mut ui: Ui, id: NodeId, move styles: LineStyles) {
 }
 
 pub fn Ui.set_line_number_offset(mut ui: Ui, id: NodeId, offset: i64) {
+    ui.touch()
     ui.edit_lines(id) { s => { s.offset = offset } }
 }
 
 pub fn Ui.set_gutter_colors(mut ui: Ui, id: NodeId, fg: Option<str> = .None, bg: Option<str> = .None) {
+    ui.touch()
     ui.edit_lines(id) { s =>
         if fg is .Some(c) { s.fg = color_or(c, rgb(0x88, 0x88, 0x88)) }
         if bg is .Some(c) { s.bg = color_or(c, TRANSPARENT) }
@@ -258,6 +271,7 @@ pub fn Ui.gutter_layout(ui: Ui, id: NodeId) -> GutterLayout {
 }
 
 pub fn Ui.set_gutter_layout(mut ui: Ui, id: NodeId, layout: GutterLayout) {
+    ui.touch()
     ui.edit_lines(id) { s => { s.layout = layout } }
 }
 
@@ -270,6 +284,7 @@ pub fn Ui.show_line_numbers(ui: Ui, id: NodeId) -> bool {
 }
 
 pub fn Ui.set_show_line_numbers(mut ui: Ui, id: NodeId, show: bool) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let gutter: u64 = match ui.nodes[i].widget {
         .Lines(s) => s.gutter,
@@ -524,6 +539,7 @@ priv fn Ui.edit_code(mut ui: Ui, id: NodeId, change: (mut CodeState) -> ()) {
 
 /// Changes how a `Code` highlights and wraps.
 pub fn Ui.set_code(mut ui: Ui, id: NodeId, filetype: Option<str> = .None, wrap_mode: Option<WrapMode> = .None, fg: Option<str> = .None) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     ui.with_code(i) { s =>
         if wrap_mode is .Some(mode) && mode != s.wrap {
@@ -544,6 +560,7 @@ pub fn Ui.set_code(mut ui: Ui, id: NodeId, filetype: Option<str> = .None, wrap_m
 /// Shows two `Code`s side by side: a line that wraps in one gets blank rows in the other, and with
 /// `sync_scroll` the wheel moves both.
 pub fn Ui.pair_code(mut ui: Ui, left: NodeId, right: NodeId, sync_scroll: bool = false) {
+    ui.touch()
     ui.edit_code(left) { s =>
         s.pair = .Some(right)
         s.sync_scroll = sync_scroll
@@ -555,6 +572,7 @@ pub fn Ui.pair_code(mut ui: Ui, left: NodeId, right: NodeId, sync_scroll: bool =
 }
 
 pub fn Ui.unpair_code(mut ui: Ui, id: NodeId) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let pair: Option<NodeId> = match ui.nodes[i].widget {
         .Code(s) => s.pair,
@@ -591,6 +609,7 @@ pub fn Ui.code_scroll(ui: Ui, id: NodeId) -> (i32, i32) {
 
 /// Scrolls a `Code` to a column and row, as far as its text goes. Call it after a `render`.
 pub fn Ui.set_code_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let _ = ui.scroll_code(i, .Some(x), .Some(y))
 }

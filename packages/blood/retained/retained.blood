@@ -1,0 +1,237 @@
+/// Two copies of one view get the same random changes. One redraws only what changed; the other is
+/// made to redraw everything. Their cells, hit tests, cursor and terminals must stay equal.
+namespace retained
+
+struct Ids {
+    texts: Vec<opentui.NodeId>
+    boxes: Vec<opentui.NodeId>
+    scrolls: Vec<opentui.NodeId>
+    choosers: Vec<opentui.NodeId>
+    fields: Vec<opentui.NodeId>
+    codes: Vec<opentui.NodeId>
+    canvas: opentui.NodeId
+    slider: opentui.NodeId
+    table: opentui.NodeId
+    added: Vec<opentui.NodeId> = []
+}
+
+struct Side {
+    view: opentui.Ui
+    screen: terminal.Screen
+    term: vt.Terminal
+    ids: Ids
+    revision: u64 = 0
+}
+
+const COLS: u32 = 60
+const ROWS: u32 = 24
+
+fn pick(mut seed: u64, n: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (seed >> 33) % n
+}
+
+fn words(mut seed: u64) -> str {
+    let all = ["tick", "a much longer line of words that will need to wrap somewhere", "ok", "日本語のテキスト", "e\u{301}clair", "",
+        "two\nlines", "tab\there", "x", "👩‍💻 at work", "0123456789012345678901234567890123456789"]
+    let text = all[pick(mut seed, all.len())].clone()
+    if pick(mut seed, 3) == 0 { "$text ${pick(mut seed, 1000)}" } else { text }
+}
+
+fn color(mut seed: u64) -> str {
+    let all = ["#101020", "#201010", "transparent", "#ff880080", "#00ff00", "white"]
+    all[pick(mut seed, all.len())].clone()
+}
+
+fn build(mut view: opentui.Ui) -> Ids {
+    view.clock = .Some(1000)
+    let root = view.root()
+    let header = view.box(root, .{ border: true, title: "Head", layout: .{ height: .Cells(4.0) } })
+    let title = view.text(header, .{ content: "Title" })
+    let fixed = view.text(header, .{ content: "fixed size", layout: .{ height: .Cells(1.0) } })
+    let body = view.box(root, .{ layout: .{ flex_direction: .Row, flex_grow: 1.0 } })
+    let side = view.box(body, .{ border: true, layout: .{ width: .Cells(20.0) } })
+    let options: Vec<opentui.Choice> = []
+    for i in 0..9u64 { options.push(opentui.Choice { name: "item $i", description: "about $i" }) }
+    let select = view.select(side, .{ options: move options, layout: .{ flex_grow: 1.0 } })
+    let input = view.input(side, .{ placeholder: "type" })
+    let slider = view.slider(side, .{ layout: .{ height: .Cells(1.0) } })
+    let main = view.box(body, .{ layout: .{ flex_grow: 1.0 } })
+    let logs = view.scroll_box(main, .{ border: true, title: "Log", sticky_start: .Bottom, layout: .{ flex_grow: 1.0 } })
+    let content = view.content_of(logs)
+    let texts: Vec<opentui.NodeId> = [title, fixed]
+    for i in 0..14u64 { texts.push(view.text(content, .{ content: "line $i of the log" })) }
+    let code = view.code(main, .{ content: "fn main() {\n    let a = 1\n}", filetype: "blood", line_numbers: true })
+    let canvas = view.frame_buffer(main, .{ width: 12, height: 2 })
+    let rows: Vec<Vec<Vec<opentui.Span>>> = []
+    for r in 0..2u64 {
+        let cells: Vec<Vec<opentui.Span>> = []
+        for c in 0..2u64 { cells.push([opentui.Span { text: "c$r$c" }]) }
+        rows.push(move cells)
+    }
+    let table = view.text_table(main, .{ content: move rows })
+    let floating = view.box(root, .{ border: true, background_color: "#33445580", z_index: 2,
+        layout: .{ position: .Absolute, left: .Cells(30.0), top: .Cells(6.0), width: .Cells(14.0), height: .Cells(4.0) } })
+    texts.push(view.text(floating, .{ content: "floating" }))
+    let status = view.text(root, .{ content: "tick 0", layout: .{ height: .Cells(1.0), flex_shrink: 0.0 } })
+    texts.push(status)
+    Ids {
+        texts: move texts,
+        boxes: [header, body, side, main, floating],
+        scrolls: [logs],
+        choosers: [select],
+        fields: [input],
+        codes: [code],
+        canvas, slider, table,
+    }
+}
+
+fn side() -> Side {
+    let view = opentui.Ui.new(COLS, ROWS)
+    let ids = build(mut view)
+    let screen = terminal.Screen.new(terminal.Look { theme: ui.tokens.Theme.Dark, depth: std.sys.ColorDepth.Truecolor, links: true }, COLS.to_u16(), ROWS.to_u16())
+    screen.fit(COLS.to_u16(), ROWS.to_u16())
+    Side { view: move view, screen: move screen, term: vt.Terminal.new(ROWS.to_u64(), COLS.to_u64()), ids: move ids }
+}
+
+fn any(mut seed: u64, ids: Vec<opentui.NodeId>) -> opentui.NodeId { ids[pick(mut seed, ids.len())] }
+
+/// The changes that keep most of the last frame: new text, colours, scrolling and highlights.
+const LIGHT: [u64; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 21, 22, 29]
+
+/// One random change, from all of them or only from `LIGHT`.
+fn change(mut s: Side, mut seed: u64, light: bool) -> u64 {
+    let kind = if light { LIGHT[pick(mut seed, 14)] } else { pick(mut seed, 30) }
+    let v = pick(mut seed, 100)
+    match kind {
+        0 | 1 | 2 | 3 => {
+            let id = any(mut seed, s.ids.texts)
+            let value = words(mut seed)
+            s.view.set_text(id, value)
+        },
+        4 => {
+            let id = any(mut seed, s.ids.texts)
+            // Same length, so often the same size.
+            s.view.set_text(id, "tick ${v % 10}")
+        },
+        5 => {
+            let id = any(mut seed, s.ids.texts)
+            let spans = [opentui.Span { text: words(mut seed), fg: color(mut seed), attrs: (v % 8).to_u16() }, opentui.Span { text: "!", bg: color(mut seed) }]
+            s.view.set_spans(id, spans)
+        },
+        6 => { s.view.background = opentui.parse_color(color(mut seed)) },
+        7 => { s.view.scroll_by(any(mut seed, s.ids.scrolls), v.to_i64().to_i32() % 7 - 3) },
+        8 => { s.view.set_selected(any(mut seed, s.ids.choosers), v % 9) },
+        9 => {
+            let spot = pick(mut seed, 3)
+            let id = if spot == 0 { any(mut seed, s.ids.choosers) } else if spot == 1 { any(mut seed, s.ids.fields) } else { any(mut seed, s.ids.boxes) }
+            s.view.focus(id)
+        },
+        10 => { s.view.blur() },
+        11 => { s.view.set_opacity(any(mut seed, s.ids.boxes), v.to_f64() / 100.0) },
+        12 => { s.view.set_visible(any(mut seed, s.ids.texts), v % 2 == 0) },
+        13 => { s.view.set_translate(any(mut seed, s.ids.texts), (v % 5).to_i64().to_i32() - 2, (v % 3).to_i64().to_i32() - 1) },
+        14 => { s.view.set_z_index(any(mut seed, s.ids.boxes), (v % 4).to_i64().to_i32()) },
+        15 => { s.view.set_box(any(mut seed, s.ids.boxes), .Some(words(mut seed)), .None, .Some(color(mut seed))) },
+        16 => {
+            let x = pick(mut seed, COLS.to_u64()).to_i64().to_i32()
+            let y = pick(mut seed, ROWS.to_u64()).to_i64().to_i32()
+            s.view.mouse(.Press, 0, x, y)
+            if v % 2 == 0 { s.view.mouse(.Drag, 0, x + 5, y + 2) }
+            if v % 3 != 0 { s.view.mouse(.Release, 0, x + 5, y + 2) }
+        },
+        17 => { s.view.mouse(if v % 2 == 0 { .ScrollUp } else { .ScrollDown }, 0, (v % 60).to_i64().to_i32(), 12) },
+        18 => { s.view.type_text(words(mut seed)) },
+        19 => { let _ = s.view.press_key(if v % 2 == 0 { "down" } else { "backspace" }) },
+        20 => { s.view.draw(s.ids.canvas) { b => { let _ = b.draw_text((v % 8).to_i64().to_i32(), 0, "draw ${v % 10}", opentui.WHITE, opentui.TRANSPARENT, 0) } } },
+        21 => { s.view.set_slider(s.ids.slider, v.to_f64()) },
+        22 => { let _ = s.view.buffer.draw_text((v % 50).to_i64().to_i32(), (v % 24).to_i64().to_i32(), "scribble 日", opentui.WHITE, opentui.BLACK, 0) },
+        23 => {
+            if s.ids.added.len() < 4 {
+                let parent = any(mut seed, s.ids.boxes)
+                let made = s.view.text(parent, .{ content: words(mut seed) })
+                s.ids.added.push(made)
+            } else {
+                let made = s.ids.added.remove(0) ?? s.ids.slider
+                s.view.remove(made)
+            }
+        },
+        24 => { s.view.set_text(any(mut seed, s.ids.codes), "let x = ${v}\n// ${words(mut seed)}") },
+        25 => { s.view.set_text(any(mut seed, s.ids.fields), words(mut seed)) },
+        26 => { s.view.set_line_color(any(mut seed, s.ids.codes), (v % 3).to_i64(), .{ gutter: color(mut seed) }) },
+        27 => { s.view.set_layout(any(mut seed, s.ids.boxes), .{ height: .Cells((3 + v % 5).to_f64()), flex_grow: (v % 2).to_f64() }) },
+        28 => { s.view.set_table_content(s.ids.table, [[[opentui.Span { text: words(mut seed) }]]]) },
+        _ => {
+            // Rendering on its own, several times before a frame is shown.
+            s.view.render()
+        },
+    }
+    kind
+}
+
+fn show(mut s: Side) {
+    s.revision += 1
+    let n = s.view.frame(mut s.screen, s.revision)
+    s.term.feed(s.screen.out.view_of()[0..n])
+}
+
+/// What differs between the two views, or an empty string.
+fn difference(a: Side, b: Side) -> str {
+    for y in 0..ROWS {
+        for x in 0..COLS {
+            let p = a.view.buffer.get(x, y)
+            let q = b.view.buffer.get(x, y)
+            let left = a.view.buffer.cell_text(p)
+            let right = b.view.buffer.cell_text(q)
+            if left != right || p.fg != q.fg || p.bg != q.bg || p.attrs != q.attrs || a.view.buffer.link_of(p) != b.view.buffer.link_of(q) {
+                return "cell $x,$y: '$left' and '$right', fg ${p.fg} and ${q.fg}, bg ${p.bg} and ${q.bg}"
+            }
+            let hit_a = a.view.hit(x.to_i64().to_i32(), y.to_i64().to_i32())
+            let hit_b = b.view.hit(x.to_i64().to_i32(), y.to_i64().to_i32())
+            if hit_a != hit_b { return "hit at $x,$y" }
+        }
+    }
+    if a.view.cursor_position() != b.view.cursor_position() { return "cursor" }
+    for id in a.ids.texts {
+        if a.view.rect_of(id) != b.view.rect_of(id) { return "rect ${a.view.rect_of(id)} and ${b.view.rect_of(id)}" }
+    }
+    let left = a.term.format_vt(0)
+    let right = b.term.format_vt(0)
+    if left != right { return "terminals:\n${a.term.format_plain(0)}\n---\n${b.term.format_plain(0)}" }
+    ""
+}
+
+fn run(first: u64, rounds: u64, steps: u64, light: bool) needs { std.test.Asserts } {
+    for round in first..first + rounds {
+        let a = side()
+        let b = side()
+        let seed = round * 7919 + 1
+        let log = ""
+        for step in 0..steps {
+            // Mostly one change at a time, so that the narrow redraws happen on their own.
+            let count = if step % 7 == 0 { pick(mut seed, 4) } else { 1 }
+            for _ in 0..count {
+                // Both sides draw the same random numbers.
+                let copy = seed
+                let kind = change(mut a, mut seed, light)
+                let again = copy
+                let _ = change(mut b, mut again, light)
+                log.push(" $kind")
+            }
+            log.push(" |")
+            show(mut a)
+            b.view.touch()
+            show(mut b)
+            let found = difference(a, b)
+            std.test.assert_msg(found.len() == 0, "round $round step $step: $found\nchanges:$log")
+        }
+    }
+}
+
+test "redrawing only what changed matches redrawing everything" {
+    run(0, 80, 40, false)
+}
+
+test "redrawing only the changed rows and sizes matches redrawing everything" {
+    run(1000, 120, 60, true)
+}

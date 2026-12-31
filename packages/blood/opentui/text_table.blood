@@ -449,6 +449,7 @@ priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
 
 /// A table of styled text, with a border grid and columns that fit the width it is given.
 pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> NodeId {
+    ui.touch()
     let state = TableState { style: table_style(options) }
     fill_table(mut state, options.content)
     let layout = options.layout
@@ -458,6 +459,7 @@ pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> N
 
 /// Replaces a table's rows. Cells that stay the same keep their measurements.
 pub fn Ui.set_table_content(mut ui: Ui, id: NodeId, content: [Vec<Vec<Span>>]) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -472,6 +474,7 @@ pub fn Ui.set_table_content(mut ui: Ui, id: NodeId, content: [Vec<Vec<Span>>]) {
 
 /// Replaces all of a table's options but `id` and `layout`, its content included.
 pub fn Ui.set_table_options(mut ui: Ui, id: NodeId, options: TextTableOptions) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {

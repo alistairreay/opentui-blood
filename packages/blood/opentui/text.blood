@@ -274,6 +274,8 @@ pub struct WrapCache {
     pub partner: i32 = -1
     /// Columns that other text takes on the first line.
     first: i32 = 0
+    /// Set when `sizes` no longer holds every width layout asked about.
+    forgot_sizes: bool = false
 }
 
 pub fn WrapCache.is_wrapped(cache: WrapCache) -> bool { cache.width != -2 }
@@ -285,9 +287,29 @@ pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapM
         if entry.0 == limit { return (entry.1, entry.2) }
     }
     let (w, h) = measure_runs(runs, limit, mode, cache.first)
-    if cache.sizes.len() >= 4 { cache.sizes.clear() }
+    if cache.sizes.len() >= 4 {
+        cache.sizes.clear()
+        cache.forgot_sizes = true
+    }
     cache.sizes.push((limit, w, h))
     (w, h)
+}
+
+/// Whether `runs` measure as the runs this cache holds did, at every width layout asked about.
+pub fn WrapCache.measures_the_same(cache: WrapCache, runs: [Run], mode: WrapMode) -> bool {
+    if cache.partner >= 0 || cache.first != 0 || cache.forgot_sizes { return false }
+    for entry in cache.sizes {
+        let (w, h) = measure_runs(runs, entry.0, mode, 0)
+        if w != entry.1 || h != entry.2 { return false }
+    }
+    true
+}
+
+/// Drops the wrapped lines, keeping the sizes layout asked for.
+pub fn WrapCache.forget_lines(mut cache: WrapCache) {
+    cache.lines.clear()
+    cache.width = -2
+    cache.widest = 0
 }
 
 pub fn WrapCache.wrap(mut cache: WrapCache, runs: [Run], width: i32, mode: WrapMode) {

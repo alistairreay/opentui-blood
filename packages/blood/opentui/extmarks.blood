@@ -251,6 +251,7 @@ priv fn mark_out(m: Mark, offsets: [u32]) -> Extmark {
 /// Marks a range of an `Input`'s or `Textarea`'s text and returns the mark's id, which is never used
 /// again; 0 for a range that ends before it starts. Offsets past the text mean its end.
 pub fn Ui.create_extmark(mut ui: Ui, field: NodeId, options: ExtmarkOptions) -> u32 {
+    ui.touch()
     let made: u32 = 0
     if options.end < options.start { return 0 }
     ui.with_editor(field) { mut e =>
@@ -269,6 +270,7 @@ pub fn Ui.create_extmark(mut ui: Ui, field: NodeId, options: ExtmarkOptions) -> 
 
 /// Removes a mark and leaves its text. Returns whether there was one.
 pub fn Ui.delete_extmark(mut ui: Ui, field: NodeId, id: u32) -> bool {
+    ui.touch()
     let found = false
     ui.with_editor(field) { mut e =>
         let before = e.marks.list.len()
@@ -308,6 +310,7 @@ pub fn Ui.clear_extmarks(mut ui: Ui, field: NodeId) { ui.with_editor(field) { mu
 
 /// The number that stands for `name` as a mark's `type_id` in this field.
 pub fn Ui.register_extmark_type(mut ui: Ui, field: NodeId, name: str) -> u32 {
+    ui.touch()
     let out: u32 = 0
     ui.with_editor(field) { mut e =>
         for i in 0..e.marks.types.len() { if e.marks.types[i] == name { out = i.to_u32() + 1 } }
@@ -329,6 +332,7 @@ pub fn Ui.extmark_type_name(ui: Ui, field: NodeId, type_id: u32) -> str {
 
 /// Moves a text field's cursor to the cell `offset`, or past a virtual mark that is around it.
 pub fn Ui.set_cursor_offset(mut ui: Ui, field: NodeId, offset: u32) {
+    ui.touch()
     ui.drop_pick(field)
     ui.with_editor(field) { mut e =>
         let c = e.cursor

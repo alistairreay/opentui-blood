@@ -501,6 +501,7 @@ pub fn Ui.now_ms(ui: Ui) -> u64 { ui.clock ?? std.perf.now_ns() / 1_000_000 }
 
 /// Starts a selection at a screen cell of a selectable renderable, dropping the one before.
 pub fn Ui.start_selection(mut ui: Ui, id: NodeId, x: i32, y: i32, behavior: SelectionBehavior = .Cell) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if !ui.nodes[i].selectable { return }
     ui.drop_selection()
@@ -530,6 +531,7 @@ priv fn Ui.parent_of(ui: Ui, id: NodeId) -> NodeId {
 /// Moves the free end of the selection to a screen cell. `under` is the renderable there: leaving
 /// the parent of the first one lets the selection spread to the next parent up that holds it.
 pub fn Ui.update_selection(mut ui: Ui, under: Option<NodeId>, x: i32, y: i32, finish_dragging: bool = false) {
+    ui.touch()
     let .Some(taken) = std.mem.replace(mut ui.selecting.current, .None) else { return }
     let s = move taken
     s.focus = (x, y)
@@ -562,6 +564,7 @@ pub fn Ui.update_selection(mut ui: Ui, under: Option<NodeId>, x: i32, y: i32, fi
 
 /// Selects again from where the mouse is, after something moved under a held drag.
 pub fn Ui.request_selection_update(mut ui: Ui) {
+    ui.touch()
     if !ui.is_selecting() { return }
     let x = ui.selecting.pointer_x
     let y = ui.selecting.pointer_y
@@ -590,6 +593,7 @@ priv fn Ui.drop_selection(mut ui: Ui) {
 }
 
 pub fn Ui.clear_selection(mut ui: Ui) {
+    ui.touch()
     ui.drop_selection()
     ui.selecting.last_click = .None
 }
@@ -605,12 +609,14 @@ fn Ui.drop_pick(mut ui: Ui, id: NodeId) {
 /// Sets the colours of selected text in renderables with none of their own. Empty strings swap the
 /// text's colours, as at first.
 pub fn Ui.set_selection_colors(mut ui: Ui, bg: str, fg: str) {
+    ui.touch()
     ui.selecting.bg = color_opt(bg)
     ui.selecting.fg = color_opt(fg)
 }
 
 /// Lets the mouse select a renderable's text, or not.
 pub fn Ui.set_selectable(mut ui: Ui, id: NodeId, selectable: bool) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].selectable = selectable
 }

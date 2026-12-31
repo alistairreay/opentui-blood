@@ -103,12 +103,14 @@ pub fn Ui.reset_stats(mut ui: Ui) {
 
 /// Shows or hides the overlay, in `corner`.
 pub fn Ui.configure_debug_overlay(mut ui: Ui, enabled: bool, corner: DebugOverlayCorner = .BottomRight) {
+    ui.touch()
     ui.stats.overlay = enabled
     ui.stats.corner = corner
 }
 
 /// Returns whether the overlay now shows.
 pub fn Ui.toggle_debug_overlay(mut ui: Ui) -> bool {
+    ui.touch()
     ui.stats.overlay = !ui.stats.overlay
     ui.stats.overlay
 }

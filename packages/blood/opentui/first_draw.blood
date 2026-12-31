@@ -21,6 +21,7 @@ priv struct FirstDrawState {
 /// Shows the time from `Ui.new` to its first paint. (The original counts from the start of the process,
 /// which Blood does not tell; a Blood program reaches `Ui.new` about a millisecond in.)
 pub fn Ui.time_to_first_draw(mut ui: Ui, parent: NodeId, options: TimeToFirstDrawOptions) -> NodeId {
+    ui.touch()
     ui.attach(parent, Node {
         name: options.id.clone(), layout: options.layout, parent: 0,
         widget: Widget.FirstDraw(FirstDrawState { fg: parse_color(options.fg), label: options.label.clone(), precision: options.precision }),
@@ -35,6 +36,7 @@ pub fn Ui.first_draw_ms(ui: Ui, id: NodeId) -> Option<f64> {
 
 /// Forgets the time, so that the next paint sets it again.
 pub fn Ui.reset_first_draw(mut ui: Ui, id: NodeId) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {

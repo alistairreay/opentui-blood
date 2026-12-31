@@ -13,7 +13,7 @@ function build(ctx: any) {
   const root = ctx.root
   const add = <T>(parent: any, node: T): T => (parent.add(node), node)
   const header = add(root, new BoxRenderable(ctx, { border: true, borderStyle: "rounded", title: "Dashboard", height: 3 }))
-  add(header, new TextRenderable(ctx, { content: "OpenTUI benchmark" }))
+  const title = add(header, new TextRenderable(ctx, { content: "OpenTUI benchmark" }))
   const body = add(root, new BoxRenderable(ctx, { flexDirection: "row", flexGrow: 1 }))
   const side = add(body, new BoxRenderable(ctx, { border: true, title: "Services", width: 24 }))
   const options = Array.from({ length: 20 }, (_, i) => ({ name: `service ${i}`, description: `replica set ${i}` }))
@@ -22,7 +22,7 @@ function build(ctx: any) {
   const logs = add(main, new ScrollBoxRenderable(ctx, { border: true, title: "Log", stickyScroll: true, stickyStart: "bottom", flexGrow: 1 }))
   for (let i = 0; i < 100; i++) logs.add(new TextRenderable(ctx, { content: `line ${i}: the quick brown fox jumps over the lazy dog` }))
   const status = add(root, new TextRenderable(ctx, { content: "tick 0", height: 1, flexShrink: 0 }))
-  return { status }
+  return { status, title, logs }
 }
 
 async function timeFrames(change: string) {
@@ -34,6 +34,8 @@ async function timeFrames(change: string) {
     const start = Bun.nanoseconds()
     if (change === "line") scene.status.content = `tick ${i}`
     if (change === "all") renderer.setBackgroundColor(i % 2 === 0 ? "#101020" : "#201010")
+    if (change === "scroll") scene.logs.scrollBy(i % 2 === 0 ? -1 : 1)
+    if (change === "layout") scene.title.content = i % 2 === 0 ? "OpenTUI benchmark, resized" : "OpenTUI benchmark"
     await renderOnce()
     const took = Bun.nanoseconds() - start
     if (i >= WARMUP) {
@@ -57,6 +59,6 @@ if (mode === "first" || mode === "dump") {
   } else console.log("drawn")
   renderer.destroy()
 } else {
-  for (const change of ["none", "line", "all"]) await timeFrames(change)
+  for (const change of ["none", "line", "all", "scroll", "layout"]) await timeFrames(change)
 }
 process.exit(0)

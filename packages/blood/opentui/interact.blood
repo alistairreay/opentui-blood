@@ -7,6 +7,7 @@ pub fn Ui.is_focused(ui: Ui, id: NodeId) -> bool { ui.focused is .Some(f) && f =
 
 /// Takes focus from the focused renderable, committing a changed text field.
 pub fn Ui.blur(mut ui: Ui) {
+    ui.repaint()
     let .Some(id) = ui.focused else { return }
     ui.let_go(id)
     ui.events.push(Event.FocusedRenderable { current: .None, previous: .Some(id) })
@@ -36,6 +37,7 @@ priv fn commit(mut ui: Ui, id: NodeId) {
 }
 
 pub fn Ui.focus(mut ui: Ui, id: NodeId) {
+    ui.repaint()
     if !ui.exists(id) || ui.is_focused(id) { return }
     if !ui.nodes[id.index.to_u64()].focusable { return }
     let previous = ui.focused
@@ -145,6 +147,7 @@ priv fn scroll_state_by(mut s: ScrollState, delta: i32) {
 
 /// Offers a key to the focused renderable. Returns whether it used it.
 pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
+    ui.touch()
     let .Some(id) = ui.focused else { return false }
     if !ui.exists(id) { return false }
     let i = id.index.to_u64()
@@ -205,6 +208,7 @@ pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
 /// Pastes text into the focused text field, or hands it to the app as `Event.Paste` for a focused
 /// frame buffer. Returns whether either took it.
 pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
+    ui.touch()
     let .Some(id) = ui.focused else { return false }
     if !ui.exists(id) { return false }
     let i = id.index.to_u64()
@@ -312,6 +316,8 @@ priv fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32) {
 /// Delivers a mouse event: clicking focuses, dragging over text selects it, the wheel scrolls and
 /// sliders follow the pointer.
 pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {}) {
+    // A pointer that only moves changes nothing here; an app's handlers say what they change.
+    if kind != MouseKind.Move { ui.touch() }
     let press = kind == MouseKind.Press && button == 0
     ui.selecting.pointer_x = x
     ui.selecting.pointer_y = y
@@ -356,6 +362,7 @@ priv fn Ui.press_on(mut ui: Ui, id: NodeId, x: i32, y: i32) {
 }
 
 pub fn Ui.resize(mut ui: Ui, width: u32, height: u32) {
+    ui.touch()
     if width == ui.buffer.width && height == ui.buffer.height { return }
     ui.buffer.resize(width, height)
     ui.events.push(Event.Resize { width, height })
@@ -364,6 +371,7 @@ pub fn Ui.resize(mut ui: Ui, width: u32, height: u32) {
 /// Sends a key through the app first, then to the focused renderable, then hands the app what
 /// came of it. Ctrl-C quits unless the app handles it or `exit_on_ctrl_c` is off.
 pub fn Ui.dispatch_key(mut ui: Ui, key: KeyEvent, on: (mut Ui, Event) -> Action) -> Action {
+    ui.touch()
     let first = on(mut ui, Event.Key(key.clone()))
     if first == Action.Quit { return .Quit }
     if first == Action.Continue {

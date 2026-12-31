@@ -32,6 +32,8 @@ priv struct Node {
     overlay: bool = false
     /// Screen position, set by the last `render`.
     rect: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+    /// The place layout gave it, before scrolling and `translate`. It is kept between frames.
+    laid: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
     widget: Widget
 }
 
@@ -137,7 +139,34 @@ pub struct Ui {
     started: u64 = 0
     /// Cells that nothing is drawn on hold 0, for rows on their way to the scrollback.
     unwritten: bool = false
+    /// What `render` has to redo, one of the `STALE_` levels. A new `Ui` has everything to do.
+    stale: u8 = 3
+    /// Text nodes whose content changed without changing their size: only their rows are repainted.
+    damaged: Vec<u32> = []
+    /// Text nodes that changed size, for `STALE_SIZES`.
+    resized: Vec<u32> = []
+    /// The layout tree of the last frame.
+    frame: Frame = Frame {}
+    painted_background: Rgba = TRANSPARENT
+    /// True while `render` repaints some rows and keeps the rest of the last frame.
+    repairing: bool = false
+    /// The rows painted since `frame` last showed the buffer, `unshown_from..unshown_to`.
+    unshown_from: u32 = 0
+    unshown_to: u32 = 0
+    /// The revision and size of the screen that holds the last frame shown, to copy only new rows.
+    shown_revision: u64 = 0
+    shown_cols: u16 = 0
+    shown_rows: u16 = 0
 }
+
+/// Nothing changed since the last `render`.
+priv const STALE_NOTHING: u8 = 0
+/// Something looks different but every node keeps its size and place.
+priv const STALE_PAINT: u8 = 1
+/// The texts in `resized` changed size: layout runs again for them and their ancestors.
+priv const STALE_SIZES: u8 = 2
+/// Anything may have changed, so layout starts over.
+priv const STALE_LAYOUT: u8 = 3
 
 /// A renderer `width` by `height` cells, with an empty root that fills it.
 pub fn Ui.new(width: u32, height: u32) -> Ui {
@@ -183,6 +212,7 @@ fn Ui.attach(mut ui: Ui, parent: NodeId, move node: Node) -> NodeId {
 
 /// Removes a node and everything under it. The root stays.
 pub fn Ui.remove(mut ui: Ui, id: NodeId) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if i == 0 { return }
     let p = ui.nodes[i].parent.to_u64()
@@ -212,6 +242,7 @@ pub fn Ui.children_of(ui: Ui, id: NodeId) -> Vec<NodeId> {
 
 /// Moves a node to position `at` among its siblings.
 pub fn Ui.move_to(mut ui: Ui, id: NodeId, at: u64) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if i == 0 { return }
     let p = ui.nodes[i].parent.to_u64()
@@ -278,10 +309,12 @@ priv fn text_runs(content: str, spans: [Span], fg: Rgba, bg: Rgba, attrs: u16) -
 
 /// A plain container with no paint of its own.
 pub fn Ui.group(mut ui: Ui, parent: NodeId, layout: Layout) -> NodeId {
+    ui.touch()
     ui.attach(parent, Node { layout, parent: 0, widget: Widget.Group })
 }
 
 pub fn Ui.box(mut ui: Ui, parent: NodeId, options: BoxOptions) -> NodeId {
+    ui.touch()
     ui.attach(parent, Node {
         name: options.id.clone(), layout: options.layout, parent: 0, focusable: options.focusable,
         z_index: options.z_index, opacity: options.opacity, widget: Widget.Box(box_state(options)),
@@ -299,6 +332,7 @@ priv fn text_state(options: TextOptions) -> TextState {
 
 /// Gives a box new options and keeps its children, for views redrawn from state.
 pub fn Ui.update_box(mut ui: Ui, id: NodeId, options: BoxOptions) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if !(ui.nodes[i].widget is .Box(_)) { return }
     ui.nodes[i].layout = options.layout
@@ -310,6 +344,7 @@ pub fn Ui.update_box(mut ui: Ui, id: NodeId, options: BoxOptions) {
 
 /// Gives a `Text` new options.
 pub fn Ui.update_text(mut ui: Ui, id: NodeId, options: TextOptions) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if !(ui.nodes[i].widget is .Text(_)) { return }
     ui.nodes[i].layout = options.layout
@@ -322,6 +357,7 @@ pub fn Ui.update_text(mut ui: Ui, id: NodeId, options: TextOptions) {
 }
 
 pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
+    ui.touch()
     let state = text_state(options)
     ui.attach(parent, Node {
         name: options.id.clone(), layout: options.layout, parent: 0, z_index: options.z_index,
@@ -331,6 +367,7 @@ pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
 }
 
 pub fn Ui.input(mut ui: Ui, parent: NodeId, options: InputOptions) -> NodeId {
+    ui.touch()
     let editor = Editor.new(options.value, false, options.max_length)
     let committed = editor.value()
     let state = EditorState {
@@ -353,6 +390,7 @@ pub fn Ui.input(mut ui: Ui, parent: NodeId, options: InputOptions) -> NodeId {
 }
 
 pub fn Ui.textarea(mut ui: Ui, parent: NodeId, options: TextareaOptions) -> NodeId {
+    ui.touch()
     let editor = Editor.new(options.initial_value, true, 1_000_000)
     editor.cursor = 0
     let committed = editor.value()
@@ -397,6 +435,7 @@ priv fn select_state(o: SelectOptions) -> SelectState {
 }
 
 pub fn Ui.select(mut ui: Ui, parent: NodeId, options: SelectOptions) -> NodeId {
+    ui.touch()
     ui.attach(parent, Node {
         name: options.id.clone(), layout: options.layout, parent: 0, focusable: true,
         widget: Widget.Select(select_state(options)),
@@ -404,6 +443,7 @@ pub fn Ui.select(mut ui: Ui, parent: NodeId, options: SelectOptions) -> NodeId {
 }
 
 pub fn Ui.tab_select(mut ui: Ui, parent: NodeId, options: TabSelectOptions) -> NodeId {
+    ui.touch()
     let state = TabsState {
         options: options.options.clone(),
         tab_width: std.num.max(options.tab_width, 1),
@@ -428,6 +468,7 @@ pub fn Ui.tab_select(mut ui: Ui, parent: NodeId, options: TabSelectOptions) -> N
 }
 
 pub fn Ui.slider(mut ui: Ui, parent: NodeId, options: SliderOptions) -> NodeId {
+    ui.touch()
     let range = options.max - options.min
     let viewport = if options.viewport_size > 0.0 {
         std.num.max(0.01, std.num.min(options.viewport_size, range))
@@ -451,6 +492,7 @@ pub fn Ui.slider(mut ui: Ui, parent: NodeId, options: SliderOptions) -> NodeId {
 /// A scrolling container. Children added to the returned node scroll; give it a height or
 /// `flex_grow`.
 pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> NodeId {
+    ui.touch()
     let frame = box_state(BoxOptions {
         background_color: options.background_color.clone(), border: options.border, border_style: options.border_style,
         border_color: options.border_color.clone(), focused_border_color: options.focused_border_color.clone(),
@@ -498,6 +540,7 @@ priv fn Ui.host_of(ui: Ui, id: NodeId) -> NodeId {
 pub fn Ui.content_of(ui: Ui, id: NodeId) -> NodeId { ui.host_of(id) }
 
 pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> NodeId {
+    ui.touch()
     let colors: Vec<Rgba> = []
     for c in options.colors { colors.push(parse_color(c)) }
     if colors.len() == 0 { colors.push(color_or(options.color, WHITE)) }
@@ -515,6 +558,7 @@ pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> N
 }
 
 pub fn Ui.code(mut ui: Ui, parent: NodeId, options: CodeOptions) -> NodeId {
+    ui.touch()
     let plain = color_or(options.fg, tone_color(.Plain))
     let state = CodeState {
         content: options.content.clone(), filetype: options.filetype.clone(), wrap: options.wrap_mode,
@@ -534,28 +578,33 @@ pub fn Ui.layout_of(ui: Ui, id: NodeId) -> Layout {
 }
 
 pub fn Ui.set_layout(mut ui: Ui, id: NodeId, layout: Layout) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].layout = layout
 }
 
 pub fn Ui.set_visible(mut ui: Ui, id: NodeId, visible: bool) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].visible = visible
     if !visible && ui.focused is .Some(f) && f == id { ui.blur() }
 }
 
 pub fn Ui.set_opacity(mut ui: Ui, id: NodeId, opacity: f64) {
+    ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].opacity = opacity
 }
 
 pub fn Ui.set_z_index(mut ui: Ui, id: NodeId, z_index: i32) {
+    ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].z_index = z_index
 }
 
 /// Moves a node's paint without moving anything else.
 pub fn Ui.set_translate(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].translate_x = x
     ui.nodes[i].translate_y = y
@@ -569,6 +618,28 @@ pub fn Ui.rect_of(ui: Ui, id: NodeId) -> Rect {
 
 fn take_widget(mut ui: Ui, i: u64) -> Widget { std.mem.replace(mut ui.nodes[i].widget, Widget.Group) }
 
+/// Gives text node `i` new runs. If it measures the same at every width layout asked about, layout
+/// stands and only its rows are repainted.
+priv fn Ui.replace_text(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run>) {
+    let same = ui.stale != STALE_LAYOUT && !ui.has_selection() && s.cache.measures_the_same(runs, s.wrap)
+    s.runs = move runs
+    let node = i.to_u32()
+    if !same {
+        s.cache = WrapCache {}
+        if ui.stale != STALE_LAYOUT {
+            ui.stale = STALE_SIZES
+            ui.resized.push(node)
+        }
+        return
+    }
+    s.cache.forget_lines()
+    for k in ui.damaged {
+        if k == node { return }
+    }
+    // Past a few rows it is cheaper to paint the lot.
+    if ui.damaged.len() < 4 { ui.damaged.push(node) } else { ui.repaint() }
+}
+
 /// Replaces the text of a `Text`, `Code`, `Input`, `Textarea` or `AsciiFont`.
 pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
     let .Some(i) = ui.slot(id) else { return }
@@ -576,11 +647,12 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
-            s.runs = text_runs(value, [], s.fg, s.bg, s.attrs)
-            s.cache = WrapCache {}
+            let runs = text_runs(value, [], s.fg, s.bg, s.attrs)
+            ui.replace_text(i, mut s, move runs)
             Widget.Text(move s)
         },
         .Code(state) => {
+            ui.touch()
             let s = move state
             s.content = value.clone()
             s.runs = highlight(value, s.filetype, s.plain, s.theme)
@@ -588,12 +660,14 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
             Widget.Code(move s)
         },
         .Editor(state) => {
+            ui.touch()
             let s = move state
             s.editor.set_value(value)
             ui.drop_pick(id)
             Widget.Editor(move s)
         },
         .Font(state) => {
+            ui.touch()
             let s = move state
             s.text = value.clone()
             let (w2, h2) = measure_font(value, s.font)
@@ -612,8 +686,8 @@ pub fn Ui.set_spans(mut ui: Ui, id: NodeId, spans: [Span]) {
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
-            s.runs = text_runs("", spans, s.fg, s.bg, s.attrs)
-            s.cache = WrapCache {}
+            let runs = text_runs("", spans, s.fg, s.bg, s.attrs)
+            ui.replace_text(i, mut s, move runs)
             Widget.Text(move s)
         },
         other => move other,
@@ -640,6 +714,7 @@ pub fn Ui.selected(ui: Ui, id: NodeId) -> u64 {
 }
 
 pub fn Ui.set_selected(mut ui: Ui, id: NodeId, index: u64) {
+    ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -658,6 +733,7 @@ pub fn Ui.set_selected(mut ui: Ui, id: NodeId, index: u64) {
 }
 
 pub fn Ui.set_options(mut ui: Ui, id: NodeId, options: [Choice]) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -686,6 +762,7 @@ pub fn Ui.slider_value(ui: Ui, id: NodeId) -> f64 {
 }
 
 pub fn Ui.set_slider(mut ui: Ui, id: NodeId, value: f64) {
+    ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -701,6 +778,7 @@ pub fn Ui.set_slider(mut ui: Ui, id: NodeId, value: f64) {
 /// Changes what a slider spans, keeping its value inside. A `viewport_size` at least as big as the
 /// range makes the thumb that big too.
 pub fn Ui.set_slider_range(mut ui: Ui, id: NodeId, min: f64, max: f64, viewport_size: f64) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -718,6 +796,7 @@ pub fn Ui.set_slider_range(mut ui: Ui, id: NodeId, min: f64, max: f64, viewport_
 
 /// Changes a box's title, border colour or background.
 pub fn Ui.set_box(mut ui: Ui, id: NodeId, title: Option<str> = .None, border_color: Option<str> = .None, background_color: Option<str> = .None) {
+    ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -742,6 +821,7 @@ pub fn Ui.scroll_top(ui: Ui, id: NodeId) -> i32 {
 }
 
 pub fn Ui.scroll_to(mut ui: Ui, id: NodeId, top: i32) {
+    ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {

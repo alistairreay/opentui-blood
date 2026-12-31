@@ -28,6 +28,11 @@ fn terminal_color(c: Rgba) -> terminal.Color {
     if c.a == 0 { terminal.Color.Default } else { terminal.Color.Rgb { r: c.r, g: c.g, b: c.b } }
 }
 
+@inline
+priv fn packed_color(c: Rgba) -> u32 {
+    if c.a == 0 { ui.tokens.PackedColor.default().raw() } else { ui.tokens.PackedColor.rgb(c.r, c.g, c.b).raw() }
+}
+
 fn terminal_attr(attrs: u16) -> terminal.Attr {
     if attrs == 0 { return terminal.ATTR_NONE }
     let bits: u16 = 0
@@ -43,30 +48,80 @@ fn terminal_attr(attrs: u16) -> terminal.Attr {
 }
 
 /// Copies the painted buffer into a terminal grid, which diffs it against the last frame.
-pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) {
-    let w = ui.buffer.width
-    let h = ui.buffer.height
+pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) { ui.copy_rows(mut grid, 0, ui.buffer.height) }
+
+/// Copies only the rows painted since the last frame shown on `screen`. `revision` is the one the
+/// frame is about to be presented with; a screen that last showed something else gets every row.
+priv fn Ui.update_screen(mut ui: Ui, mut screen: terminal.Screen, revision: u64) {
+    // A write to the buffer since `render`, by a frame handler say, could be on any row.
+    let held = !ui.buffer.scribbled && screen.cols == ui.shown_cols && screen.rows == ui.shown_rows
+        && screen.drawn is .Some(d) && d.rev == ui.shown_revision
+    let from = if held { ui.unshown_from } else { 0 }
+    let to = if held { std.num.min(ui.unshown_to, ui.buffer.height) } else { ui.buffer.height }
+    ui.copy_rows(mut screen.grid, from, to)
+    ui.shown_revision = revision
+    ui.shown_cols = screen.cols
+    ui.shown_rows = screen.rows
+    ui.unshown_from = 0
+    ui.unshown_to = 0
+}
+
+/// Copies rows `from..to` of the buffer, and places the cursor.
+priv fn Ui.copy_rows(view: Ui, mut grid: terminal.Grid, from: u32, to: u32) {
+    let w = view.buffer.width
     // The grid's slots for the buffer's links.
     let slots: Vec<u64> = []
-    for url in ui.buffer.links { slots.push(terminal.link_slot(mut grid, url)) }
-    for y in 0..h {
+    for url in view.buffer.links { slots.push(terminal.link_slot(mut grid, url)) }
+    // Runs of unlinked ASCII go to the grid a row at a time, packed as it stores them.
+    let lanes_a: Vec<u64> = Vec.filled(w.to_u64(), 0)
+    let lanes_b: Vec<u64> = Vec.filled(w.to_u64(), 0)
+    let fg = WHITE
+    let bg = BLACK
+    let attrs: u16 = 0
+    let packed_b = packed_color(fg).to_u64() | (packed_color(bg).to_u64() << 32)
+    let blank_a = ui.tokens.cell_a(0, 0, 1)
+    let attr_a: u64 = 0
+    for y in from..to {
+        let run: u64 = 0
         for x in 0..w {
-            let cell = ui.buffer.get(x, y)
+            let cell = view.buffer.get(x, y)
+            if cell.ch >= 0x20 && cell.ch < 0x7f && cell.link == 0 {
+                if cell.fg != fg || cell.bg != bg {
+                    fg = cell.fg
+                    bg = cell.bg
+                    packed_b = packed_color(fg).to_u64() | (packed_color(bg).to_u64() << 32)
+                }
+                if cell.attrs != attrs {
+                    attrs = cell.attrs
+                    attr_a = terminal_attr(attrs).bits.to_u64() << ui.tokens.CELL_ATTR_SHIFT
+                }
+                lanes_a[run] = blank_a | attr_a | cell.ch.to_u64()
+                lanes_b[run] = packed_b
+                run += 1
+                continue
+            }
+            if run > 0 {
+                let _ = terminal.put_lanes(mut grid, y.to_u64(), x.to_u64() - run, lanes_a[0..run], lanes_b[0..run])
+                run = 0
+            }
             if cell.ch == CH_CONT { continue }
             let style = terminal.Style { fg: terminal_color(cell.fg), bg: terminal_color(cell.bg), attr: terminal_attr(cell.attrs) }
             if (cell.ch & CH_CLUSTER) != 0 {
-                let text = ui.buffer.cell_text(cell)
+                let text = view.buffer.cell_text(cell)
                 terminal.put_grapheme(mut grid, x.to_u64(), y.to_u64(), text, style)
             } else {
                 terminal.put_char(mut grid, x.to_u64(), y.to_u64(), std.text.Char(cell.ch), style)
             }
             let link = cell.link.to_u64()
             if link > 0 && link <= slots.len() {
-                terminal.set_link(mut grid, x.to_u64(), y.to_u64(), ui.buffer.ch_width(cell.ch).to_u64(), slots[link - 1])
+                terminal.set_link(mut grid, x.to_u64(), y.to_u64(), view.buffer.ch_width(cell.ch).to_u64(), slots[link - 1])
             }
         }
+        if run > 0 {
+            let _ = terminal.put_lanes(mut grid, y.to_u64(), w.to_u64() - run, lanes_a[0..run], lanes_b[0..run])
+        }
     }
-    if ui.cursor is .Some((cx, cy)) {
+    if view.cursor is .Some((cx, cy)) {
         terminal.set_cursor(mut grid, cx.to_u64(), cy.to_u64(), true)
     } else {
         terminal.hide_cursor(mut grid)
@@ -77,7 +132,7 @@ pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) {
 pub fn Ui.frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
     ui.render()
     ui.paint_debug_overlay()
-    ui.present_into(mut screen.grid)
+    ui.update_screen(mut screen, revision)
     screen.present(revision)
 }
 
@@ -317,7 +372,12 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
         }
         let called = std.perf.now_ns()
         view.paint_debug_overlay()
-        view.present_into(mut screen.grid)
+        if split {
+            view.present_into(mut screen.grid)
+            view.shown_revision = 0
+        } else {
+            view.update_screen(mut screen, revision)
+        }
         let cells = screen.enc.stats.cells + screen.enc.stats.erase_cells + screen.enc.stats.rep_cells
         let encoded: u64 = 0
         if split {

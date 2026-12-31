@@ -29,6 +29,7 @@ Workspace {
         "markdown_parity",
         "selection_parity",
         "renderer_parity",
+        "retained",
         "examples/*",
     ]
 }
