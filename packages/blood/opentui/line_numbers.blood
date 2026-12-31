@@ -375,38 +375,30 @@ fn Ui.measure_gutter(mut ui: Ui, owner: u64) -> (f64, f64) {
 /// Wraps code to the width it got, lines up paired panes and follows the number of
 /// rows in each gutter. Returns whether that changed a size.
 fn Ui.settle_lines(mut ui: Ui) -> bool {
-    let relayout = false
+    let panes: Vec<u64> = []
+    let views: Vec<u64> = []
     for i in 0..ui.nodes.len() {
-        let code = ui.nodes[i].widget is .Code(_)
-        if !code && !(ui.nodes[i].widget is .Text(_)) { continue }
-        // Only a gutter needs a text's rows before it paints.
-        if !code && !(ui.nodes[ui.nodes[i].parent.to_u64()].widget is .Lines(_)) { continue }
-        let r = if code { ui.nodes[i].rect } else { content_rect(ui.nodes[i].layout, ui.nodes[i].rect) }
-        let w = take_widget(mut ui, i)
-        ui.nodes[i].widget = match move w {
-            .Code(state) => {
-                let s = move state
-                s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap)
-                Widget.Code(move s)
-            },
-            .Text(state) => {
-                let s = move state
-                s.cache.wrap(s.runs, r.w, s.wrap)
-                Widget.Text(move s)
-            },
-            other => move other,
+        match ui.nodes[i].widget {
+            .Code(_) => panes.push(i),
+            .Lines(_) => views.push(i),
+            _ => {},
         }
     }
-    for i in 0..ui.nodes.len() {
+    let relayout = false
+    for i in panes {
+        let r = ui.nodes[i].rect
+        ui.with_code(i) { s => s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap) }
+    }
+    for i in panes {
         let pair: Option<NodeId> = match ui.nodes[i].widget {
             .Code(s) => s.pair,
             _ => .None,
         }
         if pair is .Some(other) && ui.slot(other) is .Some(k) && i < k && ui.align_panes(i, k) { relayout = true }
     }
-    for i in 0..ui.nodes.len() {
-        if !(ui.nodes[i].widget is .Lines(_)) { continue }
+    for i in views {
         let .Some(target) = ui.lines_target(i) else { continue }
+        ui.wrap_text(target)
         let extent = ui.target_extent(target)
         let w = take_widget(mut ui, i)
         ui.nodes[i].widget = match move w {
@@ -423,6 +415,20 @@ fn Ui.settle_lines(mut ui: Ui) -> bool {
         }
     }
     relayout
+}
+
+/// Wraps a `Text` before it paints, for its gutter.
+priv fn Ui.wrap_text(mut ui: Ui, i: u64) {
+    let r = content_rect(ui.nodes[i].layout, ui.nodes[i].rect)
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.cache.wrap(s.runs, r.w, s.wrap)
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
 }
 
 /// The columns `total` leaves for text beside a code's own line numbers. Without any, nothing wraps.
