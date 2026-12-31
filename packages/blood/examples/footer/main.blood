@@ -1,0 +1,107 @@
+/// A prompt at the bottom of the screen with the answers scrolling away above it into the terminal's own
+/// scrollback, like a chat in a shell. `/help` lists the commands.
+namespace footer
+
+struct App {
+    input: opentui.NodeId
+    status: opentui.NodeId
+    run_shell: bool = false
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let panel = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: "Say something", layout: .{ flex_grow: 1.0 } })
+    let input = ui.input(panel, .{ placeholder: "/help" })
+    let status = ui.text(panel, .{ content: "waiting", fg: "#888888" })
+    ui.focus(input)
+    ui.set_cursor_style(.Line, true)
+    ui.set_terminal_title("footer")
+    App { input, status }
+}
+
+priv fn App.answer(mut app: App, mut ui: opentui.Ui, line: str) -> opentui.Action needs { std.sys.Stdio } {
+    let words = line.split(" ")
+    match words[0].clone() {
+        "/help" => {
+            let _ = ui.print("/title WORDS  /notify WORDS  /tall  /low  /full  /palette  /stats  /shell  /print  /quit\n")
+        },
+        "/title" => ui.set_terminal_title(line[6..line.len()].trim().clone()),
+        "/notify" => {
+            let sent = ui.trigger_notification(line[7..line.len()].trim().clone())
+            ui.set_text(app.status, if sent { "sent" } else { "this terminal takes no notifications" })
+        },
+        "/tall" => ui.set_footer_height(ui.footer_height() + 2),
+        "/low" => ui.set_footer_height(std.num.max(ui.footer_height(), 6) - 2),
+        "/full" => ui.set_screen_mode(if ui.screen_mode() == .SplitFooter { .AlternateScreen } else { .SplitFooter }),
+        "/palette" => ui.request_palette(),
+        "/stats" => { let _ = ui.toggle_debug_overlay() },
+        "/shell" => {
+            app.run_shell = true
+            ui.suspend()
+        },
+        "/print" => {
+            // Anything written to standard output goes above the footer too.
+            let _ = try std.sys.Stdio.write_out("from standard output\n")
+        },
+        "/quit" => return .Quit,
+        _ => {
+            let _ = ui.write_to_scrollback(.{}) { mut ui, root =>
+                let bubble = ui.box(root, .{ border: true, border_style: .Rounded, border_color: "#7aa2f7", layout: .{ align_self: .FlexStart, max_width: .Cells(60.0) } })
+                let _ = ui.text(bubble, .{ content: line.clone() })
+            }
+        },
+    }
+    .Handled
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    match ev {
+        .Submit { value, .. } => {
+            ui.set_text(app.input, "")
+            return if value.len() == 0 { .Handled } else { app.answer(mut ui, value) }
+        },
+        .ThemeMode(mode) => ui.set_text(app.status, if mode == .Dark { "a dark terminal" } else { "a light terminal" }),
+        .Palette => {
+            if ui.palette() is .Some(colors) {
+                let known: u32 = 0
+                for c in colors.palette { if c is .Some(_) { known += 1 } }
+                ui.set_text(app.status, "the terminal told $known of ${colors.palette.len()} colours")
+            }
+        },
+        .Suspended => {
+            if app.run_shell {
+                app.run_shell = false
+                let _ = try {
+                    let shell = std.sys.raw_shell_command_for(std.path.host_flavor(), "echo 'in a shell: exit comes back'; exec sh")?
+                    let _ = std.sys.run_raw_inherit(shell, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+                    true
+                }
+            }
+        },
+        .Resumed => ui.set_text(app.status, "back"),
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let ui = opentui.Ui.new(80, 4)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{ screen_mode: .SplitFooter, footer_height: 4 }) { mut ui, ev => app.on(mut ui, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "what is typed goes above the footer, and a command does its part" {
+    let ui = opentui.Ui.new(40, 4)
+    let app = build(mut ui)
+    for line in ["/title notes", "/tall", "/stats"] {
+        ui.type_text(line)
+        provide { std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemEnv } {
+            let _ = ui.dispatch_key(opentui.KeyEvent.named("return")) { mut ui, ev => app.on(mut ui, ev) }
+        }
+        assert ui.value(app.input) == ""
+    }
+    assert ui.take_raw().contains("notes")
+    assert ui.capture_char_frame().contains("Say something")
+}

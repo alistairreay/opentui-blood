@@ -9,6 +9,6 @@ Package {
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "syntax", source: .Blood },
     ]
-    // No C symbols of its own: `pkg/terminal` talks to the tty through the OS.
-    ffi: Ffi {}
+    // Only to catch standard output above a footer; `pkg/terminal` talks to the tty through the OS.
+    ffi: Ffi { symbols: ["pipe", "dup", "dup2", "close", "read", "fcntl"] }
 }

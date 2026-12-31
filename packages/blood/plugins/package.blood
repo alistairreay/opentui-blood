@@ -1,0 +1,8 @@
+/// `opentui.plugins`: slots that plugins fill, like OpenTUI's `SlotRegistry`, `SlotRenderable` and
+/// `SlotTree`.
+Package {
+    name: "opentui.plugins"
+    caps: [.Env]
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

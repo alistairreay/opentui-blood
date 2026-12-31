@@ -1,0 +1,343 @@
+/// Extmarks: ranges of a text field's text that move with edits, carry a style and data, and can make a
+/// range one unit, such as a mention or a file chip (`lib/extmarks.ts`, `edit-marks.zig`).
+namespace opentui
+
+/// Offsets count terminal cells from the start of the text, with one for each newline.
+pub struct Extmark {
+    pub id: u32
+    pub start: u32
+    /// Exclusive.
+    pub end: u32
+    /// The cursor steps over it, one backspace deletes it, and an edit inside it drops it.
+    pub virtual: bool = false
+    /// Its text's look; with all three unset it paints nothing.
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+    /// Where marks overlap, the highest one shows, and the newest of equals.
+    pub priority: u32 = 0
+    /// See `Ui.register_extmark_type`; 0 for none.
+    pub type_id: u32 = 0
+    pub data: str = ""
+}
+
+pub struct ExtmarkOptions {
+    pub start: u32
+    pub end: u32
+    pub virtual: bool = false
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+    pub priority: u32 = 0
+    pub type_id: u32 = 0
+    pub data: str = ""
+}
+
+/// An extmark as the editor keeps it: a range of clusters.
+priv struct Mark {
+    id: u32
+    from: u64
+    to: u64
+    virtual: bool
+    fg: Option<Rgba>
+    bg: Option<Rgba>
+    fg_text: str
+    bg_text: str
+    attributes: u16
+    priority: u32
+    type_id: u32
+    data: str
+}
+
+priv struct Marks {
+    list: Vec<Mark> = []
+    last_id: u32 = 0
+    types: Vec<str> = []
+}
+
+/// Moves the marks for the clusters `from..to` going. One that goes whole is dropped, and a virtual
+/// one that loses a part.
+fn Editor.marks_deleted(mut e: Editor, from: u64, to: u64) {
+    if e.marks.list.len() == 0 || from >= to { return }
+    let count = to - from
+    e.marks.list.retain { m => m.to <= from || m.from >= to || !(m.virtual || (m.from >= from && m.to <= to)) }
+    for m in mut e.marks.list {
+        if m.to <= from { continue }
+        if m.from >= to {
+            m.from -= count
+            m.to -= count
+        } else {
+            m.to = if m.to > to { m.to - count } else { from }
+            m.from = std.num.min(m.from, from)
+        }
+    }
+}
+
+/// Moves the marks for `count` clusters put in at `at`: at a mark's end they stay outside, strictly inside
+/// they grow it or drop a virtual one.
+fn Editor.marks_inserted(mut e: Editor, at: u64, count: u64) {
+    if e.marks.list.len() == 0 || count == 0 { return }
+    e.marks.list.retain { m => !(m.virtual && m.from < at && at < m.to) }
+    for m in mut e.marks.list {
+        if m.to <= at { continue }
+        if m.from >= at { m.from += count }
+        m.to += count
+    }
+}
+
+/// The mark that colours cluster `k`.
+fn Editor.mark_style(e: Editor, k: u64) -> Option<(Option<Rgba>, Option<Rgba>, u16)> {
+    let top: Option<u64> = .None
+    for i in 0..e.marks.list.len() {
+        let at = e.marks.list[i].from <= k && k < e.marks.list[i].to
+        let styled = e.marks.list[i].fg is .Some(_) || e.marks.list[i].bg is .Some(_) || e.marks.list[i].attributes != 0
+        if !at || !styled { continue }
+        if top is .Some(t) {
+            let old = (e.marks.list[t].priority, e.marks.list[t].id)
+            if e.marks.list[i].priority < old.0 || (e.marks.list[i].priority == old.0 && e.marks.list[i].id < old.1) { continue }
+        }
+        top = .Some(i)
+    }
+    let .Some(t) = top else { return .None }
+    .Some((e.marks.list[t].fg, e.marks.list[t].bg, e.marks.list[t].attributes))
+}
+
+fn Editor.has_virtual(e: Editor) -> bool {
+    for m in e.marks.list { if m.virtual { return true } }
+    false
+}
+
+/// The cell offset where each cluster starts, and the end of the text last.
+priv fn Editor.offsets(e: Editor) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u32 = 0
+    for c in e.text {
+        out.push(at)
+        at += if c == "\n" { 1 } else { cluster_width(c).to_u32() }
+    }
+    out.push(at)
+    out
+}
+
+/// The cluster that covers `offset`.
+priv fn index_of_offset(offsets: [u32], offset: u32) -> u64 {
+    let n = offsets.len() - 1
+    let i: u64 = 0
+    while i < n && offsets[i] < offset { i += 1 }
+    if i > 0 && offsets[i] > offset { i - 1 } else { i }
+}
+
+/// The oldest virtual mark that covers `at` and lies within `least..most`, in clusters.
+priv fn Editor.oldest_virtual(e: Editor, at: u64, least: u64, most: u64) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    let id = std.u32.MAX
+    for m in e.marks.list {
+        if m.virtual && m.id < id && m.from <= at && at < m.to && m.from >= least && m.to <= most {
+            found = .Some((m.from, m.to))
+            id = m.id
+        }
+    }
+    found
+}
+
+/// The first place from `at`, toward the end or the start, that no virtual mark surrounds.
+priv fn Editor.outside(e: Editor, at: u64, to_end: bool) -> u64 {
+    let x = at
+    let moved = true
+    while moved {
+        moved = false
+        for m in e.marks.list {
+            if m.virtual && m.from < x && x < m.to {
+                x = if to_end { m.to } else { m.from }
+                moved = true
+            }
+        }
+    }
+    x
+}
+
+/// One cluster before the marks that surround `start`, so Left steps over one chip.
+priv fn Editor.unit_before(e: Editor, start: u64) -> u64 {
+    let s = e.outside(start, false)
+    let p = s.saturating_sub(1)
+    if e.oldest_virtual(p, 0, std.u64.MAX) is .Some(_) { s } else { p }
+}
+
+/// Where the cursor goes when it stands inside a virtual mark: to its end for `delta` above 0, its start
+/// for below, and the nearer one for 0.
+priv fn Editor.keep_outside(mut e: Editor, delta: i32) {
+    let start = e.outside(e.cursor, false)
+    if start == e.cursor { return }
+    let end = e.outside(e.cursor, true)
+    let offsets = e.offsets()
+    let near_end = offsets[end] - offsets[e.cursor] <= offsets[e.cursor] - offsets[start]
+    e.cursor = if delta > 0 || (delta == 0 && near_end) { end } else { start }
+}
+
+/// Moves, or deletes, around virtual marks. Returns whether the text changed, or `None` for an action that
+/// does not mind them.
+fn Editor.apply_atomic(mut e: Editor, action: EditAction, width: i32, wrap: WrapMode) -> Option<bool> {
+    let c = e.cursor
+    let n = e.text.len()
+    let most = std.u64.MAX
+    match action {
+        .MoveRight => {
+            // From one cell before a mark the original goes to the mark's end too.
+            let next = if c < n && (e.text[c] == "\n" || cluster_width(e.text[c]) == 1) { e.oldest_virtual(c + 1, c, most) } else { Option<(u64, u64)>.None }
+            let here = e.oldest_virtual(c, c, most)
+            let mark = if here is .Some(_) { here } else { next }
+            e.move_to(if mark is .Some(m) { m.1 } else { c + 1 }, false)
+            e.keep_outside(1)
+        },
+        .MoveLeft => {
+            let mark = if c > 0 { e.oldest_virtual(c - 1, 0, c) } else { Option<(u64, u64)>.None }
+            e.move_to(if mark is .Some(m) { e.unit_before(m.0) } else { c.saturating_sub(1) }, false)
+            e.keep_outside(-1)
+        },
+        .MoveUp | .MoveDown => {
+            let down = action == EditAction.MoveDown
+            e.vertical(if down { 1 } else { -1 }, false, width, wrap)
+            let at = e.cursor
+            if e.oldest_virtual(at, 0, most) is .Some((from, to)) {
+                let p = from.saturating_sub(1)
+                let end = e.outside(to, true)
+                let offsets = e.offsets()
+                let near_start = offsets[at] - offsets[from] < offsets[to] - offsets[at]
+                let back = if near_start { !down || p > c } else { !down && end >= c }
+                e.cursor = if back { e.outside(p, down) } else { end }
+            }
+            e.keep_outside(if down { 1 } else { -1 })
+            if e.cursor != at { e.goal = .None }
+        },
+        .Backspace | .Delete => {
+            let mark = if action == EditAction.Delete { e.oldest_virtual(c, c, most) }
+                else if c > 0 { e.oldest_virtual(c - 1, 0, c) }
+                else { Option<(u64, u64)>.None }
+            let (from, to) = if mark is .Some(m) { m }
+                else if action == EditAction.Delete { (c, std.num.min(c + 1, n)) }
+                else { (c.saturating_sub(1), c) }
+            if to <= from { return .Some(false) }
+            e.snapshot()
+            e.remove_range(from, to)
+            e.keep_outside(0)
+            return .Some(true)
+        },
+        _ => return .None,
+    }
+    .Some(false)
+}
+
+/// Runs `with` on a text field's editor.
+priv fn Ui.with_editor(mut ui: Ui, id: NodeId, with: (mut Editor) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            with(mut s.editor)
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+priv fn mark_out(m: Mark, offsets: [u32]) -> Extmark {
+    Extmark {
+        id: m.id, start: offsets[m.from], end: offsets[m.to], virtual: m.virtual, fg: m.fg_text.clone(), bg: m.bg_text.clone(),
+        attributes: m.attributes, priority: m.priority, type_id: m.type_id, data: m.data.clone(),
+    }
+}
+
+/// Marks a range of an `Input`'s or `Textarea`'s text and returns the mark's id, which is never used
+/// again; 0 for a range that ends before it starts. Offsets past the text mean its end.
+pub fn Ui.create_extmark(mut ui: Ui, field: NodeId, options: ExtmarkOptions) -> u32 {
+    let made: u32 = 0
+    if options.end < options.start { return 0 }
+    ui.with_editor(field) { mut e =>
+        let offsets = e.offsets()
+        e.marks.last_id += 1
+        made = e.marks.last_id
+        let from = index_of_offset(offsets, options.start)
+        e.marks.list.push(Mark {
+            id: made, from, to: std.num.max(index_of_offset(offsets, options.end), from), virtual: options.virtual,
+            fg: color_opt(options.fg), bg: color_opt(options.bg), fg_text: options.fg.clone(), bg_text: options.bg.clone(),
+            attributes: options.attributes, priority: options.priority, type_id: options.type_id, data: options.data.clone(),
+        })
+    }
+    made
+}
+
+/// Removes a mark and leaves its text. Returns whether there was one.
+pub fn Ui.delete_extmark(mut ui: Ui, field: NodeId, id: u32) -> bool {
+    let found = false
+    ui.with_editor(field) { mut e =>
+        let before = e.marks.list.len()
+        e.marks.list.retain { m => m.id != id }
+        found = e.marks.list.len() < before
+    }
+    found
+}
+
+/// Every mark of the field, by where it starts.
+pub fn Ui.extmarks(ui: Ui, field: NodeId) -> Vec<Extmark> {
+    let out: Vec<Extmark> = []
+    let .Some(i) = ui.slot(field) else { return out }
+    let .Editor(s) = ui.nodes[i].widget else { return out }
+    let offsets = s.editor.offsets()
+    for m in s.editor.marks.list { out.push(mark_out(m, offsets)) }
+    out.sort_by { (a: Extmark, b: Extmark) -> Ordering => if a.start == b.start { a.id.cmp(b.id) } else { a.start.cmp(b.start) } }
+    out
+}
+
+/// The mark `id` of the field, while it stands.
+pub fn Ui.extmark(ui: Ui, field: NodeId, id: u32) -> Option<Extmark> {
+    let all = ui.extmarks(field)
+    for m in move all { if m.id == id { return .Some(m) } }
+    .None
+}
+
+/// The marks that cover the cell `offset`.
+pub fn Ui.extmarks_at(ui: Ui, field: NodeId, offset: u32) -> Vec<Extmark> {
+    let out = ui.extmarks(field)
+    out.retain { m => offset >= m.start && offset < m.end }
+    out
+}
+
+/// Removes every mark of the field.
+pub fn Ui.clear_extmarks(mut ui: Ui, field: NodeId) { ui.with_editor(field) { mut e => e.marks.list.clear() } }
+
+/// The number that stands for `name` as a mark's `type_id` in this field.
+pub fn Ui.register_extmark_type(mut ui: Ui, field: NodeId, name: str) -> u32 {
+    let out: u32 = 0
+    ui.with_editor(field) { mut e =>
+        for i in 0..e.marks.types.len() { if e.marks.types[i] == name { out = i.to_u32() + 1 } }
+        if out == 0 {
+            e.marks.types.push(name.clone())
+            out = e.marks.types.len().to_u32()
+        }
+    }
+    out
+}
+
+/// The name registered for a mark's `type_id`, or an empty string.
+pub fn Ui.extmark_type_name(ui: Ui, field: NodeId, type_id: u32) -> str {
+    let .Some(i) = ui.slot(field) else { return "" }
+    let .Editor(s) = ui.nodes[i].widget else { return "" }
+    let k = type_id.to_u64()
+    if k == 0 || k > s.editor.marks.types.len() { "" } else { s.editor.marks.types[k - 1].clone() }
+}
+
+/// Moves a text field's cursor to the cell `offset`, or past a virtual mark that is around it.
+pub fn Ui.set_cursor_offset(mut ui: Ui, field: NodeId, offset: u32) {
+    ui.drop_pick(field)
+    ui.with_editor(field) { mut e =>
+        let c = e.cursor
+        let to = index_of_offset(e.offsets(), offset)
+        e.unselect()
+        e.goal = .None
+        e.cursor = to
+        e.keep_outside(if to > c { 1 } else if to < c { -1 } else { 0 })
+    }
+}
+
+fn Editor.has_marks(e: Editor) -> bool { e.marks.list.len() > 0 }

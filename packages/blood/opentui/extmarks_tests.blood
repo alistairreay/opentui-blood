@@ -1,0 +1,44 @@
+namespace opentui
+
+test "marks move with edits, and undo brings them back" {
+    let ui = Ui.new(40, 5)
+    let area = ui.textarea(ui.root(), .{ initial_value: "hello @anna ok" })
+    ui.focus(area)
+    let id = ui.create_extmark(area, .{ start: 6, end: 11, virtual: true, fg: "#ff0000", data: "user:1" })
+    ui.type_text("x ")
+    let .Some(mark) = ui.extmark(area, id) else { assert false; return }
+    assert mark.start == 8 && mark.end == 13 && mark.data == "user:1"
+    // Right steps over it, and backspace takes it whole.
+    ui.set_cursor_offset(area, 8)
+    let _ = ui.press_key("right")
+    assert ui.cursor_offset(area) == .Some(13)
+    let _ = ui.press_key("backspace")
+    assert ui.value(area) == "x hello  ok" && ui.extmark(area, id) is .None
+    let _ = ui.press_key("ctrl+-")
+    assert ui.value(area) == "x hello @anna ok" && ui.extmark(area, id) is .Some(_)
+}
+
+test "the highest mark colours its text" {
+    let ui = Ui.new(20, 1)
+    let area = ui.textarea(ui.root(), .{ initial_value: "abcdef", layout: .{ height: .Cells(1.0) } })
+    let _ = ui.create_extmark(area, .{ start: 0, end: 4, fg: "#ff0000", priority: 1 })
+    let _ = ui.create_extmark(area, .{ start: 2, end: 6, bg: "#0000ff", attributes: BOLD })
+    let _ = ui.create_extmark(area, .{ start: 0, end: 6 })
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == rgb(255, 0, 0) && ui.buffer.get(3, 0).fg == rgb(255, 0, 0)
+    assert ui.buffer.get(3, 0).attrs == 0
+    assert ui.buffer.get(4, 0).fg == WHITE && ui.buffer.get(4, 0).bg == rgb(0, 0, 255) && ui.buffer.get(4, 0).attrs == BOLD
+}
+
+test "types have names, and marks can be found and removed" {
+    let ui = Ui.new(20, 1)
+    let field = ui.input(ui.root(), .{ value: "one two" })
+    let kind = ui.register_extmark_type(field, "chip")
+    assert ui.register_extmark_type(field, "chip") == kind && ui.extmark_type_name(field, kind) == "chip"
+    let id = ui.create_extmark(field, .{ start: 4, end: 99, type_id: kind })
+    assert ui.extmarks_at(field, 5).len() == 1 && ui.extmarks_at(field, 1).len() == 0
+    assert ui.create_extmark(field, .{ start: 3, end: 2 }) == 0
+    assert ui.delete_extmark(field, id) && !ui.delete_extmark(field, id)
+    ui.set_text(field, "new")
+    assert ui.extmarks(field).len() == 0
+}

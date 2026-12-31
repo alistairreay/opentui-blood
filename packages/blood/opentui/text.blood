@@ -97,12 +97,12 @@ priv fn may_break(kind: u8, next: u8) -> bool {
 
 /// Where clusters of the given widths and kinds wrap: each row's first and end index. A row
 /// ends before its newline. Spaces that do not fit, or that would start a wrapped row, are dropped
-/// unless `keep_spaces`, as in a text field.
-pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_spaces: bool = false) -> Vec<(u64, u64)> {
+/// unless `keep_spaces`, as in a text field. The first row has `first` columns less, which other text took.
+pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_spaces: bool = false, first: i32 = 0) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let n = widths.len()
     let start: u64 = 0
-    let used: i32 = 0
+    let used = first
     let i: u64 = 0
     // Where the source line starts, and whether anything but indentation came since.
     let line_start: u64 = 0
@@ -123,7 +123,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_sp
             continue
         }
         if mode == WrapMode.Char {
-            if used + widths[i] > width && i > start {
+            if used + widths[i] > width && (i > start || (i == 0 && first > 0)) {
                 out.push((start, i))
                 start = i
                 used = 0
@@ -140,7 +140,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_sp
                 used = 0
                 continue
             }
-            if used + widths[i] > width && i > start {
+            if used + widths[i] > width && (i > start || (i == 0 && first > 0)) {
                 out.push((start, i))
                 start = i
                 used = 0
@@ -169,7 +169,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_sp
             continue
         }
         while i < end {
-            if used + widths[i] > width && i > start {
+            if used + widths[i] > width && (i > start || (i == 0 && first > 0)) {
                 out.push((start, i))
                 start = i
                 used = 0
@@ -201,7 +201,7 @@ pub struct Line {
 }
 
 /// The runs broken into visual lines `width` columns wide.
-pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
+pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec<Line> {
     let clusters: Vec<str> = []
     let owners: Vec<u64> = []
     let widths: Vec<i32> = []
@@ -220,7 +220,7 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
             owners.push(r)
         }
     }
-    let rows = wrap_rows(widths, kinds, width, mode)
+    let rows = wrap_rows(widths, kinds, width, mode, false, first)
     let lines: Vec<Line> = []
     let source: i32 = 0
     let offset: i32 = 0
@@ -253,8 +253,8 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
 }
 
 /// The columns and rows the text wants when it may be at most `limit` wide (negative: no limit).
-pub fn measure_runs(runs: [Run], limit: i32, mode: WrapMode) -> (i32, i32) {
-    let lines = wrap_runs(runs, limit, mode)
+pub fn measure_runs(runs: [Run], limit: i32, mode: WrapMode, first: i32 = 0) -> (i32, i32) {
+    let lines = wrap_runs(runs, limit, mode, first)
     let widest: i32 = 0
     for line in lines { widest = std.num.max(widest, line.width) }
     (widest, lines.len().to_i32())
@@ -272,6 +272,8 @@ pub struct WrapCache {
     pub widest: i32 = 0
     /// The width of the pane these lines were lined up with, or -1.
     pub partner: i32 = -1
+    /// Columns that other text takes on the first line.
+    first: i32 = 0
 }
 
 pub fn WrapCache.is_wrapped(cache: WrapCache) -> bool { cache.width != -2 }
@@ -282,7 +284,7 @@ pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapM
     for entry in cache.sizes {
         if entry.0 == limit { return (entry.1, entry.2) }
     }
-    let (w, h) = measure_runs(runs, limit, mode)
+    let (w, h) = measure_runs(runs, limit, mode, cache.first)
     if cache.sizes.len() >= 4 { cache.sizes.clear() }
     cache.sizes.push((limit, w, h))
     (w, h)
@@ -290,7 +292,7 @@ pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapM
 
 pub fn WrapCache.wrap(mut cache: WrapCache, runs: [Run], width: i32, mode: WrapMode) {
     if cache.width == width { return }
-    cache.lines = wrap_runs(runs, width, mode)
+    cache.lines = wrap_runs(runs, width, mode, cache.first)
     cache.width = width
     cache.partner = -1
     cache.widest = 0

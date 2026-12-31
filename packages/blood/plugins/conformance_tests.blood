@@ -1,0 +1,158 @@
+/// The vectors of `core/src/plugins/slots.conformance.json`, as Blood values.
+namespace opentui.plugins
+
+test "slot_path_contains, the original's vectors" {
+    assert slot_path_contains("side", "side.child") == true
+    assert slot_path_contains("side", "side.child.leaf") == true
+    assert slot_path_contains("side", "sidebar") == false
+    assert slot_path_contains("side", "side") == false
+    assert slot_path_contains("side.child", "side") == false
+    assert slot_path_contains("", "side") == false
+}
+
+priv fn mounted_paths(name: str) -> Vec<str> {
+    if name == "footer" { return ["prompt.footer", "prompt.footer.status", "prompt.footer.file"] }
+    if name == "tree" { return ["prompt.footer", "prompt.footer.left", "prompt.footer.left.mode", "prompt.footer.right", "prompt.footer.right.directory", "prompt.footer.right.model", "prompt.footer.right.tokens"] }
+    if name == "side" { return ["side", "side.child", "sidebar"] }
+    if name == "app" { return ["app", "home.footer", "home.footer.status", "prompt.footer", "prompt.footer.status", "prompt.footer.file", "session.composer.top", "session.panel", "sidebar.content", "sidebar.footer"] }
+    []
+}
+
+priv fn at(kind: SlotPlacementKind, target: str) -> SlotPlacement { SlotPlacement { kind, target: target.clone() } }
+
+priv fn sorted(move r: SlotResolution) -> SlotResolution {
+    r.placed.sort_by_key({ p => p.path.clone() })
+    r
+}
+
+test "resolve: no claims" {
+    let claims: Vec<SlotPlacement> = []
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution {  }
+}
+
+test "resolve: prepend and append land inside, several in order" {
+    let claims: Vec<SlotPlacement> = [at(.Append, "prompt.footer"), at(.Prepend, "prompt.footer"), at(.Append, "prompt.footer")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer", prepend: [1u64], append: [0u64, 2u64] }] }
+}
+
+test "resolve: before and after anchor to a path" {
+    let claims: Vec<SlotPlacement> = [at(.After, "prompt.footer.status"), at(.Before, "prompt.footer.status")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.status", before: [1u64], after: [0u64] }] }
+}
+
+test "resolve: a missing target appends to the nearest mounted ancestor" {
+    let claims: Vec<SlotPlacement> = [at(.After, "prompt.footer.tokens")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer", append: [0u64] }], degraded: [SlotDegraded { claim: 0u64, to: "prompt.footer" }] }
+}
+
+test "resolve: an additive claim with no mounted ancestor is suppressed" {
+    let claims: Vec<SlotPlacement> = [at(.Append, "session.composer.top")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { suppressed: [SlotSuppressed { claim: 0u64 }] }
+}
+
+test "resolve: a missing replace is suppressed, never degraded" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.tokens")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { suppressed: [SlotSuppressed { claim: 0u64 }] }
+}
+
+test "resolve: a replace keeps the outside anchors of its boundary" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.status"), at(.After, "prompt.footer.status")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.status", after: [1u64], replace: .Some(0u64) }] }
+}
+
+test "resolve: inside claims on a replaced boundary are suppressed" {
+    let claims: Vec<SlotPlacement> = [at(.Append, "prompt.footer"), at(.Replace, "prompt.footer"), at(.Prepend, "prompt.footer")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer", replace: .Some(1u64) }], suppressed: [SlotSuppressed { claim: 0u64, by: .Some(1u64) }, SlotSuppressed { claim: 2u64, by: .Some(1u64) }] }
+}
+
+test "resolve: same target: the last replace wins over each one before it" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.status"), at(.Replace, "prompt.footer.status"), at(.Replace, "prompt.footer.status")]
+    let got = sorted(resolve_slot_claims(mounted_paths("footer"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.status", replace: .Some(2u64) }], suppressed: [SlotSuppressed { claim: 0u64, by: .Some(2u64) }, SlotSuppressed { claim: 1u64, by: .Some(2u64) }] }
+}
+
+test "resolve: a container replace suppresses its subtree" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.right"), at(.After, "prompt.footer.right.model"), at(.Replace, "prompt.footer.right.tokens")]
+    let got = sorted(resolve_slot_claims(mounted_paths("tree"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.right", replace: .Some(0u64) }], suppressed: [SlotSuppressed { claim: 2u64, by: .Some(0u64) }, SlotSuppressed { claim: 1u64, by: .Some(0u64) }] }
+}
+
+test "resolve: hierarchy beats order: an ancestor replace first" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.right"), at(.Replace, "prompt.footer.right.model")]
+    let got = sorted(resolve_slot_claims(mounted_paths("tree"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.right", replace: .Some(0u64) }], suppressed: [SlotSuppressed { claim: 1u64, by: .Some(0u64) }] }
+}
+
+test "resolve: hierarchy beats order: an ancestor replace last wins over each replace inside it" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.right.model"), at(.Replace, "prompt.footer.right.model"), at(.Replace, "prompt.footer.right")]
+    let got = sorted(resolve_slot_claims(mounted_paths("tree"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.right", replace: .Some(2u64) }], suppressed: [SlotSuppressed { claim: 0u64, by: .Some(2u64) }, SlotSuppressed { claim: 1u64, by: .Some(2u64) }] }
+}
+
+test "resolve: a root replace suppresses every inside claim" {
+    let claims: Vec<SlotPlacement> = [at(.Append, "prompt.footer"), at(.Replace, "prompt.footer")]
+    let got = sorted(resolve_slot_claims(mounted_paths("tree"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer", replace: .Some(1u64) }], suppressed: [SlotSuppressed { claim: 0u64, by: .Some(1u64) }] }
+}
+
+test "resolve: a degraded claim inside a replaced boundary is suppressed" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "prompt.footer.right"), at(.After, "prompt.footer.right.gone")]
+    let got = sorted(resolve_slot_claims(mounted_paths("tree"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.right", replace: .Some(0u64) }], suppressed: [SlotSuppressed { claim: 1u64, by: .Some(0u64) }] }
+}
+
+test "resolve: anchors on a container wrap it" {
+    let claims: Vec<SlotPlacement> = [at(.Before, "prompt.footer.right"), at(.After, "prompt.footer.right")]
+    let got = sorted(resolve_slot_claims(mounted_paths("tree"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "prompt.footer.right", before: [0u64], after: [1u64] }] }
+}
+
+test "resolve: replace suppresses its contents in any order (0)" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "side"), at(.Replace, "side.child"), at(.Append, "side"), at(.Before, "side"), at(.Append, "sidebar"), at(.Replace, "side")]
+    let got = sorted(resolve_slot_claims(mounted_paths("side"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "side", before: [3u64], replace: .Some(5u64) }, SlotPlaced { path: "sidebar", append: [4u64] }], suppressed: [SlotSuppressed { claim: 0u64, by: .Some(5u64) }, SlotSuppressed { claim: 1u64, by: .Some(5u64) }, SlotSuppressed { claim: 2u64, by: .Some(5u64) }] }
+}
+
+test "resolve: replace suppresses its contents in any order (1)" {
+    let claims: Vec<SlotPlacement> = [at(.Replace, "side.child"), at(.Append, "side"), at(.Before, "side"), at(.Append, "sidebar"), at(.Replace, "side"), at(.Replace, "side")]
+    let got = sorted(resolve_slot_claims(mounted_paths("side"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "side", before: [2u64], replace: .Some(5u64) }, SlotPlaced { path: "sidebar", append: [3u64] }], suppressed: [SlotSuppressed { claim: 4u64, by: .Some(5u64) }, SlotSuppressed { claim: 0u64, by: .Some(5u64) }, SlotSuppressed { claim: 1u64, by: .Some(5u64) }] }
+}
+
+test "resolve: replace suppresses its contents in any order (2)" {
+    let claims: Vec<SlotPlacement> = [at(.Append, "side"), at(.Before, "side"), at(.Append, "sidebar"), at(.Replace, "side"), at(.Replace, "side.child"), at(.Replace, "side")]
+    let got = sorted(resolve_slot_claims(mounted_paths("side"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "side", before: [1u64], replace: .Some(5u64) }, SlotPlaced { path: "sidebar", append: [2u64] }], suppressed: [SlotSuppressed { claim: 3u64, by: .Some(5u64) }, SlotSuppressed { claim: 4u64, by: .Some(5u64) }, SlotSuppressed { claim: 0u64, by: .Some(5u64) }] }
+}
+
+test "resolve: replace suppresses its contents in any order (3)" {
+    let claims: Vec<SlotPlacement> = [at(.Before, "side"), at(.Append, "sidebar"), at(.Replace, "side"), at(.Replace, "side.child"), at(.Append, "side"), at(.Replace, "side")]
+    let got = sorted(resolve_slot_claims(mounted_paths("side"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "side", before: [0u64], replace: .Some(5u64) }, SlotPlaced { path: "sidebar", append: [1u64] }], suppressed: [SlotSuppressed { claim: 2u64, by: .Some(5u64) }, SlotSuppressed { claim: 3u64, by: .Some(5u64) }, SlotSuppressed { claim: 4u64, by: .Some(5u64) }] }
+}
+
+test "resolve: replace suppresses its contents in any order (4)" {
+    let claims: Vec<SlotPlacement> = [at(.Append, "sidebar"), at(.Replace, "side"), at(.Replace, "side.child"), at(.Append, "side"), at(.Before, "side"), at(.Replace, "side")]
+    let got = sorted(resolve_slot_claims(mounted_paths("side"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "side", before: [4u64], replace: .Some(5u64) }, SlotPlaced { path: "sidebar", append: [0u64] }], suppressed: [SlotSuppressed { claim: 1u64, by: .Some(5u64) }, SlotSuppressed { claim: 2u64, by: .Some(5u64) }, SlotSuppressed { claim: 3u64, by: .Some(5u64) }] }
+}
+
+test "resolve: missing targets degrade two levels up or are suppressed" {
+    let claims: Vec<SlotPlacement> = [at(.Prepend, "home.footer.version.left"), at(.Replace, "home.footer.gone"), at(.After, "nowhere.at.all")]
+    let got = sorted(resolve_slot_claims(mounted_paths("app"), claims))
+    assert got == SlotResolution { placed: [SlotPlaced { path: "home.footer", append: [0u64] }], suppressed: [SlotSuppressed { claim: 1u64 }, SlotSuppressed { claim: 2u64 }], degraded: [SlotDegraded { claim: 0u64, to: "home.footer" }] }
+}
+
+test "resolve: a target that starts with a dot has no mounted ancestor" {
+    let claims: Vec<SlotPlacement> = [at(.Append, ".side"), at(.After, ".")]
+    let got = sorted(resolve_slot_claims(mounted_paths("side"), claims))
+    assert got == SlotResolution { suppressed: [SlotSuppressed { claim: 0u64 }, SlotSuppressed { claim: 1u64 }] }
+}

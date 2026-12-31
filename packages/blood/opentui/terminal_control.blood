@@ -1,0 +1,418 @@
+/// What an app asks of the terminal around its cells: its title, notifications, the cursor's look, the
+/// mouse pointer, whether it is dark or light, and its palette (`renderer.ts`, `terminal.zig`).
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum CursorStyle { Default, Block, Line, Underline }
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode { Dark, Light }
+
+/// The shape of the mouse pointer, on terminals that take one (OSC 22).
+@derive(Copy, Eq, Show)
+pub enum MousePointer {
+    Auto, Default, None, ContextMenu, Help, Pointer, Progress, Wait, Cell, Crosshair, Text, VerticalText, Alias, Copy,
+    Move, NoDrop, NotAllowed, Grab, Grabbing, AllScroll, ColResize, RowResize, NResize, EResize, SResize, WResize,
+    NeResize, NwResize, SeResize, SwResize, EwResize, NsResize, NeswResize, NwseResize, ZoomIn, ZoomOut,
+}
+
+/// The CSS name the terminal is sent.
+pub fn MousePointer.css_name(p: MousePointer) -> str {
+    match p {
+        .Auto => "auto", .Default => "default", .None => "none", .ContextMenu => "context-menu", .Help => "help",
+        .Pointer => "pointer", .Progress => "progress", .Wait => "wait", .Cell => "cell", .Crosshair => "crosshair",
+        .Text => "text", .VerticalText => "vertical-text", .Alias => "alias", .Copy => "copy", .Move => "move",
+        .NoDrop => "no-drop", .NotAllowed => "not-allowed", .Grab => "grab", .Grabbing => "grabbing",
+        .AllScroll => "all-scroll", .ColResize => "col-resize", .RowResize => "row-resize", .NResize => "n-resize",
+        .EResize => "e-resize", .SResize => "s-resize", .WResize => "w-resize", .NeResize => "ne-resize",
+        .NwResize => "nw-resize", .SeResize => "se-resize", .SwResize => "sw-resize", .EwResize => "ew-resize",
+        .NsResize => "ns-resize", .NeswResize => "nesw-resize", .NwseResize => "nwse-resize", .ZoomIn => "zoom-in",
+        .ZoomOut => "zoom-out",
+    }
+}
+
+/// The colours a terminal said it has; `None` where it said nothing.
+pub struct TerminalColors {
+    pub palette: Vec<Option<Rgba>> = []
+    pub default_foreground: Option<Rgba> = Option<Rgba>.None
+    pub default_background: Option<Rgba> = Option<Rgba>.None
+    pub cursor_color: Option<Rgba> = Option<Rgba>.None
+    pub mouse_foreground: Option<Rgba> = Option<Rgba>.None
+    pub mouse_background: Option<Rgba> = Option<Rgba>.None
+    pub tek_foreground: Option<Rgba> = Option<Rgba>.None
+    pub tek_background: Option<Rgba> = Option<Rgba>.None
+    pub highlight_background: Option<Rgba> = Option<Rgba>.None
+    pub highlight_foreground: Option<Rgba> = Option<Rgba>.None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteStatus { Idle, Detecting, Cached }
+
+/// A palette query on its way: `sentinels` DA1 replies end it, or the time `due`.
+@derive(Copy)
+priv struct PaletteQuery { sentinels: u32, due: u64 }
+
+/// Everything a `Ui` keeps about its terminal.
+priv struct TerminalState {
+    cursor_style: CursorStyle = CursorStyle.Default
+    cursor_blinking: bool = false
+    cursor_color: Option<Rgba> = Option<Rgba>.None
+    cursor_shape_due: bool = false
+    cursor_color_due: bool = false
+    pointer: Option<MousePointer> = Option<MousePointer>.None
+    pointer_due: bool = false
+    title: Option<str> = Option<str>.None
+    /// The exit cleanup knows to put these back.
+    pointer_kept: bool = false
+    title_kept: bool = false
+    notifications: u64 = 0
+    focused: Option<bool> = Option<bool>.None
+    theme: Option<ThemeMode> = Option<ThemeMode>.None
+    colors: Option<TerminalColors> = Option<TerminalColors>.None
+    query: Option<PaletteQuery> = Option<PaletteQuery>.None
+    /// DA1 replies still to come, from the start-up questions and each palette query.
+    sentinels: u32 = 0
+    suspend: bool = false
+    mode: Option<ScreenMode> = Option<ScreenMode>.None
+}
+
+/// Names the terminal's window. `run` clears the name again when it ends.
+pub fn Ui.set_terminal_title(mut ui: Ui, title: str) {
+    let out = std.bytes.Bytes.new()
+    terminal.write_title_osc0(mut out, title)
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    ui.term.title = .Some(title.clone())
+}
+
+/// Shows a desktop notification. Returns whether it was sent: only a terminal known to take them is
+/// sent one, and none says whether it showed it.
+pub fn Ui.trigger_notification(mut ui: Ui, message: str, title: Option<str> = .None) -> bool {
+    let proto = terminal.NotifyProto.None
+    let mux = terminal.Mux.None
+    if ui.caps is .Some(caps) {
+        proto = caps.notify
+        mux = caps.mux
+    }
+    let out = std.bytes.Bytes.new()
+    let id = ui.term.notifications + 1
+    if !terminal.write_notification_with_prefix(mut out, proto, mux, "opentui", title, message, id) { return false }
+    ui.term.notifications = id
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    true
+}
+
+/// Reports what the program is doing (OSC 7501). Terminals without that protocol ignore it. Returns
+/// false for a report the protocol does not allow.
+pub fn Ui.set_program_status(mut ui: Ui, status: terminal.ProgramStatus) -> bool {
+    let out = std.bytes.Bytes.new()
+    if !terminal.write_program_status(mut out, status) { return false }
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    true
+}
+
+/// Reports the command that brings the program back after the terminal restarts (OSC 7577), or with
+/// `.Clear` forgets it. `token` is the `OSC7577_TOKEN` the terminal set in the environment; without
+/// one nothing is sent. `time` is in seconds since 1970.
+pub fn Ui.set_program_resume(mut ui: Ui, token: str, pid: u64, time: u64, resume: terminal.ProgramResume) -> bool {
+    if token.len() == 0 { return false }
+    if resume is .Resume { argv, .. } && argv.len() == 0 { return false }
+    let body = std.bytes.Bytes.new()
+    terminal.write_program_resume_body(mut body, pid, time, resume)
+    body.push_byte(':')
+    body.push_str(token)
+    let mac = std.enc.hex_32(std.crypto.sha256(body.view_of()))
+    let out = std.bytes.Bytes.new()
+    if !terminal.write_program_resume(mut out, pid, time, resume, .Some(mac)) { return false }
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    true
+}
+
+/// How the terminal cursor looks. `.Default` leaves the shape to the terminal, blinking included.
+pub fn Ui.set_cursor_style(mut ui: Ui, style: CursorStyle, blinking: bool = false) {
+    if ui.term.cursor_style == style && ui.term.cursor_blinking == blinking { return }
+    ui.term.cursor_style = style
+    ui.term.cursor_blinking = blinking
+    ui.term.cursor_shape_due = true
+}
+
+/// The terminal cursor's colour; an empty string gives it back to the terminal.
+pub fn Ui.set_cursor_color(mut ui: Ui, color: str) {
+    let next = color_opt(color)
+    if ui.term.cursor_color == next { return }
+    ui.term.cursor_color = next
+    ui.term.cursor_color_due = true
+}
+
+/// The mouse pointer's shape while it is over the terminal.
+pub fn Ui.set_mouse_pointer(mut ui: Ui, pointer: MousePointer) {
+    if ui.term.pointer is .Some(old) && old == pointer { return }
+    ui.term.pointer = .Some(pointer)
+    ui.term.pointer_due = true
+}
+
+priv fn cursor_shape(style: CursorStyle, blinking: bool) -> terminal.CursorShape {
+    match style {
+        .Default => .Default,
+        .Block => if blinking { .BlockBlink } else { .Block },
+        .Line => if blinking { .BarBlink } else { .Bar },
+        .Underline => if blinking { .UnderlineBlink } else { .Underline },
+    }
+}
+
+/// Queues the cursor and pointer changes that no host has taken, as bytes.
+fn Ui.queue_looks(mut view: Ui) {
+    if !view.term.cursor_shape_due && !view.term.cursor_color_due && !view.term.pointer_due { return }
+    let out = std.bytes.Bytes.new()
+    if view.term.cursor_shape_due { terminal.write_cursor_shape(mut out, cursor_shape(view.term.cursor_style, view.term.cursor_blinking)) }
+    if view.term.cursor_color_due {
+        if view.term.cursor_color is .Some(c) { terminal.write_cursor_color(mut out, c.r, c.g, c.b) }
+        else { terminal.write_cursor_color_reset(mut out) }
+    }
+    if view.term.pointer_due && view.term.pointer is .Some(p) { let _ = terminal.write_mouse_pointer(mut out, p.css_name()) }
+    view.term.cursor_shape_due = false
+    view.term.cursor_color_due = false
+    view.term.pointer_due = false
+    view.raw.push(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Gives the cursor's look to `host`, which puts the terminal's own back however the program ends.
+fn Ui.sync_host(mut view: Ui, mut host: terminal.Host, out_fd: i32) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if view.term.cursor_shape_due {
+        view.term.cursor_shape_due = false
+        let _ = host.set_cursor_shape(cursor_shape(view.term.cursor_style, view.term.cursor_blinking))
+    }
+    if view.term.cursor_color_due && view.term.cursor_color is .Some(c) {
+        view.term.cursor_color_due = false
+        let _ = host.set_cursor_color(c.r, c.g, c.b)
+    }
+    if view.term.pointer is .Some(_) && !view.term.pointer_kept {
+        view.term.pointer_kept = std.os.term_exit_step_for(out_fd, 1, b"", b"\x1b]22;\x1b\\") == 0
+    }
+    if view.term.title is .Some(_) && !view.term.title_kept {
+        view.term.title_kept = std.os.term_exit_step_for(out_fd, 1, b"", b"\x1b]0;\x07") == 0
+    }
+}
+
+/// Asks for everything again on a terminal that was handed back in between.
+fn Ui.repeat_looks(mut view: Ui) {
+    view.term.cursor_shape_due = view.term.cursor_style != CursorStyle.Default
+    view.term.cursor_color_due = view.term.cursor_color is .Some(_)
+    view.term.pointer_due = view.term.pointer is .Some(_)
+    view.term.pointer_kept = false
+    view.term.title_kept = false
+    let title = view.term.title.clone()
+    if title is .Some(t) { view.set_terminal_title(t) }
+}
+
+/// What puts back the title, pointer and cursor colour the app set, for callers that open the terminal
+/// themselves.
+pub fn Ui.reset_looks(ui: Ui) -> str {
+    let out = ""
+    if ui.term.cursor_color is .Some(_) { out.push("\x1b]112\x07") }
+    if ui.term.pointer is .Some(_) { out.push("\x1b]22;\x1b\\") }
+    if ui.term.title is .Some(_) { out.push("\x1b]0;\x07") }
+    out
+}
+
+/// Hands the terminal back until the app is done with it: `run` restores it and sends
+/// `Event.Suspended`, whose handler may use it, for an editor say, and then takes it again and sends
+/// `Event.Resumed`. Returning `Quit` from the handler ends the app instead.
+pub fn Ui.suspend(mut view: Ui) { view.term.suspend = true }
+
+/// Whether the terminal window has the keyboard, as far as it said.
+pub fn Ui.terminal_focused(ui: Ui) -> Option<bool> { ui.term.focused }
+
+/// Whether the terminal's background is dark or light, once it has said.
+pub fn Ui.theme_mode(ui: Ui) -> Option<ThemeMode> { ui.term.theme }
+
+/// The colours the last palette query found. It keeps the largest result; ask for `size` of it.
+pub fn Ui.palette(ui: Ui) -> Option<TerminalColors> { if ui.term.query is .Some(_) { .None } else { ui.term.colors.clone() } }
+
+pub fn Ui.palette_status(ui: Ui) -> PaletteStatus {
+    if ui.term.query is .Some(_) { .Detecting } else if ui.term.colors is .Some(_) { .Cached } else { .Idle }
+}
+
+pub fn Ui.clear_palette_cache(mut ui: Ui) { if ui.term.query is .None { ui.term.colors = .None } }
+
+/// Asks the terminal for its first `size` palette colours and its own special colours. The answer comes as
+/// `Event.Palette`, at the latest after `timeout_ms`, and is kept for `Ui.palette`. A query that is
+/// out, or an answer kept, that has as many colours serves again; the event then follows at once.
+pub fn Ui.request_palette(mut ui: Ui, size: u32 = 16, timeout_ms: u64 = 1000) {
+    let n = std.num.clamp(size, 1, 256).to_u64()
+    if ui.term.colors is .Some(have) && have.palette.len() >= n {
+        if ui.term.query is .None { ui.events.push(Event.Palette) }
+        return
+    }
+    let mux = if ui.caps is .Some(caps) { caps.mux } else { terminal.Mux.None }
+    // tmux before 3.6 answers the palette itself only when asked through it, and never the colours past 12.
+    let old_tmux = if ui.caps is .Some(caps) {
+        caps.kind == terminal.Kind.Tmux && (caps.ver_major < 3 || (caps.ver_major == 3 && caps.ver_minor < 6)) && caps.ver_major > 0
+    } else { false }
+    let ask = std.bytes.Bytes.new()
+    for i in 0..n { ask.push_str("\x1b]4;$i;?\x07") }
+    let out = std.bytes.Bytes.new()
+    if old_tmux { terminal.write_passthrough(mut out, ask.view_of(), .Tmux) } else { out.push_bytes(ask.view_of()) }
+    for code in [10u32, 11, 12, 13, 14, 15, 16, 17, 19] {
+        if mux == terminal.Mux.Tmux && code > 12 { continue }
+        out.push_str("\x1b]$code;?\x07")
+    }
+    out.push_str("\x1b[c")
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    ui.term.sentinels += 1
+    ui.term.query = .Some(PaletteQuery { sentinels: ui.term.sentinels, due: std.perf.now_ns() + timeout_ms * 1_000_000 })
+    let palette: Vec<Option<Rgba>> = Vec.filled(n, Option<Rgba>.None)
+    ui.term.colors = .Some(TerminalColors { palette })
+}
+
+/// Tells the `Ui` that its terminal was sent a DA1 query (`CSI c`), for callers that open the terminal
+/// themselves: a palette query ends at its own.
+pub fn Ui.note_probe(mut ui: Ui) { ui.term.sentinels += 1 }
+
+/// When a palette query gives up, 0 for never.
+fn Ui.palette_due(ui: Ui) -> u64 { if ui.term.query is .Some(q) { q.due } else { 0 } }
+
+priv fn Ui.finish_palette(mut ui: Ui) {
+    ui.term.query = .None
+    ui.events.push(Event.Palette)
+}
+
+fn Ui.expire_palette(mut ui: Ui, now: u64) { if ui.term.query is .Some(q) && now >= q.due { ui.finish_palette() } }
+
+priv fn from_packed(c: u32) -> Rgba { rgb(((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()) }
+
+/// Files a colour reply: `code` is the OSC number, `slot` the palette entry of OSC 4.
+priv fn Ui.hear_color(mut ui: Ui, code: u32, slot: u64, color: Rgba) {
+    if code == 11 {
+        let brightness = (color.r.to_u32() * 299 + color.g.to_u32() * 587 + color.b.to_u32() * 114) / 1000
+        // An exact 128 is dark, so a fraction above it counts.
+        let exact = (color.r.to_u32() * 299 + color.g.to_u32() * 587 + color.b.to_u32() * 114) % 1000
+        let mode = if brightness > 128 || (brightness == 128 && exact > 0) { ThemeMode.Light } else { ThemeMode.Dark }
+        if ui.term.theme != Option<ThemeMode>.Some(mode) {
+            ui.term.theme = .Some(mode)
+            ui.events.push(Event.ThemeMode(mode))
+        }
+    }
+    let taken = std.mem.replace(mut ui.term.colors, Option<TerminalColors>.None)
+    let .Some(colors) = move taken else { return }
+    let next = Option<Rgba>.Some(color)
+    let before = Option<Rgba>.None
+    match code {
+        4 => {
+            if slot < colors.palette.len() {
+                before = colors.palette[slot]
+                colors.palette[slot] = next
+            } else {
+                before = next
+            }
+        },
+        10 => before = std.mem.replace(mut colors.default_foreground, next),
+        11 => before = std.mem.replace(mut colors.default_background, next),
+        12 => before = std.mem.replace(mut colors.cursor_color, next),
+        13 => before = std.mem.replace(mut colors.mouse_foreground, next),
+        14 => before = std.mem.replace(mut colors.mouse_background, next),
+        15 => before = std.mem.replace(mut colors.tek_foreground, next),
+        16 => before = std.mem.replace(mut colors.tek_background, next),
+        17 => before = std.mem.replace(mut colors.highlight_background, next),
+        19 => before = std.mem.replace(mut colors.highlight_foreground, next),
+        _ => before = next,
+    }
+    ui.term.colors = .Some(move colors)
+    // A late answer revises what was already delivered.
+    if before != next && ui.term.query is .None { ui.events.push(Event.Palette) }
+}
+
+priv fn hex_scale(digits: str) -> Option<u8> {
+    if digits.len() == 0 || digits.len() > 4 { return .None }
+    let v: u32 = 0
+    let most: u32 = 0
+    for i in 0..digits.len() {
+        let .Some(d) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        v = v * 16 + d.to_u32()
+        most = most * 16 + 15
+    }
+    .Some(((v * 510 + most) / (most * 2)).to_u8())
+}
+
+/// Reads `OSC code ; rgb:r/g/b` or `OSC code ; #rrggbb`, whichever number it has.
+priv fn parse_osc_color(reply: str) -> Option<(u32, Rgba)> {
+    if !reply.starts_with("\x1b]") { return .None }
+    let end = reply.len()
+    if reply.ends_with("\x07") { end -= 1 } else if reply.ends_with("\x1b\\") { end -= 2 }
+    if end <= 2 { return .None }
+    let inner: str = reply[2..end].clone()
+    let parts = inner.split(";")
+    if parts.len() != 2 { return .None }
+    let code = parts[0].parse_u64() ?? 0
+    let value: str = parts[1].clone()
+    if value.starts_with("rgb:") {
+        let list: str = value[4..value.len()].clone()
+        let channels = list.split("/")
+        if channels.len() != 3 { return .None }
+        let .Some(r) = hex_scale(channels[0]) else { return .None }
+        let .Some(g) = hex_scale(channels[1]) else { return .None }
+        let .Some(b) = hex_scale(channels[2]) else { return .None }
+        return .Some((code.to_u32(), rgb(r, g, b)))
+    }
+    if value.starts_with("#") && value.len() == 7 { return .Some((code.to_u32(), parse_color(value))) }
+    .None
+}
+
+/// Takes in what the terminal says about itself.
+fn Ui.hear_terminal(mut ui: Ui, ev: terminal.Event, input: [u8]) {
+    match ev {
+        .Focus { gained } => {
+            if ui.term.focused != Option<bool>.Some(gained) {
+                ui.term.focused = .Some(gained)
+                ui.events.push(Event.TerminalFocus(gained))
+            }
+        },
+        .Background { rgb: color, .. } => { if color is .Some(c) { ui.hear_color(11, 0, from_packed(c)) } },
+        .Foreground { rgb: color } => ui.hear_color(10, 0, from_packed(color)),
+        .Palette { slot, rgb: color } => ui.hear_color(4, slot.to_u64(), from_packed(color)),
+        .Unknown { span } => {
+            if ui.term.colors is .Some(_) {
+                let reply = std.text.from_utf8_lossy(input[span.off.to_u64()..(span.off + span.len).to_u64()])
+                if parse_osc_color(reply) is .Some((code, color)) { ui.hear_color(code, 0, color) }
+            }
+        },
+        .DeviceAttrs => {
+            if ui.term.sentinels > 0 { ui.term.sentinels -= 1 }
+            if ui.term.query is .Some(q) {
+                if q.sentinels <= 1 { ui.finish_palette() } else { ui.term.query = .Some(PaletteQuery { sentinels: q.sentinels - 1, due: q.due }) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn cube_level(n: u32) -> u8 { if n == 0 { 0 } else { (55 + n * 40).to_u8() } }
+
+/// The standard colour of palette entry `index`, for terminals that do not say.
+pub fn ansi256_color(index: u8) -> Rgba {
+    let i = index.to_u32()
+    if i >= 232 {
+        let v = (8 + (i - 232) * 10).to_u8()
+        return rgb(v, v, v)
+    }
+    if i >= 16 {
+        let k = i - 16
+        return rgb(cube_level(k / 36), cube_level(k / 6 % 6), cube_level(k % 6))
+    }
+    let base: [u32; 16] = [
+        0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+        0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+    ]
+    from_packed(base[i.to_u64()])
+}
+
+/// Entry `index` as the terminal said it, or its standard colour.
+pub fn TerminalColors.color(c: TerminalColors, index: u8) -> Rgba {
+    let i = index.to_u64()
+    if i < c.palette.len() && c.palette[i] is .Some(known) { known } else { ansi256_color(index) }
+}
+
+/// The URL that the cell at `(x, y)` links to, or an empty string.
+pub fn Ui.link_at(ui: Ui, x: i32, y: i32) -> str {
+    if x < 0 || y < 0 || x.to_u32() >= ui.width() || y.to_u32() >= ui.height() { return "" }
+    ui.buffer.link_of(ui.buffer.get(x.to_u32(), y.to_u32()))
+}

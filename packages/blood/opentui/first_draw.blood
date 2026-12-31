@@ -1,0 +1,57 @@
+/// A line that says how long the app took to draw for the first time
+/// (`renderables/TimeToFirstDraw.ts`).
+namespace opentui
+
+pub struct TimeToFirstDrawOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout { width: percent(100.0), height: Size.Cells(1.0), flex_shrink: 0.0, align_self: Align.Center }
+    pub fg: str = "#AAAAAA"
+    pub label: str = "Time to first draw"
+    /// Decimals of a millisecond.
+    pub precision: u32 = 2
+}
+
+priv struct FirstDrawState {
+    runtime_ms: Option<f64> = Option<f64>.None
+    fg: Rgba
+    label: str
+    precision: u32
+}
+
+/// Shows the time from `Ui.new` to its first paint. (The original counts from the start of the process,
+/// which Blood does not tell; a Blood program reaches `Ui.new` about a millisecond in.)
+pub fn Ui.time_to_first_draw(mut ui: Ui, parent: NodeId, options: TimeToFirstDrawOptions) -> NodeId {
+    ui.attach(parent, Node {
+        name: options.id.clone(), layout: options.layout, parent: 0,
+        widget: Widget.FirstDraw(FirstDrawState { fg: parse_color(options.fg), label: options.label.clone(), precision: options.precision }),
+    })
+}
+
+/// The time it shows, in milliseconds; `None` before the first paint.
+pub fn Ui.first_draw_ms(ui: Ui, id: NodeId) -> Option<f64> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    if ui.nodes[i].widget is .FirstDraw(s) { s.runtime_ms } else { .None }
+}
+
+/// Forgets the time, so that the next paint sets it again.
+pub fn Ui.reset_first_draw(mut ui: Ui, id: NodeId) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .FirstDraw(state) => {
+            let s = move state
+            s.runtime_ms = .None
+            Widget.FirstDraw(move s)
+        },
+        other => move other,
+    }
+}
+
+fn paint_first_draw(mut b: Buffer, r: Rect, mut s: FirstDrawState, started: u64) {
+    let ms = s.runtime_ms ?? (std.perf.now_ns() - started).to_f64() / 1_000_000.0
+    s.runtime_ms = .Some(ms)
+    let content = "${s.label}: ${std.text.fmt_f64_fixed(ms, s.precision.to_u64())}ms"
+    let most = std.num.max(r.w, 1)
+    let shown = take_columns(content, most, false)
+    let _ = b.draw_text(r.x + (most - text_width(shown)) / 2, r.y, shown, s.fg, TRANSPARENT, 0)
+}

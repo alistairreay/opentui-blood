@@ -8,6 +8,11 @@ pub fn Ui.is_focused(ui: Ui, id: NodeId) -> bool { ui.focused is .Some(f) && f =
 /// Takes focus from the focused renderable, committing a changed text field.
 pub fn Ui.blur(mut ui: Ui) {
     let .Some(id) = ui.focused else { return }
+    ui.let_go(id)
+    ui.events.push(Event.FocusedRenderable { current: .None, previous: .Some(id) })
+}
+
+priv fn Ui.let_go(mut ui: Ui, id: NodeId) {
     ui.focused = .None
     if ui.exists(id) { commit(mut ui, id) }
 }
@@ -33,8 +38,10 @@ priv fn commit(mut ui: Ui, id: NodeId) {
 pub fn Ui.focus(mut ui: Ui, id: NodeId) {
     if !ui.exists(id) || ui.is_focused(id) { return }
     if !ui.nodes[id.index.to_u64()].focusable { return }
-    ui.blur()
+    let previous = ui.focused
+    if previous is .Some(old) { ui.let_go(old) }
     ui.focused = .Some(id)
+    ui.events.push(Event.FocusedRenderable { current: .Some(id), previous })
 }
 
 /// The focusable nodes in tree order.

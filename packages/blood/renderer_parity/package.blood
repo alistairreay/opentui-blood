@@ -1,0 +1,11 @@
+/// Compares the split footer, extmarks and theme colours with `@opentui/core`. See README.md.
+Package {
+    name: "renderer_parity"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "renderer_parity.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+}

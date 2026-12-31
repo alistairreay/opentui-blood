@@ -84,6 +84,7 @@ pub fn edit_action(key: KeyEvent) -> Option<EditAction> {
 priv struct Snapshot {
     text: Vec<str>
     cursor: u64
+    marks: Vec<Mark>
 }
 
 /// Text being edited, one grapheme cluster per element (`"\n"` ends a line).
@@ -105,6 +106,9 @@ pub struct Editor {
     goal: Option<i32> = Option<i32>.None
     undo_stack: Vec<Snapshot> = []
     redo_stack: Vec<Snapshot> = []
+    /// The cursor kept with this text while undo or redo led to it.
+    restored: Option<u64> = Option<u64>.None
+    marks: Marks = Marks {}
 }
 
 /// Splits `s` into grapheme clusters.
@@ -140,6 +144,7 @@ pub fn Editor.set_value(mut e: Editor, value: str) {
         next.push(if c == "\r\n" || c == "\r" { "\n" } else { c.clone() })
     }
     e.text = next
+    e.marks.list.clear()
     e.cursor = e.text.len()
     e.unselect()
     e.goal = .None
@@ -147,10 +152,11 @@ pub fn Editor.set_value(mut e: Editor, value: str) {
     e.scroll_y = 0
 }
 
-priv fn Editor.snapshot(mut e: Editor) {
+fn Editor.snapshot(mut e: Editor) {
     if e.undo_stack.len() >= 200 { let _ = try e.undo_stack.remove(0) }
-    e.undo_stack.push(Snapshot { text: e.text.clone(), cursor: e.cursor })
+    e.undo_stack.push(Snapshot { text: e.text.clone(), cursor: e.cursor, marks: e.marks.list.clone() })
     e.redo_stack.clear()
+    e.restored = .None
 }
 
 /// The selected range, ordered, or `None` when nothing is selected. As in OpenTUI, it takes in the
@@ -191,13 +197,14 @@ pub fn Editor.selected_text(e: Editor) -> str {
     out
 }
 
-priv fn Editor.remove_range(mut e: Editor, from: u64, to: u64) {
+fn Editor.remove_range(mut e: Editor, from: u64, to: u64) {
     if to <= from { return }
     let next: Vec<str> = []
     for i in 0..e.text.len() {
         if i < from || i >= to { next.push(e.text[i].clone()) }
     }
     e.text = next
+    e.marks_deleted(from, to)
     e.cursor = from
     e.unselect()
 }
@@ -230,6 +237,7 @@ pub fn Editor.insert(mut e: Editor, s: str) -> bool {
     }
     for i in e.cursor..e.text.len() { next.push(e.text[i].clone()) }
     e.text = next
+    e.marks_inserted(e.cursor, added)
     e.cursor += added
     e.unselect()
     e.goal = .None
@@ -312,7 +320,7 @@ pub fn Editor.index_at(e: Editor, rows: [(u64, u64)], row: i32, col: i32) -> u64
     to
 }
 
-priv fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
+fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
     if select {
         if e.selection() is .None { e.anchor = .Some(e.cursor) }
         e.follow = true
@@ -322,7 +330,7 @@ priv fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
     e.cursor = std.num.min(at, e.text.len())
 }
 
-priv fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wrap: WrapMode) {
+fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wrap: WrapMode) {
     let rows = e.rows(width, wrap)
     let (row, col) = e.position(rows)
     let goal = e.goal ?? col
@@ -335,7 +343,8 @@ priv fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wra
 /// Applies `action`; `width` is the visible width, used for vertical motion. Returns whether the
 /// text changed. `Newline` and `Submit` are the caller's to treat on a single line.
 pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMode) -> bool {
-    if !(action == EditAction.MoveUp || action == EditAction.MoveDown || action == EditAction.SelectUp || action == EditAction.SelectDown) {
+    let idle = (action == EditAction.Undo && e.undo_stack.len() == 0) || (action == EditAction.Redo && e.redo_stack.len() == 0)
+    if !(action == EditAction.MoveUp || action == EditAction.MoveDown || action == EditAction.SelectUp || action == EditAction.SelectDown || idle) {
         e.goal = .None
     }
     let n = e.text.len()
@@ -353,6 +362,7 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         }
     }
     let at = e.cursor
+    if e.selection() is .None && e.has_virtual() && e.apply_atomic(action, width, wrap) is .Some(changed) { return changed }
     match action {
         .MoveLeft => e.move_to(at.saturating_sub(1), false),
         .MoveRight => e.move_to(at + 1, false),
@@ -414,18 +424,22 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         .Submit => {},
         .Undo => {
             if (try e.undo_stack.pop()).ok() is .Some(snap) {
-                e.redo_stack.push(Snapshot { text: e.text.clone(), cursor: e.cursor })
+                e.redo_stack.push(Snapshot { text: e.text.clone(), cursor: e.restored ?? e.cursor, marks: e.marks.list.clone() })
                 e.text = snap.text.clone()
                 e.cursor = snap.cursor
+                e.restored = .Some(snap.cursor)
+                e.marks.list = snap.marks.clone()
                 e.unselect()
                 return true
             }
         },
         .Redo => {
             if (try e.redo_stack.pop()).ok() is .Some(snap) {
-                e.undo_stack.push(Snapshot { text: e.text.clone(), cursor: e.cursor })
+                e.undo_stack.push(Snapshot { text: e.text.clone(), cursor: e.restored ?? e.cursor, marks: e.marks.list.clone() })
                 e.text = snap.text.clone()
                 e.cursor = snap.cursor
+                e.restored = .Some(snap.cursor)
+                e.marks.list = snap.marks.clone()
                 e.unselect()
                 return true
             }

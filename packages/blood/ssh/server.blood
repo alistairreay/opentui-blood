@@ -301,6 +301,7 @@ priv fn open_session<S: std.Storable + ?Discard>(
         .Run(app) => {
             let _ = view.take_events()
             write_enter(mut out, mouse, session.has_pty)
+            if session.has_pty { view.note_probe() }
             let next = watch(ServerEvent.Connect { session: session.clone() })
             live.push(Shell {
                 ssh, fd, channel, screen: screen_for(session), session: move session, view: move view, app: move app, out: move out,
@@ -322,6 +323,7 @@ priv fn end_session<S: std.Storable + ?Discard>(
     move c: Shell<S>, turn: Turn, now: u64,
     finish: (move S, Session) -> (), watch: (ServerEvent) -> Control, mut closing: Vec<Closing>,
 ) -> Control needs { LibSsh } {
+    let looks = c.view.reset_looks()
     let Shell { ssh, fd, channel, session, app, out, mouse, kitty, started, .. } = move c
     finish(move app, session)
     let next = watch(ServerEvent.Disconnect { session: move session, duration_ms: (now - started) / NS })
@@ -330,6 +332,7 @@ priv fn end_session<S: std.Storable + ?Discard>(
         LibSsh.session_free(ssh)
         return next
     }
+    out.push_str(looks)
     write_leave(mut out, mouse, kitty)
     closing.push(Closing { ssh, fd, channel, out: move out, deadline: now + CLOSE_GRACE_MS * NS })
     next

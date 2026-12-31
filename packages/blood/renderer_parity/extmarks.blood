@@ -1,0 +1,47 @@
+/// The Blood side of the extmark comparison: replays `EXTMARKS`, a file of steps, and prints the state
+/// after each.
+namespace renderer_parity.extmarks
+
+priv fn number(text: str) -> u32 { (text.parse_u64() ?? 0).to_u32() }
+
+priv fn quoted(text: str) -> str {
+    let out = "\""
+    out.push(text.replace("\n", "\\n"))
+    out.push("\"")
+    out
+}
+
+pub fn replay(script: str) -> str {
+    let out = ""
+    let view = opentui.Ui.new(40, 10)
+    let area = view.root()
+    for line in script.split("\n") {
+        let parts = line.split(" ")
+        let op: str = parts[0].clone()
+        if op == "" { continue }
+        if op == "text" {
+            view = opentui.Ui.new(40, 10)
+            let written: str = line[5..line.len()].clone()
+            let text = written.replace("\\n", "\n")
+            area = view.textarea(view.root(), .{ initial_value: text, wrap_mode: .None, layout: .{ width: .Cells(12.0), height: .Cells(6.0) } })
+            view.focus(area)
+        }
+        match op {
+            "mark" => {
+                let _ = view.create_extmark(area, .{
+                    start: number(parts[1]), end: number(parts[2]), virtual: parts[3] == "virtual", priority: number(parts[4]),
+                })
+            },
+            "left" | "right" | "up" | "down" | "home" | "end" | "backspace" | "delete" => { let _ = view.press_key(op) },
+            "undo" => { let _ = view.press_key("ctrl+-") },
+            "redo" => { let _ = view.press_key("ctrl+.") },
+            "type" => { let _ = view.paste(parts[1]) },
+            "offset" => view.set_cursor_offset(area, number(parts[1])),
+            _ => {},
+        }
+        let marks = ""
+        for m in view.extmarks(area) { marks.push(" ${m.id}:${m.start}-${m.end}${if m.virtual { "v" } else { "" }}") }
+        out.push("$line | ${quoted(view.value(area))} @${view.cursor_offset(area) ?? 0}${if marks.len() == 0 { " " } else { marks.clone() }}\n")
+    }
+    out
+}

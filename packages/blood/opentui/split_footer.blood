@@ -1,0 +1,527 @@
+/// The screen modes that stay out of the alternate screen: the app in a footer at the bottom, with
+/// output scrolling away above it, or on the whole main screen (`renderer.ts`, `renderer.zig`).
+///
+/// `terminal.SplitScrollback` counts the rows above the footer; this file moves the footer with them
+/// and writes both in one synchronized frame.
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum ScreenMode {
+    /// A screen of its own that vanishes on exit.
+    AlternateScreen
+    /// The whole main screen. What was on it goes to the scrollback first.
+    MainScreen
+    /// The bottom rows of the main screen, `RunOptions.footer_height` of them. `Ui.print` and
+    /// `Ui.write_to_scrollback` write above.
+    SplitFooter
+}
+
+/// Rows on their way to the scrollback.
+struct SplitCommit {
+    rows: Buffer
+    /// The part of each row that counts.
+    columns: u32
+    new_line: bool
+    trailing: bool
+}
+
+struct SplitFooter {
+    mode: ScreenMode = ScreenMode.AlternateScreen
+    /// The height asked for.
+    footer: u32 = 12
+    cols: u32 = 80
+    rows: u32 = 24
+    /// Rows above the footer, and the footer's own, as the terminal shows them.
+    offset: u32 = 0
+    height: u32 = 0
+    log: terminal.SplitScrollback = terminal.SplitScrollback {}
+    queue: Vec<SplitCommit> = []
+    /// A printed row that has not ended yet, and an escape sequence cut short.
+    held: str = ""
+    escape: str = ""
+    /// Everything from this row down is wiped before the next frame.
+    scrub: Option<u32> = Option<u32>.None
+    redraw: bool = false
+    /// The whole screen is wiped first, and the scrollback too for `true`.
+    wipe: Option<bool> = Option<bool>.None
+    /// Where a cursor report put the cursor, one-based.
+    cursor_row: Option<u32> = Option<u32>.None
+}
+
+fn SplitFooter.wanted(s: SplitFooter) -> u32 { if s.mode == ScreenMode.SplitFooter { std.num.min(s.footer, s.rows) } else { s.rows } }
+
+/// Whether rows can go above the app.
+fn SplitFooter.takes_output(s: SplitFooter) -> bool { s.mode == ScreenMode.SplitFooter }
+
+/// Starts below the cursor, which is on row `cursor`.
+fn SplitFooter.begin(mut s: SplitFooter, cursor: u32) {
+    s.height = s.wanted()
+    s.log.reset(std.num.min(cursor, s.rows))
+    s.offset = s.log.render_offset(s.rows - s.height)
+    s.redraw = true
+    s.scrub = .None
+}
+
+/// Follows the terminal to a new size.
+fn SplitFooter.resize(mut s: SplitFooter, cols: u32, rows: u32) {
+    if cols == s.cols && rows == s.rows { return }
+    // A narrower terminal wraps the old footer's rows over more rows.
+    if cols < s.cols && s.height > 0 {
+        s.scrub = .Some(std.num.min(s.offset + 1, std.num.max(s.rows.saturating_sub(s.height * 2), 1)))
+    }
+    s.cols = cols
+    s.rows = rows
+    s.height = s.wanted()
+    let pinned = rows - s.height
+    s.offset = std.num.clamp(s.offset, s.log.render_offset(pinned), pinned)
+    s.redraw = true
+}
+
+priv fn move_to_row(mut out: std.bytes.Bytes, row: u32, column: u32 = 1) { out.push_str("\x1b[$row;${column}H") }
+
+/// Gives the footer the height asked for: rows it takes scroll away above, rows it leaves are wiped.
+priv fn SplitFooter.fit(mut s: SplitFooter, mut out: std.bytes.Bytes) {
+    let next = s.wanted()
+    if next == s.height { return }
+    let pinned = s.rows - next
+    let shown = s.log.render_offset(s.offset)
+    let room = s.log.render_offset(pinned)
+    let offset = if next < s.height {
+        if s.offset > 0 { s.offset } else { room }
+    } else {
+        std.num.max(room, std.num.min(s.offset, pinned))
+    }
+    let scrolled = shown.saturating_sub(room)
+    if next > s.height && scrolled > 0 {
+        s.log.note_viewport_scroll(scrolled)
+        terminal.write_split_viewport_scroll(mut out, s.offset + 1, offset + 1, scrolled)
+    } else {
+        for row in s.offset + 1..s.offset + s.height + 1 {
+            if row <= offset || row > offset + next { terminal.write_split_clear_row(mut out, row) }
+        }
+    }
+    s.offset = offset
+    s.height = next
+    s.redraw = true
+}
+
+/// Where a row's text ends: cells that nothing was drawn on do not count at its end.
+priv fn row_end(b: Buffer, y: u32, limit: u32) -> u32 {
+    let x = std.num.min(limit, b.width)
+    while x > 0 && b.get(x - 1, y).ch == 0 { x -= 1 }
+    x
+}
+
+/// Writes a commit's rows where the cursor stands.
+priv fn write_rows(mut out: std.bytes.Bytes, commit: SplitCommit, look: terminal.Look, ends_last: bool) {
+    let rows = commit.rows
+    let grid = terminal.new_grid(rows.width.to_u64(), rows.height.to_u64())
+    grid.width_method = look.width_method
+    let pen = terminal.new_encoder(false)
+    terminal.encoder_follow(mut pen, look)
+    rows.into_grid(mut grid)
+    out.push_str("\x1b[0m\x1b[K")
+    for y in 0..rows.height {
+        let link: u16 = 0
+        for x in 0..row_end(rows, y, commit.columns) {
+            let cell = rows.get(x, y)
+            if cell.ch == CH_CONT { continue }
+            if look.links && cell.link != link {
+                if link != 0 { terminal.write_link_close(mut out) }
+                link = cell.link
+                if link != 0 { terminal.write_link_open(mut out, link.to_u32(), rows.link_of(cell)) }
+            }
+            let at = y.to_u64() * grid.cols + x.to_u64()
+            terminal.write_sgr(mut pen, grid.next_a.get(at), grid.next_b.get(at), mut out)
+            if cell.ch == 0 { out.push_byte(' ') } else { terminal.write_cell_utf8(grid, grid.next_a.get(at), mut out) }
+        }
+        if link != 0 { terminal.write_link_close(mut out) }
+        out.push_str("\x1b[0m")
+        pen.pen_known = false
+        if y + 1 < rows.height || ends_last { out.push_str("\r\n\x1b[K") }
+    }
+}
+
+/// Writes one commit above the footer, which moves down until it is at the bottom; from then on the
+/// rows above scroll. Returns whether the footer has to be drawn again.
+priv fn SplitFooter.append(mut s: SplitFooter, commit: SplitCommit, look: terminal.Look, mut out: std.bytes.Bytes) -> bool {
+    let width = std.num.max(s.cols, 1)
+    let pinned = s.rows - s.height
+    let before = s.offset
+    let output_row = s.log.render_offset(before)
+    let tail = s.log.tail_column
+    let mid_line = tail > 0 && commit.new_line
+    if mid_line { s.log.note_newline() }
+    for y in 0..commit.rows.height {
+        let last = y + 1 == commit.rows.height && !commit.trailing
+        s.log.publish_row(row_end(commit.rows, y, commit.columns), width, if last { .Continue } else { .Newline })
+    }
+    s.log.published_rows = std.num.min(s.log.published_rows, pinned)
+    // With no row above it, the footer covers the last row: a full one ends there.
+    let ends_last = commit.trailing || (pinned == 0 && s.log.tail_column >= width)
+    if pinned == 0 { s.log.tail_column = 0 }
+    let after = std.num.clamp(before, s.log.render_offset(pinned), pinned)
+    // At the bottom, only the rows above may scroll.
+    let bounded = after == pinned && s.log.render_offset(pinned) == after
+
+    for row in before + 1..after + 1 { terminal.write_split_clear_row(mut out, row) }
+    if bounded { out.push_str("\x1b[1;${std.num.max(pinned, 2)}r") }
+    move_to_row(mut out, std.num.max(output_row, 1), if output_row == 0 || tail == 0 { 1 } else { std.num.min(tail + 1, width) })
+    if mid_line || tail >= width {
+        out.push_str("\r\n")
+    } else if tail + row_end(commit.rows, 0, commit.columns) > width {
+        // The line that the first row wraps onto scrolls in blank, not in the row's colours.
+        out.push_str("\x1b[0m\x1bD\x1b[2K\x1b[A")
+    }
+    write_rows(mut out, commit, look, ends_last)
+    if bounded { out.push_str(if pinned < 2 && pinned + s.height > 1 { "\x1bD\x1b[r" } else { "\x1b[r" }) }
+    s.offset = after
+    before != after || (bounded && pinned < 2)
+}
+
+/// Everything that goes before the footer's own cells in this frame.
+fn SplitFooter.write_above(mut s: SplitFooter, look: terminal.Look, mut out: std.bytes.Bytes) {
+    if s.wipe is .Some(saved) {
+        out.push_str(if saved { "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H" } else { "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H" })
+        s.wipe = .None
+        s.scrub = .None
+        s.height = s.wanted()
+        s.log.reset(0)
+        s.offset = 0
+        s.redraw = true
+    }
+    if s.scrub is .Some(row) {
+        move_to_row(mut out, row)
+        out.push_str("\x1b[0m\x1b[J")
+        s.scrub = .None
+    }
+    let offset = s.offset
+    s.fit(mut out)
+    for commit in std.mem.replace(mut s.queue, []) { if s.append(commit, look, mut out) { s.redraw = true } }
+    if s.offset != offset || s.redraw {
+        // Kept for a program that dies: its cleanup returns to here.
+        move_to_row(mut out, std.num.max(s.offset, 1))
+        out.push_str("\x1b7")
+    }
+    if out.len() > 0 { move_to_row(mut out, s.offset + 1) }
+}
+
+/// Takes the footer off the screen and leaves the cursor where the shell goes on.
+fn SplitFooter.leave(s: SplitFooter, clear: bool) -> str {
+    let last = if clear { std.num.max(s.offset, 1) } else { s.offset + s.height }
+    let wipe = if clear { "\x1b[${s.offset + 1};1H\x1b[J" } else { "" }
+    "\x1b[0m\x1b[r$wipe\x1b[$last;1H\x1b7"
+}
+
+/// How the app uses the terminal now; `run` sets it from its options.
+pub fn Ui.screen_mode(ui: Ui) -> ScreenMode { ui.term.mode ?? ui.split.mode }
+
+/// Changes how the app uses the terminal while it runs. It takes effect after the event.
+pub fn Ui.set_screen_mode(mut ui: Ui, mode: ScreenMode) { if ui.screen_mode() != mode { ui.term.mode = .Some(mode) } }
+
+pub fn Ui.footer_height(ui: Ui) -> u32 { ui.split.footer }
+
+/// Changes the footer's height, at least 1. `Event.Resize` follows if it shows.
+pub fn Ui.set_footer_height(mut ui: Ui, height: u32) { ui.split.footer = std.num.max(height, 1) }
+
+/// Where the next printed row starts, in cells: past 0 when the last one has not ended.
+pub fn Ui.tail_column(ui: Ui) -> u32 {
+    let log = ui.split.log
+    let width = std.num.max(ui.split.cols, 1)
+    for c in ui.split.queue {
+        if c.new_line && log.tail_column > 0 { log.note_newline() }
+        for y in 0..c.rows.height {
+            log.publish_row(row_end(c.rows, y, c.columns), width, if y + 1 == c.rows.height && !c.trailing { .Continue } else { .Newline })
+        }
+    }
+    log.tail_column
+}
+
+fn is_final(c: u8) -> bool { c >= 0x40 && c <= 0x7e }
+
+/// Takes escape sequences out of `text`. A sequence that the end cuts short leaves its start in `rest`.
+priv fn strip_escapes(text: str, mut rest: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c != 0x1b {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let start = i
+        let kind: u8 = if i + 1 < n { text.byte(i + 1) } else { 0u8 }
+        let ended = false
+        if kind == '[' {
+            i += 2
+            while i < n && text.byte(i) >= 0x20 && text.byte(i) <= 0x3f { i += 1 }
+            if i < n && is_final(text.byte(i)) {
+                i += 1
+                ended = true
+            }
+        } else if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+            i += 2
+            while i < n && text.byte(i) >= 0x20 { i += 1 }
+            if i < n && text.byte(i) == 7 {
+                i += 1
+                ended = true
+            }
+        } else {
+            i += 1
+            while i < n && text.byte(i) >= 0x20 && text.byte(i) <= 0x2f { i += 1 }
+            if i < n && text.byte(i) >= 0x30 && text.byte(i) <= 0x7e {
+                i += 1
+                ended = true
+            }
+        }
+        if i >= n && !ended { rest = text[start..std.num.min(start + 2, n)].clone() }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// One row of plain text, ready to go up.
+priv fn Ui.push_row(mut ui: Ui, clusters: [str], cells: u32, trailing: bool) {
+    let rows = Buffer.new(std.num.max(cells, 1), 1)
+    let blank = Cell { ch: 0, fg: TRANSPARENT, bg: TRANSPARENT }
+    for x in 0..rows.width { rows.set_raw(x, 0, blank) }
+    let x: u32 = 0
+    for c in clusters {
+        let (ch, w) = rows.encode(c)
+        rows.set_raw(x, 0, Cell { ch, fg: TRANSPARENT, bg: TRANSPARENT })
+        x += w
+    }
+    ui.split.queue.push(SplitCommit { rows, columns: cells, new_line: false, trailing })
+}
+
+priv const TAB: u32 = 8
+
+/// Breaks printed text into terminal rows. A return starts its line over. With `hold`, a last row that has
+/// not ended waits: more may be printed onto it before the frame.
+priv fn Ui.capture(mut ui: Ui, input: str, hold: bool) {
+    if ui.split.held.len() > 0 && input.starts_with("\r") && !input.starts_with("\r\n") { ui.capture("", false) }
+    let all = "${ui.split.held}${ui.split.escape}$input"
+    ui.split.held = ""
+    let rest = ""
+    let text = strip_escapes(all, mut rest)
+    ui.split.escape = rest
+    let width = std.num.max(ui.split.cols, 1)
+    let tail = ui.tail_column()
+    if tail >= width { tail = 0 }
+    let first = ui.split.queue.len()
+    let line_start = first
+    let row: Vec<str> = []
+    let cells: u32 = 0
+    for c in split_clusters(text) {
+        if c == "\r" {
+            ui.split.queue.truncate(line_start)
+            row.clear()
+            cells = 0
+            continue
+        }
+        if c == "\n" || c == "\r\n" {
+            ui.push_row(row, cells, true)
+            line_start = ui.split.queue.len()
+            row.clear()
+            cells = 0
+            continue
+        }
+        let column = (if ui.split.queue.len() == first { tail } else { 0 }) + cells
+        if c == "\t" {
+            for _ in 0..std.num.min(TAB - column % TAB, (width - 1).saturating_sub(column)) {
+                row.push(" ")
+                cells += 1
+            }
+            continue
+        }
+        if c.len() == 1 && (c.byte(0) < 0x20 || c.byte(0) == 0x7f) { continue }
+        let w = cluster_width(c).to_u32()
+        if column > 0 && column + w > width {
+            // A wide character that does not fit leaves a cell empty.
+            for _ in column..width {
+                row.push(" ")
+                cells += 1
+            }
+            ui.push_row(row, cells, false)
+            row.clear()
+            cells = 0
+        }
+        row.push(c.clone())
+        cells += w
+    }
+    if row.len() == 0 { return }
+    if hold { for c in row { ui.split.held.push(c) } } else { ui.push_row(row, cells, false) }
+}
+
+/// Moves a row that is still held into the queue, before a frame or before other output.
+fn Ui.flush_print(mut ui: Ui) { if ui.split.held.len() > 0 { ui.capture("", false) } }
+
+/// Prints text above the footer, like a program's standard output: newlines end rows, a carriage return
+/// starts the row over, escape sequences are dropped. Returns false, printing nothing, outside
+/// `ScreenMode.SplitFooter`.
+pub fn Ui.print(mut ui: Ui, text: str) -> bool {
+    if !ui.split.takes_output() { return false }
+    ui.capture(text, true)
+    true
+}
+
+pub struct ScrollbackOptions {
+    /// Cells of each row that count; 0 for all.
+    pub row_columns: u32 = 0
+    /// Ends a row that was left open before these.
+    pub start_on_new_line: bool = true
+    /// Ends the last row, so that what comes next starts on another.
+    pub trailing_newline: bool = true
+}
+
+/// Renderables that go to the scrollback, drawn beside the app's own tree: add to `root` in `ui`,
+/// `render`, then commit rows as they are final. For output that grows, such as a streamed answer.
+pub struct ScrollbackSurface {
+    pub ui: Ui
+    pub root: NodeId
+    pub width: u32
+    pub height: u32 = 1
+    start_on_new_line: bool
+    /// What the last output takes of the first text's first line.
+    first_line: i32 = 0
+    rendered: bool = false
+}
+
+/// A surface as wide as the footer. With `start_on_new_line` off, its first commit goes on where the
+/// last output stopped.
+pub fn Ui.scrollback_surface(ui: Ui, start_on_new_line: bool = true) -> ScrollbackSurface {
+    let own = Ui.new(ui.split.cols, 1)
+    own.unwritten = true
+    own.caps = ui.caps.clone()
+    let root = own.box(own.root(), .{ should_fill: false, layout: .{ position: .Absolute, left: .Cells(0.0), top: .Cells(0.0), width: cells(ui.split.cols.to_i32()) } })
+    let tail = ui.tail_column()
+    if ui.split.held.len() > 0 {
+        // A held row goes up before anything else.
+        for c in split_clusters(ui.split.held) { tail += cluster_width(c).to_u32() }
+    }
+    let first_line = if start_on_new_line || tail >= ui.split.cols { 0 } else { tail.to_i32() }
+    ScrollbackSurface { ui: move own, root, width: ui.split.cols, start_on_new_line, first_line }
+}
+
+/// The most times a surface is laid out to find its height.
+priv const HEIGHT_PASSES: u32 = 4
+
+/// Draws the surface at the terminal's width and as high as its content.
+pub fn ScrollbackSurface.render(mut s: ScrollbackSurface, view: Ui) {
+    let width = view.split.cols
+    let layout = s.ui.layout_of(s.root)
+    layout.width = cells(width.to_i32())
+    s.ui.set_layout(s.root, layout)
+    s.width = width
+    s.rendered = true
+    s.ui.indent_first_text(s.first_line)
+    for pass in 0..=HEIGHT_PASSES {
+        s.ui.resize(width, s.height)
+        s.ui.render()
+        let measured = std.num.max(s.ui.rect_of(s.root).h, 1).to_u32()
+        if pass == HEIGHT_PASSES || measured == s.height { break }
+        s.height = measured
+    }
+    let _ = s.ui.take_events()
+}
+
+/// Leaves room on the first line of the text that was made first.
+priv fn Ui.indent_first_text(mut ui: Ui, columns: i32) {
+    if columns == 0 { return }
+    for i in 0..ui.nodes.len() {
+        if !(ui.nodes[i].widget is .Text(_) | .Code(_)) { continue }
+        let w = take_widget(mut ui, i)
+        ui.nodes[i].widget = match move w {
+            .Text(state) => {
+                let s = move state
+                if s.cache.first != columns { s.cache = WrapCache { first: columns } }
+                Widget.Text(move s)
+            },
+            .Code(state) => {
+                let s = move state
+                if s.cache.first != columns { s.cache = WrapCache { first: columns } }
+                Widget.Code(move s)
+            },
+            other => move other,
+        }
+        return
+    }
+}
+
+/// Sends the rows `from..to` of the last `render` above the footer. Returns false, sending nothing,
+/// outside `ScreenMode.SplitFooter`, before a `render` at this width, or for rows it does not have.
+pub fn ScrollbackSurface.commit_rows(mut s: ScrollbackSurface, mut view: Ui, from: u32, to: u32, options: ScrollbackOptions) -> bool {
+    if !view.split.takes_output() || !s.rendered || s.width != view.split.cols || from > to || to > s.height { return false }
+    if from == to { return true }
+    view.flush_print()
+    let rows = Buffer.new(s.width, to - from)
+    for y in from..to {
+        for x in 0..s.width {
+            let cell = s.ui.buffer.get(x, y)
+            if cell.ch != CH_CONT { rows.set_raw(x, y - from, rows.adopt(s.ui.buffer, cell)) }
+        }
+    }
+    let columns = if options.row_columns == 0 { s.width } else { std.num.min(options.row_columns, s.width) }
+    view.split.queue.push(SplitCommit { rows, columns, new_line: options.start_on_new_line && s.start_on_new_line, trailing: options.trailing_newline })
+    // Later rows go on from these.
+    s.start_on_new_line = false
+    true
+}
+
+/// A cell of `from` as this buffer stores it.
+priv fn Buffer.adopt(mut b: Buffer, from: Buffer, cell: Cell) -> Cell {
+    let ch = cell.ch
+    if (ch & CH_CLUSTER) != 0 {
+        let (code, _) = b.encode(from.cell_text(cell))
+        ch = code
+    }
+    Cell { ch, fg: cell.fg, bg: cell.bg, attrs: cell.attrs, link: b.link_slot(from.link_of(cell)) }
+}
+
+/// Draws renderables once and sends them above the footer: `build` adds them to the node it is given.
+/// Returns false, drawing nothing, outside `ScreenMode.SplitFooter`.
+pub fn Ui.write_to_scrollback(mut ui: Ui, options: ScrollbackOptions, build: (mut Ui, NodeId) -> ()) -> bool {
+    if !ui.split.takes_output() { return false }
+    let s = ui.scrollback_surface(options.start_on_new_line)
+    build(mut s.ui, s.root)
+    s.render(ui)
+    let to = s.height
+    s.commit_rows(mut ui, 0, to, options)
+}
+
+/// Wipes the screen, and with `clear_saved_lines` the scrollback too, and starts again with the footer at
+/// the top, for an app that then writes its output again. What waited to be written is dropped.
+pub fn Ui.reset_split_footer(mut ui: Ui, clear_saved_lines: bool = false) {
+    if !ui.split.takes_output() { return }
+    ui.split.queue.clear()
+    ui.split.held = ""
+    ui.split.wipe = .Some(clear_saved_lines)
+}
+
+/// Copies the cells into a terminal grid. `Ui.present_into` has the same loop: sharing one made every frame
+/// about 3% slower.
+fn Buffer.into_grid(b: Buffer, mut grid: terminal.Grid) {
+    let w = b.width
+    let h = b.height
+    // The grid's slots for the buffer's links.
+    let slots: Vec<u64> = []
+    for url in b.links { slots.push(terminal.link_slot(mut grid, url)) }
+    for y in 0..h {
+        for x in 0..w {
+            let cell = b.get(x, y)
+            if cell.ch == CH_CONT { continue }
+            let style = terminal.Style { fg: terminal_color(cell.fg), bg: terminal_color(cell.bg), attr: terminal_attr(cell.attrs) }
+            if (cell.ch & CH_CLUSTER) != 0 {
+                let text = b.cell_text(cell)
+                terminal.put_grapheme(mut grid, x.to_u64(), y.to_u64(), text, style)
+            } else {
+                terminal.put_char(mut grid, x.to_u64(), y.to_u64(), std.text.Char(cell.ch), style)
+            }
+            let link = cell.link.to_u64()
+            if link > 0 && link <= slots.len() {
+                terminal.set_link(mut grid, x.to_u64(), y.to_u64(), b.ch_width(cell.ch).to_u64(), slots[link - 1])
+            }
+        }
+    }
+}

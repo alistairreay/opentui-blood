@@ -1,0 +1,486 @@
+/// A hierarchical slot tree (`plugins/tree.ts`). A host mounts named paths ("prompt.footer",
+/// "prompt.footer.status"); a path contains every path it prefixes. Owners (plugins) claim places relative
+/// to a path, and `resolve_slot_claims` turns the mounted paths and the ordered claims into what each
+/// mounted path renders. The tree needs no `Ui`, and the slot registry does not use it.
+///
+/// The original hands out closures that release a claim or a mount; here they are numbers, which
+/// `release` and `unmount` take. What a claim renders is a `T` of the app's own.
+namespace opentui.plugins
+
+@derive(Copy, Eq, Show)
+pub enum SlotPlacementKind { Before, Prepend, Append, After, Replace }
+
+/// What the resolver reads of a claim.
+@derive(Eq, Show)
+pub struct SlotPlacement {
+    pub kind: SlotPlacementKind
+    pub target: str
+}
+
+/// What one mounted path renders besides its own children, as claim numbers.
+@derive(Eq, Show)
+pub struct SlotPlaced {
+    pub path: str
+    pub before: Vec<u64> = []
+    pub prepend: Vec<u64> = []
+    pub append: Vec<u64> = []
+    pub after: Vec<u64> = []
+    pub replace: Option<u64> = Option<u64>.None
+}
+
+/// A claim that does not show, and the one that won, if any.
+@derive(Eq, Show)
+pub struct SlotSuppressed {
+    pub claim: u64
+    pub by: Option<u64> = Option<u64>.None
+}
+
+/// A claim whose target is not mounted, appended to this mounted ancestor instead.
+@derive(Eq, Show)
+pub struct SlotDegraded {
+    pub claim: u64
+    pub to: str
+}
+
+@derive(Eq, Show)
+pub struct SlotResolution {
+    /// Only paths that a claim targets.
+    pub placed: Vec<SlotPlaced> = []
+    pub suppressed: Vec<SlotSuppressed> = []
+    pub degraded: Vec<SlotDegraded> = []
+}
+
+/// Whether `path` is strictly inside `ancestor`.
+pub fn slot_path_contains(ancestor: str, path: str) -> bool { path.starts_with("$ancestor.") }
+
+priv fn depth(path: str) -> u64 {
+    let n: u64 = 1
+    for i in 0..path.len() { if path.byte(i) == 46 { n += 1 } }
+    n
+}
+
+priv struct Boundary {
+    path: str
+    claim: u64
+}
+
+/// The claim that replaced something around `path`.
+priv fn containing(boundaries: [Boundary], path: str) -> Option<u64> {
+    for b in boundaries { if slot_path_contains(b.path, path) { return .Some(b.claim) } }
+    .None
+}
+
+priv fn boundary_at(boundaries: [Boundary], path: str) -> Option<u64> {
+    for b in boundaries { if b.path == path { return .Some(b.claim) } }
+    .None
+}
+
+/// The nearest mounted path around `path`.
+priv fn mounted_ancestor(path: str, paths: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let len: u64 = 0
+    for p in paths {
+        if slot_path_contains(p, path) && p.len() >= len {
+            len = p.len()
+            best = .Some(p.clone())
+        }
+    }
+    best
+}
+
+priv fn SlotResolution.bucket(mut r: SlotResolution, path: str) -> u64 {
+    for i in 0..r.placed.len() { if r.placed[i].path == path { return i } }
+    r.placed.push(SlotPlaced { path: path.clone() })
+    r.placed.len() - 1
+}
+
+/// Resolves `claims`, in order, against the mounted `paths`; the numbers in the result are places in
+/// `claims`. Per target the last `Replace` wins; an accepted one suppresses every claim inside it whatever
+/// the order; another claim on a path that is not mounted appends to its nearest mounted ancestor; a
+/// `Replace` on a path that is not mounted is suppressed.
+pub fn resolve_slot_claims(paths: Vec<str>, claims: Vec<SlotPlacement>) -> SlotResolution {
+    let out = SlotResolution {}
+    // Where the suppressed list holds a claim whose winner is known only at the end.
+    let displaced: Vec<u64> = []
+    let winners: Vec<Boundary> = []
+    for i in 0..claims.len() {
+        if claims[i].kind != SlotPlacementKind.Replace { continue }
+        let target: str = claims[i].target.clone()
+        if !paths.contains(target) {
+            out.suppressed.push(SlotSuppressed { claim: i })
+            continue
+        }
+        let known = false
+        for w in mut winners {
+            if w.path != target { continue }
+            known = true
+            displaced.push(out.suppressed.len())
+            out.suppressed.push(SlotSuppressed { claim: w.claim })
+            w.claim = i
+        }
+        if !known { winners.push(Boundary { path: target, claim: i }) }
+    }
+    // Shallow ones first, so that a nested one meets its container.
+    winners.sort_by_key({ w => depth(w.path) })
+    let boundaries: Vec<Boundary> = []
+    for w in winners {
+        if containing(boundaries, w.path) is .Some(outer) {
+            out.suppressed.push(SlotSuppressed { claim: w.claim, by: .Some(outer) })
+        } else { boundaries.push(Boundary { path: w.path.clone(), claim: w.claim }) }
+    }
+    for at in displaced {
+        let target: str = claims[out.suppressed[at].claim].target.clone()
+        let by = boundary_at(boundaries, target)
+        if by is .None { by = containing(boundaries, target) }
+        out.suppressed[at].by = by
+    }
+
+    for i in 0..claims.len() {
+        let kind = claims[i].kind
+        if kind == SlotPlacementKind.Replace { continue }
+        let target: str = claims[i].target.clone()
+        // What goes inside a replaced path is its contents; what goes beside it stays outside.
+        let outer: Option<u64> = .None
+        if kind == SlotPlacementKind.Prepend || kind == SlotPlacementKind.Append { outer = boundary_at(boundaries, target) }
+        if outer is .None { outer = containing(boundaries, target) }
+        if outer is .Some(_) {
+            out.suppressed.push(SlotSuppressed { claim: i, by: outer })
+            continue
+        }
+        if paths.contains(target) {
+            let at = out.bucket(target)
+            match kind {
+                .Before => out.placed[at].before.push(i),
+                .Prepend => out.placed[at].prepend.push(i),
+                .Append => out.placed[at].append.push(i),
+                .After => out.placed[at].after.push(i),
+                .Replace => {},
+            }
+            continue
+        }
+        let ancestor = mounted_ancestor(target, paths)
+        if ancestor is .Some(to) {
+            out.degraded.push(SlotDegraded { claim: i, to: to.clone() })
+            let at = out.bucket(to)
+            out.placed[at].append.push(i)
+        } else { out.suppressed.push(SlotSuppressed { claim: i }) }
+    }
+    for b in boundaries {
+        let at = out.bucket(b.path)
+        out.placed[at].replace = .Some(b.claim)
+    }
+    out
+}
+
+/// Whether `path` is names joined by dots, none of them empty.
+fn is_slot_path(path: str) -> bool {
+    path.len() > 0 && !path.starts_with(".") && !path.ends_with(".") && !path.contains("..")
+}
+
+/// A claim as the tree holds it.
+pub struct SlotClaim<T: Discard> {
+    pub id: u64
+    /// The owner's name.
+    pub owner: str
+    pub placement: SlotPlacement
+    /// What it renders.
+    pub value: T
+}
+
+priv struct StageState {
+    id: u64
+    /// Before it commits, the claims it holds; after that its claims are the owner's.
+    held: Vec<u64> = []
+    committed: bool = false
+}
+
+priv struct OwnerState {
+    handle: u64
+    name: str
+    shown: Vec<u64> = []
+    stages: Vec<StageState> = []
+}
+
+priv struct Mount {
+    id: u64
+    path: str
+}
+
+/// Owners and their claims, the mounted paths, and the resolution of both. Claims are in the owners'
+/// order, then in the order each owner made them.
+pub struct SlotTree<T: Discard> {
+    /// Goes up with every change that can change the resolution, in place of the original's listeners.
+    pub revision: u64 = 0
+    claims: Vec<SlotClaim<T>> = []
+    owners: Vec<OwnerState> = []
+    /// The latest `order` list, which also places owners created after it.
+    ranking: Vec<str> = []
+    mounts: Vec<Mount> = []
+    last_id: u64 = 0
+    cached: SlotResolution = SlotResolution {}
+    cached_at: Option<u64> = Option<u64>.None
+}
+
+priv fn SlotTree.next_id<T>(mut t: SlotTree<T>) -> u64 {
+    t.last_id += 1
+    t.last_id
+}
+
+priv fn SlotTree.owner_at<T>(t: SlotTree<T>, handle: u64) -> Option<u64> {
+    for i in 0..t.owners.len() { if t.owners[i].handle == handle { return .Some(i) } }
+    .None
+}
+
+priv fn SlotTree.named<T>(t: SlotTree<T>, name: str) -> Option<u64> {
+    for i in 0..t.owners.len() { if t.owners[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The owner `name`, opened if it is new. A new owner listed in `order` goes before the first owner listed
+/// after it, and last otherwise; no other owner moves.
+pub fn SlotTree.owner<T>(mut t: SlotTree<T>, name: str) -> u64 {
+    if t.named(name) is .Some(i) { return t.owners[i].handle }
+    let at = t.owners.len()
+    let after = false
+    for other in t.ranking.clone() {
+        if after && t.named(other) is .Some(i) {
+            at = i
+            break
+        }
+        if other == name { after = true }
+    }
+    let handle = t.next_id()
+    let _ = try t.owners.insert(at, OwnerState { handle, name: name.clone() })
+    handle
+}
+
+/// The owners' names, in order.
+pub fn SlotTree.owners<T>(t: SlotTree<T>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in t.owners { out.push(o.name.clone()) }
+    out
+}
+
+/// Forgets the claims that no owner shows and no stage holds.
+priv fn SlotTree.sweep<T>(mut t: SlotTree<T>) {
+    let used: Vec<u64> = []
+    for o in t.owners {
+        for c in o.shown { used.push(c) }
+        for s in o.stages { for c in s.held { used.push(c) } }
+    }
+    t.claims.retain { c => used.contains(c.id) }
+}
+
+/// Drops an owner's claims and ends its stages; the owner keeps its place: a hot reload or a disable.
+pub fn SlotTree.reset<T>(mut t: SlotTree<T>, owner: u64) {
+    let .Some(i) = t.owner_at(owner) else { return }
+    if t.owners[i].shown.len() > 0 { t.revision += 1 }
+    t.owners[i].shown.clear()
+    t.owners[i].stages.clear()
+    t.sweep()
+}
+
+/// Forgets the owner. Its number and its stages do nothing after this.
+pub fn SlotTree.remove_owner<T>(mut t: SlotTree<T>, owner: u64) {
+    let .Some(i) = t.owner_at(owner) else { return }
+    t.reset(owner)
+    let _ = try t.owners.remove(i)
+}
+
+/// Forgets every owner. The `order` list stays.
+pub fn SlotTree.clear<T>(mut t: SlotTree<T>) {
+    let any = false
+    for o in t.owners { if o.shown.len() > 0 { any = true } }
+    t.owners.clear()
+    t.claims.clear()
+    if any { t.revision += 1 }
+}
+
+/// Sets the owners' order. Listed owners take the places the listed owners hold, in list order; the rest
+/// stay. The list is kept: a listed owner created later takes its place in it.
+pub fn SlotTree.order<T>(mut t: SlotTree<T>, names: Vec<str>) {
+    t.ranking.clear()
+    for n in names { if !t.ranking.contains(n) { t.ranking.push(n.clone()) } }
+    let places: Vec<u64> = []
+    for i in 0..t.owners.len() { if t.ranking.contains(t.owners[i].name) { places.push(i) } }
+    let k: u64 = 0
+    let moved = false
+    for name in t.ranking.clone() {
+        let .Some(from) = t.named(name) else { continue }
+        let to = places[k]
+        k += 1
+        if from == to { continue }
+        t.owners.swap(from, to)
+        moved = true
+    }
+    if moved { t.revision += 1 }
+}
+
+priv fn SlotTree.add<T>(mut t: SlotTree<T>, owner: str, kind: SlotPlacementKind, target: str, move value: T) -> u64 {
+    let id = t.next_id()
+    t.claims.push(SlotClaim { id, owner: owner.clone(), placement: SlotPlacement { kind, target: target.clone() }, value: move value })
+    id
+}
+
+priv fn bad_path(path: str) -> str { "\"$path\" is not a slot path: a name between dots is empty" }
+
+/// Adds one claim after the owner's others, shown at once, and returns its number: 0, which no claim has,
+/// if the owner is gone.
+pub fn SlotTree.claim<T>(mut t: SlotTree<T>, owner: u64, kind: SlotPlacementKind, target: str, move value: T) -> Result<u64, str> {
+    if !is_slot_path(target) { return .Err(bad_path(target)) }
+    let .Some(i) = t.owner_at(owner) else { return .Ok(0) }
+    let name: str = t.owners[i].name.clone()
+    let id = t.add(name, kind, target, move value)
+    t.owners[i].shown.push(id)
+    t.revision += 1
+    .Ok(id)
+}
+
+/// Drops one claim, shown or held.
+pub fn SlotTree.release<T>(mut t: SlotTree<T>, claim: u64) {
+    let shown = false
+    for o in mut t.owners {
+        if o.shown.contains(claim) {
+            shown = true
+            o.shown.retain { c => c != claim }
+        }
+        for s in mut o.stages { s.held.retain { c => c != claim } }
+    }
+    if shown { t.revision += 1 }
+    t.sweep()
+}
+
+/// Opens a stage, whose claims show only once it commits: an activation that can still fail.
+pub fn SlotTree.stage<T>(mut t: SlotTree<T>, owner: u64) -> u64 {
+    let id = t.next_id()
+    if t.owner_at(owner) is .Some(i) { t.owners[i].stages.push(StageState { id }) }
+    id
+}
+
+/// Where a stage that has not ended is: its owner's place and its own.
+priv fn SlotTree.stage_at<T>(t: SlotTree<T>, stage: u64) -> Option<(u64, u64)> {
+    for i in 0..t.owners.len() {
+        for k in 0..t.owners[i].stages.len() { if t.owners[i].stages[k].id == stage { return .Some((i, k)) } }
+    }
+    .None
+}
+
+/// Adds one claim to a stage: held until `commit`, shown at once after it, ignored once the stage ended.
+pub fn SlotTree.stage_claim<T>(mut t: SlotTree<T>, stage: u64, kind: SlotPlacementKind, target: str, move value: T) -> Result<u64, str> {
+    if !is_slot_path(target) { return .Err(bad_path(target)) }
+    let .Some(at) = t.stage_at(stage) else { return .Ok(0) }
+    if t.owners[at.0].stages[at.1].committed {
+        let owner = t.owners[at.0].handle
+        return t.claim(owner, kind, target, move value)
+    }
+    let name: str = t.owners[at.0].name.clone()
+    let id = t.add(name, kind, target, move value)
+    t.owners[at.0].stages[at.1].held.push(id)
+    .Ok(id)
+}
+
+/// Has a stage keep a claim that its owner shows already, with its number and so its mount. (The original
+/// sees this by the claim being the same object.)
+pub fn SlotTree.stage_keep<T>(mut t: SlotTree<T>, stage: u64, claim: u64) -> bool {
+    let .Some(at) = t.stage_at(stage) else { return false }
+    if t.owners[at.0].stages[at.1].committed || t.owners[at.0].stages[at.1].held.contains(claim) || !t.owners[at.0].shown.contains(claim) { return false }
+    t.owners[at.0].stages[at.1].held.push(claim)
+    true
+}
+
+/// Replaces the owner's claims with this stage's in one change, and ends the owner's other stages.
+pub fn SlotTree.commit<T>(mut t: SlotTree<T>, stage: u64) {
+    let .Some(at) = t.stage_at(stage) else { return }
+    if t.owners[at.0].stages[at.1].committed { return }
+    let held = t.owners[at.0].stages[at.1].held.clone()
+    // A claim it kept may have been released since.
+    if held != t.owners[at.0].shown { t.revision += 1 }
+    t.owners[at.0].shown = move held
+    t.owners[at.0].stages.clear()
+    t.owners[at.0].stages.push(StageState { id: stage, committed: true })
+    t.sweep()
+}
+
+/// Ends the stage. Held claims never show; a committed stage's claims are the owner's, and drop as `reset`
+/// drops them. The owner's other stages stay open.
+pub fn SlotTree.dispose_stage<T>(mut t: SlotTree<T>, stage: u64) {
+    let .Some(at) = t.stage_at(stage) else { return }
+    let committed = t.owners[at.0].stages[at.1].committed
+    let _ = try t.owners[at.0].stages.remove(at.1)
+    if committed {
+        if t.owners[at.0].shown.len() > 0 { t.revision += 1 }
+        t.owners[at.0].shown.clear()
+    }
+    t.sweep()
+}
+
+/// Counts one mounted instance of `path` and returns its number. Fails unless `path` extends `within`.
+pub fn SlotTree.mount<T>(mut t: SlotTree<T>, path: str, within: str = "") -> Result<u64, str> {
+    if !is_slot_path(path) { return .Err(bad_path(path)) }
+    if within.len() > 0 && !slot_path_contains(within, path) {
+        return .Err("Slot \"$path\" is mounted inside \"$within\" but its path does not extend it")
+    }
+    let known = false
+    for m in t.mounts { if m.path == path { known = true } }
+    let id = t.next_id()
+    t.mounts.push(Mount { id, path: path.clone() })
+    if !known { t.revision += 1 }
+    .Ok(id)
+}
+
+/// Takes back one mount; the path is mounted until its last one is.
+pub fn SlotTree.unmount<T>(mut t: SlotTree<T>, mount: u64) {
+    let path = ""
+    for m in t.mounts { if m.id == mount { path = m.path.clone() } }
+    if path.len() == 0 { return }
+    t.mounts.retain { m => m.id != mount }
+    for m in t.mounts { if m.path == path { return } }
+    t.revision += 1
+}
+
+/// The claims of the mounted paths, by claim number: placed, suppressed and degraded.
+pub fn SlotTree.resolution<T>(mut t: SlotTree<T>) -> SlotResolution {
+    if t.cached_at is .Some(at) && at == t.revision { return t.cached.clone() }
+    let paths: Vec<str> = []
+    for m in t.mounts { if !paths.contains(m.path) { paths.push(m.path.clone()) } }
+    let ids: Vec<u64> = []
+    let placements: Vec<SlotPlacement> = []
+    for o in t.owners {
+        for id in o.shown {
+            for c in t.claims {
+                if c.id == id {
+                    ids.push(id)
+                    placements.push(c.placement.clone())
+                }
+            }
+        }
+    }
+    let r = resolve_slot_claims(paths, placements)
+    for p in mut r.placed {
+        for c in mut p.before { c = ids[c] }
+        for c in mut p.prepend { c = ids[c] }
+        for c in mut p.append { c = ids[c] }
+        for c in mut p.after { c = ids[c] }
+        if p.replace is .Some(c) { p.replace = .Some(ids[c]) }
+    }
+    for s in mut r.suppressed {
+        s.claim = ids[s.claim]
+        if s.by is .Some(b) { s.by = .Some(ids[b]) }
+    }
+    for d in mut r.degraded { d.claim = ids[d.claim] }
+    t.cached = r.clone()
+    t.cached_at = .Some(t.revision)
+    r
+}
+
+/// What the mounted `path` renders besides its children.
+pub fn SlotTree.placed<T>(mut t: SlotTree<T>, path: str) -> SlotPlaced {
+    for p in t.resolution().placed { if p.path == path { return p.clone() } }
+    SlotPlaced { path: path.clone() }
+}
+
+/// The value of a claim, for rendering it.
+pub fn SlotTree.value<T: Clone>(t: SlotTree<T>, claim: u64) -> Option<T> {
+    for c in t.claims { if c.id == claim { return .Some(c.value.clone()) } }
+    .None
+}

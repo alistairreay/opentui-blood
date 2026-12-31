@@ -1,0 +1,143 @@
+/// Frame statistics, and the overlay that shows them in a corner (`renderDebugOverlay` in
+/// `renderer.zig`).
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum DebugOverlayCorner { TopLeft, TopRight, BottomLeft, BottomRight }
+
+/// What the last frames took, in milliseconds.
+@derive(Copy)
+pub struct RenderStats {
+    pub frame_count: u64 = 0
+    /// Frames drawn in the last whole second.
+    pub fps: u64 = 0
+    /// From the start of the last frame but one to the start of the last one.
+    pub last_frame_time: f64 = 0.0
+    pub average_frame_time: f64 = 0.0
+    /// The `Event.Frame` handler.
+    pub frame_callback_time: f64 = 0.0
+    pub average_frame_callback_time: f64 = 0.0
+    /// The whole turn: layout, painting, the handler and the output.
+    pub overall_time: f64 = 0.0
+    pub average_overall_time: f64 = 0.0
+    /// Layout, painting and working out what to send.
+    pub render_time: f64 = 0.0
+    pub average_render_time: f64 = 0.0
+    /// Writing to the terminal.
+    pub output_time: f64 = 0.0
+    pub average_output_time: f64 = 0.0
+    pub cells_updated: u64 = 0
+    pub average_cells_updated: u64 = 0
+}
+
+/// One frame's times in nanoseconds.
+@derive(Copy)
+struct FrameSample { frame: u64, callback: u64, overall: u64, render: u64, output: u64, cells: u64 }
+
+struct Stats {
+    overlay: bool = false
+    corner: DebugOverlayCorner = DebugOverlayCorner.BottomRight
+    samples: Vec<FrameSample> = []
+    next: u64 = 0
+    count: u64 = 0
+    last_start: u64 = 0
+    fps: u64 = 0
+    second: u64 = 0
+    in_second: u64 = 0
+}
+
+/// How many frames the averages take in.
+priv const STAT_SAMPLES: u64 = 30
+
+/// Notes a frame that started at `start`.
+fn Stats.add(mut s: Stats, start: u64, sample: FrameSample) {
+    let own = sample
+    own.frame = if s.last_start > 0 { start - s.last_start } else { 0 }
+    s.last_start = start
+    if s.samples.len() < STAT_SAMPLES { s.samples.push(own) } else { s.samples[s.next] = own }
+    s.next = (s.next + 1) % STAT_SAMPLES
+    s.count += 1
+    let second = start / 1_000_000_000
+    if second != s.second {
+        s.fps = if second == s.second + 1 { s.in_second } else { 0 }
+        s.second = second
+        s.in_second = 0
+    }
+    s.in_second += 1
+}
+
+/// The times of the last frames that `run` drew.
+pub fn Ui.stats(ui: Ui) -> RenderStats {
+    let n = ui.stats.samples.len()
+    if n == 0 { return RenderStats {} }
+    let last = ui.stats.samples[(ui.stats.next + n - 1) % n]
+    let sum = FrameSample { frame: 0, callback: 0, overall: 0, render: 0, output: 0, cells: 0 }
+    for s in ui.stats.samples {
+        sum.frame += s.frame
+        sum.callback += s.callback
+        sum.overall += s.overall
+        sum.render += s.render
+        sum.output += s.output
+        sum.cells += s.cells
+    }
+    RenderStats {
+        frame_count: ui.stats.count, fps: ui.stats.fps,
+        last_frame_time: to_ms(last.frame), average_frame_time: to_ms(sum.frame / n),
+        frame_callback_time: to_ms(last.callback), average_frame_callback_time: to_ms(sum.callback / n),
+        overall_time: to_ms(last.overall), average_overall_time: to_ms(sum.overall / n),
+        render_time: to_ms(last.render), average_render_time: to_ms(sum.render / n),
+        output_time: to_ms(last.output), average_output_time: to_ms(sum.output / n),
+        cells_updated: last.cells, average_cells_updated: sum.cells / n,
+    }
+}
+
+priv fn to_ms(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+priv fn time_pair(now: f64, mean: f64) -> str { "${std.text.fmt_f64_fixed(now, 3)}ms (avg: ${std.text.fmt_f64_fixed(mean, 3)}ms)" }
+
+pub fn Ui.reset_stats(mut ui: Ui) {
+    let overlay = ui.stats.overlay
+    let corner = ui.stats.corner
+    ui.stats = Stats { overlay, corner }
+}
+
+/// Shows or hides the overlay, in `corner`.
+pub fn Ui.configure_debug_overlay(mut ui: Ui, enabled: bool, corner: DebugOverlayCorner = .BottomRight) {
+    ui.stats.overlay = enabled
+    ui.stats.corner = corner
+}
+
+/// Returns whether the overlay now shows.
+pub fn Ui.toggle_debug_overlay(mut ui: Ui) -> bool {
+    ui.stats.overlay = !ui.stats.overlay
+    ui.stats.overlay
+}
+
+priv const OVERLAY_WIDTH: i32 = 40
+priv const OVERLAY_HEIGHT: i32 = 11
+
+/// Draws the overlay over the painted frame, if it is on and fits.
+fn Ui.paint_debug_overlay(mut ui: Ui) {
+    if !ui.stats.overlay { return }
+    let w = ui.width().to_i32()
+    let h = ui.height().to_i32()
+    if w < OVERLAY_WIDTH + 2 || h < OVERLAY_HEIGHT + 2 { return }
+    let right = w - OVERLAY_WIDTH - 1
+    let low = h - OVERLAY_HEIGHT - 1
+    let (x, y): (i32, i32) = match ui.stats.corner {
+        .TopLeft => (1, 1), .TopRight => (right, 1), .BottomLeft => (1, low), .BottomRight => (right, low),
+    }
+    let s = ui.stats()
+    ui.buffer.fill_rect(Rect { x, y, w: OVERLAY_WIDTH, h: OVERLAY_HEIGHT }, rgb(20, 20, 40))
+    let _ = ui.buffer.draw_text(x + 1, y + 1, "Debug Information", rgb(255, 255, 100), TRANSPARENT, BOLD)
+    let lines = [
+        "FPS: ${s.fps}",
+        "Frame: ${time_pair(s.last_frame_time, s.average_frame_time)}",
+        "Frame Callback: ${time_pair(s.frame_callback_time, s.average_frame_callback_time)}",
+        "Overall: ${time_pair(s.overall_time, s.average_overall_time)}",
+        "Render: ${time_pair(s.render_time, s.average_render_time)}",
+        "Output: ${time_pair(s.output_time, s.average_output_time)}",
+        "Cells: ${s.cells_updated} (avg: ${s.average_cells_updated})",
+    ]
+    for k in 0..lines.len() { let _ = ui.buffer.draw_text(x + 1, y + 2 + k.to_i32(), lines[k], rgb(200, 200, 200), TRANSPARENT, 0) }
+}

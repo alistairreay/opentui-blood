@@ -229,6 +229,7 @@ pub fn Ui.render(mut ui: Ui) {
         if !ui.settle() { break }
     }
     ui.buffer.clear(ui.background)
+    if ui.unwritten { ui.buffer.clear_unwritten() }
     ui.buffer.backdrop = Rgba { r: ui.background.r, g: ui.background.g, b: ui.background.b }
     ui.hits.clear()
     ui.cursor = .None
@@ -342,6 +343,11 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
             }
             Widget.Font(move s)
         },
+        .FirstDraw(state) => {
+            let s = move state
+            paint_first_draw(mut ui.buffer, r, mut s, ui.started)
+            Widget.FirstDraw(move s)
+        },
         other => {
             ui.paint_other(r, other, focused)
             move other
@@ -351,7 +357,7 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
 
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
-        .Group | .Text(_) | .Code(_) | .Table(_) | .Editor(_) | .Font(_) => {},
+        .Group | .Text(_) | .Code(_) | .Table(_) | .Editor(_) | .Font(_) | .FirstDraw(_) => {},
         .Lines(s) => ui.paint_line_colors(r, s),
         .Gutter(owner) => ui.paint_gutter(r, owner),
         .Canvas(s) => {
@@ -469,7 +475,7 @@ priv fn align_offset(align: TextAlign, width: i32, line: i32) -> i32 {
 }
 
 /// The first `budget` columns of `text`, or its last ones with `from_end`.
-priv fn take_columns(text: str, budget: i32, from_end: bool) -> str {
+fn take_columns(text: str, budget: i32, from_end: bool) -> str {
     let clusters = split_clusters(text)
     let n = clusters.len()
     let used: i32 = 0
@@ -587,6 +593,7 @@ priv fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chos
         }
     } else {
         let selection = s.editor.selection()
+        let marked = s.editor.has_marks()
         for row in s.editor.scroll_y..s.editor.scroll_y + r.h {
             if row < 0 || row.to_u64() >= rows.len() { break }
             let (from, to) = rows[row.to_u64()]
@@ -597,12 +604,18 @@ priv fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chos
                 if x + w > r.x && x < r.x + r.w {
                     let front = fg
                     let back = TRANSPARENT
+                    let attrs: u16 = 0
+                    if marked && s.editor.mark_style(k) is .Some(look) {
+                        front = look.0 ?? fg
+                        back = look.1 ?? TRANSPARENT
+                        attrs = look.2
+                    }
                     if chosen is .Some(h) && selection is .Some((a, z)) && k >= a && k < z {
-                        let swapped = h.colors(fg, bg)
+                        let swapped = h.colors(front, if back.a == 0 { bg } else { back })
                         front = swapped.0
                         back = swapped.1
                     }
-                    let _ = b.draw_text(x, r.y + row - s.editor.scroll_y, c, front, back, 0)
+                    let _ = b.draw_text(x, r.y + row - s.editor.scroll_y, c, front, back, attrs)
                 }
                 x += w
             }

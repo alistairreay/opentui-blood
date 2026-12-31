@@ -1,0 +1,189 @@
+/// Which plugins there are, in what order, and what went wrong with them (`plugins/registry.ts`,
+/// `plugins/types.ts`).
+///
+/// A plugin is a value. Its functions are plain ones: Blood cannot keep a closure that captures, so what
+/// a plugin remembers lives in the host's context `C`, which each of them may change. `D` is the data a
+/// slot hands its plugins. A function that cannot do its part returns `.Err` with the reason.
+namespace opentui.plugins
+
+@derive(Copy, Eq, Show)
+pub enum PluginErrorPhase { Setup, Render, Dispose, ErrorPlaceholder }
+
+pub struct PluginErrorEvent {
+    pub plugin_id: str
+    /// Empty outside slots.
+    pub slot: str = ""
+    pub phase: PluginErrorPhase
+    pub message: str
+}
+
+/// What a plugin puts in one slot.
+pub struct Contribution<C: Discard, D: Clone + Discard> {
+    pub slot: str
+    /// Adds one renderable to the node it is given and returns it.
+    pub render: fn(mut opentui.Ui, move opentui.NodeId, mut C, move D) -> Result<opentui.NodeId, str>
+    /// The renderable is kept, hidden, while the slot shows another plugin, and shown again after.
+    pub keep: bool = false
+    pub on_activate: Option<fn(mut C) -> Result<(), str>> = .None
+    pub on_deactivate: Option<fn(mut C) -> Result<(), str>> = .None
+    pub on_dispose: Option<fn(mut C) -> Result<(), str>> = .None
+}
+
+pub struct Plugin<C: Discard, D: Clone + Discard> {
+    pub id: str
+    /// Lower ones come first, and equals in the order they were registered.
+    pub order: i32 = 0
+    /// Runs when it is registered. If it fails, the plugin is not.
+    pub setup: Option<fn(mut C) -> Result<(), str>> = .None
+    /// Runs when it is unregistered.
+    pub dispose: Option<fn(mut C) -> Result<(), str>> = .None
+    pub slots: Vec<Contribution<C, D>> = []
+}
+
+pub struct SlotRegistry<C: Discard, D: Clone + Discard> {
+    pub context: C
+    /// Goes up with every change of the plugins; `Slot.refresh` goes by it.
+    pub revision: u64 = 1
+    plugins: Vec<Plugin<C, D>> = []
+    /// Which registration each plugin is, beside `plugins`.
+    serials: Vec<u64> = []
+    last_serial: u64 = 0
+    errors: Vec<PluginErrorEvent> = []
+    max_errors: u64
+}
+
+pub fn SlotRegistry.new<C, D: Clone>(move context: C, max_plugin_errors: u64 = 100) -> SlotRegistry<C, D> {
+    SlotRegistry { context: move context, max_errors: max_plugin_errors }
+}
+
+/// Registers `plugin`. Returns false if one with its id is there, or if its `setup` failed, which
+/// `errors` tells.
+pub fn SlotRegistry.register<C, D: Clone>(mut r: SlotRegistry<C, D>, move plugin: Plugin<C, D>) -> bool {
+    if r.has(plugin.id) { return false }
+    if plugin.setup is .Some(run) {
+        let why: Option<str> = match run(mut r.context) { .Ok(_) => .None, .Err(m) => .Some(m.clone()) }
+        if why is .Some(message) {
+            r.report_error(PluginErrorEvent { plugin_id: plugin.id.clone(), phase: .Setup, message })
+            return false
+        }
+    }
+    r.plugins.push(move plugin)
+    r.last_serial += 1
+    r.serials.push(r.last_serial)
+    r.revision += 1
+    true
+}
+
+/// Empties `v` into another list.
+fn take_all<T>(mut v: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    while v.len() > 0 { if (try v.pop()).ok() is .Some(x) { out.push(move x) } }
+    out.reverse()
+    out
+}
+
+priv fn SlotRegistry.at<C, D: Clone>(r: SlotRegistry<C, D>, id: str) -> Option<u64> {
+    for i in 0..r.plugins.len() { if r.plugins[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn SlotRegistry.has<C, D: Clone>(r: SlotRegistry<C, D>, id: str) -> bool { r.at(id) is .Some(_) }
+
+priv fn run_dispose<C, D: Clone>(mut r: SlotRegistry<C, D>, plugin: Plugin<C, D>) {
+    let .Some(run) = plugin.dispose else { return }
+    let why: Option<str> = match run(mut r.context) { .Ok(_) => .None, .Err(m) => .Some(m.clone()) }
+    if why is .Some(message) { r.report_error(PluginErrorEvent { plugin_id: plugin.id.clone(), phase: .Dispose, message }) }
+}
+
+/// Removes a plugin and runs its `dispose`. Returns whether there was one.
+pub fn SlotRegistry.unregister<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str) -> bool {
+    let .Some(i) = r.at(id) else { return false }
+    let before = take_all(mut r.plugins)
+    let _ = try r.serials.remove(i)
+    let k: u64 = 0
+    for plugin in move before {
+        if k == i { run_dispose(mut r, plugin) } else { r.plugins.push(move plugin) }
+        k += 1
+    }
+    r.revision += 1
+    true
+}
+
+/// Gives a plugin another place. Returns whether there is one.
+pub fn SlotRegistry.update_order<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str, order: i32) -> bool {
+    let .Some(i) = r.at(id) else { return false }
+    if r.plugins[i].order != order {
+        r.plugins[i].order = order
+        r.revision += 1
+    }
+    true
+}
+
+/// Removes every plugin.
+pub fn SlotRegistry.clear<C, D: Clone>(mut r: SlotRegistry<C, D>) {
+    if r.plugins.len() == 0 { return }
+    let before = take_all(mut r.plugins)
+    r.serials.clear()
+    for plugin in before { run_dispose(mut r, plugin) }
+    r.revision += 1
+}
+
+/// The ids of the plugins that fill `slot`, in order.
+pub fn SlotRegistry.resolve<C, D: Clone>(r: SlotRegistry<C, D>, slot: str) -> Vec<str> {
+    let found: Vec<(i32, str)> = []
+    for p in r.plugins {
+        let fills = false
+        for c in p.slots { if c.slot == slot { fills = true } }
+        if !fills { continue }
+        // After every one of the same order.
+        let at = found.len()
+        while at > 0 && found[at - 1].0 > p.order { at -= 1 }
+        let _ = try found.insert(at, (p.order, p.id.clone()))
+    }
+    let out: Vec<str> = []
+    for f in found { out.push(f.1.clone()) }
+    out
+}
+
+/// What went wrong, the oldest first; the registry keeps the last `max_plugin_errors`.
+pub fn SlotRegistry.plugin_errors<C, D: Clone>(r: SlotRegistry<C, D>) -> [PluginErrorEvent] from { r } { r.errors }
+
+pub fn SlotRegistry.clear_errors<C, D: Clone>(mut r: SlotRegistry<C, D>) { r.errors.clear() }
+
+pub fn SlotRegistry.report_error<C, D: Clone>(mut r: SlotRegistry<C, D>, move event: PluginErrorEvent) {
+    r.errors.push(move event)
+    while r.errors.len() > r.max_errors { let _ = try r.errors.remove(0) }
+}
+
+/// The functions `id` has for `slot`, as copies.
+@derive(Copy)
+struct Filling<C: Discard, D: Clone + Discard> {
+    render: fn(mut opentui.Ui, move opentui.NodeId, mut C, move D) -> Result<opentui.NodeId, str>
+    keep: bool
+    serial: u64
+    on_activate: Option<fn(mut C) -> Result<(), str>>
+    on_deactivate: Option<fn(mut C) -> Result<(), str>>
+    on_dispose: Option<fn(mut C) -> Result<(), str>>
+}
+
+fn SlotRegistry.filling<C, D: Clone>(r: SlotRegistry<C, D>, id: str, slot: str) -> Option<Filling<C, D>> {
+    let .Some(i) = r.at(id) else { return .None }
+    for c in r.plugins[i].slots {
+        if c.slot == slot {
+            return .Some(Filling { render: c.render, keep: c.keep, serial: r.serials[i], on_activate: c.on_activate, on_deactivate: c.on_deactivate, on_dispose: c.on_dispose })
+        }
+    }
+    .None
+}
+
+fn SlotRegistry.run_hook<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str, slot: str, hook: Option<fn(mut C) -> Result<(), str>>, phase: PluginErrorPhase) {
+    let .Some(run) = hook else { return }
+    let why: Option<str> = match run(mut r.context) { .Ok(_) => .None, .Err(m) => .Some(m.clone()) }
+    if why is .Some(message) { r.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: slot.clone(), phase, message }) }
+}
+
+/// Whether the plugin `id` is still the one that was registered as `serial`.
+fn SlotRegistry.same<C, D: Clone>(r: SlotRegistry<C, D>, id: str, serial: u64) -> bool {
+    let .Some(i) = r.at(id) else { return false }
+    r.serials[i] == serial
+}

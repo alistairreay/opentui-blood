@@ -1,0 +1,222 @@
+/// A place in the tree that plugins fill (`SlotRenderable` in `plugins/core-slot.ts`).
+namespace opentui.plugins
+
+@derive(Copy, Eq, Show)
+pub enum SlotMode {
+    /// Every plugin's renderable, after the fallback.
+    Append
+    /// Every plugin's renderable, and the fallback only without any.
+    Replace
+    /// The first plugin's renderable, and the fallback only without any.
+    SingleWinner
+}
+
+/// One plugin's renderable in the slot.
+priv struct Mounted<C: Discard, D: Clone + Discard> {
+    id: str
+    node: Option<opentui.NodeId>
+    filling: Filling<C, D>
+    active: bool
+    /// Which of the slot's data it was drawn from.
+    data: u64
+}
+
+pub struct Slot<C: Discard, D: Clone + Discard> {
+    /// The slot's own box, which the plugins' renderables are in.
+    pub node: opentui.NodeId
+    pub name: str
+    mode: SlotMode
+    data: D
+    data_revision: u64 = 1
+    /// The registry and data revisions it last showed.
+    seen_plugins: u64 = 0
+    seen_data: u64 = 0
+    mode_changed: bool = false
+    /// Adds what the slot shows without plugins to the node it is given.
+    fallback: Option<fn(mut opentui.Ui, opentui.NodeId) -> ()>
+    /// Adds what stands in for a plugin that failed, and returns it.
+    placeholder: Option<fn(mut opentui.Ui, opentui.NodeId, PluginErrorEvent) -> Result<opentui.NodeId, str>>
+    fallback_nodes: Option<Vec<opentui.NodeId>> = Option<Vec<opentui.NodeId>>.None
+    mounted: Vec<Mounted<C, D>> = []
+}
+
+pub struct SlotOptions<D: Clone + Discard> {
+    pub name: str
+    pub data: D
+    pub mode: SlotMode = SlotMode.Append
+    pub layout: opentui.Layout = opentui.Layout {}
+    pub fallback: Option<fn(mut opentui.Ui, opentui.NodeId) -> ()> = .None
+    pub failure_placeholder: Option<fn(mut opentui.Ui, opentui.NodeId, PluginErrorEvent) -> Result<opentui.NodeId, str>> = .None
+}
+
+/// Makes a slot under `parent` and fills it. Call `refresh` after the plugins change: the slot cannot
+/// listen for that, since Blood keeps no closures.
+pub fn Slot.new<C, D: Clone>(mut ui: opentui.Ui, parent: opentui.NodeId, mut registry: SlotRegistry<C, D>, move options: SlotOptions<D>) -> Slot<C, D> {
+    let node = ui.group(parent, options.layout)
+    let s = Slot { node, name: options.name.clone(), mode: options.mode, fallback: options.fallback, placeholder: options.failure_placeholder, data: options.data }
+    s.refresh(mut ui, mut registry)
+    s
+}
+
+pub fn Slot.mode<C, D: Clone>(s: Slot<C, D>) -> SlotMode { s.mode }
+
+pub fn Slot.set_mode<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, mode: SlotMode) {
+    s.mode = mode
+    s.mode_changed = true
+    s.refresh(mut ui, mut registry)
+}
+
+/// Hands the plugins other data, which draws them all again.
+pub fn Slot.set_data<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, move data: D) {
+    s.data = move data
+    s.data_revision += 1
+    s.refresh(mut ui, mut registry)
+}
+
+priv fn drawn<C, D: Clone>(mut ui: opentui.Ui, move parent: opentui.NodeId, mut registry: SlotRegistry<C, D>, filling: Filling<C, D>, move data: D, mut why: str) -> Option<opentui.NodeId> {
+    match (filling.render)(mut ui, move parent, mut registry.context, move data) {
+        .Ok(n) => .Some(n),
+        .Err(message) => {
+            why = message.clone()
+            .None
+        },
+    }
+}
+
+/// Goes by what a plugin added under `parent`, which had `before`, and what it returned: that must be one
+/// new child of `parent`. Whatever else it added is removed again.
+priv fn settle(mut ui: opentui.Ui, parent: opentui.NodeId, before: Vec<opentui.NodeId>, made: Option<opentui.NodeId>) -> Option<opentui.NodeId> {
+    let good: Option<opentui.NodeId> = .None
+    for child in ui.children_of(parent) {
+        if before.contains(child) { continue }
+        if made is .Some(node) && node == child { good = .Some(child) } else { ui.remove(child) }
+    }
+    good
+}
+
+priv fn not_added(id: str) -> str { "Plugin \"$id\" must return a renderable that it added to the slot" }
+
+/// Brings the slot up to date with the plugins: new ones are drawn, gone ones removed, and all put in
+/// order. Cheap when nothing changed, so an app may call it on every event.
+pub fn Slot.refresh<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>) {
+    if s.seen_plugins == registry.revision && s.seen_data == s.data_revision && !s.mode_changed { return }
+    s.seen_plugins = registry.revision
+    s.seen_data = s.data_revision
+    s.mode_changed = false
+    let name: str = s.name.clone()
+    let all = registry.resolve(name)
+    let active = all.clone()
+    if s.mode == SlotMode.SingleWinner { active.truncate(1) }
+
+    // Those that no longer show.
+    let kept: Vec<Mounted<C, D>> = []
+    let before = take_all(mut s.mounted)
+    for old in move before {
+        let m = move old
+        if active.contains(m.id) && registry.same(m.id, m.filling.serial) {
+            kept.push(move m)
+            continue
+        }
+        if m.active { registry.run_hook(m.id, name, m.filling.on_deactivate, .Dispose) }
+        m.active = false
+        let gone = !all.contains(m.id) || !registry.same(m.id, m.filling.serial)
+        if gone { registry.run_hook(m.id, name, m.filling.on_dispose, .Dispose) }
+        if gone || !m.filling.keep {
+            if m.node is .Some(node) { ui.remove(node) }
+            continue
+        }
+        if m.node is .Some(node) { ui.set_visible(node, false) }
+        kept.push(move m)
+    }
+
+    let next: Vec<Mounted<C, D>> = []
+    for id in active {
+        let old: Option<Mounted<C, D>> = .None
+        for k in 0..kept.len() {
+            if kept[k].id == id {
+                if (try kept.remove(k)).ok() is .Some(m) { old = .Some(move m) }
+                break
+            }
+        }
+        if old is .Some(m) && m.data == s.data_revision {
+            if m.node is .Some(node) { ui.set_visible(node, true) }
+            if !m.active { registry.run_hook(id, name, m.filling.on_activate, .Setup) }
+            if move old is .Some(m) {
+                m.active = true
+                next.push(move m)
+            }
+            continue
+        }
+        let .Some(filling) = registry.filling(id, name) else { continue }
+        let was_active = false
+        if old is .Some(m) {
+            was_active = m.active
+            if m.node is .Some(node) { ui.remove(node) }
+        }
+        let parent = s.node
+        let node: Option<opentui.NodeId> = .None
+        let why = ""
+        let before = ui.children_of(parent)
+        let made = drawn(mut ui, s.node, mut registry, filling, s.data.clone(), mut why)
+        node = settle(mut ui, parent, before, made)
+        if node is .None {
+            if why.len() == 0 { why = not_added(id) }
+            let failure = PluginErrorEvent { plugin_id: id.clone(), slot: name.clone(), phase: .Render, message: why }
+            if s.placeholder is .Some(stand_in) {
+                let wrong = ""
+                let made: Option<opentui.NodeId> = match stand_in(mut ui, parent, failure) {
+                    .Ok(n) => .Some(n),
+                    .Err(message) => {
+                        wrong = message.clone()
+                        .None
+                    },
+                }
+                node = settle(mut ui, parent, before, made)
+                registry.report_error(move failure)
+                if node is .None {
+                    if wrong.len() == 0 { wrong = not_added("$id:error-placeholder") }
+                    registry.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: name.clone(), phase: .ErrorPlaceholder, message: wrong })
+                }
+            } else { registry.report_error(move failure) }
+        }
+        if !was_active { registry.run_hook(id, name, filling.on_activate, .Setup) }
+        next.push(Mounted { id: id.clone(), node, filling, active: true, data: s.data_revision })
+    }
+
+    let shown: Vec<opentui.NodeId> = []
+    for m in next { if m.node is .Some(node) { shown.push(node) } }
+    let with_fallback = s.mode == SlotMode.Append || shown.len() == 0
+    if with_fallback && s.fallback_nodes is .None && s.fallback is .Some(make) {
+        let before = ui.children_of(s.node)
+        make(mut ui, s.node)
+        let added = ui.children_of(s.node)
+        added.retain { n => !before.contains(n) }
+        s.fallback_nodes = .Some(move added)
+    }
+    let at: u64 = 0
+    if s.fallback_nodes is .Some(nodes) {
+        for n in nodes {
+            ui.set_visible(n, with_fallback)
+            ui.move_to(n, at)
+            at += 1
+        }
+    }
+    for n in shown {
+        ui.move_to(n, at)
+        at += 1
+    }
+    // Kept ones wait behind.
+    for m in move kept { next.push(move m) }
+    s.mounted = move next
+}
+
+/// Takes the slot off the tree, telling its plugins.
+pub fn Slot.destroy<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>) {
+    let name: str = s.name.clone()
+    for m in take_all(mut s.mounted) {
+        if m.active { registry.run_hook(m.id, name, m.filling.on_deactivate, .Dispose) }
+        registry.run_hook(m.id, name, m.filling.on_dispose, .Dispose)
+    }
+    s.fallback_nodes = .None
+    ui.remove(s.node)
+}

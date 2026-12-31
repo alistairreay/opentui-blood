@@ -1,0 +1,74 @@
+/// Catching what the program and its children write to standard output while a footer is up, so that
+/// it scrolls away above it (`externalOutputMode: "capture-stdout"`).
+namespace opentui
+
+/// The calls that swap standard output for a pipe.
+pub extern service CaptureSys {
+    priv fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+    priv fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
+    priv fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+}
+
+/// Standard output's descriptor while it is swapped: `tty` is the terminal, `pipe` the end to read.
+@derive(Copy)
+struct Capture { tty: i32, pipe: i32 }
+
+priv const F_SETFD: i32 = 2
+priv const F_SETFL: i32 = 4
+priv const F_SETPIPE_SZ: i32 = 1031
+priv const CLOSE_ON_EXEC: i32 = 1
+
+/// Puts a pipe in standard output's place. The pipe holds 1 MiB on Linux: one handler that prints more
+/// than that before it returns would wait for itself.
+fn Capture.open() -> Option<Capture> needs { CaptureSys } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let made = try {
+        let tty = CaptureSys.dup(1)?
+        let _ = CaptureSys.pipe(mut fds)?
+        let _ = CaptureSys.dup2(fds.write, 1)?
+        Option<i32>.Some(tty)
+    } catch { std.os.Errno { .. } => Option<i32>.None }
+    let .Some(tty) = made else { return .None }
+    let _ = CaptureSys.close(fds.write)
+    let _ = CaptureSys.fcntl(fds.read, F_SETFL, if std.os.target() == .Linux { 2048 } else { 4 })
+    let _ = CaptureSys.fcntl(fds.read, F_SETFD, CLOSE_ON_EXEC)
+    let _ = CaptureSys.fcntl(tty, F_SETFD, CLOSE_ON_EXEC)
+    if std.os.target() == .Linux { let _ = CaptureSys.fcntl(1, F_SETPIPE_SZ, 1_048_576) }
+    .Some(Capture { tty, pipe: fds.read })
+}
+
+/// Reads what has been written since the last call and prints it.
+fn Capture.drain(c: Capture, mut ui: Ui, mut part: std.bytes.Bytes) needs { CaptureSys } {
+    let buf: Vec<u8> = Vec.filled(65_536, 0)
+    loop {
+        let n = try { CaptureSys.read(c.pipe, mut buf)? } catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        part.push_bytes(buf[0..n.to_u64()])
+    }
+    // A character cut in two waits for its rest.
+    let whole = part.len()
+    let back: u64 = 0
+    while back < 3 && back < part.len() {
+        let b = part.byte(part.len() - 1 - back)
+        if b < 0x80 { break }
+        back += 1
+        if b >= 0xc0 {
+            let need: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            if need > back { whole = part.len() - back }
+            break
+        }
+    }
+    if whole == 0 { return }
+    let _ = ui.print(std.text.from_utf8_lossy(part.view_of()[0..whole]))
+    part.consume(whole)
+}
+
+/// Gives standard output back.
+fn Capture.close(c: Capture) needs { CaptureSys } {
+    let _ = try { CaptureSys.dup2(c.tty, 1)? } catch { std.os.Errno { .. } => 0 }
+    let _ = CaptureSys.close(c.tty)
+    let _ = CaptureSys.close(c.pipe)
+}

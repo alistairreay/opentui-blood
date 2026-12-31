@@ -1,0 +1,10 @@
+Package {
+    name: "plugins_demo"
+    caps: [.Env]
+    entry: "plugins_demo.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.plugins", caps: [.Env], allow_ffi: true },
+    ]
+}

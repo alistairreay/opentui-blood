@@ -61,7 +61,10 @@ pub fn Ui.set_canvas_cursor(mut ui: Ui, id: NodeId, cursor: Option<(i32, i32)>) 
 pub fn Ui.write_raw(mut ui: Ui, sequence: str) { ui.raw.push(sequence) }
 
 /// Takes the queued bytes, for a caller that writes frames itself.
-pub fn Ui.take_raw(mut ui: Ui) -> str { std.mem.replace(mut ui.raw, "") }
+pub fn Ui.take_raw(mut ui: Ui) -> str {
+    ui.queue_looks()
+    std.mem.replace(mut ui.raw, "")
+}
 
 /// Makes a canvas the size layout gave it, keeping what still fits.
 priv fn fit_canvas(mut pixels: Buffer, width: i32, height: i32) {

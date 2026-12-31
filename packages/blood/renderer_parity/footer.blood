@@ -1,0 +1,56 @@
+/// The Blood side of the split-footer comparison: each key does one thing, and `footer.py` presses the
+/// same keys here and in `footer.ts`.
+namespace renderer_parity.footer
+
+pub struct App {
+    status: opentui.NodeId
+    line: u32 = 0
+    stdout: bool
+}
+
+priv fn App.say(app: App, mut view: opentui.Ui, text: str) needs { std.sys.Stdio } {
+    if app.stdout { let _ = try std.sys.Stdio.write_out(text) } else { let _ = view.print(text) }
+}
+
+pub fn App.on(mut app: App, mut view: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Stdio } {
+    let .Key(key) = ev else { return .Continue }
+    app.line += 1
+    let n = app.line
+    view.set_text(app.status, "key ${key.name} number $n")
+    match key.name.clone() {
+        "p" => app.say(mut view, "line $n\n"),
+        "o" => app.say(mut view, "open $n "),
+        "w" => app.say(mut view, "${"0123456789".repeat(9)}\n"),
+        "e" => app.say(mut view, "0123456789012345678901234567890123456789"),
+        "l" => { for i in 0..10u32 { app.say(mut view, "row $i of $n\n") } },
+        "t" => app.say(mut view, "10%\r20%\n\ta\tb\n"),
+        "c" => app.say(mut view, "\x1b[31mred\x1b[0m \u{4f60}\u{597d} \u{1f600}\n\n"),
+        "b" => {
+            let _ = view.write_to_scrollback(.{}) { mut ui, root =>
+                let panel = ui.box(root, .{ border: true, border_color: "#7aa2f7", title: "Job $n", layout: .{ width: .Cells(20.0) } })
+                let _ = ui.text(panel, .{ content: "done", fg: "#9ece6a", attributes: opentui.BOLD })
+            }
+        },
+        "s" => {
+            let s = view.scrollback_surface(false)
+            let text = s.ui.text(s.root, .{ content: "part one\npart two", bg: "#303050" })
+            s.render(view)
+            let _ = s.commit_rows(mut view, 0, 1, .{})
+            s.ui.set_text(text, "part one\npart 2\npart three")
+            s.render(view)
+            let _ = s.commit_rows(mut view, 1, 3, .{ trailing_newline: false })
+        },
+        "=" => view.set_footer_height(view.footer_height() + 2),
+        "-" => view.set_footer_height(view.footer_height().saturating_sub(2)),
+        "r" => view.reset_split_footer(true),
+        "q" => return .Quit,
+        _ => {},
+    }
+    .Handled
+}
+
+pub fn build(mut view: opentui.Ui, stdout: bool) -> App {
+    let panel = view.box(view.root(), .{ border: true, title: "Footer", layout: .{ flex_grow: 1.0 } })
+    let status = view.text(panel, .{ content: "ready", fg: "#e0af68" })
+    App { status, stdout }
+}

@@ -69,6 +69,18 @@ pub enum Event {
     /// for a plain click.
     Selection { text: str }
     Resize { width: u32, height: u32 }
+    /// The focus moved to another renderable, or to none.
+    FocusedRenderable { current: Option<NodeId>, previous: Option<NodeId> }
+    /// The terminal window got or lost the keyboard.
+    TerminalFocus { gained: bool }
+    /// The terminal said whether its background is dark or light, or changed it.
+    ThemeMode { mode: ThemeMode }
+    /// `Ui.palette` has an answer to `Ui.request_palette`, or a later one changed it.
+    Palette
+    /// After `Ui.suspend`: the terminal is as the shell left it, until the handler returns.
+    Suspended
+    /// The app has the terminal back.
+    Resumed
     /// Sent before the first frame, and when the terminal's replies change `Ui.caps`.
     Capabilities
     /// Sent every `RunOptions.tick_ms`, for animation; `elapsed_ms` counts from the start of `run`.
@@ -118,11 +130,18 @@ pub struct Ui {
     /// The terminal's size in pixels, 0 when it does not say.
     pub pixel_width: u32 = 0
     pub pixel_height: u32 = 0
+    term: TerminalState = TerminalState {}
+    split: SplitFooter = SplitFooter {}
+    stats: Stats = Stats {}
+    /// When it was made, for `Ui.time_to_first_draw`.
+    started: u64 = 0
+    /// Cells that nothing is drawn on hold 0, for rows on their way to the scrollback.
+    unwritten: bool = false
 }
 
 /// A renderer `width` by `height` cells, with an empty root that fills it.
 pub fn Ui.new(width: u32, height: u32) -> Ui {
-    let ui = Ui { buffer: Buffer.new(width, height) }
+    let ui = Ui { buffer: Buffer.new(width, height), started: std.perf.now_ns() }
     ui.nodes.push(Node { layout: Layout {}, parent: NO_NODE, widget: Widget.Group })
     ui
 }
@@ -177,7 +196,10 @@ pub fn Ui.remove(mut ui: Ui, id: NodeId) {
         ui.nodes[n].widget = Widget.Group
         ui.free.push(n.to_u32())
     }
-    if ui.focused is .Some(f) && !ui.exists(f) { ui.focused = .None }
+    if ui.focused is .Some(f) && !ui.exists(f) {
+        ui.focused = .None
+        ui.events.push(Event.FocusedRenderable { current: .None, previous: .Some(f) })
+    }
 }
 
 /// A node's children, in layout order.

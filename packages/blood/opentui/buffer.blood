@@ -93,6 +93,11 @@ pub fn Buffer.clear(mut b: Buffer, bg: Rgba) {
     b.opacities.clear()
 }
 
+/// Makes every cell one that nothing was drawn on, which reads as a space.
+fn Buffer.clear_unwritten(mut b: Buffer) {
+    for i in 0..b.cells.len() { b.cells[i].ch = 0 }
+}
+
 @inline
 priv fn index_of(width: u32, x: u32, y: u32) -> u64 { y.to_u64() * width.to_u64() + x.to_u64() }
 

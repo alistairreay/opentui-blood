@@ -1,0 +1,7 @@
+Package {
+    name: "footer"
+    caps: [.Env, .Process, .Stdio]
+    entry: "footer.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

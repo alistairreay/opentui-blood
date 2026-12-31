@@ -1,0 +1,93 @@
+/// A status bar that plugins fill. `c` and `g` switch two plugins on and off, `o` swaps their order, `m`
+/// goes through the slot's modes, `x` adds one that fails, and `q` quits.
+namespace plugins_demo
+
+/// What the plugins share.
+struct Host { presses: u64 = 0 }
+
+priv fn counter(mut ui: opentui.Ui, move at: opentui.NodeId, mut host: Host, move data: str) -> Result<opentui.NodeId, str> {
+    .Ok(ui.text(at, .{ content: "[${host.presses} keys, last $data]", fg: "#9ece6a" }))
+}
+
+priv fn greeting(mut ui: opentui.Ui, move at: opentui.NodeId, mut host: Host, move data: str) -> Result<opentui.NodeId, str> {
+    .Ok(ui.text(at, .{ content: "[hello]", fg: "#7aa2f7" }))
+}
+
+priv fn broken(mut ui: opentui.Ui, move at: opentui.NodeId, mut host: Host, move data: str) -> Result<opentui.NodeId, str> { .Err("no disk") }
+
+priv fn empty_bar(mut ui: opentui.Ui, at: opentui.NodeId) { let _ = ui.text(at, .{ content: "[no plugins]", fg: "#888888" }) }
+
+priv fn failed(mut ui: opentui.Ui, at: opentui.NodeId, e: opentui.plugins.PluginErrorEvent) -> Result<opentui.NodeId, str> {
+    .Ok(ui.text(at, .{ content: "[${e.plugin_id} failed: ${e.message}]", fg: "#f7768e" }))
+}
+
+struct App {
+    registry: opentui.plugins.SlotRegistry<Host, str>
+    bar: opentui.plugins.Slot<Host, str>
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let _ = ui.text(root, .{ content: "c counter, g greeting, o order, m mode, x a broken one, q quit" })
+    let registry: opentui.plugins.SlotRegistry<Host, str> = opentui.plugins.SlotRegistry.new(Host {})
+    let bar = opentui.plugins.Slot.new(mut ui, root, mut registry, opentui.plugins.SlotOptions {
+        name: "bar", data: "none", mode: .Replace, layout: opentui.Layout { flex_direction: .Row, column_gap: 1 },
+        fallback: .Some(empty_bar), failure_placeholder: .Some(failed),
+    })
+    App { registry: move registry, bar: move bar }
+}
+
+priv fn App.toggle(mut app: App, id: str, render: fn(mut opentui.Ui, move opentui.NodeId, mut Host, move str) -> Result<opentui.NodeId, str>) {
+    if app.registry.unregister(id) { return }
+    let _ = app.registry.register(opentui.plugins.Plugin { id: id.clone(), slots: [opentui.plugins.Contribution { slot: "bar", render }] })
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    let .Key(key) = ev else { return .Continue }
+    app.registry.context.presses += 1
+    match key.name.clone() {
+        "c" => app.toggle("counter", counter),
+        "g" => app.toggle("greeting", greeting),
+        "x" => app.toggle("broken", broken),
+        "o" => {
+            let first = app.registry.resolve("bar")
+            if first.len() > 0 { let _ = app.registry.update_order(first[0], app.registry.context.presses.to_i64().to_i32()) }
+        },
+        "m" => {
+            let next: opentui.plugins.SlotMode = match app.bar.mode() { .Append => .Replace, .Replace => .SingleWinner, .SingleWinner => .Append }
+            app.bar.set_mode(mut ui, mut app.registry, next)
+        },
+        "q" => return .Quit,
+        _ => {},
+    }
+    app.bar.set_data(mut ui, mut app.registry, key.name.clone())
+    .Handled
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+/// The bar after a key.
+priv fn press(mut ui: opentui.Ui, mut app: App, name: str) -> str {
+    let _ = ui.dispatch_key(opentui.KeyEvent.named(name)) { mut ui, ev => app.on(mut ui, ev) }
+    let rows = ui.capture_char_frame()
+    let row: str = rows.split("\n")[1].trim().clone()
+    row
+}
+
+test "plugins come, go, change places and fail" {
+    let ui = opentui.Ui.new(70, 3)
+    let app = build(mut ui)
+    assert press(mut ui, mut app, "z") == "[no plugins]"
+    assert press(mut ui, mut app, "c") == "[2 keys, last c]"
+    assert press(mut ui, mut app, "g") == "[3 keys, last g] [hello]"
+    assert press(mut ui, mut app, "o") == "[hello] [4 keys, last o]"
+    assert press(mut ui, mut app, "m") == "[hello]"
+    assert press(mut ui, mut app, "g") == "[6 keys, last g]"
+    assert press(mut ui, mut app, "c") == "[no plugins]"
+    assert press(mut ui, mut app, "x") == "[broken failed: no disk]"
+}

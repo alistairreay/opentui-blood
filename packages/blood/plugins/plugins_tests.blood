@@ -1,0 +1,342 @@
+/// The cases of `renderer.slot-registry.test.ts`, `renderer.core-slot-binding.test.ts` and
+/// `plugins/tree.test.ts` that Blood can have.
+namespace opentui.plugins
+
+priv struct Notes {
+    log: Vec<str> = []
+    made: u64 = 0
+}
+
+priv fn empty_registry() -> SlotRegistry<Notes, str> { SlotRegistry.new(Notes {}) }
+
+priv fn text_node(mut ui: opentui.Ui, at: opentui.NodeId, content: str) -> opentui.NodeId { ui.text(at, .{ content: content.clone() }) }
+
+priv fn draw_a(mut ui: opentui.Ui, move at: opentui.NodeId, mut notes: Notes, move data: str) -> Result<opentui.NodeId, str> {
+    notes.made += 1
+    .Ok(text_node(mut ui, at, "a$data"))
+}
+
+priv fn draw_b(mut ui: opentui.Ui, move at: opentui.NodeId, mut notes: Notes, move data: str) -> Result<opentui.NodeId, str> {
+    notes.made += 1
+    .Ok(text_node(mut ui, at, "b$data"))
+}
+
+/// Adds something and then fails.
+priv fn draw_broken(mut ui: opentui.Ui, move at: opentui.NodeId, mut notes: Notes, move data: str) -> Result<opentui.NodeId, str> {
+    let _ = text_node(mut ui, at, "half")
+    .Err("render boom")
+}
+
+/// Returns the slot itself.
+priv fn draw_itself(mut ui: opentui.Ui, move at: opentui.NodeId, mut notes: Notes, move data: str) -> Result<opentui.NodeId, str> { .Ok(at) }
+
+/// Returns something that hangs elsewhere.
+priv fn draw_elsewhere(mut ui: opentui.Ui, move at: opentui.NodeId, mut notes: Notes, move data: str) -> Result<opentui.NodeId, str> {
+    let root = ui.root()
+    .Ok(text_node(mut ui, root, "elsewhere"))
+}
+
+priv fn fallback(mut ui: opentui.Ui, at: opentui.NodeId) { let _ = text_node(mut ui, at, "fallback") }
+
+priv fn stand_in(mut ui: opentui.Ui, at: opentui.NodeId, failure: PluginErrorEvent) -> Result<opentui.NodeId, str> {
+    .Ok(text_node(mut ui, at, "failed:${failure.plugin_id}:${failure.message}"))
+}
+
+priv fn bad_stand_in(mut ui: opentui.Ui, at: opentui.NodeId, failure: PluginErrorEvent) -> Result<opentui.NodeId, str> { .Err("placeholder boom") }
+
+priv fn say_setup(mut notes: Notes) -> Result<(), str> { notes.log.push("setup"); .Ok(()) }
+priv fn say_dispose(mut notes: Notes) -> Result<(), str> { notes.log.push("dispose"); .Ok(()) }
+priv fn say_on(mut notes: Notes) -> Result<(), str> { notes.log.push("on"); .Ok(()) }
+priv fn say_off(mut notes: Notes) -> Result<(), str> { notes.log.push("off"); .Ok(()) }
+priv fn say_gone(mut notes: Notes) -> Result<(), str> { notes.log.push("gone"); .Ok(()) }
+priv fn boom(mut notes: Notes) -> Result<(), str> { .Err("boom") }
+
+priv fn plug(id: str, order: i32, render: fn(mut opentui.Ui, move opentui.NodeId, mut Notes, move str) -> Result<opentui.NodeId, str>) -> Plugin<Notes, str> {
+    Plugin { id: id.clone(), order, slots: [Contribution { slot: "bar", render }] }
+}
+
+/// The text of what shows in the slot, one line for each.
+priv fn shown(mut ui: opentui.Ui, slot: Slot<Notes, str>) -> str {
+    let out = ""
+    for row in ui.capture_char_frame().split("\n") {
+        let line: str = row.trim().clone()
+        if line.len() > 0 { out = if out.len() == 0 { line } else { "$out|$line" } }
+    }
+    out
+}
+
+test "registry: setup and dispose, no two of one id, and order" {
+    let r = empty_registry()
+    assert r.register(Plugin { id: "x", setup: .Some(say_setup), dispose: .Some(say_dispose) })
+    assert !r.register(Plugin { id: "x", setup: .Some(say_setup) })
+    assert r.context.log == ["setup"]
+    assert r.resolve("bar").len() == 0
+    assert r.unregister("x") && !r.unregister("x") && r.context.log == ["setup", "dispose"]
+
+    let _ = r.register(plug("late", 10, draw_a))
+    let _ = r.register(plug("first", 0, draw_a))
+    let _ = r.register(plug("second", 0, draw_a))
+    let _ = r.register(plug("early", -1, draw_a))
+    assert r.resolve("bar") == ["early", "first", "second", "late"]
+    let before = r.revision
+    assert r.update_order("late", -5) && r.revision == before + 1
+    assert r.update_order("late", -5) && !r.update_order("nobody", 1) && r.revision == before + 1
+    assert r.resolve("bar") == ["late", "early", "first", "second"]
+    let _ = r.unregister("early")
+    assert r.resolve("bar") == ["late", "first", "second"]
+    r.clear()
+    assert r.resolve("bar").len() == 0
+}
+
+test "registry: failures are kept, and a failed setup does not register" {
+    let r: SlotRegistry<Notes, str> = SlotRegistry.new(Notes {}, 2)
+    assert !r.register(Plugin { id: "bad", setup: .Some(boom) }) && !r.has("bad")
+    assert r.plugin_errors()[0].phase == PluginErrorPhase.Setup && r.plugin_errors()[0].message == "boom"
+    let _ = r.register(Plugin { id: "one", dispose: .Some(boom) })
+    let _ = r.register(Plugin { id: "two", dispose: .Some(boom) })
+    r.clear()
+    assert !r.has("one") && !r.has("two")
+    assert r.plugin_errors().len() == 2 && r.plugin_errors()[0].plugin_id == "one" && r.plugin_errors()[1].phase == PluginErrorPhase.Dispose
+    r.clear_errors()
+    assert r.plugin_errors().len() == 0
+}
+
+test "slot: fallback, data, and nodes made once" {
+    let ui = opentui.Ui.new(40, 6)
+    let root = ui.root()
+    let r = empty_registry()
+    let slot = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "1", fallback: .Some(fallback) })
+    assert shown(mut ui, slot) == "fallback"
+    let _ = r.register(plug("b", 5, draw_b))
+    let _ = r.register(plug("a", 0, draw_a))
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "fallback|a1|b1" && r.context.made == 2
+    slot.refresh(mut ui, mut r)
+    let _ = r.update_order("b", -1)
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "fallback|b1|a1" && r.context.made == 2
+    slot.set_data(mut ui, mut r, "2")
+    assert shown(mut ui, slot) == "fallback|b2|a2" && r.context.made == 4
+    slot.set_mode(mut ui, mut r, .Replace)
+    assert shown(mut ui, slot) == "b2|a2"
+    slot.set_mode(mut ui, mut r, .SingleWinner)
+    assert shown(mut ui, slot) == "b2"
+    r.clear()
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "fallback" && ui.children_of(slot.node).len() == 1
+    slot.set_mode(mut ui, mut r, .Append)
+    slot.destroy(mut ui, mut r)
+    assert shown(mut ui, slot) == ""
+}
+
+test "slot: a single winner is drawn again each time it wins, unless it is kept" {
+    let ui = opentui.Ui.new(40, 6)
+    let root = ui.root()
+    let r = empty_registry()
+    let _ = r.register(plug("a", 0, draw_a))
+    let _ = r.register(Plugin { id: "b", order: 10, slots: [Contribution { slot: "bar", render: draw_b, keep: true, on_activate: .Some(say_on), on_deactivate: .Some(say_off), on_dispose: .Some(say_gone) }] })
+    let slot = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "", mode: .SingleWinner })
+    assert shown(mut ui, slot) == "a" && r.context.made == 1 && r.context.log.len() == 0
+    let _ = r.update_order("b", -1)
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "b" && r.context.made == 2 && r.context.log == ["on"]
+    let _ = r.update_order("a", -2)
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "a" && r.context.made == 3 && r.context.log == ["on", "off"]
+    let _ = r.update_order("b", -3)
+    slot.refresh(mut ui, mut r)
+    // The same renderable again.
+    assert shown(mut ui, slot) == "b" && r.context.made == 3 && r.context.log == ["on", "off", "on"]
+    let _ = r.unregister("b")
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "a" && r.context.log == ["on", "off", "on", "off", "gone"]
+}
+
+test "slot: a plugin registered anew is drawn anew" {
+    let ui = opentui.Ui.new(40, 6)
+    let root = ui.root()
+    let r = empty_registry()
+    let _ = r.register(plug("p", 0, draw_a))
+    let slot = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "" })
+    let _ = r.unregister("p")
+    let _ = r.register(plug("p", 0, draw_b))
+    slot.refresh(mut ui, mut r)
+    assert shown(mut ui, slot) == "b" && ui.children_of(slot.node).len() == 1
+}
+
+test "slot: a plugin that fails leaves nothing, and the others stay" {
+    let ui = opentui.Ui.new(60, 6)
+    let root = ui.root()
+    let r = empty_registry()
+    let _ = r.register(plug("broken", 0, draw_broken))
+    let _ = r.register(plug("a", 1, draw_a))
+    let slot = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "", mode: .Replace, fallback: .Some(fallback) })
+    assert shown(mut ui, slot) == "a" && ui.children_of(slot.node).len() == 1
+    assert r.plugin_errors().len() == 1 && r.plugin_errors()[0].slot == "bar" && r.plugin_errors()[0].message == "render boom"
+    slot.set_mode(mut ui, mut r, .SingleWinner)
+    assert shown(mut ui, slot) == "fallback"
+    slot.destroy(mut ui, mut r)
+
+    let with = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "", mode: .SingleWinner, fallback: .Some(fallback), failure_placeholder: .Some(stand_in) })
+    assert shown(mut ui, with) == "failed:broken:render boom"
+    with.destroy(mut ui, mut r)
+    r.clear_errors()
+    let bad = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "", mode: .SingleWinner, fallback: .Some(fallback), failure_placeholder: .Some(bad_stand_in) })
+    assert shown(mut ui, bad) == "fallback"
+    assert r.plugin_errors().len() == 2 && r.plugin_errors()[1].phase == PluginErrorPhase.ErrorPlaceholder && r.plugin_errors()[1].message == "placeholder boom"
+}
+
+test "slot: what is not a new child of the slot is refused, and hooks that fail are reported" {
+    let ui = opentui.Ui.new(60, 6)
+    let root = ui.root()
+    let r = empty_registry()
+    let _ = r.register(plug("self", 0, draw_itself))
+    let _ = r.register(plug("away", 1, draw_elsewhere))
+    let _ = r.register(Plugin { id: "hooks", order: 2, slots: [Contribution { slot: "bar", render: draw_a, on_activate: .Some(boom), on_dispose: .Some(boom) }] })
+    let slot = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "" })
+    assert ui.children_of(slot.node).len() == 1 && r.plugin_errors().len() == 3
+    slot.destroy(mut ui, mut r)
+    assert r.plugin_errors().len() == 4 && r.plugin_errors()[3].phase == PluginErrorPhase.Dispose
+}
+
+// The slot tree.
+
+priv fn labels(mut tree: SlotTree<str>, path: str) -> str {
+    let placed = tree.placed(path)
+    let out = ""
+    for list in [placed.before.clone(), placed.prepend.clone(), placed.append.clone(), placed.after.clone()] {
+        for id in list { if tree.value(id) is .Some(v) { out = "$out $v" } }
+    }
+    out.trim().clone()
+}
+
+priv fn number(r: Result<u64, str>) -> u64 { match r { .Ok(n) => n, .Err(_) => 0 } }
+
+priv fn open(mut tree: SlotTree<str>, name: str) {
+    let owner = tree.owner(name)
+    let _ = tree.claim(owner, .Append, "a", name.clone())
+}
+
+test "tree: claims go by the owner's place, and reset and order keep places" {
+    let tree: SlotTree<str> = SlotTree {}
+    let _ = tree.mount("a")
+    let x = tree.owner("x")
+    let y = tree.owner("y")
+    let _ = tree.claim(y, .Append, "a", "y0")
+    let _ = tree.claim(x, .Append, "a", "x0")
+    let _ = tree.claim(x, .Append, "a", "x1")
+    assert labels(mut tree, "a") == "x0 x1 y0"
+    tree.reset(x)
+    let _ = tree.claim(x, .Append, "a", "x2")
+    assert labels(mut tree, "a") == "x2 y0"
+    let z = tree.owner("z")
+    let _ = tree.claim(z, .Append, "a", "z0")
+    tree.order(["z", "x"])
+    assert labels(mut tree, "a") == "z0 y0 x2"
+}
+
+test "tree: order also places owners created later, again, or after clear" {
+    let tree: SlotTree<str> = SlotTree {}
+    let _ = tree.mount("a")
+    tree.order(["x", "y", "z"])
+    for id in ["z", "y", "x"] { open(mut tree, id) }
+    assert labels(mut tree, "a") == "x y z"
+    let x = tree.owner("x")
+    tree.remove_owner(x)
+    open(mut tree, "x")
+    assert labels(mut tree, "a") == "x y z"
+    let z = tree.owner("z")
+    tree.clear()
+    let _ = tree.claim(z, .Append, "a", "late")
+    assert labels(mut tree, "a") == ""
+    for id in ["z", "y", "x"] { open(mut tree, id) }
+    assert labels(mut tree, "a") == "x y z"
+}
+
+test "tree: a stage shows its claims once it commits, and adds nothing once it ended" {
+    let tree: SlotTree<str> = SlotTree {}
+    let _ = tree.mount("a")
+    let start = tree.revision
+    let x = tree.owner("x")
+    let first = tree.stage(x)
+    let kept = number(tree.stage_claim(first, .Append, "a", "kept"))
+    let x0 = number(tree.stage_claim(first, .Append, "a", "x0"))
+    tree.release(x0)
+    assert labels(mut tree, "a") == "" && tree.revision == start
+    tree.commit(first)
+    let _ = tree.stage_claim(first, .Append, "a", "x1")
+    assert labels(mut tree, "a") == "kept x1" && tree.revision == start + 2
+
+    let failed = tree.stage(x)
+    let _ = tree.stage_claim(failed, .Append, "a", "failed")
+    tree.dispose_stage(failed)
+    tree.commit(failed)
+    let second = tree.stage(x)
+    let x2 = number(tree.stage_claim(second, .Append, "a", "x2"))
+    assert tree.stage_keep(second, kept)
+    tree.commit(second)
+    assert labels(mut tree, "a") == "x2 kept" && tree.revision == start + 3
+    assert tree.placed("a").append == [x2, kept]
+    let same = tree.stage(x)
+    assert tree.stage_keep(same, x2) && tree.stage_keep(same, kept)
+    tree.commit(same)
+    assert tree.revision == start + 3
+    tree.release(kept)
+    assert labels(mut tree, "a") == "x2" && tree.revision == start + 4
+
+    let _ = tree.stage_claim(first, .Append, "a", "late")
+    tree.reset(x)
+    let _ = tree.stage_claim(second, .Append, "a", "late")
+    let third = tree.stage(x)
+    let _ = tree.stage_claim(third, .Append, "a", "x3")
+    tree.commit(third)
+    assert labels(mut tree, "a") == "x3" && tree.revision == start + 6
+    let fourth = tree.stage(x)
+    let _ = tree.stage_claim(fourth, .Append, "a", "x4")
+    tree.dispose_stage(third)
+    assert labels(mut tree, "a") == "" && tree.revision == start + 7
+    tree.commit(fourth)
+    assert labels(mut tree, "a") == "x4" && tree.revision == start + 8
+}
+
+test "tree: opening an owner moves no other, and a removed one does nothing" {
+    let tree: SlotTree<str> = SlotTree {}
+    let _ = tree.mount("a")
+    tree.order(["x", "y"])
+    open(mut tree, "y")
+    open(mut tree, "u")
+    let start = tree.revision
+    let _ = tree.owner("x")
+    assert labels(mut tree, "a") == "y u" && tree.revision == start
+    open(mut tree, "x")
+    assert labels(mut tree, "a") == "x y u" && tree.revision == start + 1
+    let y = tree.owner("y")
+    tree.remove_owner(y)
+    let _ = tree.claim(y, .Append, "a", "late")
+    let stage = tree.stage(y)
+    let _ = tree.stage_claim(stage, .Append, "a", "late")
+    tree.commit(stage)
+    tree.reset(y)
+    tree.remove_owner(y)
+    assert labels(mut tree, "a") == "x u" && tree.revision == start + 2
+}
+
+test "tree: mounts are counted, and paths are checked" {
+    let tree: SlotTree<str> = SlotTree {}
+    let first = number(tree.mount("a"))
+    let second = number(tree.mount("a"))
+    tree.unmount(first)
+    tree.unmount(first)
+    assert tree.revision == 1
+    tree.unmount(second)
+    assert tree.revision == 2
+    assert tree.mount("c", "a") is .Err(_)
+    let _ = tree.mount("a.b", "a")
+    let x = tree.owner("x")
+    let _ = tree.claim(x, .Before, "a.b", "x")
+    assert labels(mut tree, "a.b") == "x"
+    for path in ["", ".", ".a", "a.", "a..b"] {
+        assert tree.mount(path) is .Err(_)
+        assert tree.claim(x, .Append, path, "x") is .Err(_)
+    }
+}

@@ -1,0 +1,169 @@
+namespace opentui
+
+priv fn heard(mut ui: Ui, mut screen: terminal.Screen, input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    screen.keys_from_start()
+    let _ = ui.feed(mut screen, input) { _, ev =>
+        match ev {
+            .ThemeMode(mode) => out.push("theme $mode"),
+            .TerminalFocus(gained) => out.push("focus $gained"),
+            .Palette => out.push("palette"),
+            .Key(key) => out.push("key ${key.name}"),
+            _ => {},
+        }
+        Action.Continue
+    }
+    out
+}
+
+priv fn screen_of(cols: u16, rows: u16) -> terminal.Screen {
+    terminal.Screen.from_caps(terminal.caps_for("xterm-256color", "truecolor", .None, .None), ui.tokens.Theme.Dark, cols, rows)
+}
+
+test "the background's colour says dark or light, and changes are told once" {
+    let ui = Ui.new(80, 24)
+    let screen = screen_of(80, 24)
+    assert ui.theme_mode() == .None
+    assert heard(mut ui, mut screen, "\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\") == ["theme ThemeMode.Dark"]
+    assert heard(mut ui, mut screen, "\x1b]11;rgb:0000/0000/0000\x07") == []
+    assert heard(mut ui, mut screen, "\x1b]11;rgb:ffff/ffff/ffff\x1b\\") == ["theme ThemeMode.Light"]
+    assert ui.theme_mode() == .Some(ThemeMode.Light)
+}
+
+test "window focus reaches the app" {
+    let ui = Ui.new(80, 24)
+    let screen = screen_of(80, 24)
+    assert heard(mut ui, mut screen, "\x1b[Oq\x1b[I\x1b[I") == ["focus false", "key q", "focus true"]
+    assert ui.terminal_focused() == .Some(true)
+}
+
+test "a palette query ends at its own DA1 reply, and late colours revise it" {
+    let ui = Ui.new(80, 24)
+    let screen = screen_of(80, 24)
+    // The start-up questions end with a DA1 query too.
+    ui.note_probe()
+    ui.request_palette(4)
+    assert ui.palette_status() == .Detecting && ui.palette() is .None
+    let asked = ui.take_raw()
+    assert asked.starts_with("\x1b]4;0;?\x07\x1b]4;1;?\x07") && asked.contains("\x1b]19;?\x07") && asked.ends_with("\x1b[c")
+    assert heard(mut ui, mut screen, "\x1b[?62c") == []
+    let got = heard(mut ui, mut screen, "\x1b]4;1;rgb:cdcd/0000/0808\x1b\\\x1b]12;#ff8000\x07\x1b]17;rgb:4/8/c\x07\x1b[?62c")
+    assert got == ["palette"]
+    let .Some(colors) = ui.palette() else { assert false; return }
+    assert colors.palette.len() == 4 && colors.palette[0] is .None
+    assert colors.palette[1] == .Some(rgb(0xcd, 0, 8)) && colors.color(2) == rgb(0, 128, 0)
+    assert colors.cursor_color == .Some(rgb(255, 128, 0)) && colors.highlight_background == .Some(rgb(0x44, 0x88, 0xcc))
+    assert heard(mut ui, mut screen, "\x1b]4;0;rgb:1/1/1\x07") == ["palette"]
+    assert heard(mut ui, mut screen, "\x1b]4;0;rgb:1/1/1\x07") == []
+    ui.request_palette(2)
+    assert ui.take_raw() == "" && ui.take_events().len() == 1
+}
+
+test "a terminal that does not answer ends a palette query by time" {
+    let ui = Ui.new(80, 24)
+    let screen = screen_of(80, 24)
+    ui.request_palette(16, 0)
+    assert heard(mut ui, mut screen, "") == ["palette"]
+    assert ui.palette_status() == .Cached
+}
+
+test "titles, pointers and the cursor's look go out as escapes" {
+    let ui = Ui.new(80, 24)
+    ui.set_terminal_title("a\x1b]b")
+    assert ui.take_raw() == "\x1b]0;a\x07"
+    ui.set_cursor_style(.Line, true)
+    ui.set_cursor_color("#ff8000")
+    ui.set_mouse_pointer(.NotAllowed)
+    assert ui.take_raw() == "\x1b[5 q\x1b]12;#ff8000\x07\x1b]22;not-allowed\x1b\\"
+    ui.set_cursor_style(.Line, true)
+    ui.set_mouse_pointer(.NotAllowed)
+    assert ui.take_raw() == ""
+    ui.set_cursor_color("")
+    assert ui.take_raw() == "\x1b]112\x07"
+}
+
+test "notifications go only to terminals that take them" {
+    let ui = Ui.new(80, 24)
+    assert !ui.trigger_notification("done")
+    let caps = terminal.Caps { ..terminal.caps_for("xterm-256color", "truecolor", .None, .None) }
+    caps.notify = .Osc777
+    ui.caps = .Some(move caps)
+    assert ui.trigger_notification("done; really", .Some("Build"))
+    assert ui.take_raw() == "\x1b]777;notify;Build;done  really\x1b\\"
+}
+
+test "program status and resume" {
+    let ui = Ui.new(80, 24)
+    assert ui.set_program_status(terminal.ProgramStatus { state: .Working, progress: .Some(40u8), app: .Some("cargo") })
+    assert ui.take_raw() == "\x1b]7501;state=working:progress=40:app=cargo\x1b\\"
+    assert !ui.set_program_status(terminal.ProgramStatus { state: .Done, progress: .Some(40u8) })
+    assert !ui.set_program_resume("", 7, 9, .Clear)
+    assert ui.set_program_resume("secret", 7, 9, .Clear)
+    // SHA-256 of `pid=7:time=9:clear=1:secret`.
+    let mac = std.enc.hex_32(std.crypto.sha256("pid=7:time=9:clear=1:secret"))
+    assert ui.take_raw() == "\x1b]7577;pid=7:time=9:clear=1:mac=$mac\x1b\\"
+}
+
+test "the focus tells where it went" {
+    let ui = Ui.new(40, 5)
+    let a = ui.input(ui.root(), .{})
+    let b = ui.input(ui.root(), .{})
+    ui.focus(a)
+    ui.focus(b)
+    ui.remove(b)
+    let moves: u32 = 0
+    for ev in ui.take_events() {
+        if ev is .FocusedRenderable { current, previous } {
+            moves += 1
+            if moves == 2 { assert current == .Some(b) && previous == .Some(a) }
+            if moves == 3 { assert current is .None && previous == .Some(b) }
+        }
+    }
+    assert moves == 3
+}
+
+test "links under the mouse" {
+    let ui = Ui.new(20, 2)
+    let _ = ui.text(ui.root(), .{ spans: [Span { text: "see " }, Span { text: "docs", link: "https://example.com" }] })
+    ui.render()
+    assert ui.link_at(5, 0) == "https://example.com" && ui.link_at(1, 0) == "" && ui.link_at(50, 9) == ""
+}
+
+test "the time to the first draw is centred and stays" {
+    let ui = Ui.new(60, 3)
+    let id = ui.time_to_first_draw(ui.root(), .{ precision: 0, label: "First" })
+    assert ui.first_draw_ms(id) is .None
+    ui.render()
+    let .Some(ms) = ui.first_draw_ms(id) else { assert false; return }
+    let row = ui.buffer.char_frame().split("\n")[0].clone()
+    let shown = "First: ${std.text.fmt_f64_fixed(ms, 0)}ms"
+    assert row.trim() == shown
+    assert row.starts_with(" ".repeat((60 - shown.len()) / 2))
+    ui.render()
+    assert ui.first_draw_ms(id) == .Some(ms)
+}
+
+test "the debug overlay sits in its corner when there is room" {
+    let ui = Ui.new(60, 20)
+    let screen = screen_of(60, 20)
+    ui.configure_debug_overlay(true, .TopLeft)
+    let _ = ui.frame(mut screen, 1)
+    let rows = ui.buffer.char_frame().split("\n")
+    assert rows[2].starts_with("  Debug Information") && rows[3].starts_with("  FPS: 0") && rows[4].starts_with("  Frame: 0.000ms (avg: 0.000ms)")
+    assert !ui.toggle_debug_overlay()
+    let _ = ui.frame(mut screen, 2)
+    assert !ui.buffer.char_frame().contains("Debug")
+    let small = Ui.new(41, 20)
+    small.configure_debug_overlay(true)
+    let _ = small.frame(mut screen, 3)
+    assert !small.buffer.char_frame().contains("Debug")
+}
+
+test "reset_looks puts back only what was set" {
+    let ui = Ui.new(10, 2)
+    assert ui.reset_looks() == ""
+    ui.set_cursor_color("#ff0000")
+    ui.set_mouse_pointer(.Pointer)
+    ui.set_terminal_title("t")
+    assert ui.reset_looks() == "\x1b]112\x07\x1b]22;\x1b\\\x1b]0;\x07"
+}

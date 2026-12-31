@@ -178,6 +178,8 @@ priv struct Item {
     shrink: f64
     min: f64
     max: f64
+    /// Its own padding and border across the line.
+    cross_floor: f64
     frozen: bool
 }
 
@@ -317,17 +319,20 @@ priv fn layout_children(mut nodes: Vec<LayoutNode>, id: u32, width: f64, height:
         }
         let min = if row { resolve(c.min_width, inner_main) } else { resolve(c.min_height, inner_main) }
         let max = if row { resolve(c.max_width, inner_main) } else { resolve(c.max_height, inner_main) }
-        // Yoga never lets a basis go under the child's own padding and border.
+        // Yoga never lets a box go under its own padding and border.
         let pad = c.paddings()
         let own = nodes[child.to_u64()].border
-        let floor = (if row { pad.left + pad.right + own.left + own.right } else { pad.top + pad.bottom + own.top + own.bottom }).to_f64()
+        let wide = (pad.left + pad.right + own.left + own.right).to_f64()
+        let high = (pad.top + pad.bottom + own.top + own.bottom).to_f64()
+        let floor = if row { wide } else { high }
         let basis = std.num.max(basis, floor)
         let main = bound(basis, if row { c.min_width } else { c.min_height }, if row { c.max_width } else { c.max_height }, inner_main)
         items.push(Item {
             id: child, basis, main, cross: cross_set, lead, trail, cross_lead, cross_trail,
             grow: c.flex_grow, shrink: c.shrink(),
-            min: if defined(min) { min } else { 0.0 },
+            min: if defined(min) { std.num.max(min, floor) } else { floor },
             max: if defined(max) { max } else { 1.0e18 },
+            cross_floor: if row { high } else { wide },
             frozen: false,
         })
     }
@@ -397,6 +402,7 @@ priv fn layout_children(mut nodes: Vec<LayoutNode>, id: u32, width: f64, height:
                 cross = if row { h } else { w }
             }
             cross = bound(cross, if row { c.min_height } else { c.min_width }, if row { c.max_height } else { c.max_width }, inner_cross)
+            cross = std.num.max(cross, it.cross_floor)
             items[k].cross = cross
             line_cross = std.num.max(line_cross, cross + margin_px(it.cross_lead) + margin_px(it.cross_trail))
         }

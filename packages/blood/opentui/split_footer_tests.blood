@@ -1,0 +1,81 @@
+namespace opentui
+
+priv fn footer(cols: u32, rows: u32, height: u32) -> Ui {
+    let ui = Ui.new(cols, height)
+    ui.split.mode = .SplitFooter
+    ui.split.footer = height
+    ui.split.cols = cols
+    ui.split.rows = rows
+    ui.split.begin(1)
+    ui.split.redraw = false
+    ui
+}
+
+priv fn above(mut view: Ui) -> str {
+    let out = std.bytes.Bytes.new()
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    view.flush_print()
+    view.split.write_above(terminal.look_from_caps(caps, ui.tokens.Theme.Dark), mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "printed rows push the footer down to the bottom and then scroll" {
+    let ui = footer(20, 6, 2)
+    assert ui.split.offset == 1
+    assert ui.print("one\ntwo\n") && ui.split.queue.len() == 2
+    let _ = above(mut ui)
+    assert ui.split.offset == 3
+    let _ = ui.print("three\nfour\n")
+    let out = above(mut ui)
+    assert ui.split.offset == 4 && out.contains("\x1b[1;4r") && out.contains("four") && out.contains("\x1b[r")
+}
+
+test "a row stays open until it ends, and a return starts it over" {
+    let ui = footer(20, 10, 2)
+    let _ = ui.print("10%\r20%")
+    assert ui.split.queue.len() == 0
+    let _ = above(mut ui)
+    assert ui.tail_column() == 3
+    let _ = ui.print("!\n")
+    let out = above(mut ui)
+    assert out.contains(";4H\x1b[0m\x1b[K") && ui.tail_column() == 0
+}
+
+test "escapes are dropped, tabs line up and long rows break" {
+    let ui = footer(10, 10, 2)
+    let _ = ui.print("\x1b[31mred\x1b]0;title\x07\tx\n0123456789ab\n")
+    let text: Vec<str> = []
+    for c in ui.split.queue { text.push(c.rows.char_frame().trim_end().clone()) }
+    assert text == ["red     x", "0123456789", "ab"]
+    let _ = ui.print("a\x1b[3")
+    let _ = ui.print("1mb\n")
+    assert ui.split.queue[3].rows.char_frame().trim_end() == "ab"
+}
+
+test "output needs a footer" {
+    let ui = Ui.new(20, 4)
+    assert !ui.print("x") && !ui.write_to_scrollback(.{}) { _, _ => {} }
+}
+
+test "a surface sends the rows it has" {
+    let ui = footer(20, 10, 2)
+    let s = ui.scrollback_surface()
+    let text = s.ui.text(s.root, .{ content: "a\nb" })
+    assert !s.commit_rows(mut ui, 0, 1, .{})
+    s.render(ui)
+    assert s.height == 2 && s.commit_rows(mut ui, 0, 2, .{}) && !s.commit_rows(mut ui, 0, 3, .{})
+    s.ui.set_text(text, "a\nb\nc")
+    s.render(ui)
+    assert s.height == 3 && s.commit_rows(mut ui, 2, 3, .{ row_columns: 1 }) && ui.split.queue[1].columns == 1
+}
+
+test "the footer keeps its place when it shrinks and scrolls rows away when it grows" {
+    let ui = footer(20, 10, 4)
+    let _ = ui.print("1\n2\n3\n4\n5\n6\n")
+    let _ = above(mut ui)
+    assert ui.split.offset == 6
+    ui.set_footer_height(6)
+    assert above(mut ui).contains("\n\n") && ui.split.offset == 4 && ui.split.height == 6
+    ui.set_footer_height(2)
+    assert above(mut ui).contains("\x1b[7;1H\x1b[2K") && ui.split.offset == 4
+}

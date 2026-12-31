@@ -1,0 +1,15 @@
+namespace renderer_parity
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let what = match std.sys.Env.var_non_empty("PARITY") { .Some(v) => v, .None => "" }
+    if what == "footer" || what == "stdout" {
+        let view = opentui.Ui.new(80, 24)
+        let app = renderer_parity.footer.build(mut view, what == "stdout")
+        let _ = provide { opentui.Live } {
+            opentui.run(mut view, .{ screen_mode: .SplitFooter, footer_height: 4 }) { mut view, ev => app.on(mut view, ev) }
+        }
+    }
+    if what == "extmarks" && std.sys.Env.var_non_empty("EXTMARKS") is .Some(path) {
+        std.sys.Stdio.write_out(renderer_parity.extmarks.replay(std.sys.Fs.read_text(path)?))?
+    }
+}

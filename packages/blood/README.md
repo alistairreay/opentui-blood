@@ -35,6 +35,8 @@ blood run reader.main     # a Markdown document that streams in
 blood run shell.main      # two shells side by side, in embedded terminals
 blood run review.main     # a text field with line numbers, and a diff that follows it
 blood run selecting.main  # select and copy text, with a console overlay
+blood run footer.main     # a prompt at the bottom, with its answers in the terminal's scrollback
+blood run plugins_demo.main  # a status bar that plugins fill
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood test
 ```
@@ -70,12 +72,22 @@ Package {
 - `clipboard/`: this machine's clipboard too. `console/`: the log overlay.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
+- The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
+  (`Ui.theme_mode`), palette (`Ui.request_palette`), window focus, and `Ui.suspend` to lend the terminal to another program.
+- `RunOptions.screen_mode`: the alternate screen, the main one, or `.SplitFooter`: the app keeps some rows at the bottom, and
+  `Ui.print`, `Ui.write_to_scrollback`, `Ui.scrollback_surface` and captured standard output go above it into the
+  terminal's scrollback.
+- Extmarks in inputs and textareas (`Ui.create_extmark`), a debug overlay (`Ui.toggle_debug_overlay`) and
+  `Ui.time_to_first_draw`.
+- `plugins/`: slots that plugins fill, and the slot tree. Plugins are compiled in; Blood cannot load code at run time.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; `bench/` times both.
-  `markdown_parity/` does the same for tables and Markdown.
+  `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
 
-## Not ported yet
+## Not ported
 
-- Images, video, audio and 3D.
-- React and Solid style bindings.
+- Loading plugins at run time, and React and Solid themselves (`view/` is the Blood way to describe a view).
+- Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
+- Raw input handlers and `subscribeOsc`, scroll acceleration, `detectLinks`, setting the terminal's own background colour,
+  the Kitty image transport settings, and images in scrollback.
 
 The Blood API is new code that follows OpenTUI's names; it does not call the Zig core's C API.
