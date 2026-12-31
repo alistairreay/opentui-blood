@@ -222,6 +222,8 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     let shift_y = dy + ui.nodes[i].translate_y
     let base = ui.nodes[i].rect
     let r = Rect { x: base.x + shift_x, y: base.y + shift_y, w: base.w, h: base.h }
+    // `rect_of` and slider drags want the place on screen; `arrange` starts from layout again.
+    ui.nodes[i].rect = r
     let opacity = ui.nodes[i].opacity
     if opacity < 1.0 { ui.buffer.push_opacity(opacity) }
     let focused = ui.focused is .Some(f) && f == id_of(ui, i)
@@ -303,7 +305,12 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
         .Group | .Text(_) | .Code(_) => {},
-        .Canvas(s) => paint_canvas(mut ui.buffer, r, s.pixels),
+        .Canvas(s) => {
+            paint_canvas(mut ui.buffer, r, s.pixels)
+            if focused && s.cursor is .Some((cx, cy)) && r.contains(r.x + cx, r.y + cy) && ui.buffer.scissor().contains(r.x + cx, r.y + cy) {
+                ui.cursor = .Some((r.x + cx, r.y + cy))
+            }
+        },
         .Box(s) => paint_box(mut ui.buffer, r, s, focused),
         .ScrollBox(s) => paint_box(mut ui.buffer, r, s.frame, focused),
         .Editor(s) => {

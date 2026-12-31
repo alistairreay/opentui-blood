@@ -1,0 +1,117 @@
+/// Plays WAV, MP3 and FLAC files: `blood run jukebox.main -- song.mp3 clap.wav`.
+namespace jukebox
+
+struct App {
+    audio: opentui.audio.Audio
+    sounds: Vec<opentui.audio.Sound>
+    voice: Option<opentui.audio.Voice> = Option<opentui.audio.Voice>.None
+    list: opentui.NodeId
+    meter: opentui.NodeId
+    status: opentui.NodeId
+    volume: f64 = 1.0
+    pan: f64 = 0.0
+}
+
+const BARS: str = "########################################"
+
+/// Draws the loudness of the last 50 ms of the mix, which the tap keeps.
+fn meters(app: App, mut ui: opentui.Ui) needs { opentui.audio.Mixer } fails { opentui.audio.AudioError } {
+    let heard = app.audio.read_tap(2400)?
+    let peaks = [0.0f64, 0.0]
+    for i in 0..heard.len() { peaks[i % 2] = std.num.max(peaks[i % 2], std.f64.abs(heard[i].to_f64())) }
+    let left = std.num.min((peaks[0] * 40.0).to_u64(), 40)
+    let right = std.num.min((peaks[1] * 40.0).to_u64(), 40)
+    ui.set_text(app.meter, "L ${BARS[0..left]}\nR ${BARS[0..right]}")
+    let volume = (app.volume * 100.0 + 0.5).to_u64()
+    let pan = std.f64.round(app.pan * 100.0).to_i64()
+    ui.set_text(app.status, "volume $volume%  pan $pan  ${app.audio.backend()?}")
+}
+
+fn on_event(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { opentui.audio.Mixer } fails { opentui.audio.AudioError } {
+    match ev {
+        .Tick(_) => meters(app, mut ui)?,
+        .ItemSelected { index, .. } => {
+            if app.voice is .Some(v) && app.audio.is_playing(v) { app.audio.stop_voice(v)? }
+            app.voice = .Some(app.audio.play(app.sounds[index], .{ volume: app.volume, pan: app.pan })?)
+        },
+        .Key(key) => {
+            if key.name == "q" { return .Quit }
+            if key.name == "+" || key.name == "=" { app.volume = std.num.min(app.volume + 0.1, 4.0) }
+            if key.name == "-" { app.volume = std.num.max(app.volume - 0.1, 0.0) }
+            if key.name == "right" { app.pan = std.num.min(app.pan + 0.2, 1.0) }
+            if key.name == "left" { app.pan = std.num.max(app.pan - 0.2, -1.0) }
+            if app.voice is .Some(v) && app.audio.is_playing(v) {
+                app.audio.set_voice_volume(v, app.volume)?
+                app.audio.set_voice_pan(v, app.pan)?
+            }
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+fn build(mut ui: opentui.Ui, move audio: opentui.audio.Audio, files: Vec<str>) -> App
+    needs { std.sys.Fs, opentui.audio.Mixer } fails { opentui.audio.AudioError, std.sys.IoError }
+{
+    let sounds: Vec<opentui.audio.Sound> = []
+    let choices: Vec<opentui.Choice> = []
+    for f in files {
+        sounds.push(audio.load_sound_file(f)?)
+        choices.push(opentui.Choice { name: f.clone() })
+    }
+    audio.enable_tap(4800)?
+    let panel = ui.box(ui.root(), .{ border: true, title: "Jukebox", layout: .{ flex_grow: 1.0, padding: 1 } })
+    let list = ui.select(panel, .{ options: choices, show_description: false, layout: .{ flex_grow: 1.0 } })
+    let meter = ui.text(panel, .{ fg: "#7aa2f7", content: "", layout: .{ height: opentui.cells(2) } })
+    let status = ui.text(panel, .{ content: "", layout: .{ height: opentui.cells(1) } })
+    let _ = ui.text(ui.root(), .{ content: "enter play  left/right pan  +/- volume  q quit", layout: .{ height: opentui.cells(1) } })
+    ui.focus(list)
+    App { audio, sounds, list, meter, status }
+}
+
+pub fn main() -> u8 {
+    provide { opentui.Live, opentui.audio.Mixer } {
+        let files = std.os.args()
+        if files.len() == 0 {
+            std.sys.Stdio.eprintln("usage: jukebox <sound files>")
+            return 2
+        }
+        let failed = ""
+        try {
+            let audio = opentui.audio.Audio.open(.{ auto_start: true })?
+            let ui = opentui.Ui.new(80, 24)
+            let app = build(mut ui, move audio, files)?
+            let _ = opentui.run(mut ui, .{ tick_ms: 50 }) { mut ui, ev =>
+                try { on_event(mut app, mut ui, ev)? } catch { e => {
+                    failed = "$e"
+                    opentui.Action.Quit
+                } }
+            }
+            app.audio.close()
+        } catch {
+            opentui.audio.AudioError.Device => { failed = "no sound device: is PulseAudio, PipeWire or ALSA running?" },
+            opentui.audio.AudioError.Decode => { failed = "not a WAV, MP3 or FLAC file" },
+            opentui.audio.AudioError.Invalid | opentui.audio.AudioError.NotFound | opentui.audio.AudioError.NoSpace => { failed = "could not play" },
+            std.sys.IoError { path, .. } => { failed = "cannot read $path" },
+        }
+        if failed.len() == 0 { return 0 }
+        std.sys.Stdio.eprintln("jukebox: $failed")
+        1
+    }
+}
+
+test "enter plays the chosen sound and the meter moves" {
+    provide { std.sys.Host, opentui.audio.Mixer } {
+        let audio = opentui.audio.Audio.open(.{})?
+        audio.start_mixer()?
+        let ui = opentui.Ui.new(60, 12)
+        let loud: Vec<f32> = Vec.filled(9600, 0.5)
+        let app = build(mut ui, move audio, [])?
+        app.sounds.push(app.audio.load_sound(opentui.audio.encode_wav(loud, 48000, 2))?)
+        let _ = on_event(mut app, mut ui, .ItemSelected { node: app.list, index: 0 })?
+        let _ = app.audio.mix(2400, 2)?
+        let _ = on_event(mut app, mut ui, .Tick(50))?
+        assert ui.capture_char_frame().contains("L ####################")
+        app.audio.close()
+    }
+}

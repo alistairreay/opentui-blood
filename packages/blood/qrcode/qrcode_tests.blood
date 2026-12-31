@@ -1,0 +1,78 @@
+namespace qrcode
+
+priv fn row_text(code: Code, y: u32) -> str {
+    let out = ""
+    for x in 0..code.size { out.push(if code.module(x, y) { "1" } else { "0" }) }
+    out
+}
+
+test "HELLO WORLD fits version 1 and carries the published format bits" {
+    let code = Code.encode("HELLO WORLD", .L, .{ boost_ecl: false, mask: .Some(4) })?
+    assert code.version == 1
+    assert code.size == 21
+    // ISO 18004's example format string for level L, mask 4, is 110011000101111, high bit first.
+    let bits = ""
+    for x in [0u32, 1, 2, 3, 4, 5, 7, 8] { bits.push(if code.module(x, 8) { "1" } else { "0" }) }
+    for y in [7u32, 5, 4, 3, 2, 1, 0] { bits.push(if code.module(8, y) { "1" } else { "0" }) }
+    assert bits == "110011000101111"
+    assert row_text(code, 0).starts_with("1111111")
+}
+
+test "version 7 carries the published version bits" {
+    let code = Code.encode("x", .L, .{ min_version: 7, max_version: 7 })?
+    let bits = ""
+    for i in 0..18u32 { bits.push(if code.module(code.size - 11 + (17 - i) % 3, (17 - i) / 3) { "1" } else { "0" }) }
+    assert bits == "000111110010010100"
+}
+
+test "the shortest mix of modes wins" {
+    let mixed = Segment.optimized("ABCDEF0123456789abc", 1, .Utf8, .Auto, false)?
+    let modes: Vec<Mode> = []
+    for s in mixed { modes.push(s.mode) }
+    assert modes == [Mode.Eci, Mode.Alphanumeric, Mode.Numeric, Mode.Byte] || modes == [Mode.Eci, Mode.Alphanumeric, Mode.Byte]
+    assert Segment.is_kanji("漢字")
+    assert !Segment.is_kanji("abc")
+}
+
+test "mistakes are errors" {
+    assert (try Code.encode("x", .L, .{ min_version: 41, max_version: 41 })).is_err()
+    assert (try Code.encode("x", .L, .{ mask: .Some(8) })).is_err()
+    assert (try Code.encode("too long for one", .H, .{ max_version: 1 })).err() is .Some(e) && e is .TooLong
+    assert (try Segment.structured_append(1, 1, 0)).is_err()
+    assert (try Code.encode_eci("\\12", .L, .{})).is_err()
+}
+
+test "linked codes share a parity" {
+    let first = Segment.simple("part one ", .Utf8, .Off, false)?
+    let second = Segment.simple("part two", .Utf8, .Off, false)?
+    let codes = Code.encode_structured_append([first, second], .M, .{})?
+    assert codes.len() == 2
+    assert codes[0].symbology_identifier() == "]Q1"
+}
+
+test "text and SVG output" {
+    let code = Code.encode("1", .L, .{})?
+    let text = code.to_terminal_string(.{})?
+    assert text.lines().len() == 29
+    assert text.lines()[4].starts_with("        ██████████████")
+    assert (try code.to_terminal_string(.{ border: 3 })).is_err()
+    let svg = code.to_svg_string(.{ dark_color: "a&b" })?
+    assert svg.starts_with("<svg xmlns=")
+    assert svg.contains("viewBox=\"0 0 29 29\"")
+    assert svg.contains("fill=\"a&amp;b\"/></svg>")
+}
+
+test "a view shrinks to its room and falls back to text" {
+    let screen = opentui.Ui.new(80, 40)
+    let view = View.new(mut screen, screen.root(), .{ content: "HELLO WORLD", scale: 2, fallback_content: "no room" })?
+    assert screen.rect_of(view.node).h == 29
+    assert screen.capture_char_frame().contains("█")
+    screen.resize(40, 20)
+    view.fit(mut screen)
+    assert screen.rect_of(view.node).h == 15
+    screen.resize(20, 5)
+    view.fit(mut screen)
+    assert screen.capture_char_frame().contains("no room")
+    view.set_content(mut screen, "other")?
+    assert (try view.set_quiet_zone(mut screen, 3)).is_err()
+}

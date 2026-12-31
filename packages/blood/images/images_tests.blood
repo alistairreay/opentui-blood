@@ -1,0 +1,178 @@
+namespace opentui.images
+
+/// Four flat quarters: red, green, blue, white.
+fn quarters(width: u32, height: u32) -> Picture fails { PictureError } {
+    let pixels: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            let c = if y < height / 2 {
+                if x < width / 2 { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] }
+            } else if x < width / 2 { [0u8, 0, 255, 255] } else { [255u8, 255, 255, 255] }
+            for v in c { pixels.push(v) }
+        }
+    }
+    Picture.from_rgba(pixels, width, height)?
+}
+
+fn color_at(p: Picture, x: u32, y: u32) -> [u8; 3] {
+    let i = (y * p.width + x).to_u64() * 4
+    [p.pixels[i], p.pixels[i + 1], p.pixels[i + 2]]
+}
+
+fn caps_with(protocol: terminal.ImageProtocol) -> Option<terminal.Caps> {
+    let caps = terminal.Screen.from_caps(terminal.caps_for("xterm-256color", "truecolor", .None, .None), ui.tokens.Theme.Dark, 80, 24).caps.clone()
+    if protocol == terminal.ImageProtocol.Kitty { caps.kitty_graphics = true }
+    if protocol == terminal.ImageProtocol.Sixel { caps.sixel = true }
+    .Some(caps)
+}
+
+fn terminal_ui(protocol: terminal.ImageProtocol) -> opentui.Ui {
+    let view = opentui.Ui.new(20, 10)
+    view.caps = caps_with(protocol)
+    view.pixel_width = 200
+    view.pixel_height = 200
+    view
+}
+
+test "rotate, flip and flop move the corners" {
+    let p = quarters(4, 2)?
+    let red = [255u8, 0, 0]
+    let r = p.rotate(90)?
+    assert r.width == 2 && r.height == 4
+    assert color_at(r, 1, 0) == red
+    assert color_at(p.rotate(180)?, 3, 1) == red
+    assert color_at(p.rotate(270)?, 0, 3) == red
+    assert color_at(p.flip(), 0, 1) == red
+    assert color_at(p.flop(), 3, 0) == red
+    assert (try p.rotate(45)).is_err()
+}
+
+test "extract, extend and resize" {
+    let p = quarters(8, 8)?
+    let white = p.extract(Region { left: 4, top: 4, width: 4, height: 4 })?
+    assert color_at(white, 0, 0) == [255u8, 255, 255]
+    let framed = white.extend(1, 2, 3, 4, opentui.rgb(9, 8, 7))?
+    assert framed.width == 10 && framed.height == 8 && !framed.has_alpha
+    assert color_at(framed, 3, 1) == [9u8, 8, 7]
+    assert color_at(framed, 4, 1) == [255u8, 255, 255]
+    let small = p.resize(4, 0)?
+    assert small.width == 4 && small.height == 4
+    assert color_at(small, 3, 0) == [0u8, 255, 0]
+}
+
+test "composite blends in linear light and clips" {
+    let base = Picture.from_rgba([0, 0, 0, 255, 0, 0, 0, 255], 2, 1)?
+    let over = Picture.from_rgba([255, 255, 255, 255, 255, 255, 255, 255], 2, 1)?
+    let out = base.composite(over, 1, 0, .SourceOver, 0.5)
+    assert color_at(out, 0, 0) == [0u8, 0, 0]
+    // Half of white is 188 in sRGB, not 128.
+    assert color_at(out, 1, 0) == [188u8, 188, 188]
+}
+
+test "a JPEG with an EXIF orientation comes out upright" {
+    let p = quarters(16, 8)?
+    let jpeg = image.jpeg_encode(image.Image { w: p.width, h: p.height, pixels: p.pixels.clone() }, 95) ?? []
+    let exif: [u8] = b"\xff\xe1\x00\x22Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00"
+    let file: Vec<u8> = []
+    for b in jpeg[0..2] { file.push(b) }
+    for b in exif { file.push(b) }
+    for b in jpeg[2..jpeg.len()] { file.push(b) }
+    let up = Picture.decode(file)?
+    assert up.orientation == 6
+    assert up.width == 8 && up.height == 16
+    assert color_at(up, 6, 2)[0] > 200
+}
+
+test "fit keeps the shape, cover cuts it" {
+    assert fitted_size(.Fit, 40, 12, 2.0, 96, 64) == (36, 12)
+    assert fitted_size(.Fill, 40, 12, 2.0, 96, 64) == (40, 12)
+    assert cover_part(Region { left: 0, top: 0, width: 100, height: 100 }, 20, 5, 2.0) == Region { left: 0, top: 25, width: 100, height: 50 }
+}
+
+test "kitty places around what lies over the picture, and frees it" {
+    let view = terminal_ui(.Kitty)
+    let pictures = Images.new()
+    let node = pictures.image(mut view, view.root(), .{ layout: .{ width: opentui.cells(20), height: opentui.cells(10) }, fit: .Fill })
+    pictures.set_picture(node, quarters(8, 8)?)
+    pictures.sync(mut view)
+    let first = view.take_raw()
+    assert first.contains("a=t,f=24,s=8,v=8,i=")
+    assert first.contains("\u{1b}[1;1H\u{1b}_Ga=p,")
+    assert first.contains("c=20,r=10,x=0,y=0,w=8,h=8,C=1")
+    pictures.sync(mut view)
+    assert view.take_raw() == ""
+    let over = view.text(view.root(), .{ content: "hi", layout: .{ position: .Absolute, left: opentui.cells(0), top: opentui.cells(0) } })
+    pictures.sync(mut view)
+    let around = view.take_raw()
+    assert !around.contains("a=t")
+    assert around.contains("\u{1b}[1;3H\u{1b}_Ga=p,") && around.contains("\u{1b}[2;1H\u{1b}_Ga=p,")
+    view.remove(over)
+    pictures.sync(mut view)
+    assert view.take_raw().contains("a=d,d=i,")
+    view.remove(node)
+    pictures.sync(mut view)
+    assert view.take_raw().contains("a=d,d=I,")
+}
+
+test "a picture with four times the pixels shown goes out smaller" {
+    let view = terminal_ui(.Kitty)
+    let pictures = Images.new()
+    let node = pictures.image(mut view, view.root(), .{ layout: .{ width: opentui.cells(2), height: opentui.cells(1) }, fit: .Fill })
+    pictures.set_picture(node, quarters(80, 80)?)
+    pictures.sync(mut view)
+    assert view.take_raw().contains("a=t,f=24,s=20,v=20,i=")
+}
+
+test "sixel draws only when something changed and leaves holes" {
+    let view = terminal_ui(.Sixel)
+    let pictures = Images.new()
+    let node = pictures.image(mut view, view.root(), .{ layout: .{ width: opentui.cells(2), height: opentui.cells(1) }, fit: .Fill })
+    pictures.set_picture(node, quarters(20, 20)?)
+    pictures.sync(mut view)
+    let out = view.take_raw()
+    assert out.contains("\u{1b}P0;1;0q\"1;1;20;20")
+    // Six rows of ten red pixels, as one run.
+    assert out.contains("!10~")
+    pictures.sync(mut view)
+    assert view.take_raw() == ""
+    let clear = Picture.from_rgba(Vec.filled(16, 0), 2, 2)?
+    assert sixel(clear, false) == ""
+}
+
+test "without graphics a picture is blocks, whatever is asked but not known" {
+    let view = opentui.Ui.new(4, 2)
+    assert effective_protocol(view, .Kitty) == Protocol.Blocks
+    let pictures = Images.new()
+    let node = pictures.image(mut view, view.root(), .{ layout: .{ width: opentui.cells(4), height: opentui.cells(2) }, fit: .Fill })
+    pictures.set_picture(node, quarters(8, 4)?)
+    pictures.sync(mut view)
+    assert view.take_raw() == ""
+    assert view.buffer.get(0, 0).fg == opentui.rgb(255, 0, 0)
+    assert !pictures.set_crop(node, .Some(Region { left: 7, top: 0, width: 2, height: 1 }))
+    assert pictures.set_crop(node, .Some(Region { left: 4, top: 2, width: 4, height: 2 }))
+    pictures.sync(mut view)
+    assert view.buffer.get(0, 0).fg == opentui.rgb(255, 255, 255)
+}
+
+test "a picture scrolled half out of view shows its lower half" {
+    for protocol in [terminal.ImageProtocol.Kitty, terminal.ImageProtocol.Sixel] {
+        let view = terminal_ui(protocol)
+        let pictures = Images.new()
+        let list = view.scroll_box(view.root(), .{ layout: .{ height: opentui.cells(4), width: opentui.cells(10) } })
+        let node = pictures.image(mut view, view.content_of(list), .{ layout: .{ width: opentui.cells(4), height: opentui.cells(4), flex_shrink: 0.0 }, fit: .Fill })
+        let _ = view.box(view.content_of(list), .{ layout: .{ height: opentui.cells(10), flex_shrink: 0.0 } })
+        pictures.set_picture(node, quarters(8, 8)?)
+        pictures.sync(mut view)
+        let _ = view.take_raw()
+        view.scroll_to(list, 2)
+        pictures.sync(mut view)
+        let out = view.take_raw()
+        if protocol == terminal.ImageProtocol.Kitty {
+            assert out.contains("\u{1b}[1;1H\u{1b}_Ga=p,") && out.contains("c=4,r=2,x=0,y=4,w=8,h=4,")
+        } else {
+            assert out.contains("\u{1b}[1;1H\u{1b}P") && out.contains("\"1;1;40;40")
+            // Blue and white only: the red half is out of view.
+            assert !out.contains(";2;100;0;0")
+        }
+    }
+}

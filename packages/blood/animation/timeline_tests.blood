@@ -1,0 +1,93 @@
+namespace animation
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "a value follows its easing and stops at the end" {
+    let engine = Engine.new()
+    let panel = engine.target([("x", 10.0), ("opacity", 0.0)])
+    let line = engine.timeline(.{ duration: 1000.0, on_complete: true })?
+    let _ = engine.add(line, [panel], [("x", 110.0), ("opacity", 1.0)], .{ duration: 1000.0, ease: .InQuad })
+    engine.update(500.0)
+    assert near(engine.value(panel, "x"), 35.0)
+    assert near(engine.value(panel, "opacity"), 0.25)
+    engine.update(700.0)
+    assert near(engine.value(panel, "x"), 110.0)
+    assert engine.is_complete(line)
+    assert engine.current_time(line) == 1000.0
+    assert engine.take_events() == [Happened.TimelineComplete { timeline: line }]
+}
+
+test "delays, repeats and alternation" {
+    let engine = Engine.new()
+    let dot = engine.target([("x", 0.0)])
+    let line = engine.timeline(.{ duration: 10_000.0 })?
+    let _ = engine.add(line, [dot], [("x", 10.0)], .{
+        duration: 100.0, repeat: .Times(3), loop_delay: 50.0, alternate: true, on_loop: true, on_complete: true,
+    }, 200.0)
+    engine.update(200.0)
+    assert engine.value(dot, "x") == 0.0
+    engine.update(50.0)
+    assert near(engine.value(dot, "x"), 5.0)
+    engine.update(75.0)
+    assert near(engine.value(dot, "x"), 10.0)
+    // 25 ms into the second, backwards run.
+    engine.update(50.0)
+    assert near(engine.value(dot, "x"), 7.5)
+    engine.update(1000.0)
+    assert near(engine.value(dot, "x"), 10.0)
+    let loops: u64 = 0
+    let completes: u64 = 0
+    for event in engine.take_events() {
+        if event is .Loop { .. } { loops += 1 }
+        if event is .Complete { .. } { completes += 1 }
+    }
+    assert loops == 1
+    assert completes == 1
+}
+
+test "calls repeat with a looping timeline and once does not" {
+    let engine = Engine.new()
+    let dot = engine.target([("x", 0.0)])
+    let line = engine.timeline(.{ duration: 100.0, loops: true })?
+    engine.call(line, "beep", 50.0)
+    let _ = engine.once(line, [dot], [("x", 1.0)], .{ duration: 20.0 })
+    assert engine.item_count(line) == 2
+    for _ in 0..4u64 { engine.update(60.0) }
+    assert engine.item_count(line) == 1
+    let beeps: u64 = 0
+    for event in engine.take_events() { if event is .Call { name, .. } && name == "beep" { beeps += 1 } }
+    assert beeps == 2
+}
+
+test "a synced timeline starts inside its parent and pauses with it" {
+    let engine = Engine.new()
+    let dot = engine.target([("x", 0.0)])
+    let parent = engine.timeline(.{ duration: 1000.0 })?
+    let child = engine.timeline(.{ duration: 100.0, autoplay: false })?
+    let _ = engine.add(child, [dot], [("x", 100.0)], .{ duration: 100.0 })
+    engine.sync(parent, child, 300.0)?
+    engine.update(290.0)
+    assert engine.value(dot, "x") == 0.0
+    engine.update(40.0)
+    assert near(engine.value(dot, "x"), 30.0)
+    engine.pause(parent)
+    engine.update(40.0)
+    assert near(engine.value(dot, "x"), 30.0)
+    assert (try engine.sync(parent, child, 0.0)).is_err()
+    assert (try engine.sync(child, parent, 0.0)).is_err()
+}
+
+test "ticks are held to the frame rate and skip idle time" {
+    let engine = Engine.new()
+    let dot = engine.target([("x", 0.0)])
+    let line = engine.timeline(.{ duration: 1000.0, frame_rate: .Some(10.0), autoplay: false })?
+    let _ = engine.add(line, [dot], [("x", 1000.0)], .{ duration: 1000.0 })
+    assert engine.fps() == 0.0
+    assert !engine.tick(5000)
+    engine.play(line)
+    assert engine.fps() == 10.0
+    assert !engine.tick(5050)
+    assert engine.tick(5100)
+    assert near(engine.value(dot, "x"), 100.0)
+    assert (try engine.timeline(.{ frame_rate: .Some(0.0) })).is_err()
+}

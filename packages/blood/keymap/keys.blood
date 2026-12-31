@@ -1,0 +1,86 @@
+/// Key strokes and how they read as text (`packages/keymap/src/services/keys.ts`).
+namespace keymap
+
+/// Why a key, token or pattern is not valid.
+pub struct Invalid { pub message: str }
+
+/// One key press: a lower-case key name and its modifiers.
+@derive(Eq)
+pub struct Stroke {
+    pub name: str
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+    pub super_key: bool = false
+    pub hyper: bool = false
+}
+
+/// One step of a key sequence.
+pub struct Part {
+    pub stroke: Stroke
+    /// How the binding wrote it (`"<leader>"`).
+    pub display: str
+    /// What a key event is compared with.
+    pub matches: str
+    /// The token (`"leader"`) or pattern (`"count"`) it came from; empty for a plain key.
+    pub token: str = ""
+    pub pattern: str = ""
+    pub payload_key: str = ""
+}
+
+pub fn Stroke.from_event(key: opentui.KeyEvent) -> Stroke {
+    Stroke { name: std.text.ascii_lower_str(key.name.trim()), ctrl: key.ctrl, shift: key.shift, meta: key.meta, super_key: key.super_key }
+}
+
+priv fn joined(stroke: Stroke, name: str) -> str {
+    let out = ""
+    if stroke.ctrl { out.push("ctrl+") }
+    if stroke.shift { out.push("shift+") }
+    if stroke.meta { out.push("meta+") }
+    if stroke.super_key { out.push("super+") }
+    if stroke.hyper { out.push("hyper+") }
+    out.push(name)
+    out
+}
+
+/// The canonical spelling: `"ctrl+shift+s"`, with `return` as `enter`.
+pub fn Stroke.text(stroke: Stroke) -> str {
+    joined(stroke, if stroke.name == "return" { "enter" } else { stroke.name })
+}
+
+/// The id a stroke matches by.
+pub fn Stroke.matches(stroke: Stroke) -> str {
+    let flags = ""
+    for on in [stroke.ctrl, stroke.shift, stroke.meta, stroke.super_key, stroke.hyper] { flags.push(if on { ":1" } else { ":0" }) }
+    "key:${stroke.name}$flags"
+}
+
+/// A plain part for `stroke`; an empty `display` takes the canonical spelling.
+fn part_of(stroke: Stroke, display: str) -> Part fails { Invalid } {
+    let clean = stroke.clone()
+    clean.name = std.text.ascii_lower_str(stroke.name.trim())
+    if clean.name.len() == 0 { fail Invalid { message: "Invalid key name: key name cannot be empty" } }
+    let shown = if display.len() > 0 { display.clone() } else { clean.text() }
+    Part { matches: clean.matches(), stroke: clean, display: shown }
+}
+
+/// A sequence as text. `prefer_display` keeps the way bindings wrote it, tokens included.
+pub fn sequence_text(parts: [Part], separator: str = "", prefer_display: bool = false) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(separator) }
+        if prefer_display && parts[i].display.len() > 0 { out.push(parts[i].display) } else { out.push(parts[i].stroke.text()) }
+    }
+    out
+}
+
+fn same_parts(a: [Part], b: [Part]) -> bool { a.len() == b.len() && starts_with_parts(b, a) }
+
+/// Whether `whole` begins with `prefix`, by what they match.
+fn starts_with_parts(whole: [Part], prefix: [Part]) -> bool {
+    if prefix.len() > whole.len() { return false }
+    for i in 0..prefix.len() {
+        if whole[i].matches != prefix[i].matches { return false }
+    }
+    true
+}

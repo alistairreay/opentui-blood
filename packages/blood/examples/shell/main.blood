@@ -1,0 +1,58 @@
+/// Two shells side by side, each in an embedded terminal. F6 moves between them, F10 quits.
+namespace shell
+
+const TICK_MS: u64 = 16
+
+fn add_pane(mut ui: opentui.Ui, row: opentui.NodeId, title: str) -> embedded_terminal.EmbeddedTerminal {
+    let frame = ui.box(row, .{ border: true, title: title.clone(), layout: .{ flex_grow: 1.0, flex_basis: .Cells(0.0) } })
+    embedded_terminal.EmbeddedTerminal.new(mut ui, frame, .{ layout: .{ width: .Percent(100.0), height: .Percent(100.0) } })
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let row = ui.group(ui.root(), .{ flex_direction: .Row, flex_grow: 1.0 })
+    let left = add_pane(mut ui, row, " left ")
+    let right = add_pane(mut ui, row, " right ")
+    let _ = ui.text(ui.root(), .{ content: "F6 switches, F10 quits, the wheel scrolls back", fg: "#7aa2f7" })
+    ui.focus(left.node)
+    provide { opentui.Live, embedded_terminal.Live } {
+        try {
+            let a = embedded_terminal.TerminalProcess.spawn(left, embedded_terminal.user_shell())?
+            let b = embedded_terminal.TerminalProcess.spawn(right, embedded_terminal.user_shell()) catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = embedded_terminal.TerminalProcess.close(move a)
+                    fail std.sys.IoError { kind, path }
+                },
+            }
+            let status = opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev =>
+                let action: opentui.Action = .Continue
+                if ev is .Key(key) && key.name == "f10" {
+                    action = .Quit
+                } else if ev is .Key(key) && key.name == "f6" {
+                    ui.focus(if ui.is_focused(left.node) { right.node } else { left.node })
+                    action = .Handled
+                } else {
+                    // Typing returns to the live screen.
+                    if left.handle(mut ui, ev) == opentui.Action.Handled {
+                        action = .Handled
+                        left.scroll_to_bottom()
+                    }
+                    if right.handle(mut ui, ev) == opentui.Action.Handled {
+                        action = .Handled
+                        right.scroll_to_bottom()
+                    }
+                }
+                left.sync(mut ui)
+                right.sync(mut ui)
+                let left_alive = a.pump(mut left)
+                let right_alive = b.pump(mut right)
+                left.sync(mut ui)
+                right.sync(mut ui)
+                if left_alive || right_alive { action } else { opentui.Action.Quit }
+            }
+            let _ = embedded_terminal.TerminalProcess.close(move a)
+            let _ = embedded_terminal.TerminalProcess.close(move b)
+            if status == 0 { 0u8 } else { 1 }
+        } catch { std.sys.IoError { .. } => 1u8 }
+    }
+}

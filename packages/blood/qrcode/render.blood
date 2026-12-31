@@ -1,0 +1,72 @@
+/// A code as terminal text or SVG.
+namespace qrcode
+
+@derive(Copy)
+pub struct TerminalRenderOptions {
+    /// The quiet zone in modules, at least 4.
+    pub border: u32 = 4
+    /// Paints black and white backgrounds, so that scanners can read it on any theme.
+    pub ansi: bool = false
+    pub invert: bool = false
+}
+
+pub struct SvgOptions {
+    pub border: u32 = 4
+    pub module_size: u32 = 1
+    pub light_color: str = "#FFFFFF"
+    pub dark_color: str = "#000000"
+}
+
+/// Two characters per module, one line per row.
+pub fn Code.to_terminal_string(code: Code, options: TerminalRenderOptions) -> str fails { Error } {
+    if options.border < 4 { fail .OutOfRange { what: "border" } }
+    let out = std.bytes.Bytes.new()
+    let side = code.size + options.border * 2
+    for y in 0..side {
+        if y > 0 { out.push_byte('\n') }
+        for x in 0..side {
+            let inside = x >= options.border && y >= options.border
+            let dark = inside && code.module(x - options.border, y - options.border)
+            if options.ansi {
+                out.push_byte(0x1b)
+                out.push_str(if dark != options.invert { "[40m  " } else { "[47m  " })
+            } else {
+                out.push_str(if dark != options.invert { "██" } else { "  " })
+            }
+        }
+        if options.ansi {
+            out.push_byte(0x1b)
+            out.push_str("[0m")
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn escape_xml(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&apos;").replace("\"", "&quot;")
+}
+
+pub fn Code.to_svg_string(code: Code, options: SvgOptions) -> str fails { Error } {
+    if options.border < 4 { fail .OutOfRange { what: "border" } }
+    if options.module_size == 0 { fail .OutOfRange { what: "module_size" } }
+    let m = options.module_size
+    let side = (code.size + options.border * 2) * m
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $side $side\" width=\"$side\" height=\"$side\" shape-rendering=\"crispEdges\">")
+    out.push_str("<rect width=\"100%\" height=\"100%\" fill=\"${escape_xml(options.light_color)}\"/><path d=\"")
+    for y in 0..code.size {
+        let x: u32 = 0
+        while x < code.size {
+            if !code.module(x, y) {
+                x += 1
+                continue
+            }
+            let start = x
+            while code.module(x, y) { x += 1 }
+            let w = (x - start) * m
+            out.push_str("M${(start + options.border) * m},${(y + options.border) * m}h${w}v${m}h-${w}z")
+        }
+    }
+    out.push_str("\" fill=\"${escape_xml(options.dark_color)}\"/></svg>")
+    std.text.from_utf8_lossy(out.view_of())
+}

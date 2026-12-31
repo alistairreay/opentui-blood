@@ -1,0 +1,742 @@
+/// Turning keys into commands (`packages/keymap/src/services/dispatch.ts`).
+namespace keymap
+
+priv struct Outcome {
+    handled: bool
+    reason: KeyReason
+    parts: Vec<Part> = []
+}
+
+priv fn no_match() -> Outcome { Outcome { handled: false, reason: KeyReason.NoMatch } }
+
+priv fn prefer(move current: Outcome, move next: Outcome) -> Outcome {
+    if next.handled || current.reason == KeyReason.NoMatch { next } else { current }
+}
+
+/// The key being dispatched, and whether a binding claimed it.
+priv struct Press {
+    key: opentui.KeyEvent
+    matches: str
+    consumed: bool = false
+}
+
+// ---- focus ----
+
+/// The nodes from the root down to `id`, which `at` contains.
+priv fn find_path(screen: opentui.Ui, at: opentui.NodeId, id: opentui.NodeId, mut path: Vec<opentui.NodeId>) -> bool {
+    let depth = path.len()
+    path.push(at)
+    if at == id { return true }
+    let content = screen.content_of(at)
+    if content != at { path.push(content) }
+    if content == id { return true }
+    for child in screen.children_of(at) {
+        if find_path(screen, child, id, mut path) { return true }
+    }
+    path.truncate(depth)
+    false
+}
+
+/// Follows focus and removed targets. Every call that takes the `Ui` does this first.
+fn Keymap.sync(mut keymap: Keymap, screen: opentui.Ui) {
+    let gone: Vec<u64> = []
+    for layer in keymap.layers {
+        if layer.target is .Some(t) && !screen.exists(t) { gone.push(layer.order) }
+    }
+    for order in gone { keymap.unregister_layer(LayerId { order }) }
+    let focused = screen.focused()
+    if focused == keymap.focused && keymap.path.len() > 0 { return }
+    if focused != keymap.focused { keymap.set_pending([]) }
+    keymap.focused = focused
+    keymap.path = []
+    let path: Vec<opentui.NodeId> = []
+    if focused is .Some(id) { let _ = find_path(screen, screen.root(), id, mut path) }
+    if path.len() == 0 { path.push(screen.root()) }
+    keymap.path = path
+    keymap.version += 1
+}
+
+// ---- conditions ----
+
+fn Keymap.meets(keymap: Keymap, when: [(str, str)]) -> bool {
+    for (name, value) in when {
+        if keymap.data.lookup(name) is .Some(now) && now == value { continue }
+        return false
+    }
+    true
+}
+
+/// Whether the layer at `i` is active for the focus, whatever its conditions.
+fn Keymap.in_focus(keymap: Keymap, i: u64) -> bool {
+    let .Some(target) = keymap.layers[i].target else { return true }
+    if keymap.layers[i].mode == TargetMode.Focus { return keymap.focused is .Some(f) && f == target }
+    keymap.path.contains(target)
+}
+
+fn Keymap.layer_on(keymap: Keymap, i: u64) -> bool { keymap.layers[i].enabled && keymap.meets(keymap.layers[i].when) }
+
+fn Keymap.command_on(keymap: Keymap, i: u64, k: u64) -> bool {
+    keymap.layers[i].commands[k].enabled && keymap.meets(keymap.layers[i].commands[k].when)
+}
+
+/// Brings `view` up to date.
+fn Keymap.refresh(mut keymap: Keymap) {
+    if keymap.view.version == keymap.version { return }
+    let layers: Vec<u64> = []
+    let reachable: Map<str, (u64, u64)> = Map.new()
+    for i in 0..keymap.layers.len() {
+        if !keymap.in_focus(i) { continue }
+        layers.push(keymap.layers[i].order)
+        if !keymap.layer_on(i) { continue }
+        for k in 0..keymap.layers[i].commands.len() {
+            let name: str = keymap.layers[i].commands[k].name.clone()
+            if keymap.command_on(i, k) && !reachable.contains(name) { reachable.insert(name, (keymap.layers[i].order, k)) }
+        }
+    }
+    keymap.view = ActiveView { version: keymap.version, layers, reachable }
+}
+
+/// The active ex command that `input` names.
+priv fn Keymap.active_ex(keymap: Keymap, input: str) -> Option<(u64, u64)> {
+    if !keymap.options.ex_commands { return .None }
+    let name = ex_name(input)
+    if name.len() == 0 { return .None }
+    keymap.view.reachable.lookup(name)
+}
+
+/// Whether the binding's conditions hold and its command can be reached.
+fn Keymap.binding_live(mut keymap: Keymap, i: u64, b: u64) -> bool {
+    keymap.refresh()
+    if !keymap.meets(keymap.layers[i].bindings[b].when) { return false }
+    if keymap.layers[i].bindings[b].is_action || keymap.layers[i].bindings[b].command.len() == 0 { return true }
+    keymap.view.reachable.contains(keymap.layers[i].bindings[b].command)
+        || keymap.active_ex(keymap.layers[i].bindings[b].command).is_some()
+}
+
+// ---- pending sequences ----
+
+fn Keymap.pending_uses(keymap: Keymap, order: u64) -> bool {
+    for c in keymap.pending { if c.layer == order { return true } }
+    false
+}
+
+priv fn same_pending(a: [Capture], b: [Capture]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].layer != b[i].layer || a[i].binding != b[i].binding || a[i].index != b[i].index { return false }
+        if !same_parts(a[i].parts, b[i].parts) || a[i].taken.len() != b[i].taken.len() { return false }
+        for k in 0..a[i].taken.len() {
+            if a[i].taken[k].name != b[i].taken[k].name || a[i].taken[k].values != b[i].taken[k].values { return false }
+        }
+    }
+    true
+}
+
+fn Keymap.set_pending(mut keymap: Keymap, next: [Capture]) {
+    if same_pending(keymap.pending, next) { return }
+    keymap.pending = next.to_vec()
+    keymap.deferred = .None
+    keymap.version += 1
+    keymap.sync_leader()
+}
+
+/// The step a capture stands on.
+priv fn Keymap.step(keymap: Keymap, c: Capture, index: u64) -> Option<Part> {
+    let .Some(i) = keymap.find_layer(c.layer) else { return .None }
+    if c.binding >= keymap.layers[i].bindings.len() || index >= keymap.layers[i].bindings[c.binding].parts.len() { return .None }
+    .Some(keymap.layers[i].bindings[c.binding].parts[index].clone())
+}
+
+priv fn Keymap.step_count(keymap: Keymap, c: Capture) -> u64 {
+    let .Some(i) = keymap.find_layer(c.layer) else { return 0 }
+    if c.binding >= keymap.layers[i].bindings.len() { 0 } else { keymap.layers[i].bindings[c.binding].parts.len() }
+}
+
+/// How many keys the pattern a capture stands on has taken.
+priv fn taken_now(c: Capture, pattern: str) -> u64 {
+    let n = c.taken.len()
+    if n > 0 && c.taken[n - 1].name == pattern { c.taken[n - 1].values.len() } else { 0 }
+}
+
+fn Keymap.has_minimum_now(keymap: Keymap, c: Capture) -> bool {
+    let .Some(part) = keymap.step(c, c.index) else { return true }
+    if keymap.pattern(part.pattern) is .Some(p) { taken_now(c, part.pattern) >= keymap.patterns[p].min } else { true }
+}
+
+priv fn Keymap.has_continuations(keymap: Keymap, c: Capture) -> bool {
+    if keymap.step(c, c.index) is .Some(part) && keymap.pattern(part.pattern) is .Some(p) {
+        if taken_now(c, part.pattern) < keymap.patterns[p].max { return true }
+    }
+    keymap.has_minimum_now(c) && c.index + 1 < keymap.step_count(c)
+}
+
+priv fn Keymap.is_exact(keymap: Keymap, c: Capture) -> bool { c.index + 1 == keymap.step_count(c) && keymap.has_minimum_now(c) }
+
+priv fn Keymap.capture_live(mut keymap: Keymap, c: Capture) -> bool {
+    let .Some(i) = keymap.find_layer(c.layer) else { return false }
+    c.binding < keymap.layers[i].bindings.len() && keymap.binding_live(i, c.binding)
+}
+
+/// Drops pending captures that no longer apply.
+fn Keymap.validate_pending(mut keymap: Keymap) {
+    if keymap.pending.len() == 0 { return }
+    let kept: Vec<Capture> = []
+    for c in keymap.pending.clone() {
+        let .Some(i) = keymap.find_layer(c.layer) else { continue }
+        if keymap.in_focus(i) && keymap.layer_on(i) && keymap.capture_live(c) && keymap.has_continuations(c) { kept.push(c.clone()) }
+    }
+    if kept.len() != keymap.pending.len() { keymap.set_pending(kept) }
+}
+
+/// The keys of some captures, shown canonically where they disagree.
+fn merged_parts(captures: [Capture]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if captures.len() == 0 { return out }
+    for i in 0..captures[0].parts.len() {
+        let part = captures[0].parts[i].clone()
+        let shown: str = part.display.clone()
+        let token: str = part.token.clone()
+        for c in captures {
+            if i >= c.parts.len() { continue }
+            if c.parts[i].display != shown { part.display = part.stroke.text() }
+            if c.parts[i].token != token { part.token = "" }
+        }
+        out.push(part)
+    }
+    out
+}
+
+/// The keys waiting for more.
+pub fn Keymap.pending_sequence(mut keymap: Keymap, screen: opentui.Ui) -> Vec<Part> {
+    keymap.sync(screen)
+    keymap.validate_pending()
+    merged_parts(keymap.pending)
+}
+
+pub fn Keymap.clear_pending_sequence(mut keymap: Keymap) { keymap.set_pending([]) }
+
+/// Steps back one key. Returns whether there was one.
+pub fn Keymap.pop_pending_sequence(mut keymap: Keymap, screen: opentui.Ui) -> bool {
+    keymap.sync(screen)
+    keymap.validate_pending()
+    if keymap.pending.len() == 0 { return false }
+    let next: Vec<Capture> = []
+    for c in keymap.pending {
+        let n = c.parts.len()
+        if n <= 1 { continue }
+        let back = c.clone()
+        let pattern: str = c.parts[n - 1].pattern.clone()
+        back.parts.truncate(n - 1)
+        let last = back.taken.len()
+        if pattern.len() > 0 && last > 0 && back.taken[last - 1].name == pattern && back.taken[last - 1].values.len() > 1 {
+            let values = back.taken[last - 1].values.len()
+            back.taken[last - 1].values.truncate(values - 1)
+        } else {
+            if pattern.len() > 0 && last > 0 && back.taken[last - 1].name == pattern { back.taken.truncate(last - 1) }
+            back.index = c.index.saturating_sub(1)
+        }
+        next.push(back)
+    }
+    keymap.set_pending(next)
+    true
+}
+
+// ---- matching ----
+
+priv fn append_taken(mut c: Capture, part: Part, value: str) {
+    let n = c.taken.len()
+    if n > 0 && c.taken[n - 1].name == part.pattern {
+        c.taken[n - 1].values.push(value.clone())
+    } else {
+        c.taken.push(Taken { name: part.pattern.clone(), payload_key: part.payload_key.clone(), values: [value.clone()] })
+    }
+}
+
+/// Moves a capture on to step `index` if the key fits it.
+priv fn Keymap.advance_to(keymap: Keymap, c: Capture, index: u64, press: Press) -> Option<Capture> {
+    let .Some(want) = keymap.step(c, index) else { return .None }
+    let next = c.clone()
+    next.index = index
+    if want.pattern.len() == 0 {
+        if want.matches != press.matches { return .None }
+        next.parts.push(want)
+        return .Some(next)
+    }
+    let .Some(p) = keymap.pattern(want.pattern) else { return .None }
+    let .Some(value) = keymap.patterns[p].matches.take(press.key) else { return .None }
+    let stroke = Stroke.from_event(press.key)
+    let part = Part {
+        matches: press.matches.clone(), stroke, display: value.clone(), pattern: want.pattern.clone(), payload_key: want.payload_key.clone(),
+    }
+    append_taken(mut next, part, value)
+    next.parts.push(part)
+    .Some(next)
+}
+
+priv fn Keymap.advance(keymap: Keymap, c: Capture, press: Press) -> Option<Capture> {
+    if keymap.step(c, c.index) is .Some(now) && now.pattern.len() > 0 {
+        if keymap.pattern(now.pattern) is .Some(p) && taken_now(c, now.pattern) < keymap.patterns[p].max {
+            if keymap.advance_to(c, c.index, press) is .Some(more) { return .Some(more.clone()) }
+        }
+        if !keymap.has_minimum_now(c) { return .None }
+    }
+    keymap.advance_to(c, c.index + 1, press)
+}
+
+/// Keeps plain matches over pattern matches.
+priv fn best_only(mut captures: Vec<Capture>) {
+    let plain = false
+    for c in captures { if c.parts[c.parts.len() - 1].pattern.len() == 0 { plain = true } }
+    if plain { captures.retain { c => c.parts[c.parts.len() - 1].pattern.len() == 0 } }
+}
+
+/// The bindings of a layer that this key starts; none if none can be reached.
+priv fn Keymap.root_captures(mut keymap: Keymap, i: u64, press: Press) -> Vec<Capture> {
+    let out: Vec<Capture> = []
+    for b in 0..keymap.layers[i].bindings.len() {
+        if keymap.layers[i].bindings[b].event != BindingEvent.Press { continue }
+        let first = keymap.layers[i].bindings[b].parts[0].matches == press.matches
+        if !first && keymap.layers[i].bindings[b].parts[0].pattern.len() == 0 { continue }
+        let start = Capture { layer: keymap.layers[i].order, binding: b, index: 0, parts: [] }
+        if keymap.advance_to(start, 0, press) is .Some(c) { out.push(c.clone()) }
+    }
+    best_only(mut out)
+    for c in out { if keymap.capture_live(c) { return out } }
+    []
+}
+
+// ---- running commands ----
+
+/// A command that a binding or caller may run.
+priv struct Candidate {
+    command: Command
+    target: Option<opentui.NodeId>
+    input: str
+    args: Vec<str>
+}
+
+priv enum Ran {
+    Done
+    Broke
+    Refused { result: CommandResult }
+}
+
+priv fn Keymap.candidate(keymap: Keymap, i: u64, k: u64, input: str, args: [str]) -> Candidate {
+    Candidate { command: keymap.layers[i].commands[k].clone(), target: keymap.layers[i].target, input: input.clone(), args: args.to_vec() }
+}
+
+/// The commands called `name`, first to last; `active` leaves out those that cannot be reached.
+priv fn Keymap.chain(keymap: Keymap, name: str, active: bool, args: [str]) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for i in 0..keymap.layers.len() {
+        if active && !(keymap.in_focus(i) && keymap.layer_on(i)) { continue }
+        for k in 0..keymap.layers[i].commands.len() {
+            if keymap.layers[i].commands[k].name == name && (!active || keymap.command_on(i, k)) {
+                out.push(keymap.candidate(i, k, name, args))
+            }
+        }
+    }
+    out
+}
+
+/// The ex command `input` resolves to, with its arguments.
+priv fn Keymap.ex_candidate(mut keymap: Keymap, input: str, active: bool) -> Option<Candidate> {
+    if !keymap.options.ex_commands || !input.starts_with(":") { return .None }
+    if active {
+        keymap.refresh()
+        let .Some((order, k)) = keymap.active_ex(input) else { return .None }
+        let .Some(i) = keymap.find_layer(order) else { return .None }
+        return .Some(keymap.candidate(i, k, input, ex_args(input)))
+    }
+    for i in 0..keymap.layers.len() {
+        for k in 0..keymap.layers[i].commands.len() {
+            if keymap.layers[i].commands[k].name == ex_name(input) { return .Some(keymap.candidate(i, k, input, ex_args(input))) }
+        }
+    }
+    .None
+}
+
+priv fn Keymap.execute(
+    mut keymap: Keymap, mut screen: opentui.Ui, candidate: Candidate, fallback_target: Option<opentui.NodeId>,
+    payload: [(str, Vec<str>)], key: Option<opentui.KeyEvent>, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Ran {
+    let command = candidate.command
+    if command.scope == "excommands" && !nargs_fit(command.nargs, candidate.args.len()) {
+        return .Refused { result: CommandResult.InvalidArgs }
+    }
+    if command.edit_key.len() > 0 {
+        return if screen.press(opentui.KeyEvent.named(command.edit_key)) { Ran.Done } else { Ran.Refused { result: CommandResult.Rejected } }
+    }
+    let target = if candidate.target.is_some() { candidate.target } else { fallback_target }
+    let invocation = Invocation {
+        command: command.name.clone(), input: candidate.input.clone(), args: candidate.args.clone(), payload: payload.to_vec(),
+        target, focused: keymap.focused, key: key.clone(),
+    }
+    match run(mut keymap, mut screen, invocation) {
+        .Handled => .Done,
+        .Rejected => .Refused { result: CommandResult.Rejected },
+        .Failed { reason } => {
+            keymap.report(Severity.Error, "command-execution-error", "[Keymap] Error running command \"${command.name}\": $reason")
+            .Broke
+        },
+    }
+}
+
+/// Runs one binding. Returns whether something took it.
+priv fn Keymap.run_binding(
+    mut keymap: Keymap, mut screen: opentui.Ui, order: u64, b: u64, taken: [Taken], mut press: Press,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Option<Outcome> {
+    let .Some(i) = keymap.find_layer(order) else { return .None }
+    if b >= keymap.layers[i].bindings.len() || !keymap.meets(keymap.layers[i].bindings[b].when) { return .None }
+    let binding = keymap.layers[i].bindings[b].clone()
+    let layer_target = keymap.layers[i].target
+    let payload: Vec<(str, Vec<str>)> = []
+    for t in taken { payload.push((t.payload_key.clone(), t.values.clone())) }
+    let candidates: Vec<Candidate> = []
+    if binding.is_action {
+        candidates.push(Candidate { command: Command { name: binding.command.clone() }, target: layer_target, input: binding.command.clone(), args: [] })
+    } else if binding.command.len() > 0 {
+        candidates = keymap.chain(binding.command, true, [])
+        if keymap.ex_candidate(binding.command, true) is .Some(c) { candidates.push(c.clone()) }
+    }
+    let handled = false
+    for candidate in candidates {
+        if keymap.execute(mut screen, candidate, layer_target, payload, .Some(press.key.clone()), run) is .Refused { .. } { continue }
+        handled = true
+        break
+    }
+    if handled && binding.prevent_default { press.consumed = true }
+    if keymap.options.trace {
+        let phase = if handled { DispatchPhase.BindingExecute } else { DispatchPhase.BindingReject }
+        keymap.events.push(DispatchEvent { phase, layer: .Some(LayerId { order }), sequence: binding.parts.clone(), command: binding.command.clone() })
+    }
+    let reason = if handled { KeyReason.BindingHandled } else { KeyReason.BindingRejected }
+    .Some(Outcome { handled, reason, parts: binding.parts.clone() })
+}
+
+/// Runs exact matches in order. Returns whether any ran, and whether dispatch stops there.
+priv fn Keymap.run_captures(
+    mut keymap: Keymap, mut screen: opentui.Ui, captures: [Capture], mut press: Press, mut outcome: Outcome,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> (bool, bool) {
+    let handled = false
+    for c in captures {
+        let falls = false
+        if keymap.find_layer(c.layer) is .Some(i) && c.binding < keymap.layers[i].bindings.len() {
+            falls = keymap.layers[i].bindings[c.binding].fallthrough
+        }
+        let .Some(ran) = keymap.run_binding(mut screen, c.layer, c.binding, c.taken, mut press, run) else { continue }
+        let ok = ran.handled
+        if ok || outcome.reason == KeyReason.NoMatch {
+            outcome = Outcome { handled: ok, reason: ran.reason, parts: ran.parts.clone() }
+        }
+        if !ok { continue }
+        handled = true
+        if !falls { return (true, true) }
+    }
+    (handled, false)
+}
+
+// ---- dispatch ----
+
+priv fn Keymap.trace_sequence(mut keymap: Keymap, phase: DispatchPhase, captures: [Capture]) {
+    if !keymap.options.trace { return }
+    let layer = if captures.len() > 0 { Option<LayerId>.Some(LayerId { order: captures[0].layer }) } else { Option<LayerId>.None }
+    keymap.events.push(DispatchEvent { phase, layer, sequence: merged_parts(captures), command: "" })
+}
+
+priv fn Keymap.hold(mut keymap: Keymap, phase: DispatchPhase, captures: [Capture], mut press: Press) -> Outcome {
+    keymap.set_pending(captures)
+    keymap.trace_sequence(phase, captures)
+    press.consumed = true
+    Outcome { handled: true, reason: KeyReason.SequencePending, parts: merged_parts(captures) }
+}
+
+/// Decides between an exact match and the longer sequences it starts. `None` leaves it to the
+/// longer ones.
+priv fn Keymap.disambiguate(
+    mut keymap: Keymap, mut screen: opentui.Ui, more: [Capture], exact: [Capture], phase: DispatchPhase, move resume: Resume,
+    mut press: Press, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Option<Outcome> {
+    if keymap.options.disambiguation == Disambiguation.Off || more.len() == 0 { return .None }
+    let runs = false
+    for c in exact {
+        let .Some(i) = keymap.find_layer(c.layer) else { continue }
+        if keymap.layers[i].bindings[c.binding].command.len() > 0 && keymap.capture_live(c) { runs = true }
+    }
+    if !runs { return .None }
+    match keymap.options.disambiguation {
+        .RunExact => .Some(keymap.run_exact(mut screen, exact, move resume, mut press, run)),
+        .Clear => {
+            keymap.trace_sequence(DispatchPhase.SequenceClear, more)
+            keymap.set_pending([])
+            press.consumed = true
+            .Some(Outcome { handled: true, reason: KeyReason.SequenceCleared, parts: merged_parts(more) })
+        },
+        .Timeout(wait_ms) => {
+            let outcome = keymap.hold(phase, more, mut press)
+            keymap.deferred = .Some(Deferred { wait_ms, exact: exact.to_vec(), resume, key: press.key.clone() })
+            .Some(outcome)
+        },
+        _ => .Some(keymap.hold(phase, more, mut press)),
+    }
+}
+
+/// Runs an exact match that won, then whatever falls through from it.
+priv fn Keymap.run_exact(
+    mut keymap: Keymap, mut screen: opentui.Ui, exact: [Capture], move resume: Resume, mut press: Press,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Outcome {
+    keymap.set_pending([])
+    let outcome = no_match()
+    let (handled, stop) = keymap.run_captures(mut screen, exact, mut press, mut outcome, run)
+    if stop { return outcome }
+    let rest = match resume {
+        .Root { layers, index } => keymap.dispatch_root(mut screen, layers, index + 1, mut press, run),
+        .Pending { captures, index, handled_exact } =>
+            keymap.dispatch_captures(mut screen, captures, index + 1, handled_exact || handled, mut press, run),
+    }
+    prefer(outcome, rest)
+}
+
+priv fn Keymap.dispatch_root(
+    mut keymap: Keymap, mut screen: opentui.Ui, layers: [u64], start: u64, mut press: Press,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Outcome {
+    let outcome = no_match()
+    for at in start..layers.len() {
+        let .Some(i) = keymap.find_layer(layers[at]) else { continue }
+        if !keymap.layer_on(i) { continue }
+        let captures = keymap.root_captures(i, press)
+        if captures.len() == 0 { continue }
+        let exact: Vec<Capture> = []
+        let continues = false
+        for c in captures {
+            if keymap.has_continuations(c) { continues = true }
+            if keymap.is_exact(c) { exact.push(c.clone()) }
+        }
+        if continues {
+            // A sequence takes in the continuations of every lower layer too.
+            let more: Vec<Capture> = []
+            for below in at..layers.len() {
+                let .Some(j) = keymap.find_layer(layers[below]) else { continue }
+                if !keymap.layer_on(j) { continue }
+                for c in keymap.root_captures(j, press) { if keymap.has_continuations(c) { more.push(c.clone()) } }
+            }
+            let resume = Resume.Root { layers: layers.to_vec(), index: at }
+            if keymap.disambiguate(mut screen, more, exact, DispatchPhase.SequenceStart, resume, mut press, run) is .Some(decided) {
+                return Outcome { handled: decided.handled, reason: decided.reason, parts: decided.parts.clone() }
+            }
+            return keymap.hold(DispatchPhase.SequenceStart, more, mut press)
+        }
+        let (_, stop) = keymap.run_captures(mut screen, exact, mut press, mut outcome, run)
+        if stop { return outcome }
+    }
+    outcome
+}
+
+priv fn Keymap.dispatch_captures(
+    mut keymap: Keymap, mut screen: opentui.Ui, captures: [Capture], start: u64, handled_before: bool, mut press: Press,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Outcome {
+    let handled_exact = handled_before
+    let outcome = no_match()
+    let done: Vec<bool> = Vec.filled(captures.len(), false)
+    for at in start..captures.len() {
+        if done[at] { continue }
+        let c = captures[at]
+        let more: Vec<Capture> = []
+        for k in at..captures.len() {
+            if keymap.has_continuations(captures[k]) && same_parts(captures[k].parts, c.parts) { more.push(captures[k].clone()) }
+        }
+        let exact: Vec<Capture> = []
+        let exact_at: Vec<u64> = []
+        for k in 0..captures.len() {
+            if captures[k].layer == c.layer && keymap.is_exact(captures[k]) && same_parts(captures[k].parts, c.parts) {
+                exact.push(captures[k].clone())
+                exact_at.push(k)
+            }
+        }
+        if more.len() > 0 {
+            if handled_exact { continue }
+            let resume = Resume.Pending { captures: captures.to_vec(), index: at, handled_exact }
+            if keymap.disambiguate(mut screen, more, exact, DispatchPhase.SequenceAdvance, resume, mut press, run) is .Some(decided) {
+                return Outcome { handled: decided.handled, reason: decided.reason, parts: decided.parts.clone() }
+            }
+            return keymap.hold(DispatchPhase.SequenceAdvance, more, mut press)
+        }
+        if !keymap.is_exact(c) { continue }
+        for k in exact_at { done[k] = true }
+        let (handled, stop) = keymap.run_captures(mut screen, exact, mut press, mut outcome, run)
+        if handled { handled_exact = true }
+        if stop { break }
+    }
+    keymap.trace_sequence(DispatchPhase.SequenceClear, captures)
+    keymap.set_pending([])
+    outcome
+}
+
+priv fn Keymap.dispatch_pending(
+    mut keymap: Keymap, mut screen: opentui.Ui, mut press: Press, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Outcome {
+    let before = keymap.pending.clone()
+    let next: Vec<Capture> = []
+    for c in before { if keymap.advance(c, press) is .Some(more) { next.push(more.clone()) } }
+    if next.len() > 0 { best_only(mut next) }
+    let live = false
+    for c in next { if keymap.capture_live(c) { live = true } }
+    if !live {
+        keymap.trace_sequence(DispatchPhase.SequenceClear, before)
+        keymap.set_pending([])
+        return Outcome { handled: false, reason: KeyReason.SequenceMiss, parts: merged_parts(before) }
+    }
+    keymap.dispatch_captures(mut screen, next, 0, false, mut press, run)
+}
+
+priv fn Keymap.dispatch_release(
+    mut keymap: Keymap, mut screen: opentui.Ui, layers: [u64], mut press: Press, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> Outcome {
+    let outcome = no_match()
+    for order in layers {
+        let .Some(i) = keymap.find_layer(order) else { continue }
+        if !keymap.layer_on(i) { continue }
+        let matching: Vec<Capture> = []
+        for b in 0..keymap.layers[i].bindings.len() {
+            if keymap.layers[i].bindings[b].event == BindingEvent.Release && keymap.layers[i].bindings[b].parts[0].matches == press.matches {
+                matching.push(Capture { layer: order, binding: b, index: 0, parts: [] })
+            }
+        }
+        let (_, stop) = keymap.run_captures(mut screen, matching, mut press, mut outcome, run)
+        if stop { return outcome }
+    }
+    outcome
+}
+
+priv fn Keymap.finish(mut keymap: Keymap, screen: opentui.Ui, outcome: Outcome, consumed: bool) -> KeyResult {
+    let pending = keymap.pending_sequence(screen)
+    KeyResult { handled: outcome.handled, reason: outcome.reason, sequence: outcome.parts.clone(), pending, consumed }
+}
+
+/// Offers a key press to the bindings. `run` is called for each command that a binding runs, and
+/// may use the keymap and the `Ui`, but should not add or remove layers. Pass
+/// `result.action()` back to `opentui.run`, so that a consumed key goes no further.
+pub fn Keymap.handle_key(
+    mut keymap: Keymap, mut screen: opentui.Ui, key: opentui.KeyEvent, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> KeyResult {
+    keymap.sync(screen)
+    keymap.deferred = .None
+    let intercepted = Outcome { handled: true, reason: KeyReason.InterceptConsumed }
+    if key.name == "escape" && keymap.options.escape_clears_pending {
+        keymap.validate_pending()
+        if keymap.pending.len() > 0 {
+            keymap.set_pending([])
+            return keymap.finish(screen, intercepted, true)
+        }
+    }
+    if key.name == "backspace" && keymap.options.backspace_pops_pending && keymap.pop_pending_sequence(screen) {
+        return keymap.finish(screen, intercepted, true)
+    }
+    let press = Press { key: key.clone(), matches: Stroke.from_event(key).matches() }
+    let managed = keymap.manages_focus()
+    keymap.validate_pending()
+    let outcome = if keymap.pending.len() > 0 {
+        keymap.dispatch_pending(mut screen, mut press, run)
+    } else {
+        keymap.refresh()
+        let layers = keymap.view.layers.clone()
+        keymap.dispatch_root(mut screen, layers, 0, mut press, run)
+    }
+    // A managed text field only acts on keys through the keymap; typed text still reaches it.
+    let consumed = press.consumed || (managed && opentui.edit_action(key).is_some())
+    keymap.finish(screen, outcome, consumed)
+}
+
+/// Offers a key release to the `Release` bindings, for hosts that report releases.
+pub fn Keymap.handle_release(
+    mut keymap: Keymap, mut screen: opentui.Ui, key: opentui.KeyEvent, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> KeyResult {
+    keymap.sync(screen)
+    keymap.refresh()
+    let press = Press { key: key.clone(), matches: Stroke.from_event(key).matches() }
+    let layers = keymap.view.layers.clone()
+    let outcome = keymap.dispatch_release(mut screen, layers, mut press, run)
+    keymap.finish(screen, outcome, press.consumed)
+}
+
+/// Moves the timers of `register_timed_leader` and `Disambiguation.Timeout`. Call it on
+/// `Event.Tick`; a timer starts at the first tick after its key. Returns whether one ran out.
+pub fn Keymap.tick(
+    mut keymap: Keymap, mut screen: opentui.Ui, now_ms: u64, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> bool {
+    keymap.sync(screen)
+    keymap.validate_pending()
+    let fired = false
+    let waiting = std.mem.replace(mut keymap.deferred, Option<Deferred>.None)
+    if waiting is .Some(d) {
+        let due = d.deadline ?? now_ms + d.wait_ms
+        if now_ms < due || d.deadline is .None {
+            let next = d.clone()
+            next.deadline = .Some(due)
+            keymap.deferred = .Some(next)
+        } else {
+            let press = Press { key: d.key.clone(), matches: Stroke.from_event(d.key).matches() }
+            let _ = keymap.run_exact(mut screen, d.exact, d.resume.clone(), mut press, run)
+            fired = true
+        }
+    }
+    if keymap.leader is .Some(leader) && leader.armed {
+        let due = leader.deadline ?? now_ms + leader.timeout_ms
+        if now_ms >= due && leader.deadline.is_some() {
+            keymap.set_pending([])
+            fired = true
+        } else {
+            let next = leader.clone()
+            next.deadline = .Some(due)
+            keymap.leader = .Some(next)
+        }
+    }
+    fired
+}
+
+priv fn Keymap.run_named(
+    mut keymap: Keymap, mut screen: opentui.Ui, name: str, args: [str], active: bool,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> CommandResult {
+    keymap.sync(screen)
+    let clean: str = name.trim().clone()
+    if clean.len() == 0 { return CommandResult.InvalidArgs }
+    let refused = CommandResult.NotFound
+    let candidates = keymap.chain(clean, active, args)
+    if keymap.ex_candidate(clean, active) is .Some(c) { candidates.push(c.clone()) }
+    for candidate in candidates {
+        match keymap.execute(mut screen, candidate, .None, [], .None, run) {
+            .Done => return CommandResult.Ok,
+            .Broke => return CommandResult.Error,
+            .Refused { result } => refused = result,
+        }
+    }
+    if !active { return refused }
+    let inactive = false
+    for i in 0..keymap.layers.len() {
+        for k in 0..keymap.layers[i].commands.len() {
+            if keymap.layers[i].commands[k].name != clean { continue }
+            if !keymap.in_focus(i) { inactive = true } else if !keymap.layer_on(i) || !keymap.command_on(i, k) { return CommandResult.Disabled }
+        }
+    }
+    if inactive { CommandResult.Inactive } else { refused }
+}
+
+/// Runs a registered command by name, whether or not its layer is active.
+pub fn Keymap.run_command(
+    mut keymap: Keymap, mut screen: opentui.Ui, name: str, args: [str], run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> CommandResult {
+    keymap.run_named(mut screen, name, args, false, run)
+}
+
+/// Runs a command the way a key would: only if it can be reached from the focus.
+pub fn Keymap.dispatch_command(
+    mut keymap: Keymap, mut screen: opentui.Ui, name: str, args: [str], run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> CommandResult {
+    keymap.run_named(mut screen, name, args, true, run)
+}

@@ -1,0 +1,147 @@
+/// The libssh functions the server uses, and its constants. Handles are libssh's own pointers;
+/// this file and `keys.blood` are the only ones that hold them raw.
+namespace opentui_ssh
+
+@repr(transparent) @derive(Copy)
+priv struct SshSession { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct SshBind { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct SshMessage { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct SshChannel { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct SshKey { priv raw: u64 }
+/// A `char *` that libssh allocated.
+@repr(transparent) @derive(Copy)
+priv struct SshText { priv raw: u64 }
+
+priv const SSH_OK: i32 = 0
+priv const SSH_AGAIN: i32 = -2
+
+priv const BIND_IMPORT_KEY: i32 = 10
+priv const BIND_PROCESS_CONFIG: i32 = 19
+
+priv const REQUEST_AUTH: i32 = 1
+priv const REQUEST_CHANNEL_OPEN: i32 = 2
+priv const REQUEST_CHANNEL: i32 = 3
+priv const REQUEST_SERVICE: i32 = 4
+
+priv const METHOD_NONE: i32 = 1
+priv const METHOD_PASSWORD: i32 = 2
+priv const METHOD_PUBLIC_KEY: i32 = 4
+priv const METHOD_INTERACTIVE: i32 = 16
+
+priv const CHANNEL_SESSION: i32 = 1
+
+priv const CHANNEL_PTY: i32 = 1
+priv const CHANNEL_SHELL: i32 = 3
+priv const CHANNEL_ENV: i32 = 4
+priv const CHANNEL_WINDOW_CHANGE: i32 = 6
+
+/// The states of an offered key: named without a signature, or signed and verified by libssh.
+priv const KEY_PROBE: i32 = 0
+priv const KEY_VERIFIED: i32 = 1
+
+/// `ssh_get_status` bits.
+priv const STATUS_CLOSED: i32 = 1
+priv const STATUS_CLOSED_ERROR: i32 = 4
+priv const STATUS_WRITE_PENDING: i32 = 8
+
+priv const KEY_ED25519: i32 = 5
+/// `SSH_PUBLICKEY_HASH_SHA256`.
+priv const HASH_SHA256: i32 = 2
+
+@repr(C) @derive(Copy)
+priv struct PollEntry { fd: i32, events: i16, revents: i16 }
+
+/// libssh, as `provide { opentui_ssh.Live }` supplies it.
+pub extern service LibSsh {
+    priv fn bind_new() -> Option<SshBind> = "ssh_bind_new";
+    priv fn bind_free(b: SshBind) = "ssh_bind_free";
+    priv fn bind_set_flag(b: SshBind, option: i32, mut value: bool) -> i32 = "ssh_bind_options_set";
+    priv fn bind_set_key(b: SshBind, option: i32, key: SshKey) -> i32 = "ssh_bind_options_set";
+    priv fn bind_accept_fd(b: SshBind, session: SshSession, fd: i32) -> i32 = "ssh_bind_accept_fd";
+
+    priv fn session_new() -> Option<SshSession> = "ssh_new";
+    priv fn session_free(s: SshSession) = "ssh_free";
+    priv fn disconnect(s: SshSession) = "ssh_disconnect";
+    priv fn silent_disconnect(s: SshSession) = "ssh_silent_disconnect";
+    priv fn set_blocking(s: SshSession, blocking: i32) = "ssh_set_blocking";
+    priv fn get_error(s: SshSession) -> Option<std.ffi.CStr> = "ssh_get_error";
+    priv fn get_status(s: SshSession) -> i32 = "ssh_get_status";
+    priv fn key_exchange(s: SshSession) -> i32 = "ssh_handle_key_exchange";
+    priv fn set_auth_methods(s: SshSession, methods: i32) = "ssh_set_auth_methods";
+    priv fn interactive_answer_count(s: SshSession) -> i32 = "ssh_userauth_kbdint_getnanswers";
+    priv fn interactive_answer(s: SshSession, i: u32) -> Option<std.ffi.CStr> = "ssh_userauth_kbdint_getanswer";
+
+    priv fn message_get(s: SshSession) -> Option<SshMessage> = "ssh_message_get";
+    priv fn message_free(m: SshMessage) = "ssh_message_free";
+    priv fn message_type(m: SshMessage) -> i32 = "ssh_message_type";
+    priv fn message_subtype(m: SshMessage) -> i32 = "ssh_message_subtype";
+    priv fn reply_default(m: SshMessage) -> i32 = "ssh_message_reply_default";
+    priv fn service_accept(m: SshMessage) -> i32 = "ssh_message_service_reply_success";
+    priv fn auth_user(m: SshMessage) -> Option<std.ffi.CStr> = "ssh_message_auth_user";
+    priv fn auth_password(m: SshMessage) -> Option<std.ffi.CStr> = "ssh_message_auth_password";
+    priv fn auth_key(m: SshMessage) -> Option<SshKey> = "ssh_message_auth_pubkey";
+    priv fn auth_key_state(m: SshMessage) -> i32 = "ssh_message_auth_publickey_state";
+    priv fn auth_key_ok(m: SshMessage) -> i32 = "ssh_message_auth_reply_pk_ok_simple";
+    priv fn auth_set_methods(m: SshMessage, methods: i32) -> i32 = "ssh_message_auth_set_methods";
+    priv fn auth_accept(m: SshMessage, partial: i32) -> i32 = "ssh_message_auth_reply_success";
+    priv fn auth_is_answer(m: SshMessage) -> i32 = "ssh_message_auth_kbdint_is_response";
+    priv fn auth_ask(m: SshMessage, name: std.ffi.CStr, instruction: std.ffi.CStr, count: u32, @ptr prompts: [u64], @ptr echo: [u8]) -> i32 = "ssh_message_auth_interactive_request";
+
+    priv fn channel_accept(m: SshMessage) -> Option<SshChannel> = "ssh_message_channel_request_open_reply_accept";
+    priv fn channel_request_ok(m: SshMessage) -> i32 = "ssh_message_channel_request_reply_success";
+    priv fn channel_of(m: SshMessage) -> Option<SshChannel> = "ssh_message_channel_request_channel";
+    priv fn pty_term(m: SshMessage) -> Option<std.ffi.CStr> = "ssh_message_channel_request_pty_term";
+    priv fn pty_width(m: SshMessage) -> i32 = "ssh_message_channel_request_pty_width";
+    priv fn pty_height(m: SshMessage) -> i32 = "ssh_message_channel_request_pty_height";
+    priv fn env_name(m: SshMessage) -> Option<std.ffi.CStr> = "ssh_message_channel_request_env_name";
+    priv fn env_value(m: SshMessage) -> Option<std.ffi.CStr> = "ssh_message_channel_request_env_value";
+
+    priv fn channel_read(c: SshChannel, @ptr mut into: [u8], count: u32, is_stderr: i32) -> i32 = "ssh_channel_read_nonblocking";
+    priv fn channel_write(c: SshChannel, @ptr bytes: [u8], count: u32) -> i32 = "ssh_channel_write";
+    priv fn channel_exit_status(c: SshChannel, status: i32) -> i32 = "ssh_channel_request_send_exit_status";
+    priv fn channel_send_eof(c: SshChannel) -> i32 = "ssh_channel_send_eof";
+    priv fn channel_close(c: SshChannel) -> i32 = "ssh_channel_close";
+    priv fn channel_is_closed(c: SshChannel) -> i32 = "ssh_channel_is_closed";
+    priv fn channel_is_eof(c: SshChannel) -> i32 = "ssh_channel_is_eof";
+
+    priv fn key_generate(kind: i32, parameter: i32, mut key: u64) -> i32 = "ssh_pki_generate";
+    priv fn key_free(k: SshKey) = "ssh_key_free";
+    priv fn key_type(k: SshKey) -> i32 = "ssh_key_type";
+    priv fn key_type_name(kind: i32) -> Option<std.ffi.CStr> = "ssh_key_type_to_char";
+    priv fn key_type_from_name(name: std.ffi.CStr) -> i32 = "ssh_key_type_from_name";
+    priv fn key_import_private(text: std.ffi.CStr, passphrase: Option<std.ffi.CStr>, ask: u64, data: u64, mut key: u64) -> i32 = "ssh_pki_import_privkey_base64";
+    priv fn key_export_private(k: SshKey, passphrase: Option<std.ffi.CStr>, ask: u64, data: u64, mut text: u64) -> i32 = "ssh_pki_export_privkey_base64";
+    priv fn key_import_public(text: std.ffi.CStr, kind: i32, mut key: u64) -> i32 = "ssh_pki_import_pubkey_base64";
+    priv fn key_export_public(k: SshKey, mut text: u64) -> i32 = "ssh_pki_export_pubkey_base64";
+    priv fn key_hash(k: SshKey, kind: i32, mut hash: u64, mut len: u64) -> i32 = "ssh_get_publickey_hash";
+    priv fn hash_text(kind: i32, hash: u64, len: u64) -> Option<SshText> = "ssh_get_fingerprint_hash";
+    priv fn hash_free(mut hash: u64) = "ssh_clean_pubkey_hash";
+    priv fn text_free(text: SshText) = "ssh_string_free_char";
+    priv fn text_len(text: SshText) -> u64 = "strlen";
+    priv fn text_copy(@ptr mut into: [u8], text: SshText, len: u64) -> Option<SshText> = "memcpy";
+
+    priv fn open_new(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link";
+    priv fn poll(mut fds: [PollEntry], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+}
+
+/// A borrowed libssh string as text; `None` for a null pointer or bytes that are not UTF-8.
+fn borrowed_text(c: Option<std.ffi.CStr>) -> Option<str> {
+    let .Some(s) = c else { return .None }
+    try { .Some(s.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Copies and frees a string libssh allocated.
+fn take_text(text: SshText) -> str needs { LibSsh } {
+    let n = LibSsh.text_len(text)
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = LibSsh.text_copy(mut bytes, text, n) }
+    LibSsh.text_free(text)
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn last_error(s: SshSession) -> str needs { LibSsh } { borrowed_text(LibSsh.get_error(s)) ?? "" }

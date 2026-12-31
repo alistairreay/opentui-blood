@@ -1,0 +1,50 @@
+namespace extras_parity
+
+priv fn level_named(name: str) -> qrcode.ErrorCorrectionLevel {
+    match name { "L" => .L, "Q" => .Q, "H" => .H, _ => .M }
+}
+
+priv fn print_code(mut out: std.bytes.Bytes, code: qrcode.Code) {
+    let level = match code.error_correction_level { .L => "L", .M => "M", .Q => "Q", .H => "H" }
+    out.push_str("v${code.version} $level m${code.mask} ${code.symbology_identifier()} ")
+    for y in 0..code.size {
+        let row: u32 = 0
+        for x in 0..code.size {
+            row = (row << 1) | (if code.module(x, y) { 1u32 } else { 0 })
+            if x % 16 == 15 || x + 1 == code.size {
+                out.push_str("$row.")
+                row = 0
+            }
+        }
+    }
+    out.push_str("\n")
+}
+
+/// Each line: kind, level, min, max, mask or -, boost, optimize, kanji, encoding, eci, fnc1 second or -, text as
+/// hex.
+fn replay_qrcode(script: str, mut out: std.bytes.Bytes) {
+    for line in script.lines() {
+        let w = words(line)
+        if w.len() < 12 { continue }
+        let raw = (std.enc.hex_decode_vec(w[11])) catch { _ => { return } }
+        let text = std.text.from_utf8_lossy(raw)
+        let level = level_named(w[1])
+        let options = qrcode.EncodeOptions {
+            min_version: count(w[2]).to_u32(), max_version: count(w[3]).to_u32(),
+            mask: if w[4] == "-" { Option<u32>.None } else { Option<u32>.Some(count(w[4]).to_u32()) },
+            boost_ecl: w[5] == "1", optimize: w[6] == "1", kanji: w[7] == "1",
+            byte_encoding: match w[8] { "latin1" => .Iso8859_1, "sjis" => .ShiftJis, _ => .Utf8 },
+            eci: match w[9] { "auto" => .Auto, "off" => .Off, n => .Is(count(n).to_u32()) },
+            fnc1_second: if w[10] == "-" { "" } else { w[10].clone() },
+        }
+        let made = try {
+            match w[0] {
+                "text" => qrcode.Code.encode(text, level, options)?,
+                "bytes" => qrcode.Code.encode_bytes(raw, level, options)?,
+                "eci" => qrcode.Code.encode_eci(text, level, options)?,
+                _ => qrcode.Code.encode_gs1(text, level, options)?,
+            }
+        }
+        if made.ok() is .Some(code) { print_code(mut out, code) } else { out.push_str("error\n") }
+    }
+}

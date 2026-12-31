@@ -1,0 +1,14 @@
+/// `opentui.video`: OpenTUI's video renderable for Blood (`namespace opentui.video`).
+///
+/// Decoding is done by the `ffmpeg` and `ffprobe` programs, which must be installed.
+Package {
+    name: "opentui.video"
+    caps: [.Env]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.audio", allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

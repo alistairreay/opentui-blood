@@ -1,0 +1,148 @@
+/// A connection up to its shell: key exchange, authentication, then the channel requests that
+/// describe the client's terminal.
+namespace opentui_ssh
+
+pub const MAX_COLS: i32 = 500
+pub const MAX_ROWS: i32 = 200
+/// The longest `TERM` or environment value kept.
+priv const ENV_VALUE_MAX: u64 = 256
+
+/// One connected client, as `start` and `watch` see it.
+pub struct Session {
+    pub id: u64
+    pub identity: Identity
+    /// The client's `TERM`.
+    pub term: str = "xterm-256color"
+    pub cols: u32 = 80
+    pub rows: u32 = 24
+    /// Whether the client asked for a terminal; `ssh -T` does not.
+    pub has_pty: bool = false
+    pub remote_address: str = ""
+    pub remote_port: u16 = 0
+    /// `COLORTERM` and the like, when the client sends them (`SendEnv`).
+    pub env: Vec<(str, str)> = []
+}
+
+@derive(Copy, Eq)
+enum Stage { KeyExchange, Login, Ready }
+
+struct Login {
+    ssh: SshSession
+    fd: i32
+    session: Session
+    stage: Stage = Stage.KeyExchange
+    channel: Option<SshChannel> = Option<SshChannel>.None
+    tries: u64 = 0
+    /// The user name behind questions that are waiting for answers.
+    asked: Option<str> = Option<str>.None
+    deadline: u64
+}
+
+/// What a turn of `Login.step` came to.
+@derive(Copy, Eq)
+enum Progress { Waiting, Lost, Refused, Shell }
+
+fn is_closed(s: SshSession) -> bool needs { LibSsh } { (LibSsh.get_status(s) & (STATUS_CLOSED | STATUS_CLOSED_ERROR)) != 0 }
+
+fn window_size(m: SshMessage, cols: u32, rows: u32) -> (u32, u32) needs { LibSsh } {
+    let w = LibSsh.pty_width(m)
+    let h = LibSsh.pty_height(m)
+    (if w > 0 { std.num.min(w, MAX_COLS).to_u32() } else { cols }, if h > 0 { std.num.min(h, MAX_ROWS).to_u32() } else { rows })
+}
+
+/// Moves a login along with what has arrived. `room` says whether another shell may open.
+fn Login.step(mut l: Login, policy: Policy, max_tries: u64, room: bool, check: (AuthAttempt) -> bool) -> Progress needs { LibSsh } {
+    if l.stage == Stage.KeyExchange {
+        let code = LibSsh.key_exchange(l.ssh)
+        if code == SSH_AGAIN { return if is_closed(l.ssh) { .Lost } else { .Waiting } }
+        if code != SSH_OK { return .Lost }
+        l.stage = .Login
+    }
+    loop {
+        let .Some(m) = LibSsh.message_get(l.ssh) else { break }
+        let kind = LibSsh.message_type(m)
+        let progress: Progress = .Waiting
+        if kind == REQUEST_SERVICE {
+            let _ = LibSsh.service_accept(m)
+        } else if kind == REQUEST_AUTH && l.stage == Stage.Login {
+            progress = l.authenticate(m, policy, max_tries, check)
+        } else if l.stage == Stage.Ready && kind == REQUEST_CHANNEL_OPEN && LibSsh.message_subtype(m) == CHANNEL_SESSION && l.channel is .None {
+            l.channel = LibSsh.channel_accept(m)
+        } else if l.stage == Stage.Ready && kind == REQUEST_CHANNEL {
+            progress = l.describe(m, room)
+        } else {
+            // Forwarding, a second channel, or anything before login: libssh answers no.
+            let _ = LibSsh.reply_default(m)
+        }
+        LibSsh.message_free(m)
+        if progress != Progress.Waiting { return progress }
+    }
+    if is_closed(l.ssh) { .Lost } else { .Waiting }
+}
+
+priv fn Login.authenticate(mut l: Login, m: SshMessage, policy: Policy, max_tries: u64, check: (AuthAttempt) -> bool) -> Progress needs { LibSsh } {
+    // Any request ends the wait for answers, so they only ever follow their own questions.
+    let asked = std.mem.replace(mut l.asked, .None)
+    let verdict = policy.decide(l.ssh, m, asked, check)
+    match move verdict {
+        .Accept(identity) => {
+            if LibSsh.auth_accept(m, 0) != SSH_OK { return .Lost }
+            l.session.identity = identity
+            l.stage = .Ready
+            .Waiting
+        },
+        .Probe => {
+            let _ = LibSsh.auth_key_ok(m)
+            .Waiting
+        },
+        .Ask(username) => {
+            l.asked = .Some(username)
+            if policy.ask(m) { .Waiting } else { .Lost }
+        },
+        .Refuse => {
+            let _ = LibSsh.auth_set_methods(m, policy.wire_methods())
+            let _ = LibSsh.reply_default(m)
+            // Clients open with "none" to learn the methods.
+            if LibSsh.message_subtype(m) != METHOD_NONE { l.tries += 1 }
+            if l.tries >= max_tries { .Refused } else { .Waiting }
+        },
+    }
+}
+
+priv fn Login.describe(mut l: Login, m: SshMessage, room: bool) -> Progress needs { LibSsh } {
+    let kind = LibSsh.message_subtype(m)
+    if kind == CHANNEL_PTY {
+        let (cols, rows) = window_size(m, 80, 24)
+        l.session.cols = cols
+        l.session.rows = rows
+        l.session.has_pty = true
+        let term = borrowed_text(LibSsh.pty_term(m)) ?? ""
+        if term.len() > 0 && term.len() <= ENV_VALUE_MAX { l.session.term = term }
+        let _ = LibSsh.channel_request_ok(m)
+        return .Waiting
+    }
+    if kind == CHANNEL_WINDOW_CHANGE {
+        let (cols, rows) = window_size(m, l.session.cols, l.session.rows)
+        l.session.cols = cols
+        l.session.rows = rows
+        let _ = LibSsh.channel_request_ok(m)
+        return .Waiting
+    }
+    if kind == CHANNEL_ENV {
+        let name = borrowed_text(LibSsh.env_name(m)) ?? ""
+        let value = borrowed_text(LibSsh.env_value(m)) ?? ""
+        let known = match name { "COLORTERM" | "OPENTUI_FORCE_TRUECOLOR" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" => true, _ => false }
+        if known && value.len() <= ENV_VALUE_MAX && l.session.env.len() < 8 {
+            l.session.env.push((name, value))
+            let _ = LibSsh.channel_request_ok(m)
+            return .Waiting
+        }
+    }
+    if kind == CHANNEL_SHELL && room && l.channel is .Some(_) {
+        if LibSsh.channel_request_ok(m) != SSH_OK { return .Lost }
+        return .Shell
+    }
+    // Commands, subsystems (sftp), and a shell with no room.
+    let _ = LibSsh.reply_default(m)
+    .Waiting
+}

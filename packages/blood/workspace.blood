@@ -1,3 +1,23 @@
 Workspace {
-    members: ["opentui", "parity", "bench", "examples/*"]
+    members: [
+        "opentui",
+        "animation",
+        "qrcode",
+        "keymap",
+        "post",
+        "three",
+        "images",
+        "audio",
+        "video",
+        "embedded_terminal",
+        "ssh",
+        "parity",
+        "bench",
+        "bench3d",
+        "extras_parity",
+        "parity3d",
+        "terminal_parity",
+        "media_parity",
+        "examples/*",
+    ]
 }

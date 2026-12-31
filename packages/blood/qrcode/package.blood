@@ -1,0 +1,7 @@
+/// `qrcode`: OpenTUI's QR code encoder and renderable for Blood (`namespace qrcode`).
+Package {
+    name: "qrcode"
+    caps: [.Env]
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

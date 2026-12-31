@@ -1,0 +1,135 @@
+/// Pixels to terminal cells: four pixels become one quadrant character in two colours. Ported from
+/// `drawSuperSampleBuffer` in `packages/native/src/buffer.zig` and `shaders/supersampling.wgsl`.
+namespace three
+
+/// How pixels become cells.
+@derive(Copy, Eq, Show)
+pub enum SuperSample {
+    /// One pixel per cell.
+    None
+    /// 2x2 pixels per cell, as OpenTUI's compute shader does it.
+    Gpu
+    /// 2x2 pixels per cell, as OpenTUI's native code does it: flat cells take the average colour.
+    Cpu
+}
+
+/// `PreSqueezed` first merges the two pixels of each row, leaving only top and bottom halves.
+@derive(Copy, Eq, Show)
+pub enum SuperSampleAlgorithm { Standard, PreSqueezed }
+
+/// By which pixels are dark: 8 top left, 4 top right, 2 bottom left, 1 bottom right.
+priv const QUADRANTS: [u32; 16] = [
+    0x20, 0x2597, 0x2596, 0x2584, 0x259d, 0x2590, 0x259e, 0x259f, 0x2598, 0x259a, 0x258c, 0x2599, 0x2580, 0x259c, 0x259b, 0x2588,
+]
+
+@inline
+fn apart(a: opentui.Rgba, b: opentui.Rgba) -> i32 {
+    let r = a.r.to_i32() - b.r.to_i32()
+    let g = a.g.to_i32() - b.g.to_i32()
+    let u = a.b.to_i32() - b.b.to_i32()
+    r * r + g * g + u * u
+}
+
+@inline
+fn brightness(c: opentui.Rgba) -> f32 {
+    0.2126 * (c.r.to_f32() / 255.0) + 0.7152 * (c.g.to_f32() / 255.0) + 0.0722 * (c.b.to_f32() / 255.0)
+}
+
+fn average(p: [opentui.Rgba; 4]) -> opentui.Rgba {
+    let r: u32 = 2
+    let g: u32 = 2
+    let b: u32 = 2
+    let a: u32 = 2
+    for c in p {
+        r += c.r.to_u32()
+        g += c.g.to_u32()
+        b += c.b.to_u32()
+        a += c.a.to_u32()
+    }
+    opentui.rgba((r / 4).to_u8(), (g / 4).to_u8(), (b / 4).to_u8(), (a / 4).to_u8())
+}
+
+fn blend_over(a: math.Vec4, b: math.Vec4) -> math.Vec4 {
+    let alpha = a.w + b.w - a.w * b.w
+    if alpha == 0.0 { return math.Vec4.ZERO }
+    let rest = b.w * (1.0 - a.w)
+    math.Vec4.new((a.x * a.w + b.x * rest) / alpha, (a.y * a.w + b.y * rest) / alpha, (a.z * a.w + b.z * rest) / alpha, alpha)
+}
+
+fn from_unit(c: math.Vec4) -> opentui.Rgba { opentui.rgba(pack(c.x), pack(c.y), pack(c.z), pack(c.w)) }
+
+/// The shader's average: each pixel over the next, which for solid pixels is the first one.
+fn layered(p: [opentui.Rgba; 4]) -> opentui.Rgba {
+    if p[0].a == 255 { return p[0] }
+    from_unit(blend_over(blend_over(unpack(p[0]), unpack(p[1])), blend_over(unpack(p[2]), unpack(p[3]))))
+}
+
+/// The character and two colours closest to a cell's pixels: top left, top right, bottom left, bottom right.
+pub fn quadrant_cell(p: [opentui.Rgba; 4], mode: SuperSample) -> opentui.Cell {
+    if p[0] == p[1] && p[0] == p[2] && p[0] == p[3] {
+        // All the same is the common case, and always "all dark".
+        let c = if mode == SuperSample.Gpu { layered(p) } else { p[0] }
+        return opentui.Cell { ch: QUADRANTS[15], fg: c, bg: p[0] }
+    }
+    let a = p[0]
+    let b = p[1]
+    let most = apart(a, b)
+    for i in 0..3u64 {
+        for j in i + 1..4u64 {
+            let d = apart(p[i], p[j])
+            if d > most {
+                a = p[i]
+                b = p[j]
+                most = d
+            }
+        }
+    }
+    let (dark, bright) = if brightness(a) <= brightness(b) { (a, b) } else { (b, a) }
+    let bits: u64 = 0
+    for i in 0..4u64 {
+        bits = bits * 2
+        if apart(p[i], dark) <= apart(p[i], bright) { bits += 1 }
+    }
+    let mean = if bits != 0 && bits != 15 { dark } else if mode == SuperSample.Gpu { layered(p) } else { average(p) }
+    if bits == 0 { return opentui.Cell { ch: ' ', fg: dark, bg: mean } }
+    opentui.Cell { ch: QUADRANTS[bits], fg: if bits == 15 { mean } else { dark }, bg: bright }
+}
+
+/// Draws `pixels`, rows of `width`, at cell `(x, y)` of `b`, with the buffer's clipping and blending.
+/// Pixels missing at an odd right or bottom edge are black for `Gpu` and clear for `Cpu`.
+pub fn draw_pixels(mut b: opentui.Buffer, x: i32, y: i32, pixels: [opentui.Rgba], width: u32, mode: SuperSample = SuperSample.Gpu, algorithm: SuperSampleAlgorithm = SuperSampleAlgorithm.Standard) {
+    let w = width.to_u64()
+    if w == 0 { return }
+    let h = pixels.len() / w
+    if mode == SuperSample.None {
+        for row in 0..h {
+            for col in 0..w {
+                let c = pixels[row * w + col]
+                b.set_cell(x + col.to_i32(), y + row.to_i32(), opentui.Cell { ch: QUADRANTS[15], fg: opentui.rgb(c.r, c.g, c.b), bg: opentui.BLACK })
+            }
+        }
+        return
+    }
+    let missing = if mode == SuperSample.Gpu { opentui.BLACK } else { opentui.rgba(255, 0, 255, 0) }
+    for row in 0..(h + 1) / 2 {
+        let top = row * 2 * w
+        let bottom = top + w
+        let has_bottom = row * 2 + 1 < h
+        for col in 0..(w + 1) / 2 {
+            let left = col * 2
+            let has_right = left + 1 < w
+            let p = [
+                pixels[top + left],
+                if has_right { pixels[top + left + 1] } else { missing },
+                if has_bottom { pixels[bottom + left] } else { missing },
+                if has_right && has_bottom { pixels[bottom + left + 1] } else { missing },
+            ]
+            if algorithm == SuperSampleAlgorithm.PreSqueezed && mode == SuperSample.Gpu {
+                let upper = from_unit(blend_over(unpack(p[0]), unpack(p[1])))
+                let lower = from_unit(blend_over(unpack(p[2]), unpack(p[3])))
+                p = [upper, upper, lower, lower]
+            }
+            b.set_cell(x + col.to_i32(), y + row.to_i32(), quadrant_cell(p, mode))
+        }
+    }
+}

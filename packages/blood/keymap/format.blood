@@ -1,0 +1,128 @@
+/// Key hints for people, and bindings from a config (`packages/keymap/src/extras`).
+namespace keymap
+
+pub struct FormatOptions {
+    /// What to show for tokens and patterns, by name.
+    pub token_display: Vec<(str, str)> = []
+    pub pattern_display: Vec<(str, str)> = []
+    /// Other names for keys (`("enter", "↵")`) and modifiers (`("ctrl", "⌃")`).
+    pub key_name_aliases: Vec<(str, str)> = []
+    pub modifier_aliases: Vec<(str, str)> = []
+    pub separator: str = " "
+    pub binding_separator: str = ", "
+    /// Shows bindings that read the same once.
+    pub dedupe: bool = true
+}
+
+priv fn alias_or(aliases: [(str, str)], name: str, fallback: str) -> str {
+    for (known, value) in aliases { if known == name { return value.clone() } }
+    fallback.clone()
+}
+
+priv fn format_part(part: Part, options: FormatOptions) -> str {
+    if part.token.len() > 0 { return alias_or(options.token_display, part.token, part.display) }
+    if part.pattern.len() > 0 { return alias_or(options.pattern_display, part.pattern, part.display) }
+    if options.key_name_aliases.len() == 0 && options.modifier_aliases.len() == 0 { return part.display.clone() }
+    let s = part.stroke
+    let names: Vec<str> = []
+    for (on, name) in [(s.ctrl, "ctrl"), (s.shift, "shift"), (s.meta, "meta"), (s.super_key, "super"), (s.hyper, "hyper")] {
+        if on { names.push(alias_or(options.modifier_aliases, name, name)) }
+    }
+    let name: str = if s.name == "return" { "enter" } else { s.name.clone() }
+    names.push(alias_or(options.key_name_aliases, name, name))
+    std.text.join(names, "+")
+}
+
+pub fn format_key_sequence(parts: [Part], options: FormatOptions) -> str {
+    let out: Vec<str> = []
+    for p in parts { out.push(format_part(p, options)) }
+    std.text.join(out, options.separator)
+}
+
+/// All bindings of a command in one line: `"ctrl+s, <leader> w"`.
+pub fn format_command_bindings(bindings: [ActiveBinding], options: FormatOptions) -> str {
+    let out: Vec<str> = []
+    for b in bindings {
+        let text = format_key_sequence(b.sequence, options)
+        if text.len() > 0 && !(options.dedupe && out.contains(text)) { out.push(text) }
+    }
+    std.text.join(out, options.binding_separator)
+}
+
+/// Bindings from `(command, key)` pairs. A later pair for a command replaces the earlier one.
+pub fn command_bindings(pairs: [(str, str)]) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for (command, key) in pairs {
+        let next = Binding { key: key.clone(), cmd: command.trim().clone() }
+        let known = false
+        for i in 0..out.len() {
+            if out[i].cmd == next.cmd {
+                out[i].key = key.clone()
+                known = true
+            }
+        }
+        if !known { out.push(next) }
+    }
+    out
+}
+
+/// Bindings kept by command, as a config file has them: OpenTUI's `createBindingLookup`.
+pub struct BindingLookup {
+    commands: Vec<str> = []
+    bindings: Vec<Vec<Binding>> = []
+}
+
+/// Reads `(command, keys)` pairs. `"none"` or no keys unbinds a command, and `command_map` renames
+/// config names to commands. A later pair for a command wins.
+pub fn BindingLookup.new(config: [(str, Vec<str>)], command_map: [(str, str)]) -> BindingLookup {
+    let out = BindingLookup {}
+    for (name, keys) in config {
+        let command = alias_or(command_map, name, name)
+        let bindings: Vec<Binding> = []
+        for key in keys { if key != "none" { bindings.push(Binding { key: key.clone(), cmd: command.clone() }) } }
+        let at = out.commands.len()
+        for i in 0..out.commands.len() { if out.commands[i] == command { at = i } }
+        if at < out.commands.len() {
+            if bindings.len() > 0 {
+                out.bindings[at] = bindings
+            } else {
+                let _ = (try out.commands.remove(at))
+                let _ = (try out.bindings.remove(at))
+            }
+        } else if bindings.len() > 0 {
+            out.commands.push(command)
+            out.bindings.push(bindings)
+        }
+    }
+    out
+}
+
+pub fn BindingLookup.has(lookup: BindingLookup, command: str) -> bool { lookup.commands.contains(command) }
+
+/// The bindings of one command.
+pub fn BindingLookup.get(lookup: BindingLookup, command: str) -> Vec<Binding> {
+    for i in 0..lookup.commands.len() { if lookup.commands[i] == command { return lookup.bindings[i].clone() } }
+    []
+}
+
+/// The bindings of some commands, in the order given.
+pub fn BindingLookup.pick(lookup: BindingLookup, commands: [str]) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for command in commands { for b in lookup.get(command) { out.push(b.clone()) } }
+    out
+}
+
+/// Every binding but those of some commands.
+pub fn BindingLookup.omit(lookup: BindingLookup, commands: [str]) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for i in 0..lookup.commands.len() {
+        let left_out = false
+        for c in commands { if c == lookup.commands[i] { left_out = true } }
+        if left_out { continue }
+        for b in lookup.bindings[i] { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Every binding.
+pub fn BindingLookup.all(lookup: BindingLookup) -> Vec<Binding> { lookup.omit([]) }

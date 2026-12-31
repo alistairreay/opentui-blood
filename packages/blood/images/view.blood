@@ -1,0 +1,601 @@
+/// Pictures in the renderable tree: OpenTUI's `ImageRenderable`. Each one is a frame buffer node
+/// that an `Images` keeps drawn, as blocks, Kitty placements or Sixel.
+///
+/// Call `Images.sync` at the end of every event handler:
+/// `opentui.run(mut ui, .{}) { ui, ev => ...; pictures.sync(mut ui); .Continue }`.
+namespace opentui.images
+
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    /// Show all of the picture, keeping its shape.
+    Fit
+    /// Fill the node, keeping the shape and cutting off what sticks out.
+    Cover
+    /// Stretch to the node.
+    Fill
+}
+
+/// How to draw. `Auto` takes the best the terminal has, or `OPENTUI_IMAGE_PROTOCOL`.
+@derive(Copy, Eq, Show)
+pub enum Protocol { Auto, Kitty, Sixel, Blocks }
+
+pub struct ImageOptions {
+    pub id: str = ""
+    pub layout: opentui.Layout = opentui.Layout {}
+    pub fit: Fit = Fit.Fit
+    /// The part of the picture to show, in its pixels; `fit` applies to it.
+    pub crop: Option<Region> = Option<Region>.None
+    pub protocol: Protocol = Protocol.Auto
+    /// Opacity of this picture alone. In Kitty and Sixel, `Ui.set_opacity` does not fade it.
+    pub opacity: f64 = 1.0
+}
+
+/// Where a picture goes and how, for one frame. `at` is relative to the node.
+@derive(Copy, Eq)
+priv struct Plan {
+    protocol: Protocol
+    cols: i32
+    rows: i32
+    at: opentui.Rect
+    part: Region
+    pixel_width: u32
+    pixel_height: u32
+    revision: u64
+    opacity: u32
+    glyph: u32
+}
+
+/// What a Kitty upload depends on. `part`, `width` and `height` are 0 for a whole picture.
+@derive(Copy, Eq)
+priv struct Upload {
+    revision: u64
+    opacity: u32
+    part: Region
+    width: u32
+    height: u32
+}
+
+priv struct Slot {
+    node: opentui.NodeId
+    /// Written in the high byte of a reserved cell's attributes, to find it again after layout.
+    mark: u32
+    picture: Option<Picture> = Option<Picture>.None
+    /// The size the picture stands for, which video frames may be scaled down from.
+    width: u32 = 0
+    height: u32 = 0
+    revision: u64 = 0
+    fit: Fit
+    crop: Option<Region>
+    protocol: Protocol
+    opacity: u32
+    plan: Option<Plan> = Option<Plan>.None
+    /// Whether the picture drawn by `plan` had see-through pixels.
+    had_alpha: bool = false
+    /// The Kitty upload on the terminal, under `kitty_id`.
+    upload: Option<Upload> = Option<Upload>.None
+    second_id: bool = false
+    /// The cells the terminal shows the picture in.
+    runs: Vec<opentui.Rect> = []
+    background: u64 = 0
+}
+
+pub struct Images {
+    slots: Vec<Slot> = []
+    width: u32 = 0
+    height: u32 = 0
+}
+
+/// Both draw nothing in one column; Sixel swaps them to make the terminal clear the cells.
+priv const BLANK: u32 = 0xa0
+priv const OTHER_BLANK: u32 = 0x2007
+
+priv const KITTY_ID_BASE: u32 = 0x4f54_0000
+
+pub fn Images.new() -> Images { Images {} }
+
+priv fn percent_u8(v: f64) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Adds an image renderable under `parent`. It shows nothing until it has a picture.
+pub fn Images.image(mut images: Images, mut ui: opentui.Ui, parent: opentui.NodeId, options: ImageOptions) -> opentui.NodeId {
+    let node = ui.frame_buffer(parent, opentui.FrameBufferOptions { id: options.id.clone(), layout: options.layout })
+    let mark: u32 = 1
+    while images.has_mark(mark) { mark += 1 }
+    images.slots.push(Slot {
+        node, mark, fit: options.fit, crop: options.crop, protocol: options.protocol, opacity: percent_u8(options.opacity),
+    })
+    node
+}
+
+priv fn Images.has_mark(images: Images, mark: u32) -> bool {
+    for s in images.slots { if s.mark == mark { return true } }
+    false
+}
+
+priv fn Images.find(images: Images, node: opentui.NodeId) -> Option<u64> {
+    for i in 0..images.slots.len() { if images.slots[i].node == node { return .Some(i) } }
+    .None
+}
+
+/// Shows `picture` in place of the current one.
+pub fn Images.set_picture(mut images: Images, node: opentui.NodeId, move picture: Picture) {
+    let (w, h) = (picture.width, picture.height)
+    images.set_frame(node, picture, w, h)
+}
+
+/// Shows a scaled copy of a `width` by `height` source. Fit and crop count in source pixels, so
+/// copies of any size take the same place.
+pub fn Images.set_frame(mut images: Images, node: opentui.NodeId, move picture: Picture, width: u32, height: u32) {
+    let .Some(i) = images.find(node) else { return }
+    images.slots[i].picture = .Some(picture)
+    images.slots[i].width = width
+    images.slots[i].height = height
+    images.slots[i].revision += 1
+}
+
+/// Shows nothing.
+pub fn Images.clear_picture(mut images: Images, node: opentui.NodeId) {
+    let .Some(i) = images.find(node) else { return }
+    images.slots[i].picture = .None
+    images.slots[i].revision += 1
+}
+
+/// Reads a file and shows it. On failure the current picture stays.
+pub fn Images.load(mut images: Images, node: opentui.NodeId, path: str) needs { std.sys.Fs } fails { PictureError } {
+    let p = Picture.load(path)?
+    images.set_picture(node, p)
+}
+
+/// The source size of the current picture, or zeros.
+pub fn Images.size_of(images: Images, node: opentui.NodeId) -> (u32, u32) {
+    let .Some(i) = images.find(node) else { return (0, 0) }
+    if images.slots[i].picture.is_some() { (images.slots[i].width, images.slots[i].height) } else { (0, 0) }
+}
+
+pub fn Images.set_fit(mut images: Images, node: opentui.NodeId, fit: Fit) {
+    let .Some(i) = images.find(node) else { return }
+    images.slots[i].fit = fit
+}
+
+pub fn Images.set_protocol(mut images: Images, node: opentui.NodeId, protocol: Protocol) {
+    let .Some(i) = images.find(node) else { return }
+    images.slots[i].protocol = protocol
+}
+
+pub fn Images.set_opacity(mut images: Images, node: opentui.NodeId, opacity: f64) {
+    let .Some(i) = images.find(node) else { return }
+    images.slots[i].opacity = percent_u8(opacity)
+}
+
+/// Shows only a part of the picture. A crop that does not fit the current picture is refused.
+pub fn Images.set_crop(mut images: Images, node: opentui.NodeId, crop: Option<Region>) -> bool {
+    let .Some(i) = images.find(node) else { return false }
+    if crop is .Some(c) {
+        if c.width == 0 || c.height == 0 { return false }
+        if images.slots[i].picture.is_some() && !c.fits(images.slots[i].width, images.slots[i].height) { return false }
+    }
+    images.slots[i].crop = crop
+    true
+}
+
+/// The protocol a picture is drawn with now: never `Auto`.
+pub fn effective_protocol(ui: opentui.Ui, requested: Protocol) -> Protocol {
+    let .Some(caps) = ui.caps else { return .Blocks }
+    let asked = caps.clone()
+    match requested {
+        .Auto => {},
+        .Kitty => asked.image_protocol = terminal.ImageProtocol.Kitty,
+        .Sixel => asked.image_protocol = terminal.ImageProtocol.Sixel,
+        .Blocks => return .Blocks,
+    }
+    match asked.resolve_image_protocol() {
+        .Kitty => .Kitty,
+        .Sixel => if ui.pixel_width > 0 && ui.pixel_height > 0 { .Sixel } else { .Blocks },
+        _ => .Blocks,
+    }
+}
+
+/// A cell's height over its width; 2 when the terminal does not tell its size in pixels.
+pub fn cell_aspect_ratio(ui: opentui.Ui) -> f64 {
+    if ui.pixel_width == 0 || ui.pixel_height == 0 || ui.width() == 0 || ui.height() == 0 { return 2.0 }
+    (ui.pixel_height.to_f64() / ui.height().to_f64()) / (ui.pixel_width.to_f64() / ui.width().to_f64())
+}
+
+priv fn at_least_one(v: f64) -> i32 { std.num.max(1.0, std.f64.round(v)).to_i32() }
+
+/// The cells a `width` by `height` source takes in `cols` by `rows`, before `Cover` cuts it.
+pub fn fitted_size(fit: Fit, cols: i32, rows: i32, aspect: f64, width: u32, height: u32) -> (i32, i32) {
+    if cols <= 0 || rows <= 0 || width == 0 || height == 0 { return (0, 0) }
+    if fit == Fit.Fill { return (cols, rows) }
+    let shape = width.to_f64() / height.to_f64() * aspect
+    let by_width = cols.to_f64() / shape
+    let scale = if fit == Fit.Fit { std.num.min(by_width, rows.to_f64()) } else { std.num.max(by_width, rows.to_f64()) }
+    (at_least_one(shape * scale), at_least_one(scale))
+}
+
+/// The part of a source that `Cover` shows.
+priv fn cover_part(r: Region, cols: i32, rows: i32, aspect: f64) -> Region {
+    let want = cols.to_f64() / (rows.to_f64() * aspect)
+    if r.width.to_f64() / r.height.to_f64() > want {
+        let w = std.num.min(at_least_one(r.height.to_f64() * want).to_u32(), r.width)
+        Region { left: r.left + (r.width - w) / 2, top: r.top, width: w, height: r.height }
+    } else {
+        let h = std.num.min(at_least_one(r.width.to_f64() / want).to_u32(), r.height)
+        Region { left: r.left, top: r.top + (r.height - h) / 2, width: r.width, height: h }
+    }
+}
+
+/// Sixel pixels must not spill past their cells when cells are not whole pixels.
+priv fn fit_pixels(pixels: u32, cells: i32, total_pixels: u32, total_cells: u32) -> u32 {
+    if total_cells == 0 || total_pixels % total_cells == 0 { return pixels }
+    let covered = cells.to_u64() * (2 * total_pixels.to_u64() - 1) / (2 * total_cells.to_u64())
+    std.num.min(pixels, std.num.max(covered, 1).to_u32())
+}
+
+/// A region of a `from_w` by `from_h` source in a copy of `to_w` by `to_h` pixels.
+priv fn scale_part(r: Region, from_w: u32, from_h: u32, to_w: u32, to_h: u32) -> Region {
+    let left = std.num.min(r.left.to_u64() * to_w.to_u64() / from_w.to_u64(), to_w.to_u64() - 1)
+    let top = std.num.min(r.top.to_u64() * to_h.to_u64() / from_h.to_u64(), to_h.to_u64() - 1)
+    let right = ((r.left + r.width).to_u64() * to_w.to_u64() + from_w.to_u64() - 1) / from_w.to_u64()
+    let bottom = ((r.top + r.height).to_u64() * to_h.to_u64() + from_h.to_u64() - 1) / from_h.to_u64()
+    Region {
+        left: left.to_u32(), top: top.to_u32(),
+        width: std.num.max(right.saturating_sub(left), 1).to_u32(), height: std.num.max(bottom.saturating_sub(top), 1).to_u32(),
+    }
+}
+
+/// How many pixels a whole `width` by `height` source needs for the place it would get in the node
+/// now, and never more than it has. (0, 0) before the node has a size.
+pub fn Images.pixels_for(images: Images, ui: opentui.Ui, node: opentui.NodeId, width: u32, height: u32) -> (u32, u32) {
+    let .Some(i) = images.find(node) else { return (0, 0) }
+    let s = images.slots[i]
+    let r = ui.rect_of(node)
+    if r.w <= 0 || r.h <= 0 || width == 0 || height == 0 { return (0, 0) }
+    let part = Region { left: 0, top: 0, width, height }
+    if s.crop is .Some(c) && c.fits(width, height) { part = c }
+    let aspect = cell_aspect_ratio(ui)
+    let (w, h) = if s.fit == Fit.Cover { (r.w, r.h) } else { fitted_size(s.fit, r.w, r.h, aspect, part.width, part.height) }
+    if s.fit == Fit.Cover { part = cover_part(part, r.w, r.h, aspect) }
+    // Blocks show two pixels each way in a cell.
+    let blocks = effective_protocol(ui, s.protocol) == Protocol.Blocks || ui.pixel_width == 0 || ui.pixel_height == 0
+    let across = if blocks { 2.0 } else { ui.pixel_width.to_f64() / ui.width().to_f64() }
+    let down = if blocks { 2.0 } else { ui.pixel_height.to_f64() / ui.height().to_f64() }
+    let px = at_least_one(w.to_f64() * across * width.to_f64() / part.width.to_f64()).to_u32()
+    let py = at_least_one(h.to_f64() * down * height.to_f64() / part.height.to_f64()).to_u32()
+    (std.num.min(px, width), std.num.min(py, height))
+}
+
+priv fn floor_half(v: i32) -> i32 { if v < 0 { (v - 1) / 2 } else { v / 2 } }
+
+priv fn make_plan(ui: opentui.Ui, s: Slot) -> Option<Plan> {
+    let .Some(p) = s.picture else { return .None }
+    let r = ui.rect_of(s.node)
+    if r.w <= 0 || r.h <= 0 { return .None }
+    let part = Region { left: 0, top: 0, width: s.width, height: s.height }
+    if s.crop is .Some(c) && c.fits(s.width, s.height) { part = c }
+    let aspect = cell_aspect_ratio(ui)
+    let (w, h) = if s.fit == Fit.Cover { (r.w, r.h) } else { fitted_size(s.fit, r.w, r.h, aspect, part.width, part.height) }
+    if s.fit == Fit.Cover { part = cover_part(part, r.w, r.h, aspect) }
+    if s.width != p.width || s.height != p.height { part = scale_part(part, s.width, s.height, p.width, p.height) }
+    let protocol = if s.mark > 255 { Protocol.Blocks } else { effective_protocol(ui, s.protocol) }
+    let pw: u32 = 0
+    let ph: u32 = 0
+    if protocol != Protocol.Blocks && ui.pixel_width > 0 && ui.pixel_height > 0 {
+        pw = at_least_one(w.to_f64() * ui.pixel_width.to_f64() / ui.width().to_f64()).to_u32()
+        ph = at_least_one(h.to_f64() * ui.pixel_height.to_f64() / ui.height().to_f64()).to_u32()
+        if protocol == Protocol.Sixel {
+            pw = fit_pixels(pw, w, ui.pixel_width, ui.width())
+            ph = fit_pixels(ph, h, ui.pixel_height, ui.height())
+        }
+    }
+    .Some(Plan {
+        protocol, cols: r.w, rows: r.h, at: opentui.Rect { x: floor_half(r.w - w), y: floor_half(r.h - h), w, h }, part,
+        pixel_width: pw, pixel_height: ph, revision: s.revision, opacity: s.opacity, glyph: BLANK,
+    })
+}
+
+/// Fills the node's cells: blocks, or blanks that reserve the place of a real picture.
+priv fn paint(mut ui: opentui.Ui, s: Slot, plan: Option<Plan>) {
+    ui.draw(s.node) { mut b =>
+        b.clear(opentui.TRANSPARENT)
+        if plan is .Some(pl) {
+            if pl.protocol == Protocol.Blocks {
+                if s.picture is .Some(p) { draw_blocks(mut b, p, pl.part, pl.at, pl.opacity) }
+            } else {
+                let cell = opentui.Cell { ch: pl.glyph, fg: opentui.WHITE, bg: opentui.TRANSPARENT, attrs: (s.mark << 8).to_u16() }
+                for y in std.num.max(pl.at.y, 0)..std.num.min(pl.at.y + pl.at.h, b.height.to_i32()) {
+                    for x in std.num.max(pl.at.x, 0)..std.num.min(pl.at.x + pl.at.w, b.width.to_i32()) {
+                        b.set_raw(x.to_u32(), y.to_u32(), cell)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The on-screen cells a reserved picture still has after everything over it was drawn: runs of
+/// cells, with rows that match joined.
+priv fn visible_runs(ui: opentui.Ui, node: opentui.NodeId, mark: u32) -> Vec<opentui.Rect> {
+    let screen = opentui.Rect { x: 0, y: 0, w: ui.width().to_i32(), h: ui.height().to_i32() }
+    let r = opentui.Rect.intersect(screen, ui.rect_of(node))
+    let done: Vec<opentui.Rect> = []
+    let open: Vec<opentui.Rect> = []
+    let want = mark.to_u16()
+    for y in r.y..r.y + r.h {
+        let row: Vec<opentui.Rect> = []
+        let x = r.x
+        while x < r.x + r.w {
+            if (ui.buffer.get(x.to_u32(), y.to_u32()).attrs >> 8) != want {
+                x += 1
+                continue
+            }
+            let start = x
+            while x < r.x + r.w && (ui.buffer.get(x.to_u32(), y.to_u32()).attrs >> 8) == want { x += 1 }
+            row.push(opentui.Rect { x: start, y, w: x - start, h: 1 })
+        }
+        let same = row.len() == open.len()
+        if same {
+            for i in 0..row.len() { if row[i].x != open[i].x || row[i].w != open[i].w { same = false } }
+        }
+        if same {
+            for i in 0..open.len() { open[i].h += 1 }
+        } else {
+            for o in open { done.push(o) }
+            open = row
+        }
+    }
+    for o in open { done.push(o) }
+    done
+}
+
+priv fn kitty_id(mark: u32, second: bool) -> u32 { KITTY_ID_BASE + mark * 2 + (if second { 1 } else { 0 }) }
+
+/// The source span under `count` cells at `offset` of `span` cells.
+priv fn source_span(origin: u32, length: u32, offset: i32, count: i32, span: i32) -> (u32, u32) {
+    let start = origin.to_u64() + offset.to_u64() * length.to_u64() / span.to_u64()
+    let end = origin.to_u64() + ((offset + count).to_u64() * length.to_u64() + span.to_u64() - 1) / span.to_u64()
+    (start.to_u32(), (end - start).to_u32())
+}
+
+priv fn fade_picture(mut p: Picture, opacity: u32) {
+    if opacity == 255 { return }
+    let i: u64 = 3
+    while i < p.pixels.len() {
+        p.pixels[i] = ((p.pixels[i].to_u32() * opacity + 127) / 255).to_u8()
+        i += 4
+    }
+    p.has_alpha = true
+    p.png = []
+}
+
+/// Uploads a changed picture and moves its placements to the cells it shows in.
+priv fn sync_kitty(mut s: Slot, plan: Plan, move runs: Vec<opentui.Rect>, origin: opentui.Rect, mut out: str) {
+    let .Some(p) = s.picture else { return }
+    // With four times the pixels its cells have, send a smaller copy and let the terminal scale.
+    let shown = plan.pixel_width.to_u64() * plan.pixel_height.to_u64()
+    let copy = shown > 0 && plan.part.width.to_u64() * plan.part.height.to_u64() >= shown * 4
+    let none = Region { left: 0, top: 0, width: 0, height: 0 }
+    let upload = if copy {
+        Upload { revision: plan.revision, opacity: plan.opacity, part: plan.part, width: plan.pixel_width, height: plan.pixel_height }
+    } else {
+        Upload { revision: plan.revision, opacity: plan.opacity, part: none, width: 0, height: 0 }
+    }
+    let send = !(s.upload is .Some(old) && old == upload)
+    let moved = s.runs != runs || !(s.plan is .Some(before) && before.at == plan.at && before.part == plan.part && before.cols == plan.cols && before.rows == plan.rows)
+    if !send && !moved { return }
+    if send && runs.len() == 0 {
+        // Nothing of it shows, so wait with the upload.
+        drop_kitty(mut s, mut out)
+        return
+    }
+    let old_id = kitty_id(s.mark, s.second_id)
+    if send {
+        s.second_id = !s.second_id
+        let id = kitty_id(s.mark, s.second_id)
+        if copy {
+            let small = p.scaled(plan.part, plan.pixel_width, plan.pixel_height, .Area) ?? p.clone()
+            fade_picture(mut small, plan.opacity)
+            kitty_transmit(mut out, small, id)
+        } else if plan.opacity < 255 {
+            let pale = p.clone()
+            fade_picture(mut pale, plan.opacity)
+            kitty_transmit(mut out, pale, id)
+        } else {
+            kitty_transmit(mut out, p, id)
+        }
+    }
+    let id = kitty_id(s.mark, s.second_id)
+    let from = if copy { Region { left: 0, top: 0, width: plan.pixel_width, height: plan.pixel_height } } else { plan.part }
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let (sx, sw) = source_span(from.left, from.width, r.x - origin.x - plan.at.x, r.w, plan.at.w)
+        let (sy, sh) = source_span(from.top, from.height, r.y - origin.y - plan.at.y, r.h, plan.at.h)
+        kitty_place(mut out, id, i.to_u32() + 1, r, Region { left: sx, top: sy, width: sw, height: sh }, s.mark)
+    }
+    if send {
+        // The new picture is up, so the old one can go without a gap.
+        if s.upload.is_some() { kitty_free(mut out, old_id) }
+    } else {
+        for i in runs.len()..std.num.max(runs.len(), s.runs.len()) { kitty_unplace(mut out, id, i.to_u32() + 1) }
+    }
+    s.upload = .Some(upload)
+    s.runs = runs
+}
+
+priv fn drop_kitty(mut s: Slot, mut out: str) {
+    if s.upload.is_some() { kitty_free(mut out, kitty_id(s.mark, s.second_id)) }
+    s.upload = .None
+    s.runs = []
+}
+
+priv fn background_hash(ui: opentui.Ui, runs: [opentui.Rect]) -> u64 {
+    let h: u64 = 7
+    for r in runs {
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                let c = ui.buffer.get(x.to_u32(), y.to_u32()).bg
+                let v = (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()
+                h = ((h ^ v) & 0xff_ffff_ffff) * 1_000_003
+            }
+        }
+    }
+    h
+}
+
+/// The pixel where cell `cell` of `span` cells starts.
+priv fn pixel_edge(cell: i32, pixels: u32, span: i32) -> u32 { (cell.to_u64() * pixels.to_u64() / span.to_u64()).to_u32() }
+
+/// Draws the Sixel again when the picture, its place or the cells it shows in changed. Cells with
+/// something over them become holes.
+priv fn sync_sixel(ui: opentui.Ui, mut s: Slot, plan: Plan, move runs: Vec<opentui.Rect>, origin: opentui.Rect, mut out: str) {
+    let .Some(p) = s.picture else { return }
+    let background = if plan.opacity < 255 { background_hash(ui, runs) } else { 0u64 }
+    if s.plan is .Some(before) && before == plan && s.runs == runs && s.background == background { return }
+    s.background = background
+    s.runs = runs.clone()
+    if runs.len() == 0 { return }
+    let box = runs[0]
+    for r in runs {
+        let x1 = std.num.max(box.x + box.w, r.x + r.w)
+        let y1 = std.num.max(box.y + box.h, r.y + r.h)
+        box.x = std.num.min(box.x, r.x)
+        box.y = std.num.min(box.y, r.y)
+        box.w = x1 - box.x
+        box.h = y1 - box.y
+    }
+    let left = origin.x + plan.at.x
+    let top = origin.y + plan.at.y
+    let full = p.scaled(plan.part, plan.pixel_width, plan.pixel_height, .Area) ?? return
+    let x0 = pixel_edge(box.x - left, plan.pixel_width, plan.at.w)
+    let y0 = pixel_edge(box.y - top, plan.pixel_height, plan.at.h)
+    let x1 = pixel_edge(box.x + box.w - left, plan.pixel_width, plan.at.w)
+    let y1 = pixel_edge(box.y + box.h - top, plan.pixel_height, plan.at.h)
+    if x1 <= x0 || y1 <= y0 { return }
+    let shown = full.extract(Region { left: x0, top: y0, width: x1 - x0, height: y1 - y0 }) ?? return
+    let whole = runs.len() == 1
+    if !whole || plan.opacity < 255 {
+        for py in 0..shown.height {
+            let cy = top + ((py + y0).to_u64() * plan.at.h.to_u64() / plan.pixel_height.to_u64()).to_i32()
+            for px in 0..shown.width {
+                let cx = left + ((px + x0).to_u64() * plan.at.w.to_u64() / plan.pixel_width.to_u64()).to_i32()
+                let cell = ui.buffer.get(cx.to_u32(), cy.to_u32())
+                let i = (py.to_u64() * shown.width.to_u64() + px.to_u64()) * 4
+                if (cell.attrs >> 8).to_u32() != s.mark {
+                    shown.pixels[i + 3] = 0
+                    continue
+                }
+                if plan.opacity < 255 {
+                    let a = cell.bg.a.to_u32()
+                    let under = [cell.bg.r.to_u32() * a, cell.bg.g.to_u32() * a, cell.bg.b.to_u32() * a]
+                    for c in 0..3u64 {
+                        let bg = (under[c] + 127) / 255
+                        shown.pixels[i + c] = ((shown.pixels[i + c].to_u32() * plan.opacity + bg * (255 - plan.opacity) + 127) / 255).to_u8()
+                    }
+                }
+            }
+        }
+    }
+    let tmux = ui.caps is .Some(caps) && caps.mux is .Tmux
+    out.push("\u{1b}[")
+    std.text.push_u64(mut out, box.y.to_u64() + 1)
+    out.push(";")
+    std.text.push_u64(mut out, box.x.to_u64() + 1)
+    out.push("H")
+    out.push(sixel(shown, tmux))
+}
+
+/// Decides where a picture goes and draws its node's cells; the second result says if they changed.
+priv fn prepare(mut s: Slot, mut ui: opentui.Ui, resized: bool) -> (Option<Plan>, bool) {
+    if resized && !(s.plan is .Some(q) && q.protocol == Protocol.Blocks) {
+        // The terminal may have moved or cleared graphics.
+        s.plan = .None
+        s.runs = []
+    }
+    let plan = make_plan(ui, s)
+    let alpha = s.picture is .Some(p) && p.has_alpha
+    if plan is .Some(next) && next.protocol == Protocol.Sixel && s.plan is .Some(old) && old.protocol == Protocol.Sixel {
+        let now = next
+        now.glyph = old.glyph
+        let same = now
+        same.revision = old.revision
+        // Old pixels would show through or beside the new ones, so make every cell change.
+        let covers = same == old && !alpha && !s.had_alpha
+        if now != old && !covers { now.glyph = if old.glyph == BLANK { OTHER_BLANK } else { BLANK } }
+        plan = .Some(now)
+    }
+    s.had_alpha = alpha
+    let changed = !same_cells(s.plan, plan)
+    if changed { paint(mut ui, s, plan) }
+    (plan, changed)
+}
+
+/// Queues what the terminal needs to show a picture in the cells that `prepare` reserved.
+priv fn finish(mut s: Slot, ui: opentui.Ui, plan: Option<Plan>, mut out: str) {
+    if !(plan is .Some(q) && q.protocol == Protocol.Kitty) && s.upload.is_some() { drop_kitty(mut s, mut out) }
+    if plan is .Some(pl) && pl.protocol != Protocol.Blocks {
+        let runs = visible_runs(ui, s.node, s.mark)
+        let origin = ui.rect_of(s.node)
+        if pl.protocol == Protocol.Kitty {
+            sync_kitty(mut s, pl, runs, origin, mut out)
+        } else {
+            sync_sixel(ui, mut s, pl, runs, origin, mut out)
+        }
+    }
+    s.plan = plan
+}
+
+/// Draws every picture where the tree now puts it. Lays the tree out itself, so call it last in
+/// an event handler; it queues graphics that `opentui.run` sends with the next frame.
+pub fn Images.sync(mut images: Images, mut ui: opentui.Ui) {
+    let out = ""
+    let i: u64 = 0
+    while i < images.slots.len() {
+        if ui.exists(images.slots[i].node) {
+            i += 1
+        } else {
+            drop_kitty(mut images.slots[i], mut out)
+            let _ = try images.slots.remove(i)
+        }
+    }
+    ui.render()
+    let resized = images.width != ui.width() || images.height != ui.height()
+    images.width = ui.width()
+    images.height = ui.height()
+    let plans: Vec<Option<Plan>> = []
+    let painted = false
+    for s in mut images.slots {
+        let (plan, drew) = prepare(mut s, mut ui, resized)
+        if drew { painted = true }
+        plans.push(plan)
+    }
+    if painted { ui.render() }
+    let k: u64 = 0
+    for s in mut images.slots {
+        finish(mut s, ui, plans[k], mut out)
+        k += 1
+    }
+    if out.len() > 0 {
+        // One synchronized update that leaves the cursor where the frame put it.
+        ui.write_raw("\u{1b}[?2026h\u{1b}7")
+        ui.write_raw(out)
+        ui.write_raw("\u{1b}8\u{1b}[?2026l")
+    }
+}
+
+/// Whether two plans put the same thing in the node's cells.
+priv fn same_cells(a: Option<Plan>, b: Option<Plan>) -> bool {
+    if a.is_none() && b.is_none() { return true }
+    let .Some(p) = a else { return false }
+    let .Some(q) = b else { return false }
+    if p.protocol != q.protocol || p.at != q.at || p.glyph != q.glyph || p.cols != q.cols || p.rows != q.rows { return false }
+    if p.protocol != Protocol.Blocks { return true }
+    p.part == q.part && p.revision == q.revision && p.opacity == q.opacity
+}
+
+/// Takes every picture off the terminal and frees it there. Call before `Quit`, for a terminal
+/// that keeps pictures after an app ends.
+pub fn Images.close(mut images: Images, mut ui: opentui.Ui) {
+    let out = ""
+    for s in mut images.slots { drop_kitty(mut s, mut out) }
+    images.slots.clear()
+    ui.write_raw(out)
+}

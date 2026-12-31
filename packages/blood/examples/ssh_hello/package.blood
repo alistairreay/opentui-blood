@@ -1,0 +1,10 @@
+Package {
+    name: "ssh_hello"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    entry: "ssh_hello.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui_ssh", caps: [.Env], allow_ffi: true },
+    ]
+}

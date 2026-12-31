@@ -1,0 +1,101 @@
+/// Shows picture files: `blood run gallery.main -- photo.png other.jpg`.
+namespace gallery
+
+struct App {
+    images: opentui.images.Images
+    picture: opentui.NodeId
+    panel: opentui.NodeId
+    help: opentui.NodeId
+    files: Vec<str>
+    at: u64 = 0
+    helping: bool = false
+    fit: opentui.images.Fit = opentui.images.Fit.Fit
+    protocol: opentui.images.Protocol = opentui.images.Protocol.Auto
+}
+
+fn build(mut ui: opentui.Ui, files: Vec<str>) -> App {
+    let images = opentui.images.Images.new()
+    let panel = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: "Gallery", layout: .{ flex_grow: 1.0 } })
+    let picture = images.image(mut ui, panel, .{ layout: .{ flex_grow: 1.0 } })
+    let _ = ui.text(ui.root(), .{ content: "left/right picture  f fit  p protocol  h help  q quit", layout: .{ height: opentui.cells(1), flex_shrink: 0.0 } })
+    let help = ui.box(ui.root(), .{ border: true, title: "Help", background_color: "#202040", z_index: 10,
+        layout: .{ position: .Absolute, left: opentui.cells(6), top: opentui.cells(4), width: opentui.cells(24), height: opentui.cells(4) } })
+    let _ = ui.text(help, .{ content: "Windows can lie over\na picture." })
+    ui.set_visible(help, false)
+    App { images, picture, panel, help, files: files.clone() }
+}
+
+fn show(mut app: App, mut ui: opentui.Ui) needs { std.sys.Fs } {
+    if app.files.len() == 0 { return }
+    let path = app.files[app.at].clone()
+    let note = try {
+        app.images.load(app.picture, path)?
+        let (w, h) = app.images.size_of(app.picture)
+        "$path  ${w}x$h"
+    } catch { e => "$path: $e" }
+    ui.set_box(app.panel, .Some(note))
+}
+
+fn on_key(mut app: App, mut ui: opentui.Ui, key: str) -> opentui.Action needs { std.sys.Fs } {
+    let n = app.files.len()
+    if key == "q" {
+        app.images.close(mut ui)
+        return .Quit
+    }
+    if key == "right" && n > 0 { app.at = (app.at + 1) % n; show(mut app, mut ui) }
+    if key == "left" && n > 0 { app.at = (app.at + n - 1) % n; show(mut app, mut ui) }
+    if key == "h" {
+        app.helping = !app.helping
+        ui.set_visible(app.help, app.helping)
+    }
+    if key == "f" {
+        app.fit = match app.fit { .Fit => .Cover, .Cover => .Fill, .Fill => .Fit }
+        app.images.set_fit(app.picture, app.fit)
+    }
+    if key == "p" {
+        app.protocol = match app.protocol { .Auto => .Kitty, .Kitty => .Sixel, .Sixel => .Blocks, .Blocks => .Auto }
+        app.images.set_protocol(app.picture, app.protocol)
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let status = provide { opentui.Live } {
+        let app = build(mut ui, std.os.args())
+        show(mut app, mut ui)
+        opentui.run(mut ui, .{}) { mut ui, ev =>
+            let next = if ev is .Key(key) { on_key(mut app, mut ui, key.name) } else { opentui.Action.Continue }
+            if next != opentui.Action.Quit { app.images.sync(mut ui) }
+            next
+        }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+fn checker() -> opentui.images.Picture fails { opentui.images.PictureError } {
+    let pixels: Vec<u8> = []
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v: u8 = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 }
+            for c in [v, v, v, 255u8] { pixels.push(c) }
+        }
+    }
+    opentui.images.Picture.from_rgba(pixels, 8, 8)?
+}
+
+test "help lies over the picture and goes away again" {
+    let ui = opentui.Ui.new(40, 12)
+    let app = build(mut ui, [])
+    app.images.set_picture(app.picture, checker()?)
+    app.images.sync(mut ui)
+    let before = ui.buffer.char_frame()
+    provide { std.sys.MemFs } {
+        let _ = on_key(mut app, mut ui, "h")
+        app.images.sync(mut ui)
+        assert ui.buffer.char_frame().contains("Windows can lie over")
+        let _ = on_key(mut app, mut ui, "h")
+        app.images.sync(mut ui)
+    }
+    assert ui.buffer.char_frame() == before
+}

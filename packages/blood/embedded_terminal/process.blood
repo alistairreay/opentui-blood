@@ -1,0 +1,116 @@
+/// A program in a pseudo-terminal, connected to an `EmbeddedTerminal`. OpenTUI leaves this to the
+/// app (`Bun.spawn` with a terminal); here it is part of the package.
+namespace embedded_terminal
+
+pub struct ProcessOptions {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    /// Added to the inherited environment, over the default `TERM` and `COLORTERM`.
+    pub env: Vec<(str, str)> = []
+}
+
+/// The user's shell: `$SHELL`, or `/bin/sh`.
+pub fn user_shell() -> ProcessOptions needs { std.sys.Env } {
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    ProcessOptions { program: if shell.len() > 0 { shell } else { "/bin/sh" } }
+}
+
+/// How much one `pump` reads, so a program that floods its terminal leaves time to draw.
+priv const READ_BUDGET: u64 = 1_048_576
+/// Input the program has not read yet, past which more is dropped.
+priv const INPUT_LIMIT: u64 = 4_194_304
+
+/// A running program. End it with `close`, which the compiler insists on.
+pub struct TerminalProcess {
+    priv handle: pty.Pty
+    priv pending: std.bytes.Bytes
+    priv ended: bool = false
+}
+
+priv fn window(cols: u32, rows: u32) -> pty.WinSize {
+    pty.WinSize.new(std.num.clamp<u32>(rows, 1, 65535).to_u16(), std.num.clamp<u32>(cols, 1, 65535).to_u16())
+}
+
+/// Starts a program in a new pseudo-terminal the size of `t`.
+pub fn TerminalProcess.spawn(t: EmbeddedTerminal, options: ProcessOptions) -> TerminalProcess
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
+    for pair in options.env { set.push((pair.0.clone(), pair.1.clone())) }
+    let handle = pty.Pty.spawn(options.program, options.args, pty.SpawnOptions {
+        cwd: options.cwd.clone(),
+        env: .Overlay { set: move set, unset: [] },
+        size: window(t.columns(), t.rows()),
+    })?
+    // Writes must not stall the screen when the program stops reading.
+    if handle.wait_handle().as_raw_fd() is .Some(fd) {
+        let failed: Option<i32> = try {
+            std.os.fcntl_nonblocking(fd, true)?
+            .None
+        } catch { std.os.Errno { code } => .Some(code) }
+        if failed is .Some(code) {
+            let _ = pty.Pty.kill_and_close(move handle)
+            fail std.sys.io_of(code, options.program)
+        }
+    }
+    TerminalProcess { handle: move handle, pending: std.bytes.Bytes.new() }
+}
+
+/// Moves what is waiting in both directions without blocking: input and a new size to the
+/// program, its output to `t`. Returns false once the program has gone and its output is read.
+pub fn TerminalProcess.pump(mut p: TerminalProcess, mut t: EmbeddedTerminal) -> bool needs { pty.PtySys, std.os.Libc } {
+    if p.ended { return false }
+    if t.take_resize() is .Some((cols, rows)) { let _ = try p.handle.resize(window(cols, rows)) }
+    p.push_input(mut t)
+    let got: u64 = 0
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    while got < READ_BUDGET {
+        chunk.clear()
+        let n: Option<u64> = try { .Some(p.handle.read_within(mut chunk, std.time.millis(0))?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) && !(kind is .WouldBlock) { p.ended = true }
+                .None
+            },
+        }
+        let .Some(count) = n else { break }
+        if count == 0 {
+            p.ended = true
+            break
+        }
+        got += count
+        t.write(chunk.view_of())
+    }
+    // Answers to what was just read, such as a cursor position the program waits for.
+    p.push_input(mut t)
+    !p.ended
+}
+
+priv fn TerminalProcess.push_input(mut p: TerminalProcess, mut t: EmbeddedTerminal) needs { pty.PtySys, std.os.Libc } {
+    for item in t.take_data() {
+        if p.pending.len() + item.bytes.len() <= INPUT_LIMIT { p.pending.push_bytes(item.bytes.view_of()) }
+    }
+    while p.pending.len() > 0 {
+        let wrote: u64 = try { p.handle.write_some(p.pending.view_of())? } catch { std.sys.IoError { .. } => 0 }
+        if wrote == 0 { break }
+        p.pending.consume(wrote)
+    }
+}
+
+/// How the program ended, or `None` while it runs.
+pub fn TerminalProcess.exit_status(mut p: TerminalProcess) -> Option<pty.ExitStatus> needs { pty.PtySys } { p.handle.try_wait() }
+
+/// Kills the program at once. Returns false if it had already gone.
+pub fn TerminalProcess.kill(mut p: TerminalProcess) -> bool needs { pty.PtySys } {
+    try { p.handle.signal(.Kill)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Closes the pseudo-terminal, hanging up on a program that still runs, and killing it if it
+/// ignores that for two seconds.
+pub fn TerminalProcess.close(move p: TerminalProcess) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let TerminalProcess { handle, .. } = move p
+    pty.Pty.close(move handle)
+}
+
+/// What `TerminalProcess` needs beside `opentui.Live`: `provide { opentui.Live, embedded_terminal.Live }`.
+pub layer Live = { pty.PtySys }

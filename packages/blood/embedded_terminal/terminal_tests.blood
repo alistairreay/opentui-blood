@@ -1,0 +1,252 @@
+namespace embedded_terminal
+
+priv fn pane(mut view: opentui.Ui, cols: u32, rows: u32) -> EmbeddedTerminal {
+    let t = EmbeddedTerminal.new(mut view, view.root(), EmbeddedTerminalOptions { cols, rows })
+    view.render()
+    t.sync(mut view)
+    t
+}
+
+/// Everything queued for the program, as text with ESC shown as `^`.
+priv fn sent(mut t: EmbeddedTerminal) -> str {
+    let out = ""
+    for d in t.take_data() { out.push(std.text.from_utf8_lossy(d.bytes.view_of()).replace("\x1b", "^")) }
+    out
+}
+
+priv fn frame(mut t: EmbeddedTerminal, mut view: opentui.Ui) -> str {
+    t.sync(mut view)
+    view.capture_char_frame()
+}
+
+test "output is drawn with colours and attributes" {
+    let view = opentui.Ui.new(12, 2)
+    let t = pane(mut view, 12, 2)
+    t.write_str("\x1b[1;31mred\x1b[0m \x1b[4;38;2;1;2;3;48;5;21mx\x1b[0m\r\n\x1b[7mi\x1b[0m\x1b[8mh")
+    assert frame(mut t, mut view) == "red x       \ni           \n"
+    let r = view.buffer.get(0, 0)
+    assert r.fg == opentui.rgb(0xcc, 0x66, 0x66) && r.bg == opentui.BLACK && r.attrs == opentui.BOLD
+    let x = view.buffer.get(4, 0)
+    assert x.fg == opentui.rgb(1, 2, 3) && x.bg == opentui.rgb(0, 0, 255) && x.attrs == opentui.UNDERLINE
+    let i = view.buffer.get(0, 1)
+    assert i.fg == opentui.BLACK && i.bg == opentui.WHITE && i.attrs == 0
+    assert view.buffer.get(1, 1).attrs == opentui.HIDDEN
+}
+
+test "wide characters and clusters keep their cells" {
+    let view = opentui.Ui.new(8, 1)
+    let t = pane(mut view, 8, 1)
+    t.write_str("漢e\u{301}|")
+    assert frame(mut t, mut view) == "漢e\u{301}|    \n"
+    t.write_str("\r\x1b[2Kok")
+    assert frame(mut t, mut view) == "ok      \n"
+}
+
+test "a see-through background shows the box behind it, and redraws leave nothing behind" {
+    let view = opentui.Ui.new(6, 1)
+    view.background = opentui.rgb(9, 9, 9)
+    let t = EmbeddedTerminal.new(mut view, view.root(), EmbeddedTerminalOptions { cols: 6, rows: 1, transparent_background: true })
+    t.write_str("\x1b[41mab\x1b[0m")
+    assert frame(mut t, mut view) == "ab    \n"
+    t.write_str("\r\x1b[2Kc")
+    assert frame(mut t, mut view) == "c     \n"
+    assert view.buffer.get(0, 0).bg == opentui.rgb(9, 9, 9)
+    assert view.buffer.get(1, 0).bg == opentui.rgb(9, 9, 9)
+}
+
+test "the cursor shows while focused, hides on request and follows the pane" {
+    let view = opentui.Ui.new(10, 3)
+    let frame_box = view.box(view.root(), opentui.BoxOptions { border: true, layout: opentui.Layout { width: .Cells(10.0), height: .Cells(3.0) } })
+    let t = EmbeddedTerminal.new(mut view, frame_box, EmbeddedTerminalOptions { cols: 8, rows: 1 })
+    t.write_str("ab")
+    let _ = frame(mut t, mut view)
+    assert view.cursor_position() == .None
+    view.focus(t.node)
+    let _ = frame(mut t, mut view)
+    assert view.cursor_position() == .Some((3, 1))
+    t.write_str("\x1b[6 q")
+    let _ = frame(mut t, mut view)
+    assert view.take_raw() == "\x1b[6 q"
+    t.write_str("\x1b[?25l")
+    let _ = frame(mut t, mut view)
+    assert view.cursor_position() == .None
+    view.blur()
+    let _ = frame(mut t, mut view)
+    assert view.take_raw() == "\x1b[0 q"
+}
+
+test "keys are encoded for the modes the program set" {
+    let view = opentui.Ui.new(10, 2)
+    let t = pane(mut view, 10, 2)
+    for k in ["a", "ctrl+c", "meta+b", "return", "backspace", "up", "f5", "shift+tab", "escape", "space"] {
+        assert t.press(opentui.KeyEvent.named(k))
+    }
+    assert sent(mut t) == "a\u{3}^b\r\u{7f}^[A^[15~^[Z^ "
+    t.write_str("\x1b[?1h")
+    let _ = t.press(opentui.KeyEvent.named("up"))
+    assert sent(mut t) == "^OA"
+    t.write_str("\x1b[>1u")
+    let _ = t.press(opentui.KeyEvent.named("ctrl+c"))
+    assert sent(mut t) == "^[99;5u"
+}
+
+test "a focused terminal takes keys and pastes from the app's events" {
+    let view = opentui.Ui.new(10, 2)
+    let t = pane(mut view, 10, 2)
+    let key = opentui.KeyEvent.named("x")
+    let _ = view.dispatch_key(key) { mut view, ev => t.handle(mut view, ev) }
+    assert sent(mut t) == ""
+    view.focus(t.node)
+    let _ = view.dispatch_key(key) { mut view, ev => t.handle(mut view, ev) }
+    assert view.paste("two\nlines")
+    let _ = view.drain { mut view, ev => t.handle(mut view, ev) }
+    assert sent(mut t) == "xtwo\rlines"
+    t.write_str("\x1b[?2004h")
+    assert view.paste("two\nlines\x1b[201~")
+    let _ = view.drain { mut view, ev => t.handle(mut view, ev) }
+    // The end marker inside the paste must not end it early.
+    assert sent(mut t) == "^[200~two\nlines [201~^[201~"
+}
+
+test "focus is reported when the program asked" {
+    let view = opentui.Ui.new(10, 2)
+    let t = pane(mut view, 10, 2)
+    t.write_str("\x1b[?1004h")
+    view.focus(t.node)
+    t.sync(mut view)
+    view.blur()
+    t.sync(mut view)
+    assert sent(mut t) == "^[I^[O"
+}
+
+priv fn point(mut t: EmbeddedTerminal, mut view: opentui.Ui, kind: opentui.MouseKind, x: i32, y: i32) {
+    view.mouse(kind, 0, x, y)
+    let _ = view.drain { mut view, ev => t.handle(mut view, ev) }
+}
+
+test "the mouse is reported when tracked, once per cell, and past the edge while held" {
+    let view = opentui.Ui.new(20, 5)
+    let t = pane(mut view, 10, 3)
+    t.write_str("\x1b[?1002h\x1b[?1006h")
+    point(mut t, mut view, .Press, 2, 1)
+    assert view.is_focused(t.node)
+    point(mut t, mut view, .Drag, 3, 1)
+    point(mut t, mut view, .Drag, 3, 1)
+    point(mut t, mut view, .Drag, 15, 4)
+    point(mut t, mut view, .Release, 15, 4)
+    point(mut t, mut view, .Move, 4, 1)
+    point(mut t, mut view, .ScrollUp, 0, 0)
+    assert sent(mut t) == "^[<0;3;2M^[<32;4;2M^[<32;10;3M^[<0;10;3m^[<64;1;1M"
+}
+
+test "the wheel scrolls history when the program ignores the mouse" {
+    let view = opentui.Ui.new(8, 3)
+    let t = pane(mut view, 8, 3)
+    for n in 0..20 { t.write_str("\r\nline $n") }
+    assert frame(mut t, mut view) == "line 17 \nline 18 \nline 19 \n"
+    point(mut t, mut view, .ScrollUp, 0, 0)
+    assert frame(mut t, mut view) == "line 14 \nline 15 \nline 16 \n"
+    assert t.get_scroll() == Scroll { offset: 3, total: 21, visible: 3 }
+    // The cursor is out of view, and new output leaves the view where it is.
+    assert !t.screen().cursor.visible
+    t.write_str("\r\nmore")
+    assert frame(mut t, mut view).starts_with("line 14")
+    point(mut t, mut view, .ScrollDown, 0, 0)
+    point(mut t, mut view, .ScrollDown, 0, 0)
+    assert frame(mut t, mut view) == "line 18 \nline 19 \nmore    \n"
+    assert sent(mut t) == ""
+}
+
+test "dragging selects text, and past the edge scrolls into history" {
+    let view = opentui.Ui.new(8, 5)
+    let t = pane(mut view, 8, 3)
+    let _ = view.box(view.root(), opentui.BoxOptions { layout: opentui.Layout { height: .Cells(2.0) } })
+    t.write_str("one\r\ntwo\r\nthree")
+    let _ = frame(mut t, mut view)
+    point(mut t, mut view, .Press, 1, 0)
+    assert !t.has_selection()
+    point(mut t, mut view, .Drag, 1, 1)
+    assert t.selected_text() == "ne\ntw"
+    let _ = frame(mut t, mut view)
+    // Selected cells are swapped, to the end of the text and no further.
+    assert view.buffer.get(1, 0).bg == opentui.WHITE && view.buffer.get(0, 0).bg == opentui.BLACK
+    assert view.buffer.get(2, 0).bg == opentui.WHITE && view.buffer.get(3, 0).bg == opentui.BLACK
+    point(mut t, mut view, .Release, 1, 1)
+    assert t.has_selection()
+    point(mut t, mut view, .Press, 0, 0)
+    assert !t.has_selection()
+    point(mut t, mut view, .Release, 0, 0)
+
+    for n in 0..9 { t.write_str("\r\nrow $n") }
+    t.scroll_by(-9)
+    let _ = frame(mut t, mut view)
+    point(mut t, mut view, .Press, 0, 0)
+    point(mut t, mut view, .Drag, 0, 4)
+    for ms in [100u64, 200, 300] { let _ = t.handle(mut view, .Tick(ms)) }
+    assert t.get_scroll().offset == 0
+    assert t.selected_text().starts_with("one\ntwo\nthree\nrow 0")
+    assert t.selected_text().ends_with("row 8")
+}
+
+test "layout resizes the terminal and says so once" {
+    let view = opentui.Ui.new(20, 4)
+    let t = EmbeddedTerminal.new(mut view, view.root(), EmbeddedTerminalOptions { layout: opentui.Layout { width: .Percent(100.0), height: .Percent(100.0) } })
+    t.sync(mut view)
+    assert t.take_resize() == .Some((20, 4))
+    assert t.take_resize() == .None
+    t.write_str("a line of sixteen")
+    view.resize(10, 4)
+    let _ = view.drain { mut view, ev => t.handle(mut view, ev) }
+    assert frame(mut t, mut view) == "a line of \nsixteen   \n          \n          \n"
+    assert t.take_resize() == .Some((10, 4))
+}
+
+test "queries are answered as responses" {
+    let view = opentui.Ui.new(10, 2)
+    let t = pane(mut view, 10, 2)
+    t.write_str("ab\x1b[6n")
+    let data = t.take_data()
+    assert data.len() == 1 && data[0].source == DataSource.Response
+    assert data[0].bytes.to_str()? == "\x1b[1;3R"
+}
+
+test "default colours can be set, and OSC 11 repaints everything" {
+    let view = opentui.Ui.new(4, 1)
+    let t = pane(mut view, 4, 1)
+    t.set_default_colors(TerminalColors { palette: ["", "#010203"], default_background: "#102030" })
+    t.write_str("a\x1b[31mb")
+    let _ = frame(mut t, mut view)
+    assert view.buffer.get(3, 0).bg == opentui.rgb(0x10, 0x20, 0x30)
+    assert view.buffer.get(1, 0).fg == opentui.rgb(1, 2, 3)
+    t.write_str("\x1b]11;#ff0000\x07")
+    let _ = frame(mut t, mut view)
+    assert view.buffer.get(3, 0).bg == opentui.rgb(255, 0, 0)
+}
+
+test "a program runs in the pane: output, input, size and exit code" {
+    provide { std.sys.Host, std.os.Libc, Live } {
+        let view = opentui.Ui.new(30, 4)
+        let t = pane(mut view, 30, 4)
+        let p = TerminalProcess.spawn(t, ProcessOptions { program: "/bin/sh", args: ["-c", "stty size; read x; stty size; echo got $$x $$MARK; exit 3"], env: [("MARK", "here")] })?
+        let answered = false
+        for _ in 0..500 {
+            let alive = p.pump(mut t)
+            t.sync(mut view)
+            if !answered && t.screen().text.contains("4 30") {
+                answered = true
+                view.resize(20, 3)
+                t.term.resize(3, 20)
+                t.resized = true
+                for k in ["o", "k", "return"] { let _ = t.press(opentui.KeyEvent.named(k)) }
+            }
+            if !alive { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert answered
+        let text = t.term.format_plain(100)
+        let status = TerminalProcess.close(move p)
+        assert text.contains("3 20")
+        assert text.contains("got ok here")
+        assert status.code() == .Some(3)
+    }
+}

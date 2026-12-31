@@ -1,0 +1,10 @@
+Package {
+    name: "jukebox"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "jukebox.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.audio", allow_ffi: true },
+    ]
+}

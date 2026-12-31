@@ -1,0 +1,48 @@
+namespace extras_parity
+
+priv fn hex_color(c: opentui.Rgba) -> str {
+    if c.a == 0 { return "none" }
+    std.enc.hex_str([c.r, c.g, c.b, c.a])
+}
+
+/// Each line: screen, box, box size, border, direction, align, text above, content, scale, quiet zone, fit, fallback,
+/// second content.
+fn replay_qrview(script: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    for line in script.lines() {
+        let w = words(line)
+        if w.len() < 15 { continue }
+        let ui = opentui.Ui.new(count(w[0]).to_u32(), count(w[1]).to_u32())
+        let parent = ui.root()
+        if w[2] == "1" {
+            parent = ui.box(parent, .{ border: w[5] == "1", layout: .{
+                width: .Cells(number(w[3])), height: .Cells(number(w[4])),
+                flex_direction: if w[6] == "row" { .Row } else { .Column },
+                align_items: match w[7] { "center" => .Center, "flex-start" => .FlexStart, _ => .Stretch },
+            } })
+        }
+        if w[8] == "1" { let _ = ui.text(parent, .{ content: "above" }) }
+        let view = qrcode.View.new(mut ui, parent, .{
+            content: w[9].replace("_", " "), scale: count(w[10]).to_u32(), quiet_zone: count(w[11]).to_u32(),
+            fit: if w[12] == "none" { .None } else { .Contain }, fallback_content: if w[13] == "-" { "" } else { w[13].clone() },
+            foreground_color: "#112233",
+        }) catch { _ => continue }
+        if w[14] != "-" { view.set_content(mut ui, w[14]) catch { _ => {} } }
+        view.fit(mut ui)
+        ui.render()
+        out.push_str("## $i\n")
+        i += 1
+        for y in 0..ui.height() {
+            for x in 0..ui.width() {
+                let cell = ui.buffer.get(x, y)
+                if x > 0 { out.push_byte('\t') }
+                if cell.ch == ' ' {
+                    out.push_str(" |${hex_color(cell.bg)}")
+                } else {
+                    out.push_str("${ui.buffer.cell_text(cell)}|${hex_color(cell.fg)}|${hex_color(cell.bg)}")
+                }
+            }
+            out.push_str("\n")
+        }
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "gallery"
+    caps: [.Env, .Fs]
+    entry: "gallery.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+    ]
+}

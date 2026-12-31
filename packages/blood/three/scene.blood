@@ -1,0 +1,279 @@
+/// What to draw: meshes, sprites and lights in a tree. Names, defaults and units follow three.js.
+namespace three
+
+/// `new THREE.Color("#ff8800")`: a CSS name or hex, converted from sRGB to the linear values that
+/// lighting works in. The renderer shows linear values as they are, as OpenTUI's does, so
+/// use `math.Vec3.new(r, g, b)` for a colour that should come out exactly.
+pub fn color(text: str) -> math.Vec3 {
+    let c = opentui.parse_color(text)
+    math.Vec3.new(to_linear(c.r), to_linear(c.g), to_linear(c.b))
+}
+
+fn to_linear(v: u8) -> f32 {
+    let c = v.to_f64() / 255.0
+    (if c < 0.04045 { c * 0.0773993808 } else { std.f64.pow(c * 0.9478672986 + 0.0521327014, 2.4) }).to_f32()
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextureId { index: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct GeometryId { index: u32 }
+
+/// A handle to something in a scene. A removed object's handle stops matching anything.
+@derive(Copy, Eq, Show)
+pub struct ObjectId {
+    index: u32
+    generation: u32
+}
+
+/// `Basic` ignores lights, `Lambert` is matte, `Phong` adds highlights.
+@derive(Copy, Eq, Show)
+pub enum Shading { Basic, Lambert, Phong }
+
+@derive(Copy, Eq, Show)
+pub enum Side { Front, Back, Double }
+
+@derive(Copy, Eq)
+pub struct Material {
+    pub shading: Shading = Shading.Phong
+    pub color: math.Vec3 = math.Vec3.ONE
+    pub map: Option<TextureId> = .None
+    pub emissive: math.Vec3 = math.Vec3.ZERO
+    /// The highlight's colour and tightness, for `Phong`.
+    pub specular: math.Vec3 = math.Vec3 { x: 0.005605392, y: 0.005605392, z: 0.005605392 }
+    pub shininess: f32 = 30.0
+    /// One normal per triangle instead of smooth ones.
+    pub flat_shading: bool = false
+    /// `opacity` and the texture's alpha count only when this is set.
+    pub transparent: bool = false
+    pub opacity: f32 = 1.0
+    /// Skips pixels whose alpha is not above this; 0 skips none.
+    pub alpha_test: f32 = 0.0
+    pub side: Side = Side.Front
+    pub depth_test: bool = true
+    pub depth_write: bool = true
+    /// The part of the texture shown: `uv * uv_repeat + uv_offset`. three.js keeps these on the texture.
+    pub uv_repeat: math.Vec2 = math.Vec2.ONE
+    pub uv_offset: math.Vec2 = math.Vec2.ZERO
+}
+
+/// A rectangle in its object's space, one of many drawn together, such as a particle.
+@derive(Copy, Eq)
+pub struct Quad {
+    pub center: math.Vec3
+    /// Its full width and height as vectors.
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub uv_offset: math.Vec2 = math.Vec2.ZERO
+    pub uv_repeat: math.Vec2 = math.Vec2.ONE
+    pub opacity: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Only holds children.
+    Group
+    Mesh { geometry: GeometryId }
+    /// A rectangle that always faces the camera; `rotation` turns it on screen, in radians.
+    Sprite { center: math.Vec2, rotation: f32, aspect: f32 }
+    /// The rectangles of `Object.quads`.
+    Quads
+    AmbientLight { color: math.Vec3, intensity: f32 }
+    /// Parallel light from the object's position toward `target`.
+    DirectionalLight { color: math.Vec3, intensity: f32, target: math.Vec3 }
+    /// Light from a point, gone by `distance` unless that is 0, falling with distance to the power `decay`.
+    PointLight { color: math.Vec3, intensity: f32, distance: f32, decay: f32 }
+}
+
+/// Anything in a scene. Change its fields through `Scene.object_mut` or the `set_` functions.
+pub struct Object {
+    pub kind: Kind
+    pub material: Material = Material {}
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3.ONE
+    pub visible: bool = true
+    /// Lower draws first; what is transparent always draws after what is not.
+    pub render_order: i32 = 0
+    pub quads: Vec<Quad> = []
+    parent: Option<u32> = .None
+    generation: u32 = 0
+    alive: bool = true
+}
+
+pub struct Scene {
+    objects: Vec<Object>
+    geometries: Vec<Geometry>
+    textures: Vec<Texture>
+}
+
+pub fn Scene.new() -> Scene { Scene { objects: [], geometries: [], textures: [] } }
+
+/// Textures and geometries are shared by any number of objects and live as long as the scene.
+pub fn Scene.add_texture(mut s: Scene, move texture: Texture) -> TextureId {
+    s.textures.push(move texture)
+    TextureId { index: (s.textures.len() - 1).to_u32() }
+}
+
+pub fn Scene.add_geometry(mut s: Scene, move geometry: Geometry) -> GeometryId {
+    s.geometries.push(move geometry)
+    GeometryId { index: (s.geometries.len() - 1).to_u32() }
+}
+
+/// The texture's width over its height.
+pub fn Scene.texture_aspect(s: Scene, id: TextureId) -> f32 {
+    let i = id.index.to_u64()
+    if i >= s.textures.len() { return 1.0 }
+    s.textures[i].width.to_f32() / s.textures[i].height.to_f32()
+}
+
+fn Scene.slot(s: Scene, id: ObjectId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < s.objects.len() && s.objects[i].alive && s.objects[i].generation == id.generation { .Some(i) } else { .None }
+}
+
+/// Adds an object, under `parent` if there is one. A parent that is gone counts as none.
+pub fn Scene.add(mut s: Scene, move object: Object, parent: Option<ObjectId> = .None) -> ObjectId {
+    let o = move object
+    o.parent = match parent {
+        .Some(p) => match s.slot(p) { .Some(i) => .Some(i.to_u32()), .None => .None },
+        .None => .None,
+    }
+    o.alive = true
+    for i in 0..s.objects.len() {
+        if !s.objects[i].alive {
+            o.generation = s.objects[i].generation + 1
+            let generation = o.generation
+            s.objects[i] = move o
+            return ObjectId { index: i.to_u32(), generation }
+        }
+    }
+    s.objects.push(move o)
+    ObjectId { index: (s.objects.len() - 1).to_u32(), generation: s.objects[s.objects.len() - 1].generation }
+}
+
+pub fn Scene.add_group(mut s: Scene, parent: Option<ObjectId> = .None) -> ObjectId {
+    s.add(Object { kind: Kind.Group }, parent)
+}
+
+pub fn Scene.add_mesh(mut s: Scene, geometry: GeometryId, material: Material, parent: Option<ObjectId> = .None) -> ObjectId {
+    s.add(Object { kind: Kind.Mesh { geometry }, material }, parent)
+}
+
+/// `SpriteUtils.fromFile`: a picture facing the camera, one unit tall and as wide as it should be.
+pub fn Scene.add_sprite(mut s: Scene, texture: TextureId, parent: Option<ObjectId> = .None) -> ObjectId {
+    let kind = Kind.Sprite { center: math.Vec2.splat(0.5), rotation: 0.0, aspect: s.texture_aspect(texture) }
+    let material = Material { shading: Shading.Basic, map: .Some(texture), transparent: true, alpha_test: 0.1, side: Side.Double }
+    s.add(Object { kind, material }, parent)
+}
+
+/// `SpriteUtils.sheetFromFile`: a sprite showing one of `frames` pictures side by side; see
+/// `set_sprite_index`.
+pub fn Scene.add_sheet_sprite(mut s: Scene, texture: TextureId, frames: u32, parent: Option<ObjectId> = .None) -> ObjectId {
+    let n = std.num.max(frames, 1).to_f32()
+    let kind = Kind.Sprite { center: math.Vec2.splat(0.5), rotation: 0.0, aspect: s.texture_aspect(texture) / n }
+    let material = Material {
+        shading: Shading.Basic, map: .Some(texture), transparent: true, side: Side.Double,
+        uv_repeat: math.Vec2.new(1.0 / n, 1.0),
+    }
+    s.add(Object { kind, material }, parent)
+}
+
+/// Shows frame `index` of a sheet sprite.
+pub fn Scene.set_sprite_index(mut s: Scene, id: ObjectId, index: u32) {
+    let .Some(i) = s.slot(id) else { return }
+    s.objects[i].material.uv_offset.x = index.to_f32() * s.objects[i].material.uv_repeat.x
+}
+
+/// Light on everything from all sides. As in three.js, lights are divided by pi: an intensity of
+/// pi shows a white surface as white.
+pub fn Scene.add_ambient_light(mut s: Scene, color: math.Vec3, intensity: f32 = 1.0) -> ObjectId {
+    s.add(Object { kind: Kind.AmbientLight { color, intensity } })
+}
+
+/// Parallel light shining from `position` toward `target`.
+pub fn Scene.add_directional_light(mut s: Scene, color: math.Vec3, intensity: f32 = 1.0, position: math.Vec3 = math.Vec3.Y, target: math.Vec3 = math.Vec3.ZERO) -> ObjectId {
+    s.add(Object { kind: Kind.DirectionalLight { color, intensity, target }, position })
+}
+
+pub fn Scene.add_point_light(mut s: Scene, color: math.Vec3, intensity: f32 = 1.0, position: math.Vec3 = math.Vec3.ZERO, distance: f32 = 0.0, decay: f32 = 2.0) -> ObjectId {
+    s.add(Object { kind: Kind.PointLight { color, intensity, distance, decay }, position })
+}
+
+pub fn Scene.exists(s: Scene, id: ObjectId) -> bool { s.slot(id).is_some() }
+
+/// Removes an object and everything under it.
+pub fn Scene.remove(mut s: Scene, id: ObjectId) {
+    let .Some(first) = s.slot(id) else { return }
+    let doomed: Vec<u64> = [first]
+    let next: u64 = 0
+    while next < doomed.len() {
+        let parent = doomed[next].to_u32()
+        next += 1
+        for i in 0..s.objects.len() {
+            if s.objects[i].alive && s.objects[i].parent == Option.Some(parent) { doomed.push(i) }
+        }
+    }
+    for i in doomed {
+        s.objects[i].alive = false
+        s.objects[i].quads.clear()
+    }
+}
+
+/// Lets `change` edit an object; does nothing if it is gone.
+pub fn Scene.edit(mut s: Scene, id: ObjectId, change: (mut Object) -> ()) {
+    let .Some(i) = s.slot(id) else { return }
+    change(mut s.objects[i])
+}
+
+pub fn Scene.set_position(mut s: Scene, id: ObjectId, position: math.Vec3) {
+    if s.slot(id) is .Some(i) { s.objects[i].position = position }
+}
+
+/// Turns an object about X, then Y, then Z of its own axes, in radians (three.js's `rotation`).
+pub fn Scene.set_rotation(mut s: Scene, id: ObjectId, x: f32, y: f32, z: f32) {
+    if s.slot(id) is .Some(i) { s.objects[i].rotation = math.Quat.from_euler(.Xyz, x, y, z) }
+}
+
+pub fn Scene.set_scale(mut s: Scene, id: ObjectId, scale: math.Vec3) {
+    if s.slot(id) is .Some(i) { s.objects[i].scale = scale }
+}
+
+pub fn Scene.set_visible(mut s: Scene, id: ObjectId, visible: bool) {
+    if s.slot(id) is .Some(i) { s.objects[i].visible = visible }
+}
+
+pub fn Scene.set_material(mut s: Scene, id: ObjectId, material: Material) {
+    if s.slot(id) is .Some(i) { s.objects[i].material = material }
+}
+
+fn Object.local(o: Object) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(o.scale, o.rotation, o.position)
+}
+
+/// Where object `i` is in the world, or `None` if it or something above it is hidden.
+fn Scene.world_of(s: Scene, i: u64) -> Option<math.Transform> {
+    if !s.objects[i].alive || !s.objects[i].visible { return .None }
+    let world = s.objects[i].local()
+    let up = s.objects[i].parent
+    while up is .Some(p) {
+        let at = p.to_u64()
+        if !s.objects[at].visible { return .None }
+        world = s.objects[at].local().mul(world)
+        up = s.objects[at].parent
+    }
+    .Some(world)
+}
+
+/// An object's transform in the world, its parents' included.
+pub fn Scene.world_transform(s: Scene, id: ObjectId) -> Option<math.Transform> {
+    let .Some(i) = s.slot(id) else { return .None }
+    let world = s.objects[i].local()
+    let up = s.objects[i].parent
+    while up is .Some(p) {
+        world = s.objects[p.to_u64()].local().mul(world)
+        up = s.objects[p.to_u64()].parent
+    }
+    .Some(world)
+}

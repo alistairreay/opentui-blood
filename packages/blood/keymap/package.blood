@@ -1,0 +1,7 @@
+/// `keymap`: OpenTUI's layered key bindings for Blood (`namespace keymap`).
+Package {
+    name: "keymap"
+    caps: [.Env]
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

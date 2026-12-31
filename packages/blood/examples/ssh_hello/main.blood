@@ -1,0 +1,96 @@
+/// An app served over SSH: every client gets its own screen, and all of them share a guest book.
+///
+///     blood run ssh_hello.main ~/.ssh/authorized_keys     # only these keys
+///     blood run ssh_hello.main                            # any key
+///     ssh -p 2222 127.0.0.1
+namespace ssh_hello
+
+struct App {
+    name: str
+    size: opentui.NodeId
+    input: opentui.NodeId
+    book: opentui.NodeId
+    seen: u64 = 0
+}
+
+fn build(mut ui: opentui.Ui, session: opentui_ssh.Session) -> App {
+    ui.background = opentui.parse_color("#1a1b26")
+    let card = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: " Guest book ", layout: .{ flex_grow: 1.0, padding_x: 1 } })
+    let _ = ui.text(card, .{ content: "Hello, ${session.identity.username} (${session.identity.fingerprint})", fg: "#7aa2f7", layout: .{ flex_shrink: 0.0 } })
+    let size = ui.text(card, .{ content: "${session.cols}x${session.rows} ${session.term}", fg: "#565f89", layout: .{ flex_shrink: 0.0 } })
+    let book = ui.scroll_box(card, .{ sticky_start: .Bottom, layout: .{ flex_grow: 1.0 } })
+    let frame = ui.box(card, .{ border: true, title: "Write something, Enter signs, Ctrl-C leaves", layout: .{ height: .Cells(3.0) } })
+    let input = ui.input(frame, .{})
+    ui.focus(input)
+    App { name: session.identity.username.clone(), size, input, book }
+}
+
+fn on(mut app: App, mut ui: opentui.Ui, mut entries: Vec<str>, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Submit { value, .. } => {
+            if value.len() > 0 { entries.push("${app.name}: $value") }
+            ui.set_text(app.input, "")
+        },
+        .Resize { width, height } => ui.set_text(app.size, "${width}x$height"),
+        _ => {},
+    }
+    // What anyone signed since the last look; the tick shows it to the others.
+    while app.seen < entries.len() {
+        let _ = ui.text(ui.content_of(app.book), .{ content: entries[app.seen].clone() })
+        app.seen += 1
+    }
+    .Continue
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let args = std.os.args()
+    let keys: opentui_ssh.PublicKeys = if args.len() > 0 { .Only { file: args[0].clone() } } else { .Any }
+    provide { std.os.Libc, opentui_ssh.Live } {
+        try {
+            let server = opentui_ssh.Server.listen(.{
+                host_key: .Path("host_key"),
+                auth: .Methods(.{ public_key: move keys }),
+                tick_ms: 200,
+            })?
+            let _ = try std.sys.Stdio.write_out(server.banner())
+            // Ctrl-C here ends every session properly, so no client is left with a broken terminal.
+            let signals = try std.sys.Signals.open([.Int, .Term])
+            let entries: Vec<str> = []
+            server.serve(
+                { _ => false },
+                { mut ui, session => .Run(build(mut ui, session)) },
+                { mut app, mut ui, ev => on(mut app, mut ui, mut entries, ev) },
+                { move app, _ => { let _ = app } },
+                { ev =>
+                    match ev {
+                        .Connect(s) => { let _ = try std.sys.Stdio.write_out("connect ${s.id} ${s.remote_address}\n") },
+                        .Disconnect { session, duration_ms } => { let _ = try std.sys.Stdio.write_out("disconnect ${session.id} after ${duration_ms} ms\n") },
+                        .LoginFailed(address) => { let _ = try std.sys.Stdio.write_out("login failed from $address\n") },
+                        .Error(message) => { let _ = try std.sys.Stdio.write_out("$message\n") },
+                        _ => {},
+                    }
+                    if signals is .Ok(w) && (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) { return opentui_ssh.Control.Stop }
+                    opentui_ssh.Control.Serve
+                },
+            )
+            if move signals is .Ok(w) { let _ = try std.sys.Signals.close(move w) }
+            opentui_ssh.Server.close(move server)
+            0u8
+        } catch {
+            opentui_ssh.ConfigError { message } => {
+                let _ = try std.sys.Stdio.write_out("$message\n")
+                1
+            },
+        }
+    }
+}
+
+test "signing shows in the book" {
+    let ui = opentui.Ui.new(60, 14)
+    let app = build(mut ui, opentui_ssh.Session { id: 1, identity: opentui_ssh.Identity { method: .None, username: "ada" }, cols: 60, rows: 14 })
+    let entries: Vec<str> = []
+    ui.type_text("hello")
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("return")) { mut ui, ev => on(mut app, mut ui, mut entries, ev) }
+    let frame = ui.capture_char_frame()
+    assert frame.contains("60x14") && frame.contains("ada: hello")
+}

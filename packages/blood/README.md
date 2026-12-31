@@ -31,6 +31,8 @@ From `packages/blood`:
 blood run hello.main
 blood run form.main       # inputs, a select, Tab and Enter
 blood run showcase.main   # ASCII font, tabs, highlighted code, scrolling log, slider
+blood run shell.main      # two shells side by side, in embedded terminals
+blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood test
 ```
 
@@ -57,13 +59,15 @@ Package {
   `ascii_font` and `code` (highlighting by Blood's `syntax` package, Blood source included).
 - Flexbox layout, borders and titles, colours with transparency, z-order, word and character wrapping.
 - Keyboard, mouse, paste, focus and resize, with events returned to one handler.
+- `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
+- `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; `bench/` times both.
 
 ## Not ported yet
 
 - Markdown, diff, text table and line number views (`code` has line numbers).
-- Images, video, audio, the embedded terminal and 3D.
-- Text selection and clipboard, the keymap package, timelines and animation, the console overlay, SSH.
+- Images, video, audio and 3D.
+- Text selection and clipboard, the keymap package, timelines and animation, the console overlay.
 - React and Solid style bindings.
 
 The Blood API is new code that follows OpenTUI's names; it does not call the Zig core's C API.

@@ -1,0 +1,12 @@
+Package {
+    name: "cube"
+    caps: [.Env]
+    entry: "cube.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "three", caps: [.Env], allow_ffi: true },
+        Dep { name: "post", caps: [.Env], allow_ffi: true },
+        Dep { name: "math", source: .Blood },
+    ]
+}

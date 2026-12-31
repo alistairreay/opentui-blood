@@ -1,0 +1,86 @@
+namespace extras_parity
+
+fn print_eases(mut out: std.bytes.Bytes) {
+    for (name, ease) in animation.eases() {
+        for i in 0..201u64 { out.push_str("$name ${ease.at(i.to_f64() / 200.0)}\n") }
+    }
+}
+
+fn print_event(mut out: std.bytes.Bytes, event: animation.Happened) {
+    let line = match event {
+        .Start { animation } => "start ${animation.index}",
+        .Update { animation, progress, current_time, delta_time } =>
+            "update ${animation.index} ${micro(progress)} ${micro(current_time)} ${micro(delta_time)}",
+        .Loop { animation } => "loop ${animation.index}",
+        .Complete { animation } => "complete ${animation.index}",
+        .Call { name, .. } => "call $name",
+        .TimelineComplete { timeline } => "tl-complete ${timeline.index}",
+        .TimelinePause { timeline } => "tl-pause ${timeline.index}",
+    }
+    out.push_str("$line\n")
+}
+
+fn replay_timeline(script: str, mut out: std.bytes.Bytes) {
+    let engine = animation.Engine.new()
+    let lines: Vec<animation.TimelineId> = []
+    let targets: Vec<animation.TargetId> = []
+    for line in script.lines() {
+        let w = words(line)
+        if w.len() == 0 { continue }
+        match w[0] {
+            "NEW" => {
+                engine = animation.Engine.new()
+                lines.clear()
+                targets.clear()
+                out.push_str("new\n")
+            },
+            "T" => {
+                let id = engine.timeline(.{
+                    duration: number(w[1]), loops: w[2] == "1", autoplay: w[3] == "1", on_complete: w[4] == "1", on_pause: w[5] == "1",
+                }) catch { _ => return }
+                lines.push(id)
+            },
+            "G" => targets.push(engine.target([("a", number(w[1])), ("b", number(w[2]))])),
+            "A" | "O" => {
+                // A timeline target,target name:end,.. duration ease repeat delay alternate flags start
+                let on: Vec<animation.TargetId> = []
+                for t in w[2].split(",") { on.push(targets[count(t)]) }
+                let to: Vec<(str, f64)> = []
+                for pair in w[3].split(",") {
+                    let parts = pair.split(":")
+                    to.push((parts[0].clone(), number(parts[1])))
+                }
+                let repeat: animation.Repeat = match w[6] {
+                    "once" => .Once,
+                    "forever" => .Forever,
+                    n => .Times(count(n)),
+                }
+                let options = animation.AnimationOptions {
+                    duration: number(w[4]), ease: animation.Ease.named(w[5]) ?? animation.Ease.Linear, repeat,
+                    loop_delay: number(w[7]), alternate: w[8] == "1", on_start: w[9].contains("s"),
+                    on_update: w[9].contains("u"), on_loop: w[9].contains("l"), on_complete: w[9].contains("c"),
+                }
+                let timeline = lines[count(w[1])]
+                if w[0] == "O" {
+                    let _ = engine.once(timeline, on, to, options)
+                } else {
+                    let _ = engine.add(timeline, on, to, options, number(w[10]))
+                }
+            },
+            "C" => engine.call(lines[count(w[1])], w[2], number(w[3])),
+            "S" => engine.sync(lines[count(w[1])], lines[count(w[2])], number(w[3])) catch { _ => out.push_str("sync-error\n") },
+            "P" => engine.play(lines[count(w[1])]),
+            "U" => engine.pause(lines[count(w[1])]),
+            "R" => engine.restart(lines[count(w[1])]),
+            "D" => {
+                engine.update(number(w[1]))
+                for event in engine.take_events() { print_event(mut out, event) }
+                for id in lines {
+                    out.push_str("t ${micro(engine.current_time(id))} ${engine.is_playing(id)} ${engine.is_complete(id)} ${engine.item_count(id)}\n")
+                }
+                for id in targets { out.push_str("v ${micro(engine.value(id, "a"))} ${micro(engine.value(id, "b"))}\n") }
+            },
+            _ => {},
+        }
+    }
+}

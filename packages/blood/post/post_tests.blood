@@ -1,0 +1,58 @@
+namespace post
+
+fn text_buffer(text: str, width: u32) -> opentui.Buffer {
+    let b = opentui.Buffer.new(width, 3)
+    b.clear(opentui.rgb(80, 120, 160))
+    let _ = b.draw_text(2, 1, text, opentui.WHITE, opentui.rgb(80, 120, 160), 0)
+    b
+}
+
+test "the vignette keeps joined glyphs in one tone" {
+    let b = text_buffer("പരിശോധിക്കൽ|", 24)
+    let e = VignetteEffect.new(0.8)
+    e.apply(mut b)
+    // Two cells of plain text differ; neighbouring cluster cells do not.
+    assert b.get(0, 1).bg != b.get(12, 1).bg
+    for x in 1..24u32 {
+        let joined = b.get(x, 1).ch >= opentui.CH_CONT && b.get(x - 1, 1).ch >= opentui.CH_CONT
+        if joined { assert b.get(x, 1).bg == b.get(x - 1, 1).bg }
+    }
+}
+
+test "moving a row never leaves half a wide glyph" {
+    for by in -7..8i64 {
+        for kind in [Glitch.Shift { by }, Glitch.Flip] {
+            let b = text_buffer("漢字 ab 漢", 12)
+            move_row(mut b, 1, kind)
+            for x in 0..12u32 {
+                let wide = b.get(x, 1).ch >= 0x300 && b.get(x, 1).ch != opentui.CH_CONT
+                let next = x + 1 < 12 && b.get(x + 1, 1).ch == opentui.CH_CONT
+                assert wide == next
+            }
+        }
+    }
+}
+
+test "scanlines darken only the background of every second row" {
+    let b = opentui.Buffer.new(2, 2)
+    b.clear(opentui.rgb(100, 100, 100))
+    apply_scanlines(mut b, 0.5)
+    assert b.get(0, 0).bg == opentui.rgb(50, 50, 50)
+    assert b.get(0, 0).fg == opentui.WHITE
+    assert b.get(0, 1).bg == opentui.rgb(100, 100, 100)
+}
+
+test "effects accept an empty buffer" {
+    let b = opentui.Buffer.new(0, 0)
+    let v = VignetteEffect.new()
+    v.apply(mut b)
+    let d = DistortionEffect.new()
+    d.glitch_chance_per_second = 1000.0
+    d.apply(mut b, 1.0)
+    let f = FlamesEffect.new()
+    f.apply(mut b, 1.0)
+    let c = CrtRollingBarEffect.new()
+    c.apply(mut b, 16.0)
+    apply_chromatic_aberration(mut b)
+    apply_ascii_art(mut b)
+}

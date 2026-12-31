@@ -1,0 +1,13 @@
+/// `cases.txt` run through the Blood embedded terminal, for comparing with `cases.ts`.
+Package {
+    name: "terminal_parity"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "terminal_parity.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "embedded_terminal", caps: [.Env], allow_ffi: true },
+    ]
+}

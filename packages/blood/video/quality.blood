@@ -1,0 +1,56 @@
+/// Decodes smaller frames while the terminal cannot keep up. Ported from `Quality` in
+/// `packages/native/src/video.zig`.
+namespace opentui.video
+
+priv const SCALES: [f64; 5] = [1.0, 0.75, 0.5, 0.35, 0.25]
+priv const OVERLOAD: u32 = 8
+priv const COOLDOWN: u32 = 30
+priv const RECOVERY: u32 = 120
+
+struct Quality {
+    tier: u64 = 0
+    overload: u32 = 0
+    headroom: u32 = 0
+    cooldown: u32 = 0
+    recovery: u32 = 120
+    since_upgrade: Option<u32> = Option<u32>.None
+}
+
+fn Quality.scale(q: Quality) -> f64 { SCALES[q.tier] }
+
+/// Takes what one frame cost, from its drawing to the app being ready for the next. Goes down a
+/// tier after frames that together cost eight frame times too many, and up after 120 cheap ones; a
+/// step up that did not last doubles the wait for the next.
+fn Quality.sample(mut q: Quality, cost_us: u64, interval_us: u64) {
+    let intervals = std.num.max(std.num.min(cost_us / std.num.max(interval_us, 1), OVERLOAD.to_u64()).to_u32(), 1)
+    q.overload = if cost_us > interval_us { q.overload + intervals } else { q.overload.saturating_sub(2) }
+    q.headroom = if cost_us < interval_us / 2 { q.headroom + 1 } else { q.headroom.saturating_sub(4) }
+    if q.since_upgrade is .Some(n) {
+        q.since_upgrade = .Some(n + 1)
+        if n + 1 >= q.recovery {
+            q.since_upgrade = .None
+            q.recovery = RECOVERY
+        }
+    }
+    if q.cooldown > 0 {
+        q.cooldown = q.cooldown.saturating_sub(intervals)
+        q.overload = 0
+        return
+    }
+    if q.overload >= OVERLOAD && q.tier + 1 < SCALES.len() {
+        q.tier += 1
+        if q.since_upgrade.is_some() { q.recovery = std.num.min(q.recovery * 2, RECOVERY * 8) }
+        q.since_upgrade = .None
+        q.settle()
+    } else if q.headroom >= q.recovery && q.tier > 0 {
+        q.tier -= 1
+        q.since_upgrade = .Some(0)
+        q.settle()
+    }
+}
+
+priv fn Quality.settle(mut q: Quality) {
+    q.overload = 0
+    q.headroom = 0
+    q.cooldown = COOLDOWN
+}

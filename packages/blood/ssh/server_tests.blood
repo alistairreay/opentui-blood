@@ -1,0 +1,417 @@
+/// These run a server on a free port of 127.0.0.1 and connect to it with the system's `ssh`,
+/// using keys made for the test in a temporary folder.
+namespace opentui_ssh
+
+/// What a client does: when `expect` shows on its screen, it types `send`. `<return>` presses
+/// Enter, `<resize>` makes the window 60 by 10, and `<kill>` kills the client.
+priv struct Line { expect: str, send: str }
+
+priv struct Report {
+    /// Every different screen the client showed.
+    seen: str = ""
+    code: Option<u32> = Option<u32>.None
+    events: Vec<str> = []
+    finished: u64 = 0
+    timed_out: bool = false
+    /// What Ctrl-C encodes to in the client's terminal afterwards: 3 unless modes were left on.
+    interrupt: str = ""
+}
+
+priv struct Page { size: opentui.NodeId, echo: opentui.NodeId }
+
+priv fn page(mut view: opentui.Ui, s: Session) -> Page {
+    let _ = view.text(view.root(), opentui.TextOptions { content: "hello ${s.identity.username} ${s.identity.fingerprint}." })
+    Page {
+        size: view.text(view.root(), opentui.TextOptions { content: "size ${s.cols}x${s.rows} pty=${s.has_pty}" }),
+        echo: view.text(view.root(), opentui.TextOptions { content: "ready" }),
+    }
+}
+
+priv fn on_page(mut p: Page, mut view: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    if ev is .Resize { width, height } { view.set_text(p.size, "size ${width}x$height") }
+    if ev is .Key(key) {
+        if key.name == "q" { return .Quit }
+        view.set_text(p.echo, "key ${key.name}")
+    }
+    .Continue
+}
+
+priv fn run_tool(program: str, move args: Vec<str>) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args
+    let ok = try { std.sys.run_bytes(command, 65_536)?.status is .Code(0) } catch { _ => false }
+    assert ok
+}
+
+/// A folder with two key pairs, `good` and `other`.
+priv fn make_keys() -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = "/tmp/opentui-ssh-${std.perf.now_ns()}"
+    assert (try { std.sys.Fs.create_dir(dir)?; true } catch { _ => false })
+    for name in ["good", "other"] { run_tool("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", "$dir/$name"]) }
+    dir
+}
+
+priv fn remove_keys(dir: str) needs { std.sys.Process } { run_tool("rm", ["-r", dir.clone()]) }
+
+priv fn client_args(dir: str, port: u16, key: str) -> Vec<str> {
+    let args: Vec<str> = ["-F", "none", "-p", "$port", "-l", "ali"]
+    for o in ["StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "LogLevel=ERROR", "IdentityAgent=none", "IdentitiesOnly=yes", "ConnectTimeout=5"] {
+        args.push("-o")
+        args.push(o.clone())
+    }
+    if key.len() > 0 {
+        args.push("-i")
+        args.push("$dir/$key")
+    }
+    args.push("127.0.0.1")
+    args
+}
+
+/// Runs one client through `lines` against the server, and reports what both sides saw.
+priv fn converse(server: Server, args: Vec<str>, lines: [Line], check: (AuthAttempt) -> bool, deny: str = "") -> Report
+    needs { LibSsh, std.os.Libc, embedded_terminal.Live }
+{
+    let report = Report {}
+    let view = opentui.Ui.new(80, 12)
+    let term = embedded_terminal.EmbeddedTerminal.new(mut view, view.root(), embedded_terminal.EmbeddedTerminalOptions { cols: 80, rows: 12 })
+    let spawned = try embedded_terminal.TerminalProcess.spawn(term, embedded_terminal.ProcessOptions { program: "ssh", args: args.clone() })
+    let .Ok(process) = move spawned else {
+        assert false
+        return report
+    }
+    let at: u64 = 0
+    let alive = true
+    let began = std.perf.now_ns()
+    let last = ""
+    let finished: u64 = 0
+    server.serve(
+        check,
+        { mut view, s => if deny.len() > 0 { Start<Page>.Deny(deny.clone()) } else { Start<Page>.Run(page(mut view, s)) } },
+        { mut p, mut view, ev => on_page(mut p, mut view, ev) },
+        { move p, _ =>
+            let _ = p
+            finished += 1
+        },
+        { ev =>
+            match ev {
+                .Connect(s) => { report.events.push("connect ${s.identity.username}") },
+                .Disconnect { session, .. } => { report.events.push("disconnect ${session.identity.username}") },
+                .Denied { reason, .. } => { report.events.push("denied $reason") },
+                .LoginFailed(_) => { report.events.push("login failed") },
+                _ => {},
+            }
+            if alive {
+                alive = process.pump(mut term)
+                term.sync(mut view)
+                let now = term.screen().text
+                if now != last {
+                    last = now.clone()
+                    report.seen.push(now)
+                    report.seen.push("\n--\n")
+                }
+                if at < lines.len() && now.contains(lines[at].expect) {
+                    if lines[at].send == "<kill>" {
+                        let _ = process.kill()
+                    } else if lines[at].send == "<resize>" {
+                        view.resize(60, 10)
+                        view.set_layout(term.node, opentui.Layout { width: .Cells(60.0), height: .Cells(10.0) })
+                        view.render()
+                    } else if lines[at].send == "<return>" {
+                        let _ = term.press(opentui.KeyEvent.named("return"))
+                    } else {
+                        for c in lines[at].send.chars() {
+                            let one = ""
+                            opentui.push_scalar(mut one, c)
+                            let _ = term.press(opentui.KeyEvent.named(one))
+                        }
+                    }
+                    at += 1
+                }
+            }
+            if std.perf.now_ns() - began > 20_000_000_000 {
+                report.timed_out = true
+                return Control.Stop
+            }
+            if alive { Control.Serve } else { Control.Stop }
+        },
+    )
+    report.finished = finished
+    report.interrupt = std.text.from_utf8_lossy(term.encode_key(opentui.KeyEvent.named("ctrl+c")).view_of())
+    report.code = embedded_terminal.TerminalProcess.close(move process).code()
+    report
+}
+
+priv fn options(move auth: Auth) -> ServerOptions { ServerOptions { port: 0, auth: move auth, tick_ms: 10 } }
+
+priv fn listen(move o: ServerOptions) -> Server needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } { Server.listen(move o)? }
+
+priv fn no(_a: AuthAttempt) -> bool { false }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "" } }
+
+test "a listed key gets a session: identity, keys, resize, and a clean exit" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let dir = make_keys()
+        let server = listen(options(.Methods(AuthMethods { public_key: .Only { file: "$dir/good.pub" } })))?
+        let r = converse(server, client_args(dir, server.port(), "good"), [
+            Line { expect: "size 80x12 pty=true", send: "a" },
+            Line { expect: "key a", send: "<resize>" },
+            Line { expect: "size 60x10", send: "q" },
+        ], { a => no(a) })
+        server.close()
+        assert !r.timed_out
+        assert r.seen.contains("hello ali SHA256:")
+        assert r.code == .Some(0)
+        assert r.events == ["connect ali", "disconnect ali"]
+        assert r.finished == 1
+        // Back on the main screen with the keyboard as it was.
+        assert r.interrupt == "\x03"
+        remove_keys(dir)
+    }
+}
+
+test "a key that is not listed is refused, and nothing else is offered" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let dir = make_keys()
+        let server = listen(options(.Methods(AuthMethods { public_key: .Only { keys: [read("$dir/good.pub")] } })))?
+        let asked = false
+        let r = converse(server, client_args(dir, server.port(), "other"), [], { _ => asked = true; true })
+        server.close()
+        assert !asked
+        assert r.seen.contains("Permission denied (publickey)")
+        assert r.code == .Some(255)
+        assert r.events.len() == 0 && r.finished == 0
+        remove_keys(dir)
+    }
+}
+
+test "check decides about proved keys that are not listed" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let dir = make_keys()
+        let server = listen(options(.Methods(AuthMethods { public_key: .Only { ask: true } })))?
+        let blob = read("$dir/good.pub").split(" ")[1].clone()
+        for key in ["good", "other"] {
+            let r = converse(server, client_args(dir, server.port(), key), [Line { expect: "ready", send: "q" }], { a =>
+                if a is .PublicKey { username, key, .. } { username == "ali" && key.base64 == blob } else { false }
+            })
+            assert !r.timed_out
+            assert r.code == .Some(if key == "good" { 0 } else { 255 })
+        }
+        server.close()
+        remove_keys(dir)
+    }
+}
+
+test "a password is checked, and a wrong one asks again" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Methods(AuthMethods { password: true })))?
+        let r = converse(server, client_args("", server.port(), ""), [
+            Line { expect: "password:", send: "wrong" },
+            Line { expect: "password:", send: "<return>" },
+            Line { expect: "Permission denied", send: "right" },
+            Line { expect: "Permission denied", send: "<return>" },
+            Line { expect: "ready", send: "q" },
+        ], { a => if a is .Password { username, password } { username == "ali" && password == "right" } else { false } })
+        server.close()
+        assert !r.timed_out
+        assert r.code == .Some(0)
+        assert r.events == ["connect ali", "disconnect ali"]
+    }
+}
+
+test "a client that keeps guessing is cut off" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let o = options(.Methods(AuthMethods { password: true }))
+        o.max_auth_tries = 2
+        let server = listen(move o)?
+        let tries: u64 = 0
+        let r = converse(server, client_args("", server.port(), ""), [
+            Line { expect: "password:", send: "<return>" }, Line { expect: "Permission denied", send: "<return>" },
+            // The client sees the closed connection when it next sends.
+            Line { expect: "again.\nali@127.0.0.1's password:\nPermission", send: "<return>" },
+        ], { _ => tries += 1; false })
+        server.close()
+        assert tries == 2
+        assert r.events == ["login failed"]
+        assert r.code == .Some(255)
+    }
+}
+
+test "keyboard-interactive puts its questions" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Methods(AuthMethods { keyboard_interactive: [Prompt { text: "Colour? ", echo: true }, Prompt { text: "Code? " }] })))?
+        let r = converse(server, client_args("", server.port(), ""), [
+            Line { expect: "Colour?", send: "blue" }, Line { expect: "blue", send: "<return>" },
+            Line { expect: "Code?", send: "1234" }, Line { expect: "Code?", send: "<return>" },
+            Line { expect: "ready", send: "q" },
+        ], { a => if a is .KeyboardInteractive { username, answers } { username == "ali" && answers == ["blue", "1234"] } else { false } })
+        server.close()
+        assert !r.timed_out
+        assert !r.seen.contains("1234")
+        assert r.code == .Some(0)
+    }
+}
+
+test "start can turn a client away on its main screen" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Open))?
+        let r = converse(server, client_args("", server.port(), ""), [], { a => no(a) }, "closed for the holidays")
+        server.close()
+        assert r.seen.contains("closed for the holidays")
+        assert r.events == ["denied closed for the holidays"]
+        assert r.finished == 0
+        assert r.code == .Some(0)
+    }
+}
+
+test "commands are refused, and an idle session is closed" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let o = options(.Open)
+        o.idle_timeout_ms = 300
+        let server = listen(move o)?
+        let args = client_args("", server.port(), "")
+        args.push("id")
+        let r = converse(server, args, [], { a => no(a) })
+        assert !r.timed_out && r.events.len() == 0
+        assert r.code == .Some(255) || r.code == .Some(1)
+        let idle = converse(server, client_args("", server.port(), ""), [], { a => no(a) })
+        server.close()
+        assert !idle.timed_out
+        assert idle.events == ["connect ali", "disconnect ali"]
+        assert idle.seen.contains("ready")
+    }
+}
+
+test "a client that vanishes takes only its own session with it" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Open))?
+        let gone = converse(server, client_args("", server.port(), ""), [Line { expect: "ready", send: "<kill>" }], { a => no(a) })
+        assert gone.finished == 1
+        assert gone.events == ["connect ali", "disconnect ali"]
+        let next = converse(server, client_args("", server.port(), ""), [Line { expect: "ready", send: "q" }], { a => no(a) })
+        server.close()
+        assert next.code == .Some(0)
+    }
+}
+
+/// Starts a server with a host key, and returns its fingerprint and banner.
+priv fn try_key(move from: HostKey) -> (str, str) needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } {
+    let server = listen(ServerOptions { host_key: move from, port: 0, auth: .Open })?
+    let out = (server.fingerprint(), server.banner())
+    server.close()
+    out
+}
+
+/// A session that owns a program: state that must be closed, not dropped.
+struct Pane {
+    term: embedded_terminal.EmbeddedTerminal
+    process: embedded_terminal.TerminalProcess
+}
+
+priv fn open_pane(mut view: opentui.Ui) -> Start<Pane> needs { std.os.Libc, embedded_terminal.Live } {
+    let fill = opentui.Layout { width: .Percent(100.0), height: .Percent(100.0) }
+    let term = embedded_terminal.EmbeddedTerminal.new(mut view, view.root(), embedded_terminal.EmbeddedTerminalOptions { layout: fill })
+    view.focus(term.node)
+    term.sync(mut view)
+    let spawned = try embedded_terminal.TerminalProcess.spawn(term, embedded_terminal.ProcessOptions {
+        program: "/bin/sh", args: ["-c", "stty size; read x; echo inner got $$x; stty size; read y"],
+    })
+    match move spawned {
+        .Ok(process) => .Run(Pane { term: move term, process: move process }),
+        .Err(_) => .Deny("no program"),
+    }
+}
+
+test "a session can hold an embedded terminal" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Open))?
+        let view = opentui.Ui.new(70, 9)
+        let term = embedded_terminal.EmbeddedTerminal.new(mut view, view.root(), embedded_terminal.EmbeddedTerminalOptions { cols: 70, rows: 9 })
+        let spawned = try embedded_terminal.TerminalProcess.spawn(term, embedded_terminal.ProcessOptions { program: "ssh", args: client_args("", server.port(), "") })
+        let .Ok(client) = move spawned else {
+            server.close()
+            assert false
+            return
+        }
+        let typed = false
+        let stopped = false
+        let last = ""
+        let closed: u64 = 0
+        let began = std.perf.now_ns()
+        server.serve(
+            { a => no(a) },
+            { mut view, _ => open_pane(mut view) },
+            { mut p, mut view, ev =>
+                let action = p.term.handle(mut view, ev)
+                p.term.sync(mut view)
+                let alive = p.process.pump(mut p.term)
+                p.term.sync(mut view)
+                if alive { action } else { opentui.Action.Quit }
+            },
+            { move p, _ =>
+                let Pane { process, .. } = move p
+                let _ = embedded_terminal.TerminalProcess.close(move process)
+                closed += 1
+            },
+            { _ =>
+                let alive = client.pump(mut term)
+                term.sync(mut view)
+                let now = term.screen().text
+                if !typed && now.contains("9 70") {
+                    typed = true
+                    for k in ["h", "i", "return"] { let _ = term.press(opentui.KeyEvent.named(k)) }
+                }
+                if now.contains("inner got hi") && !stopped {
+                    last = now
+                    stopped = true
+                    let _ = term.press(opentui.KeyEvent.named("return"))
+                }
+                if alive && std.perf.now_ns() - began < 20_000_000_000 { Control.Serve } else { Control.Stop }
+            },
+        )
+        server.close()
+        let _ = embedded_terminal.TerminalProcess.close(move client)
+        assert stopped && last.contains("9 70")
+        assert closed == 1
+    }
+}
+
+test "a host key is made once, kept private and read back" {
+    provide { std.sys.Host, std.os.Libc, Live } {
+        let dir = make_keys()
+        let (first, made) = try_key(.Path("$dir/host"))?
+        let (second, loaded) = try_key(.Path("$dir/host"))?
+        assert first == second && first.starts_with("SHA256:")
+        assert made.contains("generated $dir/host") && loaded.contains("loaded $dir/host")
+        assert std.sys.Fs.stat("$dir/host")?.mode & 0x1ff == 0x180
+        assert std.sys.Fs.list(dir)?.len() == 5
+        assert try_key(.Pem(read("$dir/host")))?.0 == first
+        assert try_key(.Ephemeral)?.0 != first
+        remove_keys(dir)
+    }
+}
+
+/// The error a set of options is refused with.
+priv fn refusal(move o: ServerOptions) -> str needs { LibSsh, std.os.Libc, std.sys.Fs } {
+    let r = try Server.listen(move o)
+    match move r {
+        .Ok(server) => { server.close(); "" },
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "options that would let nobody or the wrong people in are refused" {
+    provide { std.sys.Host, std.os.Libc, Live } {
+        let dir = make_keys()
+        let key = read("$dir/good.pub")
+        assert refusal(options(.Methods(AuthMethods {}))).contains("no authentication method")
+        assert refusal(options(.Methods(AuthMethods { public_key: .Only {} }))).contains("needs a file")
+        assert refusal(options(.Methods(AuthMethods { public_key: .Only { file: "$dir/missing" } }))).contains("could not read")
+        assert refusal(options(.Methods(AuthMethods { public_key: .Only { keys: ["# nobody", ""] } }))).contains("no public key")
+        // Options such as `command=` restrict a key, so ignoring them would widen it.
+        assert refusal(options(.Methods(AuthMethods { public_key: .Only { keys: ["no-pty $key"] } }))).contains("invalid authorized_keys")
+        assert refusal(ServerOptions { port: 0, auth: .Open, host_key: .Pem("not a key") }).contains("host key")
+        assert refusal(ServerOptions { port: 0, auth: .Open, host: "example.com" }).contains("IP address")
+        remove_keys(dir)
+    }
+}

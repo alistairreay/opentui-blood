@@ -1,0 +1,229 @@
+/// Keys, paste, mouse and focus: encoding events the way the program asked for them.
+namespace embedded_terminal
+
+priv fn named_key(name: str) -> Option<vt.Key> {
+    match name {
+        "return" | "enter" => .Some(.Enter),
+        "tab" => .Some(.Tab),
+        "backspace" => .Some(.Backspace),
+        "escape" => .Some(.Escape),
+        "insert" => .Some(.Insert),
+        "delete" => .Some(.Delete),
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "up" => .Some(.Up),
+        "down" => .Some(.Down),
+        "home" => .Some(.Home),
+        "end" => .Some(.End),
+        "pageup" => .Some(.PageUp),
+        "pagedown" => .Some(.PageDown),
+        "space" => .Some(.Char(' ')),
+        "f1" => .Some(.F(1)), "f2" => .Some(.F(2)), "f3" => .Some(.F(3)), "f4" => .Some(.F(4)),
+        "f5" => .Some(.F(5)), "f6" => .Some(.F(6)), "f7" => .Some(.F(7)), "f8" => .Some(.F(8)),
+        "f9" => .Some(.F(9)), "f10" => .Some(.F(10)), "f11" => .Some(.F(11)), "f12" => .Some(.F(12)),
+        _ => .None,
+    }
+}
+
+/// Ghostty's legacy forms for modified keys whose plain bytes would lose the modifier, such as
+/// Shift+Enter and Ctrl+I: `CSI 27 ; mods ; code ~`, or `CSI code ; mods u`.
+priv fn legacy_modified(key: opentui.KeyEvent, code: vt.Key) -> Option<str> {
+    if key.super_key { return .None }
+    let mods: u64 = 1 + (if key.shift { 1u64 } else { 0 }) + (if key.meta { 2u64 } else { 0 }) + (if key.ctrl { 4u64 } else { 0 })
+    let either = key.ctrl || key.shift
+    match code {
+        .Enter => if either { .Some("\x1b[27;$mods;13~") } else { .None },
+        .Escape => if either { .Some("\x1b[27;$mods;27~") } else { .None },
+        .Tab => if key.ctrl { .Some("\x1b[27;$mods;9~") } else { .None },
+        .Backspace => if key.ctrl && key.meta { .Some("\x1b\x08") } else { .None },
+        .Char(c) => {
+            if !key.ctrl { return .None }
+            let bare = match key.name {
+                "i" | "m" | "[" | "-" | "." | "," | ";" | "'" | "=" | "`" | "+" | "*" | "!" | "#" | ":" | "%" | "&" => true,
+                "(" | ")" | "<" | ">" | "$$" | "\"" => true,
+                _ => false,
+            }
+            if bare { .Some("\x1b[$c;${mods}u") } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// The bytes a key sends under the modes the program set.
+pub fn EmbeddedTerminal.encode_key(t: EmbeddedTerminal, key: opentui.KeyEvent) -> std.bytes.Bytes {
+    if key.name.len() == 0 { return std.bytes.Bytes.new() }
+    let shifted: Option<u32> = .None
+    let code = named_key(key.name) ?? {
+        let first = std.text.decode_char(key.name, 0)
+        // Several scalars under one key press, as an input method sends: pass the text on.
+        if first.len != key.name.len() {
+            let out = std.bytes.Bytes.new()
+            out.push_str(key.text)
+            return out
+        }
+        if key.shift && key.text.len() > 0 {
+            let typed = std.text.decode_char(key.text, 0)
+            if typed.c != first.c { shifted = .Some(typed.c) }
+        }
+        vt.Key.Char(first.c)
+    }
+    if t.term.kitty_flags().is_empty() && t.term.modes().modify_other_keys is .Off && legacy_modified(key, code) is .Some(form) {
+        let out = std.bytes.Bytes.new()
+        out.push_str(form)
+        return out
+    }
+    t.term.encode_key(vt.KeyEvent {
+        key: code,
+        mods: vt.KeyMods { shift: key.shift, alt: key.meta, ctrl: key.ctrl, super_key: key.super_key },
+        text: key.text.clone(),
+        shifted_key: shifted,
+    }, .Both)
+}
+
+/// `text` as the program should receive a paste, bracketed when it asked for that.
+pub fn EmbeddedTerminal.encode_paste(t: EmbeddedTerminal, text: str) -> std.bytes.Bytes { t.term.encode_paste(text) }
+
+/// Sends a key to the program. Returns whether it encodes to anything.
+pub fn EmbeddedTerminal.press(mut t: EmbeddedTerminal, key: opentui.KeyEvent) -> bool {
+    let bytes = t.encode_key(key)
+    let some = bytes.len() > 0
+    t.send(move bytes, .Input)
+    some
+}
+
+/// Pastes text into the program.
+pub fn EmbeddedTerminal.paste(mut t: EmbeddedTerminal, text: str) {
+    let bytes = t.encode_paste(text)
+    t.send(move bytes, .Input)
+}
+
+priv fn held_button(button: u8) -> vt.MouseButton {
+    match button { 0 => .Left, 1 => .Middle, 2 => .Right, _ => .None }
+}
+
+/// Handles an app event: keys and pastes while the terminal has focus, the mouse over it, and the
+/// clock for scrolling under a held drag. Returns `Handled` for a key it took, so give the app's
+/// own shortcuts their turn first.
+pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Key(key) => {
+            if view.is_focused(t.node) && t.press(key) { return .Handled }
+        },
+        .Paste { node, text } => {
+            if node == t.node { t.paste(text) }
+        },
+        .Mouse { node, kind, button, x, y } => t.mouse(view, node, kind, button, x, y),
+        .Resize { .. } => view.render(),
+        .Tick(now) => t.scroll_under_drag(now),
+        _ => {},
+    }
+    .Continue
+}
+
+priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: opentui.NodeId, kind: opentui.MouseKind, button: u8, x: i32, y: i32) {
+    let over = node == t.node
+    if !over && t.held is .None && t.anchor is .None { return }
+    let rect = view.rect_of(t.node)
+    if rect.w <= 0 || rect.h <= 0 { return }
+    let col = std.num.clamp(x - rect.x, 0, rect.w - 1).to_u64()
+    let row = std.num.clamp(y - rect.y, 0, rect.h - 1).to_u64()
+    let modes = t.term.modes()
+    // Pixel reports need pixels, and OpenTUI has cells.
+    let tracked = !(modes.mouse_tracking is .None) && !(modes.mouse_encoding is .SgrPixel)
+
+    if t.anchor is .Some(_) {
+        if kind == opentui.MouseKind.Drag { t.drag_selection(rect, x, y) }
+        if kind == opentui.MouseKind.Release || (over && kind == opentui.MouseKind.Press) {
+            t.anchor = .None
+            t.auto_scroll = 0
+        }
+        if kind != opentui.MouseKind.Press { return }
+    }
+    let wheel: Option<vt.MouseButton> = match kind {
+        .ScrollUp => .Some(.WheelUp),
+        .ScrollDown => .Some(.WheelDown),
+        .ScrollLeft => .Some(.WheelLeft),
+        .ScrollRight => .Some(.WheelRight),
+        _ => .None,
+    }
+    if wheel is .Some(b) {
+        if !over { return }
+        if tracked {
+            let bytes = t.term.encode_mouse(vt.MouseEvent { button: b, col, row })
+            if bytes.len() > 0 {
+                t.send(move bytes, .Input)
+                return
+            }
+        }
+        if b is .WheelUp { t.scroll_by(-3) }
+        if b is .WheelDown { t.scroll_by(3) }
+        return
+    }
+    if !tracked {
+        t.held = .None
+        if over && kind == opentui.MouseKind.Press && button == 0 {
+            t.clear_selection()
+            if t.selectable { t.anchor = .Some(vt.AbsPoint.new(t.abs_row(row), col)) }
+        }
+        return
+    }
+    let action: vt.MouseAction = match kind { .Press => .Press, .Release => .Release, .Leave => return, _ => .Move }
+    let pressed = held_button(if kind == opentui.MouseKind.Press { button } else { t.held ?? button })
+    if action is .Press {
+        t.clear_selection()
+        t.held = .Some(button)
+    }
+    if action is .Release { t.held = .None }
+    if action is .Move {
+        // Motion inside one cell reports once.
+        if t.last_motion is .Some((c, r)) && c == col && r == row { return }
+        if kind == opentui.MouseKind.Move { pressed = .None }
+    }
+    t.last_motion = .Some((col, row))
+    let bytes = t.term.encode_mouse(vt.MouseEvent { button: pressed, action, col, row })
+    t.send(move bytes, .Input)
+}
+
+priv fn EmbeddedTerminal.drag_selection(mut t: EmbeddedTerminal, rect: opentui.Rect, x: i32, y: i32) {
+    let .Some(first) = t.anchor else { return }
+    let above = y < rect.y
+    let below = y >= rect.y + rect.h
+    let col = if above { 0 } else if below { rect.w - 1 } else { std.num.clamp(x - rect.x, 0, rect.w - 1) }
+    let row = std.num.clamp(y - rect.y, 0, rect.h - 1)
+    let focus = vt.AbsPoint.new(t.abs_row(row.to_u64()), col.to_u64())
+    let direction: i32 = if above { -1 } else if below { 1 } else { 0 }
+    if direction != t.auto_scroll {
+        t.auto_scroll = direction
+        t.auto_scroll_from = 0
+    }
+    t.auto_scroll_x = col
+    if !t.selected && focus == first { return }
+    t.select_to(focus)
+}
+
+/// Extends the selection to `focus`. The emulator moves the anchor as history is evicted, so
+/// once a selection exists its own anchor is the one to keep.
+priv fn EmbeddedTerminal.select_to(mut t: EmbeddedTerminal, focus: vt.AbsPoint) {
+    let from = t.anchor ?? focus
+    if t.selected && t.term.selection() is .Some(sel) { from = sel.anchor }
+    t.term.set_selection(vt.Selection { anchor: from, focus, kind: .Char })
+    t.selected = true
+    t.force_redraw = true
+}
+
+/// While a drag is held past an edge, scrolls the history that way and selects what comes in.
+priv fn EmbeddedTerminal.scroll_under_drag(mut t: EmbeddedTerminal, now_ms: u64) {
+    if t.auto_scroll == 0 || t.anchor is .None { return }
+    if t.auto_scroll_from == 0 || now_ms < t.auto_scroll_from {
+        t.auto_scroll_from = now_ms
+        return
+    }
+    let rows = (now_ms - t.auto_scroll_from) * AUTO_SCROLL_SPEED / 1000
+    if rows == 0 { return }
+    t.auto_scroll_from += rows * 1000 / AUTO_SCROLL_SPEED
+    let before = t.term.viewport_offset()
+    t.scroll_by(rows.to_i64() * t.auto_scroll.to_i64())
+    if t.term.viewport_offset() == before { return }
+    let edge = if t.auto_scroll < 0 { 0u64 } else { t.term.rows() - 1 }
+    t.select_to(vt.AbsPoint.new(t.abs_row(edge), t.auto_scroll_x.to_u64()))
+}

@@ -1,0 +1,414 @@
+/// QR segments: how text becomes bits (`packages/qrcode/src/lib/qrcode.ts`).
+namespace qrcode
+
+pub enum Error {
+    /// A version, mask, position or other number outside its range.
+    OutOfRange { what: str }
+    /// The data does not fit the versions and error correction level asked for.
+    TooLong
+    /// `text` has a character the encoding does not have.
+    NotEncodable { text: str }
+    Invalid { reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ByteEncoding { Utf8, Iso8859_1, ShiftJis }
+
+/// The character set announced before byte segments.
+@derive(Copy, Eq, Show)
+pub enum Eci {
+    /// UTF-8 and Shift JIS announce themselves; ISO 8859-1 does not.
+    Auto
+    Off
+    Is(u32)
+}
+
+pub const ECI_ISO_8859_1: u32 = 3
+pub const ECI_SHIFT_JIS: u32 = 20
+pub const ECI_UTF_8: u32 = 26
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Numeric, Alphanumeric, Byte, Kanji, Eci, StructuredAppend, Fnc1First, Fnc1Second }
+
+/// More bits than any symbol holds: "does not fit".
+priv const NEVER: u64 = 1_000_000_000
+
+fn Mode.bits(mode: Mode) -> u32 {
+    match mode {
+        .Numeric => 0x1,
+        .Alphanumeric => 0x2,
+        .Byte => 0x4,
+        .Kanji => 0x8,
+        .Eci => 0x7,
+        .StructuredAppend => 0x3,
+        .Fnc1First => 0x5,
+        .Fnc1Second => 0x9,
+    }
+}
+
+fn Mode.has_count(mode: Mode) -> bool {
+    mode == Mode.Numeric || mode == Mode.Alphanumeric || mode == Mode.Byte || mode == Mode.Kanji
+}
+
+fn Mode.count_bits(mode: Mode, version: u32) -> u32 {
+    let range = (version + 7) / 17
+    match mode {
+        .Numeric => 10 + 2 * range,
+        .Alphanumeric => 9 + 2 * range,
+        .Byte => if range == 0 { 8 } else { 16 },
+        .Kanji => 8 + 2 * range,
+        _ => 0,
+    }
+}
+
+/// One run of data in one mode.
+pub struct Segment {
+    pub mode: Mode
+    pub num_chars: u64 = 0
+    bits: Vec<u8> = []
+    parity: Vec<u8> = []
+}
+
+priv fn push_bits(mut bits: Vec<u8>, value: u32, count: u32) {
+    for i in 0..count { bits.push(((value >> (count - 1 - i)) & 1).to_u8()) }
+}
+
+priv fn chars_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+priv fn text_of(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { opentui.push_scalar(mut out, c) }
+    out
+}
+
+priv const ALPHANUMERIC: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $$%*+-./:"
+
+priv fn alphanumeric_index(c: u32) -> Option<u32> {
+    if c > 0x7f { return .None }
+    for i in 0..ALPHANUMERIC.len() {
+        if ALPHANUMERIC.byte(i).to_u32() == c { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn shift_jis_code(c: u32) -> Option<u32> {
+    if c <= 0x7f { .Some(c) } else { shift_jis_lookup(c) }
+}
+
+priv fn in_kanji_ranges(code: u32) -> bool {
+    (code >= 0x8140 && code <= 0x9ffc) || (code >= 0xe040 && code <= 0xebbf)
+}
+
+priv fn is_kanji_char(c: u32) -> bool {
+    if shift_jis_code(c) is .Some(code) { in_kanji_ranges(code) } else { false }
+}
+
+/// `text` in a character set.
+pub fn encode_text_bytes(text: str, encoding: ByteEncoding) -> Vec<u8> fails { Error } {
+    if encoding == ByteEncoding.Utf8 { return std.bytes.of_str(text) }
+    let out: Vec<u8> = []
+    for c in chars_of(text) {
+        if encoding == ByteEncoding.Iso8859_1 {
+            if c > 0xff { fail .NotEncodable { text: text_of([c]) } }
+            out.push(c.to_u8())
+        } else {
+            let .Some(code) = shift_jis_code(c) else { fail .NotEncodable { text: text_of([c]) } }
+            if code > 0xff { out.push((code >> 8).to_u8()) }
+            out.push((code & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+pub fn Segment.is_numeric(text: str) -> bool {
+    for c in chars_of(text) { if !is_digit(c) { return false } }
+    true
+}
+
+pub fn Segment.is_alphanumeric(text: str) -> bool {
+    for c in chars_of(text) { if alphanumeric_index(c) is .None { return false } }
+    true
+}
+
+pub fn Segment.is_kanji(text: str) -> bool {
+    for c in chars_of(text) { if !is_kanji_char(c) { return false } }
+    true
+}
+
+pub fn Segment.numeric(digits: str) -> Segment fails { Error } {
+    if !Segment.is_numeric(digits) { fail .Invalid { reason: "Numeric mode accepts digits only" } }
+    let bits: Vec<u8> = []
+    let at: u64 = 0
+    while at < digits.len() {
+        let n = std.num.min(digits.len() - at, 3)
+        let value: u32 = 0
+        for k in at..at + n { value = value * 10 + (digits.byte(k) - '0').to_u32() }
+        push_bits(mut bits, value, n.to_u32() * 3 + 1)
+        at += n
+    }
+    Segment { mode: Mode.Numeric, num_chars: digits.len(), bits, parity: std.bytes.of_str(digits) }
+}
+
+pub fn Segment.alphanumeric(text: str) -> Segment fails { Error } {
+    if !Segment.is_alphanumeric(text) { fail .Invalid { reason: "Alphanumeric mode accepts only: 0-9 A-Z space $$%*+-./:" } }
+    let bits: Vec<u8> = []
+    let codes: Vec<u32> = []
+    for c in chars_of(text) { codes.push(alphanumeric_index(c) ?? 0) }
+    let at: u64 = 0
+    while at + 2 <= codes.len() {
+        push_bits(mut bits, codes[at] * 45 + codes[at + 1], 11)
+        at += 2
+    }
+    if at < codes.len() { push_bits(mut bits, codes[at], 6) }
+    Segment { mode: Mode.Alphanumeric, num_chars: text.len(), bits, parity: std.bytes.of_str(text) }
+}
+
+pub fn Segment.bytes(data: [u8]) -> Segment {
+    let bits: Vec<u8> = Vec.with_capacity(data.len() * 8)
+    for b in data { push_bits(mut bits, b.to_u32(), 8) }
+    Segment { mode: Mode.Byte, num_chars: data.len(), bits, parity: data.to_vec() }
+}
+
+pub fn Segment.text(text: str, encoding: ByteEncoding) -> Segment fails { Error } {
+    Segment.bytes(encode_text_bytes(text, encoding)?)
+}
+
+pub fn Segment.kanji(text: str) -> Segment fails { Error } {
+    let data: Vec<u8> = []
+    for c in chars_of(text) {
+        if !is_kanji_char(c) { fail .NotEncodable { text: text_of([c]) } }
+        let code = shift_jis_code(c) ?? 0
+        data.push((code >> 8).to_u8())
+        data.push((code & 0xff).to_u8())
+    }
+    Segment.kanji_from_shift_jis(data)?
+}
+
+pub fn Segment.kanji_from_shift_jis(data: [u8]) -> Segment fails { Error } {
+    if data.len() % 2 != 0 { fail .Invalid { reason: "Kanji mode requires an even number of Shift JIS bytes" } }
+    let bits: Vec<u8> = []
+    for i in 0..data.len() / 2 {
+        let code = (data[i * 2].to_u32() << 8) | data[i * 2 + 1].to_u32()
+        if !in_kanji_ranges(code) { fail .Invalid { reason: "Shift JIS value is outside QR Kanji-mode ranges" } }
+        let from = code - (if code <= 0x9ffc { 0x8140u32 } else { 0xc140 })
+        push_bits(mut bits, (from >> 8) * 0xc0 + (from & 0xff), 13)
+    }
+    Segment { mode: Mode.Kanji, num_chars: data.len() / 2, bits, parity: data.to_vec() }
+}
+
+pub fn Segment.eci(assignment: u32) -> Segment fails { Error } {
+    if assignment >= 1_000_000 { fail .OutOfRange { what: "ECI assignment" } }
+    let bits: Vec<u8> = []
+    if assignment < 128 {
+        push_bits(mut bits, assignment, 8)
+    } else if assignment < 16_384 {
+        push_bits(mut bits, 0x8000 | assignment, 16)
+    } else {
+        push_bits(mut bits, 0xc0_0000 | assignment, 24)
+    }
+    Segment { mode: Mode.Eci, bits }
+}
+
+pub fn Segment.structured_append(position: u32, total: u32, parity: u8) -> Segment fails { Error } {
+    if total < 2 || total > 16 { fail .OutOfRange { what: "structured append total" } }
+    if position < 1 || position > total { fail .OutOfRange { what: "structured append position" } }
+    let bits: Vec<u8> = []
+    push_bits(mut bits, ((position - 1) << 4) | (total - 1), 8)
+    push_bits(mut bits, parity.to_u32(), 8)
+    Segment { mode: Mode.StructuredAppend, bits }
+}
+
+pub fn Segment.fnc1_first() -> Segment { Segment { mode: Mode.Fnc1First } }
+
+/// `application` is two digits or one Latin letter.
+pub fn Segment.fnc1_second(application: str) -> Segment fails { Error } {
+    let n = application.len()
+    let first: u32 = if n > 0 { application.byte(0).to_u32() } else { 0 }
+    let letter = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+    let value: u32 = 0
+    if n == 1 && letter {
+        value = first + 100
+    } else if n == 2 && Segment.is_numeric(application) {
+        value = (first - '0') * 10 + application.byte(1).to_u32() - '0'
+    } else {
+        fail .Invalid { reason: "FNC1 second-position application indicator must be two digits or one Latin letter" }
+    }
+    let bits: Vec<u8> = []
+    push_bits(mut bits, value, 8)
+    Segment { mode: Mode.Fnc1Second, bits }
+}
+
+/// The bits this segment takes in a symbol of `version`; huge when its length field overflows.
+pub fn Segment.total_bits(segment: Segment, version: u32) -> u64 {
+    if !segment.mode.has_count() { return 4 + segment.bits.len() }
+    let count_bits = segment.mode.count_bits(version)
+    if segment.num_chars >= (1u64 << count_bits.to_u64()) { return NEVER }
+    4 + count_bits.to_u64() + segment.bits.len()
+}
+
+priv fn eci_for(encoding: ByteEncoding, eci: Eci) -> Option<u32> {
+    match eci {
+        .Off => .None,
+        .Is(n) => .Some(n),
+        .Auto => match encoding {
+            .Utf8 => .Some(ECI_UTF_8),
+            .ShiftJis => .Some(ECI_SHIFT_JIS),
+            .Iso8859_1 => .None,
+        },
+    }
+}
+
+/// `text` as one segment in the densest mode that takes all of it.
+pub fn Segment.simple(text: str, encoding: ByteEncoding, eci: Eci, kanji: bool) -> Vec<Segment> fails { Error } {
+    let out: Vec<Segment> = []
+    if text.len() == 0 { return out }
+    if Segment.is_numeric(text) {
+        out.push(Segment.numeric(text)?)
+    } else if Segment.is_alphanumeric(text) {
+        out.push(Segment.alphanumeric(text)?)
+    } else if kanji && Segment.is_kanji(text) {
+        out.push(Segment.kanji(text)?)
+    } else {
+        let data = Segment.text(text, encoding)?
+        if eci_for(encoding, eci) is .Some(n) { out.push(Segment.eci(n)?) }
+        out.push(move data)
+    }
+    out
+}
+
+/// Where the best encoding of a prefix came from.
+@derive(Copy)
+priv struct Step {
+    from: u64 = 0
+    used: u64 = 0
+    mode: Mode = Mode.Byte
+}
+
+/// `text` split into the modes that take the fewest bits in a symbol of `version`.
+pub fn Segment.optimized(text: str, version: u32, encoding: ByteEncoding, eci: Eci, kanji: bool) -> Vec<Segment> fails { Error } {
+    if version < 1 || version > 40 { fail .OutOfRange { what: "version" } }
+    let out: Vec<Segment> = []
+    let chars = chars_of(text)
+    let n = chars.len()
+    if n == 0 { return out }
+    let sizes: Vec<u64> = []
+    for c in chars { sizes.push(encode_text_bytes(text_of([c]), encoding)?.len()) }
+    let assignment = eci_for(encoding, eci)
+    let eci_bits: u64 = 0
+    if assignment is .Some(a) { eci_bits = Segment.eci(a)?.total_bits(version) }
+
+    // best[used * (n + 1) + i]: the fewest bits for the first i characters, where `used` says
+    // whether byte mode, and so the ECI header, was needed.
+    let best: Vec<u64> = Vec.filled(2 * (n + 1), NEVER)
+    let steps: Vec<Step> = Vec.filled(2 * (n + 1), Step {})
+    best[0] = 0
+    for i in 0..n {
+        for used in 0..2u64 {
+            let base = best[used * (n + 1) + i]
+            if base >= NEVER { continue }
+            for mode in [Mode.Numeric, Mode.Alphanumeric, Mode.Kanji, Mode.Byte] {
+                if mode == Mode.Kanji && !kanji { continue }
+                let limit = 1u64 << mode.count_bits(version).to_u64()
+                let header = 4 + mode.count_bits(version).to_u64()
+                let count: u64 = 0
+                for j in i..n {
+                    let c = chars[j]
+                    let fits = match mode {
+                        .Numeric => is_digit(c),
+                        .Alphanumeric => alphanumeric_index(c).is_some(),
+                        .Kanji => is_kanji_char(c),
+                        _ => true,
+                    }
+                    if !fits { break }
+                    count += if mode == Mode.Byte { sizes[j] } else { 1 }
+                    if count >= limit { break }
+                    let data: u64 = match mode {
+                        .Numeric => count / 3 * 10 + (if count % 3 == 1 { 4u64 } else if count % 3 == 2 { 7 } else { 0 }),
+                        .Alphanumeric => count / 2 * 11 + count % 2 * 6,
+                        .Kanji => count * 13,
+                        _ => count * 8,
+                    }
+                    let to_used: u64 = if mode == Mode.Byte { 1 } else { used }
+                    let extra: u64 = if mode == Mode.Byte && used == 0 { eci_bits } else { 0 }
+                    let total = base + extra + header + data
+                    let slot = to_used * (n + 1) + j + 1
+                    if total < best[slot] {
+                        best[slot] = total
+                        steps[slot] = Step { from: i, used, mode }
+                    }
+                }
+            }
+        }
+    }
+    let used: u64 = if best[n] <= best[2 * n + 1] { 0 } else { 1 }
+    if best[used * (n + 1) + n] >= NEVER { fail .TooLong }
+    if used == 1 && assignment is .Some(a) { out.push(Segment.eci(a)?) }
+
+    let runs: Vec<(u64, u64, Mode)> = []
+    let end = n
+    while end > 0 {
+        let step = steps[used * (n + 1) + end]
+        runs.push((step.from, end, step.mode))
+        end = step.from
+        used = step.used
+    }
+    for k in 0..runs.len() {
+        let (from, to, mode) = runs[runs.len() - 1 - k]
+        let part = text_of(chars[from..to])
+        out.push(match mode {
+            .Numeric => Segment.numeric(part)?,
+            .Alphanumeric => Segment.alphanumeric(part)?,
+            .Kanji => Segment.kanji(part)?,
+            _ => Segment.text(part, encoding)?,
+        })
+    }
+    out
+}
+
+/// Text with `\NNNNNN` character set switches and `\\` for a backslash. Starts in ISO 8859-1.
+pub fn Segment.from_escaped(escaped: str) -> Vec<Segment> fails { Error } {
+    let out: Vec<Segment> = []
+    let encoding = ByteEncoding.Iso8859_1
+    let chars = chars_of(escaped)
+    let pending: Vec<u32> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            pending.push(chars[i])
+            i += 1
+            continue
+        }
+        if i + 1 < chars.len() && chars[i + 1] == '\\' {
+            pending.push('\\')
+            i += 2
+            continue
+        }
+        let assignment: u32 = 0
+        let digits: u64 = 0
+        while digits < 6 && i + 1 + digits < chars.len() && is_digit(chars[i + 1 + digits]) {
+            assignment = assignment * 10 + chars[i + 1 + digits] - '0'
+            digits += 1
+        }
+        if digits != 6 {
+            fail .Invalid { reason: "A backslash must be followed by six digits or another backslash" }
+        }
+        if pending.len() > 0 { out.push(Segment.text(text_of(pending), encoding)?) }
+        pending.clear()
+        out.push(Segment.eci(assignment)?)
+        if assignment == ECI_ISO_8859_1 { encoding = ByteEncoding.Iso8859_1 }
+        if assignment == ECI_SHIFT_JIS { encoding = ByteEncoding.ShiftJis }
+        if assignment == ECI_UTF_8 { encoding = ByteEncoding.Utf8 }
+        i += 7
+    }
+    if pending.len() > 0 { out.push(Segment.text(text_of(pending), encoding)?) }
+    out
+}

@@ -1,0 +1,110 @@
+namespace opentui.video
+
+layer OnlyVideo = { std.sys.Host, opentui.audio.Mixer }
+
+const FILE: str = "video/fixtures/two.mp4"
+
+struct Stage {
+    ui: opentui.Ui
+    images: opentui.images.Images
+}
+
+fn stage() -> Stage { Stage { ui: opentui.Ui.new(32, 9), images: opentui.images.Images.new() } }
+
+fn full() -> opentui.images.ImageOptions {
+    .{ layout: .{ width: opentui.percent(100.0), height: opentui.percent(100.0) }, fit: .Fill }
+}
+
+/// Updates until something other than `Nothing` happens, for at most five seconds.
+fn step(mut s: Stage, mut v: Video) -> Progress needs { std.sys.Process, std.sys.Clock, opentui.audio.Mixer } {
+    for _ in 0..1000 {
+        s.images.sync(mut s.ui)
+        let p = v.update(s.ui, mut s.images)
+        if p != Progress.Nothing {
+            s.images.sync(mut s.ui)
+            return p
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .Nothing
+}
+
+fn color(s: Stage) -> str {
+    let c = s.ui.buffer.get(5, 4).fg
+    if c.r > 200 && c.b < 50 { "red" } else if c.b > 200 && c.r < 50 { "blue" } else { "other" }
+}
+
+test "probe output, with a phone's rotation" {
+    let m = parse_probe("stream|codec_type=audio|avg_frame_rate=0/0\nstream|codec_type=video|width=640|height=360|avg_frame_rate=30000/1001|side_datum/display_matrix:rotation=-90\nformat|duration=1.500000\n") ?? Metadata { width: 0, height: 0, fps_num: 0, fps_den: 0, duration_ms: 0, has_audio: false }
+    assert m == Metadata { width: 360, height: 640, fps_num: 30000, fps_den: 1001, duration_ms: 1500, has_audio: true }
+    assert parse_probe("format|duration=1.0\n").is_none()
+}
+
+test "shows its first frame, seeks while paused, plays to the end and starts over" {
+    provide { OnlyVideo } {
+        let s = stage()
+        let v = Video.open(mut s.ui, mut s.images, s.ui.root(), FILE, .{ image: full(), audio: false })?
+        assert v.metadata.width == 64 && v.metadata.duration_ms >= 2000 && v.metadata.has_audio
+        assert step(mut s, mut v) == Progress.Frame
+        assert color(s) == "red" && !v.is_playing()
+        v.seek_ms(1500)
+        assert step(mut s, mut v) == Progress.Frame
+        assert color(s) == "blue" && v.current_ms() == 1500
+        v.seek_ms(99_000)
+        assert v.current_ms() == v.metadata.duration_ms
+        assert step(mut s, mut v) == Progress.Frame
+        assert color(s) == "blue"
+        v.seek_ms(800)
+        v.play()
+        let last = Progress.Nothing
+        while last != Progress.Ended && last != Progress.Failed { last = step(mut s, mut v) }
+        assert last == Progress.Ended && v.is_ended() && color(s) == "blue"
+        let (shown, dropped) = v.frame_counts()
+        assert shown + dropped >= 12
+        v.play()
+        assert v.current_ms() < 100
+        assert step(mut s, mut v) == Progress.Frame
+        assert color(s) == "red"
+        v.close()
+    }
+}
+
+test "loops, and pausing holds the time" {
+    provide { OnlyVideo } {
+        let s = stage()
+        let v = Video.open(mut s.ui, mut s.images, s.ui.root(), FILE, .{ image: full(), audio: false, loop_video: true, autoplay: true })?
+        v.seek_ms(1800)
+        for _ in 0..30 {
+            let _ = step(mut s, mut v)
+            if v.current_ms() < 1000 { break }
+        }
+        assert v.is_playing() && v.current_ms() < 1000
+        v.pause()
+        let held = v.current_ms()
+        std.sys.Clock.sleep(std.time.millis(30))
+        assert v.current_ms() == held
+        v.close()
+    }
+}
+
+test "a file that is no video says why" {
+    provide { OnlyVideo } {
+        let s = stage()
+        let why = ""
+        try {
+            let v = Video.open(mut s.ui, mut s.images, s.ui.root(), "video/package.blood", .{})?
+            v.close()
+        } catch { e => { why = "$e" } }
+        assert why.contains("Open")
+    }
+}
+
+test "quality steps down under load and back up after a calm run" {
+    let q = Quality {}
+    for _ in 0..4 { q.sample(80_000, 33_000) }
+    assert q.tier == 1 && q.scale() == 0.75
+    for _ in 0..200 { q.sample(5_000, 33_000) }
+    assert q.tier == 0
+    for _ in 0..80 { q.sample(80_000, 33_000) }
+    assert q.tier > 0 && q.recovery == 240
+}

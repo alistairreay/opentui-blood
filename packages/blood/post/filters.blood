@@ -1,0 +1,263 @@
+/// One-shot filters over a buffer's colours. Ported from `packages/core/src/post/filters.ts` and
+/// the colour matrix in `packages/native/src/buffer-methods.zig`.
+namespace post
+
+// A matrix is sixteen coefficients in rows: red, green, blue and alpha out, each from red, green, blue and alpha in.
+
+/// Which of a cell's colours a matrix changes.
+@derive(Copy, Eq, Show)
+pub enum Target { Foreground, Background, Both }
+
+/// How strongly a matrix applies at one cell; 0 leaves it alone.
+@derive(Copy, Eq, Show)
+pub struct MaskCell {
+    pub x: u32
+    pub y: u32
+    pub strength: f32
+}
+
+/// Seedable stand-in for `Math.random` (mulberry32), so an effect can be replayed.
+pub struct Random { state: u32 }
+
+pub fn Random.new(seed: u32) -> Random { Random { state: seed } }
+
+/// The next number, at least 0 and below 1.
+@overflow(wrap)
+pub fn Random.unit(mut r: Random) -> f64 {
+    r.state = r.state + 0x6d2b_79f5
+    let a = r.state
+    let t: u32 = (a ^ (a >> 15)) * (a | 1)
+    t = (t + (t ^ (t >> 7)) * (t | 61)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+/// 0 to 1 as a byte, rounded; anything not finite is 0.
+@inline
+fn to_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0 }
+    if v >= 1.0 { return 255 }
+    (v * 255.0 + 0.5).to_u8()
+}
+
+@inline
+fn channel(v: u8) -> f64 { v.to_f64() / 255.0 }
+
+@inline
+fn with_rgb(old: opentui.Rgba, r: f64, g: f64, b: f64) -> opentui.Rgba {
+    opentui.Rgba { r: to_u8(r), g: to_u8(g), b: to_u8(b), a: old.a }
+}
+
+@inline
+fn luminance(c: opentui.Rgba) -> f64 { 0.299 * channel(c.r) + 0.587 * channel(c.g) + 0.114 * channel(c.b) }
+
+@inline
+fn byte_of(v: f32) -> u8 {
+    if !std.f32.is_finite(v) || v <= 0.0 { return 0 }
+    if v >= 1.0 { return 255 }
+    let scaled = v * 255.0
+    let whole = std.f32.floor(scaled)
+    (if scaled - whole >= 0.5 { whole + 1.0 } else { whole }).to_u8()
+}
+
+@inline
+fn transform(m: [f32; 16], c: opentui.Rgba, strength: f32) -> opentui.Rgba {
+    let r = c.r.to_f32() / 255.0
+    let g = c.g.to_f32() / 255.0
+    let b = c.b.to_f32() / 255.0
+    let a = c.a.to_f32() / 255.0
+    let nr = m[0] * r + m[1] * g + m[2] * b + m[3] * a
+    let ng = m[4] * r + m[5] * g + m[6] * b + m[7] * a
+    let nb = m[8] * r + m[9] * g + m[10] * b + m[11] * a
+    let na = m[12] * r + m[13] * g + m[14] * b + m[15] * a
+    opentui.Rgba {
+        r: byte_of(r + (nr - r) * strength),
+        g: byte_of(g + (ng - g) * strength),
+        b: byte_of(b + (nb - b) * strength),
+        a: byte_of(a + (na - a) * strength),
+    }
+}
+
+@inline
+fn transform_cell(mut cell: opentui.Cell, m: [f32; 16], strength: f32, target: Target) {
+    if target != Target.Background { cell.fg = transform(m, cell.fg, strength) }
+    if target != Target.Foreground { cell.bg = transform(m, cell.bg, strength) }
+}
+
+/// Applies `matrix` to the cells of `mask`, each by its own strength times `strength`.
+pub fn color_matrix(mut b: opentui.Buffer, matrix: [f32; 16], mask: [MaskCell], strength: f32 = 1.0, target: Target = Target.Both) {
+    if !std.f32.is_finite(strength) { return }
+    for m in mask {
+        let s = m.strength * strength
+        if m.x >= b.width || m.y >= b.height || s == 0.0 || !std.f32.is_finite(s) { continue }
+        transform_cell(mut b.cells[m.y.to_u64() * b.width.to_u64() + m.x.to_u64()], matrix, s, target)
+    }
+}
+
+/// Applies `matrix` to every cell, blended with the old colours by `strength`.
+pub fn color_matrix_uniform(mut b: opentui.Buffer, matrix: [f32; 16], strength: f32 = 1.0, target: Target = Target.Both) {
+    if strength == 0.0 || !std.f32.is_finite(strength) { return }
+    for i in 0..b.cells.len() { transform_cell(mut b.cells[i], matrix, strength, target) }
+}
+
+fn masked_or_uniform(mut b: opentui.Buffer, matrix: [f32; 16], mask: [MaskCell]) {
+    if mask.len() == 0 {
+        color_matrix_uniform(mut b, matrix)
+    } else {
+        color_matrix(mut b, matrix, mask)
+    }
+}
+
+fn gain_matrix(gain: f32) -> [f32; 16] {
+    [gain, 0.0, 0.0, 0.0, 0.0, gain, 0.0, 0.0, 0.0, 0.0, gain, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+/// Darkens the background of every `step`th row to `strength` of its brightness.
+pub fn apply_scanlines(mut b: opentui.Buffer, strength: f64 = 0.8, step: u32 = 2) {
+    if strength == 1.0 || step < 1 { return }
+    let matrix = gain_matrix(strength.to_f32())
+    for y in 0..b.height {
+        if y % step != 0 { continue }
+        let row = y.to_u64() * b.width.to_u64()
+        for x in 0..b.width.to_u64() { transform_cell(mut b.cells[row + x], matrix, 1.0, Target.Background) }
+    }
+}
+
+/// Inverts the colours; `strength` below 1 blends with the original.
+pub fn apply_invert(mut b: opentui.Buffer, strength: f64 = 1.0) {
+    color_matrix_uniform(mut b, INVERT_MATRIX, strength.to_f32())
+}
+
+/// Brightens or dims each cell by a random amount up to `strength`.
+pub fn apply_noise(mut b: opentui.Buffer, mut random: Random, strength: f64 = 0.1) {
+    if strength == 0.0 { return }
+    let matrix = gain_matrix((1.0 + strength).to_f32())
+    for i in 0..b.cells.len() {
+        let s = ((random.unit() - 0.5) * 2.0).to_f32()
+        if s != 0.0 { transform_cell(mut b.cells[i], matrix, s, Target.Both) }
+    }
+}
+
+/// Pulls the red and blue of the text apart, more so toward the edges.
+pub fn apply_chromatic_aberration(mut b: opentui.Buffer, strength: f64 = 1.0) {
+    let width = b.width.to_u64()
+    if width == 0 { return }
+    let cx = b.width.to_f64() / 2.0
+    let cy = b.height.to_f64() / 2.0
+    let last = b.width.to_i64() - 1
+    let source: Vec<opentui.Rgba> = Vec.with_capacity(width)
+    for y in 0..b.height {
+        let row = y.to_u64() * width
+        source.clear()
+        for x in 0..width { source.push(b.cells[row + x].fg) }
+        let dy = y.to_f64() - cy
+        for x in 0..width {
+            let dx = x.to_f64() - cx
+            let shift = std.f64.floor((dx * dx + dy * dy).sqrt() / std.f64.max(cx, cy) * strength + 0.5).to_i64()
+            let red = std.num.clamp(x.to_i64() - shift, 0, last).to_u64()
+            let blue = std.num.clamp(x.to_i64() + shift, 0, last).to_u64()
+            let old = source[x]
+            b.cells[row + x].fg = opentui.Rgba { r: source[red].r, g: old.g, b: source[blue].b, a: old.a }
+        }
+    }
+}
+
+/// The characters `apply_ascii_art` uses, from dark to bright.
+pub const ASCII_RAMP: str = r##" .'`^"",:;Il!i><~+_-?][}{1)(|\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"##
+
+fn solid_matrix(c: opentui.Rgba) -> [f32; 16] {
+    [
+        0.0, 0.0, 0.0, c.r.to_f32() / 255.0, 0.0, 0.0, 0.0, c.g.to_f32() / 255.0,
+        0.0, 0.0, 0.0, c.b.to_f32() / 255.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// Replaces every cell with a character as dense as its background is bright. `ramp` must be ASCII.
+pub fn apply_ascii_art(mut b: opentui.Buffer, ramp: str = ASCII_RAMP, fg: opentui.Rgba = opentui.WHITE, bg: opentui.Rgba = opentui.BLACK) {
+    let n = ramp.len()
+    if n == 0 { return }
+    for i in 0..b.cells.len() {
+        let at = (luminance(b.cells[i].bg) * n.to_f64()).to_u64()
+        b.cells[i].ch = ramp.byte(std.num.min(at, n - 1)).to_u32()
+    }
+    color_matrix_uniform(mut b, solid_matrix(fg), 1.0, Target.Foreground)
+    color_matrix_uniform(mut b, solid_matrix(bg), 1.0, Target.Background)
+}
+
+/// Adds `brightness` to every channel, only at the cells of `mask` if it has any.
+pub fn apply_brightness(mut b: opentui.Buffer, brightness: f64, mask: [MaskCell] = []) {
+    if brightness == 0.0 { return }
+    let v = brightness.to_f32()
+    masked_or_uniform(mut b, [1.0, 0.0, 0.0, v, 0.0, 1.0, 0.0, v, 0.0, 0.0, 1.0, v, 0.0, 0.0, 0.0, 1.0], mask)
+}
+
+/// Multiplies every channel by `gain`, only at the cells of `mask` if it has any.
+pub fn apply_gain(mut b: opentui.Buffer, gain: f64, mask: [MaskCell] = []) {
+    if gain == 1.0 { return }
+    masked_or_uniform(mut b, gain_matrix(std.f64.max(0.0, gain).to_f32()), mask)
+}
+
+/// Changes the saturation: 0 is gray, 1 no change. As in OpenTUI, exactly 0 also does nothing;
+/// use `GRAYSCALE_MATRIX` for gray.
+pub fn apply_saturation(mut b: opentui.Buffer, strength: f64, mask: [MaskCell] = []) {
+    if strength == 1.0 || strength == 0.0 { return }
+    let s = std.f64.max(0.0, strength)
+    let r = 0.299 * (1.0 - s)
+    let g = 0.587 * (1.0 - s)
+    let u = 0.114 * (1.0 - s)
+    let matrix: [f32; 16] = [
+        (r + s).to_f32(), g.to_f32(), u.to_f32(), 0.0,
+        r.to_f32(), (g + s).to_f32(), u.to_f32(), 0.0,
+        r.to_f32(), g.to_f32(), (u + s).to_f32(), 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    masked_or_uniform(mut b, matrix, mask)
+}
+
+priv struct Bright { x: i64, y: i64, intensity: f64 }
+
+/// Light bleeding out of bright cells.
+pub struct BloomEffect {
+    pub threshold: f64
+    pub strength: f64
+    pub radius: u32
+}
+
+pub fn BloomEffect.new(threshold: f64 = 0.8, strength: f64 = 0.2, radius: u32 = 2) -> BloomEffect {
+    BloomEffect { threshold, strength, radius }
+}
+
+@inline
+fn add_light(c: opentui.Rgba, amount: f64) -> opentui.Rgba {
+    with_rgb(c, channel(c.r) + amount, channel(c.g) + amount, channel(c.b) + amount)
+}
+
+pub fn BloomEffect.apply(e: BloomEffect, mut b: opentui.Buffer) {
+    let threshold = std.f64.clamp(e.threshold, 0.0, 1.0)
+    if e.strength <= 0.0 || e.radius == 0 { return }
+    let width = b.width.to_i64()
+    let height = b.height.to_i64()
+    let found: Vec<Bright> = []
+    for y in 0..height {
+        for x in 0..width {
+            let cell = b.cells[(y * width + x).to_u64()]
+            let lum = std.f64.max(luminance(cell.fg), luminance(cell.bg))
+            if lum > threshold { found.push(Bright { x, y, intensity: (lum - threshold) / (1.0 - threshold + 0.000001) }) }
+        }
+    }
+    let radius = e.radius.to_i64()
+    let radius_sq = radius * radius
+    for p in found {
+        for ky in -radius..=radius {
+            for kx in -radius..=radius {
+                let x = p.x + kx
+                let y = p.y + ky
+                let dist = kx * kx + ky * ky
+                if dist == 0 || dist > radius_sq || x < 0 || x >= width || y < 0 || y >= height { continue }
+                let amount = p.intensity * e.strength * (1.0 - dist.to_f64() / radius_sq.to_f64())
+                let i = (y * width + x).to_u64()
+                b.cells[i].fg = add_light(b.cells[i].fg, amount)
+                b.cells[i].bg = add_light(b.cells[i].bg, amount)
+            }
+        }
+    }
+}

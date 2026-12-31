@@ -1,0 +1,115 @@
+/// Colour matrices for `color_matrix`: four rows (red, green, blue, alpha out) of four coefficients.
+/// Generated from the values in `packages/core/src/post/matrices.ts`.
+namespace post
+
+/// Sepia tone.
+pub const SEPIA_MATRIX: [f32; 16] = [
+    0.393, 0.769, 0.189, 0.0,
+    0.349, 0.686, 0.168, 0.0,
+    0.272, 0.534, 0.131, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// How colours look with red-blindness.
+pub const PROTANOPIA_SIM_MATRIX: [f32; 16] = [
+    0.567, 0.433, 0.0, 0.0,
+    0.558, 0.442, 0.0, 0.0,
+    0.0, 0.242, 0.758, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// How colours look with green-blindness.
+pub const DEUTERANOPIA_SIM_MATRIX: [f32; 16] = [
+    0.625, 0.375, 0.0, 0.0,
+    0.7, 0.3, 0.0, 0.0,
+    0.0, 0.3, 0.7, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// How colours look with blue-blindness.
+pub const TRITANOPIA_SIM_MATRIX: [f32; 16] = [
+    0.95, 0.05, 0.0, 0.0,
+    0.0, 0.433, 0.567, 0.0,
+    0.0, 0.475, 0.525, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// How colours look with complete colour blindness.
+pub const ACHROMATOPSIA_MATRIX: [f32; 16] = [
+    0.299, 0.587, 0.114, 0.0,
+    0.299, 0.587, 0.114, 0.0,
+    0.299, 0.587, 0.114, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Shifts colours to be easier to tell apart with red-blindness.
+pub const PROTANOPIA_COMP_MATRIX: [f32; 16] = [
+    1.0, 0.2, 0.0, 0.0,
+    0.0, 0.9, 0.1, 0.0,
+    0.0, 0.1, 0.9, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Shifts colours to be easier to tell apart with green-blindness.
+pub const DEUTERANOPIA_COMP_MATRIX: [f32; 16] = [
+    0.9, 0.1, 0.0, 0.0,
+    0.2, 0.8, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Shifts colours to be easier to tell apart with blue-blindness.
+pub const TRITANOPIA_COMP_MATRIX: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 0.9, 0.1, 0.0,
+    0.1, 0.0, 0.9, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Boosted reds and greens, like early colour film.
+pub const TECHNICOLOR_MATRIX: [f32; 16] = [
+    1.5, -0.2, -0.3, 0.0,
+    -0.3, 1.4, -0.1, 0.0,
+    -0.2, -0.2, 1.4, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// A partial negative.
+pub const SOLARIZATION_MATRIX: [f32; 16] = [
+    -0.5, 0.5, 0.5, 0.0,
+    0.5, -0.5, 0.5, 0.0,
+    0.5, 0.5, -0.5, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Neon: green suppressed, red pushed toward magenta.
+pub const SYNTHWAVE_MATRIX: [f32; 16] = [
+    1.0, 0.0, 0.25, 0.0,
+    0.1, 0.1, 0.1, 0.0,
+    0.25, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Luminance in the green channel only.
+pub const GREENSCALE_MATRIX: [f32; 16] = [
+    0.0, 0.0, 0.0, 0.0,
+    0.299, 0.587, 0.114, 0.0,
+    0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Luminance in every channel.
+pub const GRAYSCALE_MATRIX: [f32; 16] = [
+    0.299, 0.587, 0.114, 0.0,
+    0.299, 0.587, 0.114, 0.0,
+    0.299, 0.587, 0.114, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// A photographic negative.
+pub const INVERT_MATRIX: [f32; 16] = [
+    -1.0, 0.0, 0.0, 1.0,
+    0.0, -1.0, 0.0, 1.0,
+    0.0, 0.0, -1.0, 1.0,
+    0.0, 0.0, 0.0, 1.0,
+]

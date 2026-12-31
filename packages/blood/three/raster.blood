@@ -1,0 +1,270 @@
+/// Triangles to pixels: clipping, depth, textures and light. Runs on the CPU, where OpenTUI's
+/// `ThreeCliRenderer` uses WebGPU; the lighting follows three.js's Lambert and Phong shaders.
+namespace three
+
+/// The picture being drawn: `pixels` and `depth` in rows from the top.
+pub struct Target {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<opentui.Rgba>
+    pub depth: Vec<f32>
+}
+
+/// A corner on its way to the screen.
+@derive(Copy)
+struct Corner {
+    clip: math.Vec4
+    world: math.Vec3
+    normal: math.Vec3
+    uv: math.Vec2
+}
+
+fn Corner.lerp(a: Corner, b: Corner, t: f32) -> Corner {
+    Corner {
+        clip: a.clip.lerp(b.clip, t), world: a.world.lerp(b.world, t),
+        normal: a.normal.lerp(b.normal, t), uv: a.uv.lerp(b.uv, t),
+    }
+}
+
+/// A light in world space. `at` points toward a directional light.
+@derive(Copy)
+struct Lamp {
+    point: bool
+    at: math.Vec3
+    color: math.Vec3
+    distance: f32
+    decay: f32
+}
+
+struct Lights {
+    ambient: math.Vec3
+    lamps: Vec<Lamp>
+}
+
+/// Where the viewer is, or which way it looks if `parallel`.
+@derive(Copy)
+struct Eye {
+    position: math.Vec3
+    back: math.Vec3
+    parallel: bool
+}
+
+/// How far outside the screen corners may lie, in screens; beyond it triangles are cut.
+priv const GUARD: f32 = 8.0
+priv const INV_PI: f32 = 0.31830988618
+
+/// How far inside clip plane `k` a corner is.
+@inline
+fn inside(k: u32, c: math.Vec4) -> f32 {
+    match k {
+        0 => c.z, 1 => GUARD * c.w + c.x, 2 => GUARD * c.w - c.x, 3 => GUARD * c.w + c.y, _ => GUARD * c.w - c.y,
+    }
+}
+
+/// Whether all three corners are beyond the same edge of the view.
+fn outside(a: math.Vec4, b: math.Vec4, c: math.Vec4) -> bool {
+    (a.x > a.w && b.x > b.w && c.x > c.w) || (a.x < -a.w && b.x < -b.w && c.x < -c.w) ||
+        (a.y > a.w && b.y > b.w && c.y > c.w) || (a.y < -a.w && b.y < -b.w && c.y < -c.w) ||
+        (a.z > a.w && b.z > b.w && c.z > c.w) || (a.z < 0.0 && b.z < 0.0 && c.z < 0.0)
+}
+
+fn fits(c: math.Vec4) -> bool {
+    let g = GUARD * c.w
+    c.z >= 0.0 && c.w > 0.0 && c.x >= -g && c.x <= g && c.y >= -g && c.y <= g
+}
+
+/// Cuts and draws one triangle. `flipped` is set when the object is mirrored.
+fn Target.triangle(mut t: Target, textures: Vec<Texture>, m: Material, lights: Lights, eye: Eye, flipped: bool, a: Corner, b: Corner, c: Corner) {
+    if outside(a.clip, b.clip, c.clip) { return }
+    if fits(a.clip) && fits(b.clip) && fits(c.clip) {
+        t.fill(textures, m, lights, eye, flipped, a, b, c)
+        return
+    }
+    let poly: Vec<Corner> = [a, b, c]
+    for k in 0..5u32 {
+        let next: Vec<Corner> = Vec.with_capacity(poly.len() + 1)
+        for i in 0..poly.len() {
+            let from = poly[i]
+            let to = poly[if i + 1 == poly.len() { 0 } else { i + 1 }]
+            let d0 = inside(k, from.clip)
+            let d1 = inside(k, to.clip)
+            if d0 >= 0.0 { next.push(from) }
+            if (d0 >= 0.0) != (d1 >= 0.0) { next.push(from.lerp(to, d0 / (d0 - d1))) }
+        }
+        poly = move next
+        if poly.len() < 3 { return }
+    }
+    for i in 1..poly.len() - 1 { t.fill(textures, m, lights, eye, flipped, poly[0], poly[i], poly[i + 1]) }
+}
+
+/// A screen position in 1/256ths of a pixel, so that triangles sharing an edge meet exactly.
+@inline
+fn snap(v: f32) -> i64 { std.f32.floor(v * 256.0 + 0.5).to_i64() }
+
+/// Which pixels exactly on an edge belong to it: those on a top or left edge.
+@inline
+fn edge_bias(dx: i64, dy: i64) -> i64 { if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 } }
+
+@overflow(wrap)
+fn Target.fill(mut t: Target, textures: Vec<Texture>, m: Material, lights: Lights, eye: Eye, flipped: bool, a: Corner, b0: Corner, c0: Corner) {
+    if a.clip.w <= 0.0 || b0.clip.w <= 0.0 || c0.clip.w <= 0.0 { return }
+    let half_w = t.width.to_f32() * 0.5
+    let half_h = t.height.to_f32() * 0.5
+    let ia = 1.0 / a.clip.w
+    let ax = snap((a.clip.x * ia + 1.0) * half_w)
+    let ay = snap((1.0 - a.clip.y * ia) * half_h)
+    let ib = 1.0 / b0.clip.w
+    let ic = 1.0 / c0.clip.w
+    let bx = snap((b0.clip.x * ib + 1.0) * half_w)
+    let by = snap((1.0 - b0.clip.y * ib) * half_h)
+    let cx = snap((c0.clip.x * ic + 1.0) * half_w)
+    let cy = snap((1.0 - c0.clip.y * ic) * half_h)
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area == 0 { return }
+    // Screen y points down, so a counter-clockwise triangle has a negative area.
+    let front = (area < 0) != flipped
+    if (m.side == Side.Front && !front) || (m.side == Side.Back && front) { return }
+    // From here on the corners run clockwise on screen, whatever they were.
+    let b = b0
+    let c = c0
+    if area < 0 {
+        area = -area
+        std.mem.swap(mut b, mut c)
+        std.mem.swap(mut bx, mut cx)
+        std.mem.swap(mut by, mut cy)
+        std.mem.swap(mut ib, mut ic)
+    }
+    let x0 = std.num.max((std.num.min(ax, std.num.min(bx, cx)) - 128) >> 8, 0)
+    let y0 = std.num.max((std.num.min(ay, std.num.min(by, cy)) - 128) >> 8, 0)
+    let x1 = std.num.min((std.num.max(ax, std.num.max(bx, cx)) + 128) >> 8, t.width.to_i64() - 1)
+    let y1 = std.num.min((std.num.max(ay, std.num.max(by, cy)) + 128) >> 8, t.height.to_i64() - 1)
+    if x1 < x0 || y1 < y0 { return }
+
+    let flat = if m.flat_shading && m.shading != Shading.Basic {
+        let n = b.world.sub(a.world).cross(c.world.sub(a.world)).normalize_or_zero()
+        let toward = if eye.parallel { eye.back } else { eye.position.sub(a.world) }
+        if n.dot(toward) < 0.0 { n.neg() } else { n }
+    } else {
+        math.Vec3.ZERO
+    }
+    let turn: f32 = if front { 1.0 } else { -1.0 }
+    let inv_area = 1.0 / area.to_f32()
+    let za = a.clip.z * ia
+    let zb = b.clip.z * ib - za
+    let zc = c.clip.z * ic - za
+    // Edge functions: positive inside, growing by a fixed step per pixel.
+    let sx_a = -(cy - by)
+    let sx_b = -(ay - cy)
+    let sx_c = -(by - ay)
+    let bias_a = edge_bias(cx - bx, cy - by)
+    let bias_b = edge_bias(ax - cx, ay - cy)
+    let bias_c = edge_bias(bx - ax, by - ay)
+    let px = x0 * 256 + 128
+    for y in y0..=y1 {
+        let py = y * 256 + 128
+        let ea = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+        let eb = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+        let ec = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        let row = (y * t.width.to_i64()).to_u64()
+        for x in x0..=x1 {
+            let hit = ((ea + bias_a) | (eb + bias_b) | (ec + bias_c)) >= 0
+            let lb = eb.to_f32() * inv_area
+            let lc = ec.to_f32() * inv_area
+            ea += sx_a * 256
+            eb += sx_b * 256
+            ec += sx_c * 256
+            if !hit { continue }
+            let z = za + lb * zb + lc * zc
+            let at = row + x.to_u64()
+            if z > 1.0 || (m.depth_test && z > t.depth[at]) { continue }
+            let la = 1.0 - lb - lc
+            let w = 1.0 / (la * ia + lb * ib + lc * ic)
+            let pb = lb * ib * w
+            let pc = lc * ic * w
+            let pa = 1.0 - pb - pc
+            let base = math.Vec4.new(m.color.x, m.color.y, m.color.z, m.opacity)
+            if m.map is .Some(id) {
+                let u = (a.uv.x * pa + b.uv.x * pb + c.uv.x * pc) * m.uv_repeat.x + m.uv_offset.x
+                let v = (a.uv.y * pa + b.uv.y * pb + c.uv.y * pc) * m.uv_repeat.y + m.uv_offset.y
+                base = base.mul(textures[id.index.to_u64()].sample(u, v))
+            }
+            if m.alpha_test > 0.0 && base.w <= m.alpha_test { continue }
+            let rgb = base.truncate()
+            if m.shading != Shading.Basic {
+                let world = a.world.scale(pa).add(b.world.scale(pb)).add(c.world.scale(pc))
+                let normal = if m.flat_shading {
+                    flat
+                } else {
+                    unit(a.normal.scale(pa).add(b.normal.scale(pb)).add(c.normal.scale(pc))).scale(turn)
+                }
+                rgb = light(rgb, m, lights, eye, world, normal)
+            }
+            if m.depth_write { t.depth[at] = z }
+            t.pixels[at] = if m.transparent { over(rgb, base.w, t.pixels[at]) } else { opentui.rgb(pack(rgb.x), pack(rgb.y), pack(rgb.z)) }
+        }
+    }
+}
+
+@inline
+fn unit(v: math.Vec3) -> math.Vec3 {
+    let n = v.length_sq()
+    if n > 0.0 { v.scale(1.0 / std.f32.sqrt(n)) } else { v }
+}
+
+@inline
+fn pack(v: f32) -> u8 { (std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+@inline
+fn over(rgb: math.Vec3, alpha: f32, below: opentui.Rgba) -> opentui.Rgba {
+    let a = std.f32.clamp(alpha, 0.0, 1.0)
+    let d = unpack(below)
+    let rest = 1.0 - a
+    opentui.Rgba {
+        r: pack(std.f32.clamp(rgb.x, 0.0, 1.0) * a + d.x * rest),
+        g: pack(std.f32.clamp(rgb.y, 0.0, 1.0) * a + d.y * rest),
+        b: pack(std.f32.clamp(rgb.z, 0.0, 1.0) * a + d.z * rest),
+        a: pack(a + d.w * rest),
+    }
+}
+
+/// Lambert's matte light plus, for `Phong`, Blinn-Phong highlights.
+fn light(base: math.Vec3, m: Material, lights: Lights, eye: Eye, world: math.Vec3, normal: math.Vec3) -> math.Vec3 {
+    let diffuse = lights.ambient
+    let shine = math.Vec3.ZERO
+    let view = if eye.parallel { eye.back } else { unit(eye.position.sub(world)) }
+    for lamp in lights.lamps {
+        let toward = lamp.at
+        let color = lamp.color
+        if lamp.point {
+            let to = lamp.at.sub(world)
+            let far = std.f32.sqrt(to.length_sq())
+            if far <= 0.0 { continue }
+            toward = to.scale(1.0 / far)
+            color = color.scale(fade_with(far, lamp.distance, lamp.decay))
+        }
+        let facing = normal.dot(toward)
+        if facing <= 0.0 { continue }
+        let arriving = color.scale(facing)
+        diffuse = diffuse.add(arriving)
+        if m.shading == Shading.Phong {
+            let half = unit(toward.add(view))
+            let nh = std.f32.clamp(normal.dot(half), 0.0, 1.0)
+            let vh = std.f32.clamp(view.dot(half), 0.0, 1.0)
+            let fresnel = std.f32.exp2((-5.55473 * vh - 6.98316) * vh)
+            let lobe = 0.25 * INV_PI * (m.shininess * 0.5 + 1.0) * std.f32.pow(nh, m.shininess)
+            let f = m.specular.scale(1.0 - fresnel).add(math.Vec3.splat(fresnel))
+            shine = shine.add(arriving.mul(f).scale(lobe))
+        }
+    }
+    base.mul(diffuse).scale(INV_PI).add(shine).add(m.emissive)
+}
+
+/// How much of a point light is left at distance `d`.
+@inline
+fn fade_with(d: f32, cutoff: f32, decay: f32) -> f32 {
+    let falloff = 1.0 / std.f32.max(if decay == 2.0 { d * d } else { std.f32.pow(d, decay) }, 0.01)
+    if cutoff <= 0.0 { return falloff }
+    let r = d / cutoff
+    let edge = std.f32.clamp(1.0 - r * r * r * r, 0.0, 1.0)
+    falloff * edge * edge
+}

@@ -1,0 +1,67 @@
+/// Times what `bench.ts` times with the original: `blood build media_parity.bench.main --release`.
+/// Give it a PNG, a JPEG and an MP3 file.
+namespace media_parity.bench
+
+fn median_us(mut times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2] / 1000
+}
+
+fn frames(width: u32, height: u32) -> u64 fails { opentui.images.PictureError } {
+    let ui = opentui.Ui.new(width, height)
+    let pictures = opentui.images.Images.new()
+    let node = pictures.image(mut ui, ui.root(), .{ fit: .Fill, layout: .{ width: opentui.percent(100.0), height: opentui.percent(100.0) } })
+    let times: Vec<u64> = []
+    for i in 0..220u32 {
+        let pixels: Vec<u8> = Vec.with_capacity(640 * 360 * 4)
+        for at in 0..640 * 360u32 {
+            pixels.push(((at + i) & 255).to_u8())
+            pixels.push(((at / 640 + i) & 255).to_u8())
+            pixels.push((i & 255).to_u8())
+            pixels.push(255)
+        }
+        let start = std.perf.now_ns()
+        pictures.set_picture(node, opentui.images.Picture.from_rgba(pixels, 640, 360)?)
+        pictures.sync(mut ui)
+        ui.render()
+        if i >= 20 { times.push(std.perf.now_ns() - start) }
+    }
+    median_us(mut times)
+}
+
+fn decode(file: [u8]) -> u64 fails { opentui.images.PictureError } {
+    let times: Vec<u64> = []
+    for _ in 0..15 {
+        let start = std.perf.now_ns()
+        let p = opentui.images.Picture.decode(file)?
+        times.push(std.perf.now_ns() - start)
+        if p.width == 0 { fail .MalformedData }
+    }
+    median_us(mut times)
+}
+
+pub fn main() fails { std.sys.IoError, opentui.audio.AudioError, opentui.images.PictureError } {
+    provide { std.sys.Host, opentui.audio.Mixer } {
+        let files = std.os.args()
+        for i in 0..2u64 {
+            let us = decode(std.sys.Fs.read(files[i])?)?
+            std.sys.Stdio.write_out("decode ${files[i]} median_us=$us\n")?
+        }
+        for size in [(80u32, 24u32), (200u32, 60u32)] {
+            let (w, h) = size
+            std.sys.Stdio.write_out("new 640x360 picture as blocks ${w}x$h median_us=${frames(w, h)?}\n")?
+        }
+        let a = opentui.audio.Audio.open(.{})?
+        a.start_mixer()?
+        let sound = a.load_sound_file(files[2])?
+        for _ in 0..32 { let _ = a.play(sound, .{ loop_sound: true, volume: 0.1 })? }
+        let times: Vec<u64> = []
+        for _ in 0..500 {
+            let start = std.perf.now_ns()
+            let _ = a.mix(480, 2)?
+            times.push(std.perf.now_ns() - start)
+        }
+        std.sys.Stdio.write_out("mix 10 ms of 32 voices median_us=${median_us(mut times)}\n")?
+        a.close()
+    }
+}

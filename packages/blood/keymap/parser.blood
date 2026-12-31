@@ -1,0 +1,333 @@
+/// The key string language: `ctrl+shift+s`, `gg`, `<leader>x`, `{count}w`, and the expansions the
+/// addons bring (`packages/keymap/src/addons/universal`).
+namespace keymap
+
+priv const NAMED_KEYS: [str; 105] = [
+    "up", "down", "left", "right", "clear", "escape", "return", "linefeed", "enter", "tab", "backspace", "delete",
+    "insert", "home", "end", "pageup", "pagedown", "space", "lt", "gt", "plus", "minus", "equal", "comma", "period",
+    "slash", "backslash", "semicolon", "quote", "backquote", "leftbracket", "rightbracket", "capslock", "numlock",
+    "scrolllock", "printscreen", "pause", "menu", "apps", "kp0", "kp1", "kp2", "kp3", "kp4", "kp5", "kp6", "kp7",
+    "kp8", "kp9", "kpdecimal", "kpdivide", "kpmultiply", "kpminus", "kpplus", "kpenter", "kpequal", "kpseparator",
+    "kpleft", "kpright", "kpup", "kpdown", "kppageup", "kppagedown", "kphome", "kpend", "kpinsert", "kpdelete",
+    "mediaplay", "mediapause", "mediaplaypause", "mediareverse", "mediastop", "mediafastforward", "mediarewind",
+    "medianext", "mediaprev", "mediarecord", "volumedown", "volumeup", "mute", "leftshift", "leftctrl", "leftalt",
+    "leftsuper", "lefthyper", "leftmeta", "rightshift", "rightctrl", "rightalt", "rightsuper", "righthyper",
+    "rightmeta", "iso_level3_shift", "iso_level5_shift", "option", "alt", "meta", "super", "hyper", "control", "ctrl",
+    "shift", "", "", "",
+]
+
+priv const MODIFIERS: [str; 8] = ["control", "option", "shift", "super", "hyper", "ctrl", "meta", "alt"]
+
+/// A registered `<name>`.
+struct Token {
+    name: str
+    stroke: Stroke
+    matches: str
+}
+
+/// What a `{pattern}` step takes.
+pub enum PatternMatch {
+    Digits
+    Letters
+    /// Any key that types something.
+    Printable
+    /// These key names.
+    Names { names: Vec<str> }
+}
+
+/// A dynamic step such as `{count}`: it takes `min` to `max` keys and hands them to the command.
+pub struct SequencePattern {
+    pub name: str
+    pub matches: PatternMatch
+    /// How key hints show it; empty shows `{name}`.
+    pub display: str = ""
+    /// The payload name; empty takes `name`.
+    pub payload_key: str = ""
+    pub min: u64 = 1
+    pub max: u64 = 1_000_000_000
+}
+
+/// The key text a pattern takes from `key`, if it does.
+fn PatternMatch.take(want: PatternMatch, key: opentui.KeyEvent) -> Option<str> {
+    if key.ctrl || key.meta || key.super_key { return .None }
+    let name: str = key.name.clone()
+    let one: u8 = if name.len() == 1 { name.byte(0) } else { 0 }
+    let ok = match want {
+        .Digits => one >= '0' && one <= '9',
+        .Letters => one >= 'a' && one <= 'z',
+        .Printable => key.text.len() > 0,
+        .Names { names } => names.contains(name),
+    }
+    if !ok { return .None }
+    match want {
+        .Letters | .Printable => .Some(if key.text.len() > 0 { key.text.clone() } else { name }),
+        _ => .Some(name),
+    }
+}
+
+struct Parsed {
+    parts: Vec<Part> = []
+    has_tokens: bool = false
+    unknown: Vec<str> = []
+}
+
+/// A key text with the display of each step, when an expansion changed the text.
+struct Expansion {
+    key: str
+    displays: Option<Vec<str>> = Option<Vec<str>>.None
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn has_space(text: str) -> bool {
+    for i in 0..text.len() { if is_space(text.byte(i)) { return true } }
+    false
+}
+
+/// `text` split at white space, without empty pieces.
+fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i == text.len() || is_space(text.byte(i)) {
+            if i > start { out.push(text[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Whether `text` has `word` at `at`, ignoring ASCII case.
+priv fn has_at(text: str, at: u64, word: str) -> bool {
+    at + word.len() <= text.len() && std.text.eq_ignore_ascii_case(text[at..text.floor_char_boundary(at + word.len())], word)
+}
+
+/// Turns on the modifier called `name`. Returns whether it is one.
+priv fn set_modifier(mut stroke: Stroke, name: str) -> bool {
+    match name {
+        "ctrl" | "control" => stroke.ctrl = true,
+        "shift" => stroke.shift = true,
+        "meta" | "alt" | "option" => stroke.meta = true,
+        "super" => stroke.super_key = true,
+        "hyper" => stroke.hyper = true,
+        _ => return false,
+    }
+    true
+}
+
+/// `a+b+c` as one stroke.
+priv fn parse_stroke(input: str, what: str) -> Part fails { Invalid } {
+    if input == " " { return part_of(Stroke { name: "space" }, "space")? }
+    if input == "+" { return part_of(Stroke { name: "+" }, "+")? }
+    let stroke = Stroke { name: "" }
+    for raw in input.split("+") {
+        let piece: str = raw.trim().clone()
+        if piece.len() == 0 { continue }
+        let lowered = std.text.ascii_lower_str(piece)
+        if set_modifier(mut stroke, lowered) { continue }
+        if stroke.name.len() > 0 { fail Invalid { message: "Invalid $what \"$input\": multiple key names are not supported" } }
+        stroke.name = lowered
+    }
+    if stroke.name.len() == 0 { fail Invalid { message: "Invalid $what \"$input\": missing key name" } }
+    let display = joined(stroke, stroke.name)
+    part_of(stroke, display)?
+}
+
+priv fn digit_at(text: str, i: u64) -> bool { i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' }
+
+/// The named key at `at`: the longest that fits.
+priv fn named_key_at(text: str, at: u64) -> str {
+    let best = ""
+    for name in NAMED_KEYS {
+        if name.len() > best.len() && has_at(text, at, name) { best = name.clone() }
+    }
+    if best.len() > 0 { return best }
+    if has_at(text, at, "f") && digit_at(text, at + 1) {
+        let end = if digit_at(text, at + 2) { at + 3 } else { at + 2 }
+        return std.text.ascii_lower_str(text[at..end].clone())
+    }
+    ""
+}
+
+/// The scalar at `at`, as text.
+priv fn char_at(text: str, at: u64) -> str { text[at..at + std.text.decode_char(text, at).len].clone() }
+
+/// `ctrl+` and the like followed by one key. `None` when no modifier starts at `at`.
+priv fn parse_modified(text: str, at: u64) -> Option<(Part, u64)> fails { Invalid } {
+    let stroke = Stroke { name: "" }
+    let cursor = at
+    loop {
+        let found: u64 = 0
+        for m in MODIFIERS {
+            if has_at(text, cursor, m) && cursor + m.len() < text.len() && text.byte(cursor + m.len()) == '+' {
+                let _ = set_modifier(mut stroke, m)
+                found = m.len() + 1
+                break
+            }
+        }
+        if found == 0 { break }
+        cursor += found
+    }
+    if cursor == at { return .None }
+    if cursor >= text.len() { fail Invalid { message: "Invalid key \"${text[at..]}\": missing key name" } }
+    let name = named_key_at(text, cursor)
+    if name.len() == 0 { name = char_at(text, cursor) }
+    let next = cursor + name.len()
+    stroke.name = if name == " " { "space" } else { std.text.ascii_lower_str(name) }
+    let display = joined(stroke, stroke.name)
+    .Some((part_of(stroke, display)?, next))
+}
+
+fn token_name(name: str) -> str fails { Invalid } {
+    let clean = std.text.ascii_lower_str(name.trim())
+    if clean.len() == 0 { fail Invalid { message: "Invalid keymap token: token cannot be empty" } }
+    clean
+}
+
+/// Emacs chords: strokes separated by spaces, at least one with a `+`.
+priv fn parse_emacs(text: str) -> Option<Vec<Part>> fails { Invalid } {
+    let strokes = pieces(text)
+    if strokes.len() <= 1 || !text.contains("+") { return .None }
+    let parts: Vec<Part> = []
+    for s in strokes {
+        let part = parse_stroke(s, "emacs key sequence")?
+        part.display = part.stroke.text()
+        parts.push(part)
+    }
+    .Some(parts)
+}
+
+fn parse_sequence(text: str, tokens: [Token], patterns: [SequencePattern], emacs: bool) -> Parsed fails { Invalid } {
+    if text.len() == 0 { fail Invalid { message: "Invalid key sequence: sequence cannot be empty" } }
+    let out = Parsed {}
+    if emacs && parse_emacs(text)? is .Some(parts) {
+        out.parts = parts.clone()
+        return out
+    }
+    if text.contains("+") && has_space(text) {
+        out.parts.push(parse_stroke(text, "key")?)
+        return out
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        let close: str = if c == '<' { ">" } else if c == '{' { "}" } else { "" }
+        if close.len() > 0 && (text.find_from(close, at) catch { _ => text.len() }) < text.len() {
+            let end = text.find_from(close, at) catch { _ => text.len() }
+            let name = token_name(text[at + 1..end])?
+            out.has_tokens = true
+            let known = false
+            if c == '<' {
+                for t in tokens {
+                    if t.name != name { continue }
+                    let part = part_of(t.stroke, "<$name>")?
+                    part.token = name.clone()
+                    out.parts.push(part)
+                    known = true
+                }
+            } else {
+                for p in patterns {
+                    if p.name != name { continue }
+                    let part = part_of(Stroke { name: name.clone() }, if p.display.len() > 0 { p.display.clone() } else { "{$name}" })?
+                    part.matches = "text:pattern:$name"
+                    part.pattern = name.clone()
+                    part.payload_key = if p.payload_key.len() > 0 { p.payload_key.clone() } else { name.clone() }
+                    out.parts.push(part)
+                    known = true
+                }
+            }
+            if !known && !out.unknown.contains(name) { out.unknown.push(name) }
+            at = end + 1
+            continue
+        }
+        if parse_modified(text, at)? is .Some((part, next)) {
+            out.parts.push(part.clone())
+            at = next
+            continue
+        }
+        let name = named_key_at(text, at)
+        if name.len() > 0 {
+            out.parts.push(part_of(Stroke { name: name.clone() }, name)?)
+            at += name.len()
+            continue
+        }
+        let c1 = char_at(text, at)
+        out.parts.push(parse_stroke(c1, "key")?)
+        at += c1.len()
+    }
+    out
+}
+
+/// Replaces `word` where it stands alone: after the start or one of `before`, and in front of the
+/// end or one of `after`. White space counts as both.
+priv fn replace_word(text: str, word: str, value: str, before: str, after: str, end_ok: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let starts = at == 0 || is_space(text.byte(at - 1)) || before.contains(char_before(text, at))
+        if starts && has_at(text, at, word) {
+            let next = at + word.len()
+            let ends = if next == text.len() { end_ok } else {
+                (end_ok && is_space(text.byte(next))) || after.contains(char_at(text, next)) || (!end_ok && plus_follows(text, next))
+            }
+            if ends {
+                out.push(value)
+                at = next
+                continue
+            }
+        }
+        let c = char_at(text, at)
+        out.push(c)
+        at += c.len()
+    }
+    out
+}
+
+priv fn char_before(text: str, at: u64) -> str {
+    let b = text.byte(at - 1)
+    if b < 0x80 { text[at - 1..at].clone() } else { "\u{fffd}" }
+}
+
+/// Whether the next thing after white space is a `+`.
+priv fn plus_follows(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    i < text.len() && text.byte(i) == '+'
+}
+
+struct ExpandOptions {
+    comma: bool
+    /// What `mod` stands for, empty when it means nothing.
+    modifier: str
+    aliases: Vec<(str, str)>
+}
+
+/// The key texts a binding's key stands for.
+fn expand_key(key: str, options: ExpandOptions) -> Vec<Expansion> fails { Invalid } {
+    let out: Vec<Expansion> = []
+    if options.comma && key.contains(",") {
+        for piece in key.split(",") {
+            let clean: str = piece.trim().clone()
+            if clean.len() == 0 {
+                fail Invalid { message: "Invalid key sequence \"$key\": comma-separated bindings cannot contain empty entries" }
+            }
+            out.push(Expansion { key: clean })
+        }
+    } else {
+        out.push(Expansion { key: key.clone() })
+    }
+    for i in 0..out.len() {
+        let text: str = out[i].key.clone()
+        if options.modifier.len() > 0 {
+            let next = replace_word(text, "mod", options.modifier, "+,", "", false)
+            if next != text {
+                let shown: Vec<str> = if text.trim().contains(" ") { pieces(text) } else { [text.clone()] }
+                out[i].displays = .Some(shown)
+                text = next
+            }
+        }
+        for (alias, value) in options.aliases { text = replace_word(text, alias, value, "+,>", "+,<", true) }
+        out[i].key = text
+    }
+    out
+}

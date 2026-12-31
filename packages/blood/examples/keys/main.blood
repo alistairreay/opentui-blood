@@ -1,0 +1,136 @@
+/// Keymap, QR code and timeline together: a leader key with help, a code that slides in, and a
+/// bar that never stops. Press space for the leader, `gg` to jump, `:` commands from bindings.
+namespace keys
+
+const LINKS: [str; 3] = ["https://github.com/anomalyco/opentui", "https://github.com/anomalyco/blood", "HELLO WORLD"]
+
+struct App {
+    map: keymap.Keymap
+    engine: animation.Engine
+    code: qrcode.View
+    slide: animation.TimelineId
+    panel: animation.TargetId
+    bar: animation.TargetId
+    help: opentui.NodeId
+    status: opentui.NodeId
+    dots: opentui.NodeId
+    link: u64 = 0
+    quit: bool = false
+}
+
+fn build(mut ui: opentui.Ui) -> App fails { qrcode.Error, animation.Error } {
+    let root = ui.root()
+    let _ = ui.text(root, .{ content: "Space is the leader key", fg: "#7aa2f7", attributes: opentui.BOLD })
+    let help = ui.text(root, .{ content: "" })
+    let dots = ui.text(root, .{ content: "", fg: "#9ece6a" })
+    let status = ui.text(root, .{ content: "" })
+    let code = qrcode.View.new(mut ui, root, .{ content: LINKS[0], fallback_content: "Make the window larger to see the code" })?
+
+    let map = keymap.Keymap.new(.{ escape_clears_pending: true, backspace_pops_pending: true, ex_commands: true })
+    let _ = map.register_timed_leader("space", 2000)
+    let _ = map.register_sequence_pattern(.{ name: "count", matches: .Digits, max: 2 })
+    let _ = map.register_layer(.{
+        commands: [
+            keymap.Command { name: "app.quit", desc: "Quit" }, keymap.Command { name: "code.next", desc: "Next code" },
+            keymap.Command { name: "code.first", desc: "First code" }, keymap.Command { name: ":scale", nargs: "1", desc: "Set the scale" },
+        ],
+        bindings: [
+            keymap.Binding { key: "q", cmd: "app.quit" }, keymap.Binding { key: "<leader>q", cmd: "app.quit" },
+            keymap.Binding { key: "<leader>n", cmd: "code.next" }, keymap.Binding { key: "gg", cmd: "code.first" },
+            keymap.Binding { key: "<leader>1", cmd: ":scale 1" }, keymap.Binding { key: "<leader>2", cmd: ":scale 2" },
+            keymap.Binding { key: "{count}n", cmd: "code.next" },
+        ],
+    })
+
+    let engine = animation.Engine.new()
+    let panel = engine.target([("x", 30.0)])
+    let bar = engine.target([("width", 0.0)])
+    let slide = engine.timeline(.{ duration: 700.0 })?
+    let _ = engine.add(slide, [panel], [("x", 0.0)], .{ duration: 700.0, ease: .OutBounce })
+    let pulse = engine.timeline(.{ duration: 1000.0, loops: true })?
+    let _ = engine.add(pulse, [bar], [("width", 30.0)], .{ duration: 500.0, ease: .InOutSine, repeat: .Times(2), alternate: true })
+    App { map, engine, code, slide, panel, bar, help, status, dots }
+}
+
+/// Runs a command that a key asked for.
+fn App.run(mut app: App, mut ui: opentui.Ui, call: keymap.Invocation) -> keymap.Reply {
+    match call.command {
+        "app.quit" => app.quit = true,
+        "code.next" | "code.first" => {
+            app.link = if call.command == "code.first" { 0 } else { (app.link + call.pattern_number("count", 1)) % LINKS.len() }
+            if (try app.code.set_content(mut ui, LINKS[app.link])).is_err() { return .Failed { reason: "too long" } }
+            app.engine.set_value(app.panel, "x", 30.0)
+            app.engine.restart(app.slide)
+        },
+        ":scale" => app.code.set_scale(mut ui, if call.args[0] == "2" { 2 } else { 1 }),
+        _ => return .Rejected,
+    }
+    ui.set_text(app.status, "Ran ${call.input}")
+    .Handled
+}
+
+/// Shows the keys that do something now.
+fn App.show_help(mut app: App, mut ui: opentui.Ui) {
+    let pending = app.map.pending_sequence(ui)
+    let hints: Vec<str> = []
+    for key in app.map.active_keys(ui) {
+        let desc = keymap.attr(key.command_attrs, "desc")
+        hints.push("${key.display} ${if key.continues { "…" } else { desc }}")
+    }
+    let before: str = if pending.len() > 0 { "${keymap.sequence_text(pending, " ", true)} then: " } else { "" }
+    ui.set_text(app.help, "$before${std.text.join(hints, "   ")}")
+}
+
+fn App.handle(mut app: App, mut ui: opentui.Ui, event: opentui.Event) -> opentui.Action {
+    app.code.fit(mut ui)
+    let action = opentui.Action.Continue
+    let calls: Vec<keymap.Invocation> = []
+    match event {
+        .Key { key } => {
+            let result = app.map.handle_key(mut ui, key) { _, _, call =>
+                calls.push(call.clone())
+                .Handled
+            }
+            action = result.action()
+        },
+        .Tick { elapsed_ms } => {
+            let _ = app.map.tick(mut ui, elapsed_ms) { _, _, call =>
+                calls.push(call.clone())
+                .Handled
+            }
+            if app.engine.tick(elapsed_ms) {
+                ui.set_translate(app.code.node, app.engine.value(app.panel, "x").to_i32(), 0)
+                ui.set_text(app.dots, "▬".repeat(app.engine.value(app.bar, "width").to_u64()))
+            }
+        },
+        _ => {},
+    }
+    for call in calls { let _ = app.run(mut ui, call) }
+    app.show_help(mut ui)
+    if app.quit { .Quit } else { action }
+}
+
+pub fn main() -> u8 fails { qrcode.Error, animation.Error } {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)?
+    app.show_help(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{ tick_ms: 16 }) { view, event => app.handle(mut view, event) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the leader opens its commands and a count moves on" {
+    let ui = opentui.Ui.new(100, 40)
+    let app = build(mut ui)?
+    let _ = app.handle(mut ui, .Key { key: opentui.KeyEvent.named("space") })
+    assert ui.capture_char_frame().contains("<leader> then: q Quit   n Next code")
+    let _ = app.handle(mut ui, .Key { key: opentui.KeyEvent.named("n") })
+    assert app.link == 1
+    let _ = app.handle(mut ui, .Key { key: opentui.KeyEvent.named("2") })
+    let _ = app.handle(mut ui, .Key { key: opentui.KeyEvent.named("n") })
+    assert app.link == 0
+    for ms in 0..60u64 { let _ = app.handle(mut ui, .Tick { elapsed_ms: ms * 16 }) }
+    assert app.engine.value(app.panel, "x") == 0.0
+    assert app.handle(mut ui, .Key { key: opentui.KeyEvent.named("q") }) == .Quit
+}

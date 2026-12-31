@@ -1,0 +1,221 @@
+/// Sprites that play frames of a sheet. Ported from `packages/three/src/animation/SpriteAnimator.ts`.
+namespace three
+
+/// Frames side by side in one texture.
+@derive(Copy, Eq, Show)
+pub struct SpriteSheet {
+    pub texture: TextureId
+    pub frames: u32
+    /// One frame's width over its height.
+    pub aspect: f32
+}
+
+pub fn Scene.sprite_sheet(s: Scene, texture: TextureId, frames: u32) -> SpriteSheet {
+    let n = std.num.max(frames, 1)
+    SpriteSheet { texture, frames: n, aspect: s.texture_aspect(texture) / n.to_f32() }
+}
+
+/// One named run of a sheet's frames.
+pub struct Animation {
+    pub name: str
+    pub sheet: SpriteSheet
+    /// How many frames it has, or 0 for the whole sheet, starting at `frame_offset`.
+    pub frames: u32 = 0
+    pub frame_offset: u32 = 0
+    /// Milliseconds.
+    pub frame_duration: f64 = 100.0
+    pub looping: bool = true
+    pub initial_frame: u32 = 0
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+}
+
+fn Animation.length(a: Animation) -> u32 { std.num.max(if a.frames == 0 { a.sheet.frames } else { a.frames }, 1) }
+
+pub struct SpriteDefinition {
+    /// The first one plays first unless `initial_animation` names another.
+    pub animations: Vec<Animation>
+    pub initial_animation: str = ""
+    pub scale: f32 = 1.0
+    pub render_order: i32 = 0
+    pub depth_write: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpriteId { number: u64 }
+
+/// A flat, animated picture in the scene; it does not turn to the camera.
+struct TiledSprite {
+    number: u64
+    object: ObjectId
+    definition: SpriteDefinition
+    current: u64
+    frame: u32
+    waited: f64
+    playing: bool
+    visible: bool
+    position: math.Vec3
+    rotation: math.Quat
+    scale: math.Vec3
+}
+
+/// Owns the animated sprites of one scene; pass that scene to every call.
+pub struct SpriteAnimator {
+    sprites: Vec<TiledSprite>
+    plane: Option<GeometryId>
+    last: u64
+}
+
+pub fn SpriteAnimator.new() -> SpriteAnimator { SpriteAnimator { sprites: [], plane: .None, last: 0 } }
+
+fn find_animation(d: SpriteDefinition, name: str) -> Option<u64> {
+    for i in 0..d.animations.len() { if d.animations[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn SpriteAnimator.index(a: SpriteAnimator, id: SpriteId) -> Option<u64> {
+    for i in 0..a.sprites.len() { if a.sprites[i].number == id.number { return .Some(i) } }
+    .None
+}
+
+fn sheet_part(sheet: SpriteSheet, frame: u32, flip_x: bool, flip_y: bool) -> (math.Vec2, math.Vec2) {
+    let w = 1.0 / sheet.frames.to_f32()
+    let x = frame.to_f32() * w
+    (
+        math.Vec2.new(if flip_x { x + w } else { x }, if flip_y { 1.0 } else { 0.0 }),
+        math.Vec2.new(if flip_x { -w } else { w }, if flip_y { -1.0 } else { 1.0 }),
+    )
+}
+
+/// Puts a sprite's frame and place into its scene object.
+fn TiledSprite.sync(t: TiledSprite, mut scene: Scene) {
+    let anim = t.definition.animations.get_view(t.current) ?? return
+    let (offset, repeat) = sheet_part(anim.sheet, anim.frame_offset + t.frame, anim.flip_x, anim.flip_y)
+    let material = Material {
+        shading: Shading.Basic, map: .Some(anim.sheet.texture), transparent: true, alpha_test: 0.1,
+        depth_write: t.definition.depth_write, uv_offset: offset, uv_repeat: repeat,
+    }
+    scene.set_material(t.object, material)
+    scene.set_position(t.object, t.position)
+    scene.set_scale(t.object, math.Vec3.new(t.scale.y * anim.sheet.aspect, t.scale.y, t.scale.z))
+    scene.set_visible(t.object, t.visible)
+    if scene.slot(t.object) is .Some(i) { scene.objects[i].rotation = t.rotation }
+}
+
+/// Adds a sprite, or returns `None` if it has no animations or its `initial_animation` isn't one of them.
+pub fn SpriteAnimator.create_sprite(mut a: SpriteAnimator, mut scene: Scene, move definition: SpriteDefinition) -> Option<SpriteId> {
+    if definition.animations.len() == 0 { return .None }
+    let current: u64 = 0
+    if definition.initial_animation.len() > 0 {
+        let .Some(i) = find_animation(definition, definition.initial_animation) else { return .None }
+        current = i
+    }
+    let plane = match a.plane { .Some(g) => g, .None => scene.add_geometry(Geometry.plane()) }
+    a.plane = .Some(plane)
+    let object = scene.add_mesh(plane, Material {})
+    scene.edit(object) { mut o => o.render_order = definition.render_order }
+    a.last += 1
+    let sprite = TiledSprite {
+        number: a.last, object, current, frame: definition.animations[current].initial_frame, waited: 0.0, playing: true, visible: true,
+        position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.splat(definition.scale), definition: move definition,
+    }
+    sprite.sync(mut scene)
+    a.sprites.push(move sprite)
+    .Some(SpriteId { number: a.last })
+}
+
+/// Moves every sprite's animation on by `delta_ms`.
+pub fn SpriteAnimator.update(mut a: SpriteAnimator, mut scene: Scene, delta_ms: f64) {
+    for i in 0..a.sprites.len() {
+        if !a.sprites[i].playing || !a.sprites[i].visible { continue }
+        let current = a.sprites[i].current
+        let step = std.f64.max(a.sprites[i].definition.animations[current].frame_duration, 0.001)
+        let length = a.sprites[i].definition.animations[current].length()
+        let looping = a.sprites[i].definition.animations[current].looping
+        a.sprites[i].waited += delta_ms
+        if a.sprites[i].waited < step { continue }
+        let steps = std.f64.floor(a.sprites[i].waited / step)
+        a.sprites[i].waited -= steps * step
+        let next = a.sprites[i].frame.to_u64() + steps.to_u32().to_u64()
+        if next < length.to_u64() {
+            a.sprites[i].frame = next.to_u32()
+        } else if looping {
+            a.sprites[i].frame = (next % length.to_u64()).to_u32()
+        } else {
+            a.sprites[i].frame = length - 1
+            a.sprites[i].playing = false
+        }
+        a.sprites[i].sync(mut scene)
+    }
+}
+
+pub fn SpriteAnimator.set_transform(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, position: math.Vec3, rotation: math.Quat = math.Quat.IDENTITY, scale: math.Vec3 = math.Vec3.ONE) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].position = position
+    a.sprites[i].rotation = rotation
+    a.sprites[i].scale = scale
+    a.sprites[i].sync(mut scene)
+}
+
+/// Starts another animation from its first frame. Returns false if there is none by that name.
+pub fn SpriteAnimator.set_animation(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, name: str) -> bool {
+    let .Some(i) = a.index(id) else { return false }
+    let .Some(k) = find_animation(a.sprites[i].definition, name) else { return false }
+    a.sprites[i].current = k
+    a.sprites[i].frame = a.sprites[i].definition.animations[k].initial_frame
+    a.sprites[i].waited = 0.0
+    a.sprites[i].playing = true
+    a.sprites[i].sync(mut scene)
+    true
+}
+
+pub fn SpriteAnimator.play(mut a: SpriteAnimator, id: SpriteId) {
+    if a.index(id) is .Some(i) { a.sprites[i].playing = true }
+}
+
+pub fn SpriteAnimator.stop(mut a: SpriteAnimator, id: SpriteId) {
+    if a.index(id) is .Some(i) { a.sprites[i].playing = false }
+}
+
+pub fn SpriteAnimator.is_playing(a: SpriteAnimator, id: SpriteId) -> bool {
+    match a.index(id) { .Some(i) => a.sprites[i].playing, .None => false }
+}
+
+/// Jumps to a frame of the current animation.
+pub fn SpriteAnimator.go_to_frame(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, frame: u32) {
+    let .Some(i) = a.index(id) else { return }
+    let k = a.sprites[i].current
+    a.sprites[i].frame = std.num.min(frame, a.sprites[i].definition.animations[k].length() - 1)
+    a.sprites[i].waited = 0.0
+    a.sprites[i].sync(mut scene)
+}
+
+/// The frame of the current animation that shows, counted from its start.
+pub fn SpriteAnimator.current_frame(a: SpriteAnimator, id: SpriteId) -> u32 {
+    match a.index(id) { .Some(i) => a.sprites[i].frame, .None => 0 }
+}
+
+/// Hides or shows a sprite. Showing it starts its animation over.
+pub fn SpriteAnimator.set_visible(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, visible: bool) {
+    let .Some(i) = a.index(id) else { return }
+    if a.sprites[i].visible == visible { return }
+    let k = a.sprites[i].current
+    a.sprites[i].visible = visible
+    a.sprites[i].playing = visible
+    if visible {
+        a.sprites[i].frame = a.sprites[i].definition.animations[k].initial_frame
+        a.sprites[i].waited = 0.0
+    }
+    a.sprites[i].sync(mut scene)
+}
+
+/// Takes a sprite out, keeping it whole for `put`.
+fn SpriteAnimator.take(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId) -> Option<TiledSprite> {
+    let .Some(i) = a.index(id) else { return .None }
+    scene.remove(a.sprites[i].object)
+    try a.sprites.remove(i)
+}
+
+pub fn SpriteAnimator.remove_sprite(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId) {
+    let _ = a.take(mut scene, id)
+}

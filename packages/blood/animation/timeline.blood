@@ -1,0 +1,457 @@
+/// OpenTUI's timelines (`packages/core/src/animation/Timeline.ts`). An `Engine` owns the timelines
+/// and the numbers they animate; callbacks become events the app reads after each update.
+namespace animation
+
+@derive(Copy)
+pub enum Error {
+    /// `frame_rate` must be above 0.
+    InvalidFrameRate
+    /// A timeline can be synced to one parent only, and not to itself or something inside it.
+    AlreadySynced
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimelineId { index: u64 }
+
+/// A set of named numbers that animations change.
+@derive(Copy, Eq, Show)
+pub struct TargetId { index: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct AnimationId { index: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Repeat {
+    Once
+    Times(u64)
+    Forever
+}
+
+@derive(Copy)
+pub struct TimelineOptions {
+    /// Milliseconds; 0 takes 1000.
+    pub duration: f64 = 1000.0
+    /// Updates per second while it plays; `None` takes `Engine.frame_rate`.
+    pub frame_rate: Option<f64> = Option<f64>.None
+    pub loops: bool = false
+    pub autoplay: bool = true
+    /// Queue `TimelineComplete` and `TimelinePause`.
+    pub on_complete: bool = false
+    pub on_pause: bool = false
+}
+
+@derive(Copy)
+pub struct AnimationOptions {
+    pub duration: f64 = 1000.0
+    pub ease: Ease = Ease.Linear
+    pub repeat: Repeat = Repeat.Once
+    /// Milliseconds between repeats.
+    pub loop_delay: f64 = 0.0
+    /// Runs every second repeat backwards.
+    pub alternate: bool = false
+    /// Which events to queue for this animation.
+    pub on_start: bool = false
+    pub on_update: bool = false
+    pub on_loop: bool = false
+    pub on_complete: bool = false
+}
+
+/// What the original reports through callbacks, in the same order.
+@derive(Eq, Show)
+pub enum Happened {
+    Start { animation: AnimationId }
+    /// `progress` is the eased progress; `current_time` is the timeline's.
+    Update { animation: AnimationId, progress: f64, current_time: f64, delta_time: f64 }
+    Loop { animation: AnimationId }
+    Complete { animation: AnimationId }
+    /// `Engine.call` came due.
+    Call { timeline: TimelineId, name: str }
+    TimelineComplete { timeline: TimelineId }
+    TimelinePause { timeline: TimelineId }
+}
+
+priv struct Item {
+    id: u64
+    start: f64
+    /// The name to report for a `call`; animations leave it empty.
+    call: Option<str>
+    targets: Vec<u64>
+    names: Vec<str>
+    ends: Vec<f64>
+    /// One value per target and property, read when the animation first starts.
+    initial: Vec<f64>
+    options: AnimationOptions
+    once: bool
+    /// Whether it completed, or the call was made.
+    done: bool = false
+    started: bool = false
+    loops: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Synced {
+    start: f64
+    timeline: u64
+    started: bool = false
+}
+
+priv struct Timeline {
+    items: Vec<Item> = []
+    subs: Vec<Synced> = []
+    time: f64 = 0.0
+    playing: bool = false
+    complete: bool = false
+    duration: f64
+    frame_rate: Option<f64>
+    loops: bool
+    synced: bool = false
+    alive: bool = true
+    on_complete: bool
+    on_pause: bool
+}
+
+priv struct Target {
+    names: Vec<str>
+    values: Vec<f64>
+}
+
+pub struct Engine {
+    /// The rate of timelines that set none.
+    pub frame_rate: f64 = 60.0
+    timelines: Vec<Timeline> = []
+    targets: Vec<Target> = []
+    events: Vec<Happened> = []
+    next_id: u64 = 0
+    /// The last `tick`, and the time since the last update.
+    last_tick: Option<f64> = Option<f64>.None
+    waiting: f64 = 0.0
+}
+
+pub fn Engine.new() -> Engine { Engine {} }
+
+/// Adds numbers to animate, with their starting values.
+pub fn Engine.target(mut engine: Engine, values: [(str, f64)]) -> TargetId {
+    let names: Vec<str> = []
+    let numbers: Vec<f64> = []
+    for (name, value) in values {
+        names.push(name.clone())
+        numbers.push(value)
+    }
+    engine.targets.push(Target { names, values: numbers })
+    TargetId { index: engine.targets.len() - 1 }
+}
+
+priv fn Target.find(target: Target, name: str) -> Option<u64> {
+    for i in 0..target.names.len() {
+        if target.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// A target's current value, 0 for a name it does not have.
+pub fn Engine.value(engine: Engine, target: TargetId, name: str) -> f64 {
+    let .Some(i) = engine.targets[target.index].find(name) else { return 0.0 }
+    engine.targets[target.index].values[i]
+}
+
+pub fn Engine.set_value(mut engine: Engine, target: TargetId, name: str, value: f64) {
+    if engine.targets[target.index].find(name) is .Some(i) {
+        engine.targets[target.index].values[i] = value
+    } else {
+        engine.targets[target.index].names.push(name.clone())
+        engine.targets[target.index].values.push(value)
+    }
+}
+
+/// OpenTUI's `createTimeline`: a timeline that plays at once unless `autoplay` is false.
+pub fn Engine.timeline(mut engine: Engine, options: TimelineOptions) -> TimelineId fails { Error } {
+    if options.frame_rate is .Some(rate) && !(rate > 0.0) { fail .InvalidFrameRate }
+    engine.timelines.push(Timeline {
+        duration: if options.duration == 0.0 { 1000.0 } else { options.duration },
+        frame_rate: options.frame_rate, loops: options.loops, playing: options.autoplay,
+        on_complete: options.on_complete, on_pause: options.on_pause,
+    })
+    TimelineId { index: engine.timelines.len() - 1 }
+}
+
+priv fn Engine.add_item(
+    mut engine: Engine, timeline: TimelineId, targets: [TargetId], to: [(str, f64)], options: AnimationOptions,
+    start: f64, once: bool, move call: Option<str>,
+) -> AnimationId {
+    let id = engine.next_id
+    engine.next_id += 1
+    let indexes: Vec<u64> = []
+    for t in targets { indexes.push(t.index) }
+    let names: Vec<str> = []
+    let ends: Vec<f64> = []
+    for (name, value) in to {
+        names.push(name.clone())
+        ends.push(value)
+    }
+    engine.timelines[timeline.index].items.push(Item {
+        id, start, call, targets: indexes, names, ends, initial: [], options: options.clone(), once,
+    })
+    AnimationId { index: id }
+}
+
+/// Animates the named values of `targets` to the given ones, from `start` milliseconds into the
+/// timeline. The starting values are read when it first starts.
+pub fn Engine.add(
+    mut engine: Engine, timeline: TimelineId, targets: [TargetId], to: [(str, f64)], options: AnimationOptions, start: f64 = 0.0,
+) -> AnimationId {
+    engine.add_item(timeline, targets, to, options, start, false, .None)
+}
+
+/// Animates from now, once: the animation is dropped when it completes and loops do not repeat it.
+pub fn Engine.once(
+    mut engine: Engine, timeline: TimelineId, targets: [TargetId], to: [(str, f64)], options: AnimationOptions,
+) -> AnimationId {
+    let now = engine.timelines[timeline.index].time
+    engine.add_item(timeline, targets, to, options, now, true, .None)
+}
+
+/// Queues `Call { name }` when the timeline reaches `start`.
+pub fn Engine.call(mut engine: Engine, timeline: TimelineId, name: str, start: f64 = 0.0) {
+    let _ = engine.add_item(timeline, [], [], AnimationOptions {}, start, false, .Some(name.clone()))
+}
+
+priv fn Engine.contains(engine: Engine, outer: u64, inner: u64) -> bool {
+    if outer == inner { return true }
+    for sub in engine.timelines[outer].subs {
+        if engine.contains(sub.timeline, inner) { return true }
+    }
+    false
+}
+
+/// Plays `child` as part of `parent`, from `start` milliseconds into it.
+pub fn Engine.sync(mut engine: Engine, parent: TimelineId, child: TimelineId, start: f64 = 0.0) fails { Error } {
+    if engine.timelines[child.index].synced || engine.contains(child.index, parent.index) { fail .AlreadySynced }
+    engine.timelines[parent.index].subs.push(Synced { start, timeline: child.index })
+    engine.timelines[child.index].synced = true
+}
+
+/// Starts or resumes a timeline; a finished one starts over.
+pub fn Engine.play(mut engine: Engine, timeline: TimelineId) {
+    let t = timeline.index
+    if !engine.timelines[t].alive { return }
+    if engine.timelines[t].complete {
+        engine.restart(timeline)
+        return
+    }
+    for k in 0..engine.timelines[t].subs.len() {
+        let sub = engine.timelines[t].subs[k].timeline
+        if engine.timelines[t].subs[k].started { engine.play(TimelineId { index: sub }) }
+    }
+    engine.timelines[t].playing = true
+}
+
+/// Pauses a timeline and those synced to it.
+pub fn Engine.pause(mut engine: Engine, timeline: TimelineId) {
+    let t = timeline.index
+    for k in 0..engine.timelines[t].subs.len() {
+        engine.pause(TimelineId { index: engine.timelines[t].subs[k].timeline })
+    }
+    engine.timelines[t].playing = false
+    if engine.timelines[t].on_pause { engine.events.push(Happened.TimelinePause { timeline }) }
+}
+
+priv fn Engine.reset_items(mut engine: Engine, t: u64) {
+    for k in 0..engine.timelines[t].items.len() {
+        engine.timelines[t].items[k].done = false
+        engine.timelines[t].items[k].started = false
+        engine.timelines[t].items[k].loops = 0.0
+    }
+    for k in 0..engine.timelines[t].subs.len() {
+        engine.timelines[t].subs[k].started = false
+        let sub = TimelineId { index: engine.timelines[t].subs[k].timeline }
+        engine.restart(sub)
+        engine.pause(sub)
+    }
+}
+
+/// Plays a timeline from its beginning.
+pub fn Engine.restart(mut engine: Engine, timeline: TimelineId) {
+    let t = timeline.index
+    if !engine.timelines[t].alive { return }
+    engine.timelines[t].complete = false
+    engine.timelines[t].time = 0.0
+    engine.timelines[t].playing = true
+    engine.reset_items(t)
+}
+
+/// Stops a timeline for good and frees what it holds. Values keep where they are.
+pub fn Engine.remove(mut engine: Engine, timeline: TimelineId) {
+    let t = timeline.index
+    engine.timelines[t].alive = false
+    engine.timelines[t].playing = false
+    engine.timelines[t].items = []
+    engine.timelines[t].subs = []
+}
+
+pub fn Engine.is_playing(engine: Engine, timeline: TimelineId) -> bool { engine.timelines[timeline.index].playing }
+
+pub fn Engine.is_complete(engine: Engine, timeline: TimelineId) -> bool { engine.timelines[timeline.index].complete }
+
+/// How far a timeline has played, in milliseconds.
+pub fn Engine.current_time(engine: Engine, timeline: TimelineId) -> f64 { engine.timelines[timeline.index].time }
+
+/// How many animations and calls a timeline holds.
+pub fn Engine.item_count(engine: Engine, timeline: TimelineId) -> u64 { engine.timelines[timeline.index].items.len() }
+
+/// Takes what happened since the last call, in order.
+pub fn Engine.take_events(mut engine: Engine) -> Vec<Happened> { std.mem.replace(mut engine.events, []) }
+
+priv fn Engine.apply(mut engine: Engine, item: Item, progress: f64, reversed: bool, time: f64, delta: f64) {
+    let eased = item.options.ease.at(std.num.max(0.0, std.num.min(1.0, progress)))
+    let along = if reversed { 1.0 - eased } else { eased }
+    let n = item.names.len()
+    for t in 0..item.targets.len() {
+        for p in 0..n {
+            let from = item.initial[t * n + p]
+            engine.set_value(TargetId { index: item.targets[t] }, item.names[p], from + (item.ends[p] - from) * along)
+        }
+    }
+    if item.options.on_update {
+        engine.events.push(Happened.Update {
+            animation: AnimationId { index: item.id }, progress: eased, current_time: time, delta_time: delta,
+        })
+    }
+}
+
+priv fn Engine.complete_item(mut engine: Engine, mut item: Item) {
+    if item.options.on_complete { engine.events.push(Happened.Complete { animation: AnimationId { index: item.id } }) }
+    item.done = true
+}
+
+priv fn Engine.evaluate(mut engine: Engine, timeline: u64, mut item: Item, time: f64, delta: f64) {
+    if time < item.start { return }
+    if item.call is .Some(name) {
+        if !item.done {
+            engine.events.push(Happened.Call { timeline: TimelineId { index: timeline }, name: name.clone() })
+            item.done = true
+        }
+        return
+    }
+    let duration = item.options.duration
+    if !item.started {
+        if item.initial.len() == 0 {
+            for t in item.targets {
+                for name in item.names { item.initial.push(engine.value(TargetId { index: t }, name)) }
+            }
+        }
+        if item.options.on_start { engine.events.push(Happened.Start { animation: AnimationId { index: item.id } }) }
+        item.started = true
+    }
+    if duration == 0.0 {
+        if !item.done {
+            engine.apply(item, 1.0, false, time, delta)
+            engine.complete_item(mut item)
+        }
+        return
+    }
+    let along = time - item.start
+    let forever = item.options.repeat == Repeat.Forever
+    let most: f64 = if item.options.repeat is .Times(n) && n > 0 { n.to_f64() } else { 1.0 }
+    let cycle_time = duration + item.options.loop_delay
+    let cycle = std.f64.floor(along / cycle_time)
+    let in_cycle = along % cycle_time
+    let left = forever || cycle < most
+    if item.options.on_loop && cycle > item.loops && left {
+        engine.events.push(Happened.Loop { animation: AnimationId { index: item.id } })
+    }
+    item.loops = cycle
+    let alternate = item.options.alternate
+    if item.options.on_complete && !item.done && !forever && cycle == most - 1.0 && in_cycle >= duration {
+        engine.apply(item, 1.0, alternate && cycle % 2.0 == 1.0, time, delta)
+        engine.complete_item(mut item)
+        return
+    }
+    if !left {
+        if !item.done {
+            engine.apply(item, 1.0, alternate && (most - 1.0) % 2.0 == 1.0, time, delta)
+            engine.complete_item(mut item)
+        }
+        return
+    }
+    if in_cycle == 0.0 && along > 0.0 {
+        cycle -= 1.0
+        in_cycle = cycle_time
+    }
+    let progress = if in_cycle >= duration { 1.0 } else { in_cycle / duration }
+    engine.apply(item, progress, alternate && cycle % 2.0 == 1.0, time, delta)
+}
+
+priv fn Engine.update_one(mut engine: Engine, t: u64, delta: f64) {
+    for k in 0..engine.timelines[t].subs.len() {
+        let time = engine.timelines[t].time + delta
+        let start = engine.timelines[t].subs[k].start
+        let sub = engine.timelines[t].subs[k].timeline
+        if time < start { continue }
+        if engine.timelines[t].subs[k].started {
+            engine.update_one(sub, delta)
+        } else {
+            engine.timelines[t].subs[k].started = true
+            engine.play(TimelineId { index: sub })
+            engine.update_one(sub, time - start)
+        }
+    }
+    if !engine.timelines[t].playing { return }
+    engine.timelines[t].time += delta
+    let time = engine.timelines[t].time
+    let items = std.mem.replace(mut engine.timelines[t].items, [])
+    for k in 0..items.len() { engine.evaluate(t, mut items[k], time, delta) }
+    items.retain { item => !(item.once && item.done) }
+    engine.timelines[t].items = items
+    let duration = engine.timelines[t].duration
+    if time < duration { return }
+    if engine.timelines[t].loops {
+        let overshoot = time % duration
+        engine.reset_items(t)
+        engine.timelines[t].time = 0.0
+        if overshoot > 0.0 { engine.update_one(t, overshoot) }
+    } else {
+        engine.timelines[t].time = duration
+        engine.timelines[t].playing = false
+        engine.timelines[t].complete = true
+        if engine.timelines[t].on_complete {
+            engine.events.push(Happened.TimelineComplete { timeline: TimelineId { index: t } })
+        }
+    }
+}
+
+/// Moves every timeline that is not synced to another by `delta` milliseconds.
+pub fn Engine.update(mut engine: Engine, delta: f64) {
+    for t in 0..engine.timelines.len() {
+        if engine.timelines[t].alive && !engine.timelines[t].synced { engine.update_one(t, delta) }
+    }
+}
+
+/// The updates per second the playing timelines ask for: the fastest one's rate, 0 when none plays.
+pub fn Engine.fps(engine: Engine) -> f64 {
+    let fps = 0.0
+    for t in engine.timelines {
+        if t.synced || !t.playing || t.complete { continue }
+        fps = std.num.max(fps, t.frame_rate ?? engine.frame_rate)
+    }
+    fps
+}
+
+/// Call this with `elapsed_ms` from each `Event.Tick`. It updates the timelines once their frame
+/// rate is due, and returns whether it did. Time while nothing plays is not counted.
+pub fn Engine.tick(mut engine: Engine, elapsed_ms: u64) -> bool {
+    let now = elapsed_ms.to_f64()
+    let last = engine.last_tick ?? now
+    engine.last_tick = .Some(now)
+    let fps = engine.fps()
+    if fps == 0.0 {
+        engine.waiting = 0.0
+        return false
+    }
+    engine.waiting += now - last
+    // A tick a little early still counts, as ticks are whole milliseconds.
+    if engine.waiting <= 0.0 || engine.waiting + 1.0 < 1000.0 / fps { return false }
+    let delta = engine.waiting
+    engine.waiting = 0.0
+    engine.update(delta)
+    true
+}

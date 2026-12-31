@@ -1,0 +1,12 @@
+Package {
+    name: "cinema"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    entry: "cinema.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.audio", allow_ffi: true },
+        Dep { name: "opentui.video", caps: [.Env], allow_ffi: true },
+    ]
+}

@@ -5,6 +5,8 @@ pub struct RunOptions {
     pub mouse: bool = true
     /// Sends `Event.Tick` this often; 0 sends none and the loop only wakes for input.
     pub tick_ms: u64 = 0
+    /// Sends `Event.Frame` after each frame is painted and before it is shown.
+    pub frame_events: bool = false
 }
 
 priv fn terminal_color(c: Rgba) -> terminal.Color {
@@ -70,6 +72,24 @@ priv fn mouse_kind(kind: u8) -> MouseKind {
     else { .Move }
 }
 
+/// Copies what the terminal can do from `screen` and queues `Event.Capabilities` if its graphics
+/// changed. The first call always queues it.
+pub fn Ui.sync_caps(mut view: Ui, screen: terminal.Screen) -> bool {
+    if view.caps is .Some(old) && old.kitty_graphics == screen.caps.kitty_graphics && old.sixel == screen.caps.sixel
+        && old.kind == screen.caps.kind && old.from_xtversion == screen.caps.from_xtversion { return false }
+    view.caps = .Some(screen.caps.clone())
+    view.events.push(Event.Capabilities)
+    true
+}
+
+priv fn Ui.set_pixels(mut view: Ui, size: terminal.Winsize) {
+    view.pixel_width = size.ws_xpixel.to_u32()
+    view.pixel_height = size.ws_ypixel.to_u32()
+}
+
+/// Asks whether the terminal draws Kitty graphics; `terminal` asks everything else.
+priv const KITTY_GRAPHICS_QUERY: [u8] = b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
+
 /// Decodes what was read from a terminal and dispatches it, for `run` and for callers with their
 /// own transport, such as an SSH channel.
 pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut Ui, Event) -> Action) -> Action {
@@ -95,6 +115,8 @@ pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut 
             _ => {},
         }
         if quit { return .Quit }
+        let _ = screen.caps.apply_decoded(screen.keys, ev, screen.rx.view_of())
+        if view.sync_caps(screen) && view.drain(on) == Action.Quit { return .Quit }
         // The screen has already followed a resize; make the Ui match it.
         if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
             view.resize(size_u32(screen.cols), size_u32(screen.rows))
@@ -119,6 +141,11 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
     screen.fit(cols, rows)
     view.resize(size_u32(screen.cols), size_u32(screen.rows))
     let _ = view.take_events()
+    view.set_pixels(size)
+    let _ = view.sync_caps(screen)
+    if !screen.caps.in_screen && screen.caps.mux is .None && !screen.caps.graphics_disabled {
+        let _ = host.write(KITTY_GRAPHICS_QUERY)
+    }
     let scratch: [u8; 4096] = [0; 4096]
     let revision: u64 = 0
     let start = std.perf.now_ns()
@@ -127,7 +154,13 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
     let quit = view.drain(on) == Action.Quit
     while !quit && host.is_tty() {
         revision += 1
-        let bytes = view.frame(mut screen, revision)
+        view.render()
+        if options.frame_events {
+            let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000
+            if on(mut view, Event.Frame(elapsed_ms)) == Action.Quit { break }
+        }
+        view.present_into(mut screen.grid)
+        let bytes = screen.present(revision)
         if !host.show(mut screen, bytes) { break }
         let extra = view.take_raw()
         if extra.len() > 0 {
@@ -138,6 +171,7 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
         let got = host.read(screen.wait_deadline(next_tick), mut scratch)
         if got < 0 { break }
         screen.keys_from_host(host)
+        view.set_pixels(host.size())
         if view.feed(mut screen, scratch[0..got.to_u64()], on) == Action.Quit { quit = true }
         if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
             view.resize(size_u32(screen.cols), size_u32(screen.rows))
@@ -151,6 +185,11 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
         }
         if view.drain(on) == Action.Quit { quit = true }
     }
+    // What the last events queued, such as freeing the images on screen.
+    let rest = std.bytes.Bytes.new()
+    let queued = view.take_raw()
+    rest.push_str(queued)
+    if rest.len() > 0 && host.is_tty() { let _ = host.write(rest.view_of()) }
     terminal.Host.close(move host)
 }
 

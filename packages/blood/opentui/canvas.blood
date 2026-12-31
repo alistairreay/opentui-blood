@@ -38,6 +38,21 @@ pub fn Ui.draw(mut ui: Ui, id: NodeId, paint: (mut Buffer) -> ()) {
     }
 }
 
+/// Places the terminal cursor in a frame buffer, from its top left corner; `None` hides it. It
+/// shows while the frame buffer has focus.
+pub fn Ui.set_canvas_cursor(mut ui: Ui, id: NodeId, cursor: Option<(i32, i32)>) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Canvas(state) => {
+            let s = move state
+            s.cursor = cursor
+            Widget.Canvas(move s)
+        },
+        other => move other,
+    }
+}
+
 /// Queues bytes to send to the terminal after the next frame, for protocols that cells cannot
 /// carry, such as Kitty images or the OSC 52 clipboard.
 pub fn Ui.write_raw(mut ui: Ui, sequence: str) { ui.raw.push(sequence) }

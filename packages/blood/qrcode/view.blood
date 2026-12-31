@@ -1,0 +1,218 @@
+/// OpenTUI's `QRCodeRenderable`: a code drawn with half blocks, at the largest scale that fits.
+namespace qrcode
+
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    /// Shrinks `scale` to the space there is.
+    Contain
+    /// Always draws at `scale`, cut off where there is no room.
+    None
+}
+
+pub struct ViewOptions {
+    pub id: str = ""
+    pub layout: opentui.Layout = opentui.Layout {}
+    pub content: str = ""
+    pub error_correction_level: ErrorCorrectionLevel = ErrorCorrectionLevel.M
+    /// Light modules around the code, at least 4.
+    pub quiet_zone: u32 = 4
+    /// Cells per module; two modules share a cell's height.
+    pub scale: u32 = 1
+    pub fit: Fit = Fit.Contain
+    pub foreground_color: str = "#000000"
+    pub background_color: str = "#ffffff"
+    /// Text to show when the code does not fit.
+    pub fallback_content: str = ""
+    pub fallback_color: str = "#ffffff"
+}
+
+/// The space a view was last fitted to.
+@derive(Copy, Eq)
+priv struct Space {
+    screen_w: u32
+    screen_h: u32
+    parent: opentui.Rect
+    own: opentui.Rect
+}
+
+/// A QR code in a `Ui`. Call `fit` at the start of each event: the renderable cannot size itself.
+pub struct View {
+    pub node: opentui.NodeId
+    parent: opentui.NodeId
+    code: Code
+    options: ViewOptions
+    fitted: Option<Space> = Option<Space>.None
+}
+
+priv fn check_quiet_zone(quiet_zone: u32) fails { Error } {
+    if quiet_zone < 4 { fail .OutOfRange { what: "quiet zone" } }
+}
+
+pub fn View.new(mut screen: opentui.Ui, parent: opentui.NodeId, options: ViewOptions) -> View fails { Error } {
+    check_quiet_zone(options.quiet_zone)?
+    let code = Code.encode(options.content, options.error_correction_level, EncodeOptions {})?
+    let own = options.clone()
+    own.scale = std.num.max(own.scale, 1)
+    let node = screen.frame_buffer(parent, opentui.FrameBufferOptions { id: options.id.clone(), layout: options.layout })
+    let view = View { node, parent, code, options: own }
+    view.fit(mut screen)
+    view
+}
+
+/// The code on show.
+pub fn View.code(view: View) -> Code { view.code.clone() }
+
+pub fn View.version(view: View) -> u32 { view.code.version }
+
+/// Modules per side, without the quiet zone.
+pub fn View.module_count(view: View) -> u32 { view.code.size }
+
+/// Shows other content. On an error the old code stays.
+pub fn View.set_content(mut view: View, mut screen: opentui.Ui, content: str) fails { Error } {
+    let code = Code.encode(content, view.options.error_correction_level, EncodeOptions {})?
+    view.options.content = content.clone()
+    view.code = code
+    view.refit(mut screen)
+}
+
+pub fn View.set_error_correction_level(mut view: View, mut screen: opentui.Ui, level: ErrorCorrectionLevel) fails { Error } {
+    let code = Code.encode(view.options.content, level, EncodeOptions {})?
+    view.options.error_correction_level = level
+    view.code = code
+    view.refit(mut screen)
+}
+
+pub fn View.set_quiet_zone(mut view: View, mut screen: opentui.Ui, quiet_zone: u32) fails { Error } {
+    check_quiet_zone(quiet_zone)?
+    view.options.quiet_zone = quiet_zone
+    view.refit(mut screen)
+}
+
+pub fn View.set_scale(mut view: View, mut screen: opentui.Ui, scale: u32) {
+    view.options.scale = std.num.max(scale, 1)
+    view.refit(mut screen)
+}
+
+pub fn View.set_fit(mut view: View, mut screen: opentui.Ui, fit: Fit) {
+    view.options.fit = fit
+    view.refit(mut screen)
+}
+
+/// Changes the colours; an empty string keeps one.
+pub fn View.set_colors(mut view: View, mut screen: opentui.Ui, foreground: str = "", background: str = "", fallback: str = "") {
+    if foreground.len() > 0 { view.options.foreground_color = foreground.clone() }
+    if background.len() > 0 { view.options.background_color = background.clone() }
+    if fallback.len() > 0 { view.options.fallback_color = fallback.clone() }
+    view.paint(mut screen)
+}
+
+pub fn View.set_fallback_content(mut view: View, mut screen: opentui.Ui, content: str) {
+    view.options.fallback_content = content.clone()
+    view.refit(mut screen)
+}
+
+priv fn View.side(view: View) -> i32 { (view.code.size + view.options.quiet_zone * 2).to_i32() }
+
+/// The scale that fits in `width` by `height` cells; a negative bound is no bound. 0 means none.
+priv fn View.scale_for(view: View, width: i32, height: i32) -> i32 {
+    let scale = view.options.scale.to_i32()
+    if view.options.fit == Fit.None { return scale }
+    if width >= 0 { scale = std.num.min(scale, width / view.side()) }
+    if height >= 0 { scale = std.num.min(scale, height * 2 / view.side()) }
+    scale
+}
+
+priv fn View.space(view: View, screen: opentui.Ui) -> Space {
+    Space {
+        screen_w: screen.width(), screen_h: screen.height(), parent: screen.rect_of(view.parent), own: screen.rect_of(view.node),
+    }
+}
+
+/// Resizes and redraws the code if the space around it changed since the last call.
+pub fn View.fit(mut view: View, mut screen: opentui.Ui) {
+    if !screen.exists(view.node) { return }
+    if view.fitted is .Some(last) && last == view.space(screen) { return }
+    view.refit(mut screen)
+}
+
+priv fn View.refit(mut view: View, mut screen: opentui.Ui) {
+    if !screen.exists(view.node) { return }
+    let asked = view.options.layout
+    let auto_w = asked.width == opentui.Size.Auto
+    let auto_h = asked.height == opentui.Size.Auto
+    // An empty canvas only has a size across the parent if the parent stretches it.
+    screen.set_layout(view.node, asked)
+    screen.render()
+    let own = screen.rect_of(view.node)
+    let direction = screen.layout_of(view.parent).flex_direction
+    let row = direction == opentui.Direction.Row || direction == opentui.Direction.RowReverse
+    let set_w = auto_w && (row || own.w == 0)
+    let set_h = auto_h && (!row || own.h == 0)
+    // Then measure the room: a probe that takes everything the parent has.
+    let probe = asked
+    if set_w { probe.width = .Percent(100.0) }
+    if set_h { probe.height = .Percent(100.0) }
+    probe.flex_shrink = 0.0
+    screen.set_layout(view.node, probe)
+    screen.render()
+    let room = screen.rect_of(view.node)
+    let scale = view.scale_for(room.w, if set_h && room.h == 0 { -1 } else { room.h })
+    let width: i32 = 0
+    let height: i32 = 0
+    if scale > 0 {
+        width = view.side() * scale
+        height = (width + 1) / 2
+    } else if view.options.fallback_content.len() > 0 {
+        width = std.num.min(chars_of(view.options.fallback_content).len().to_i32(), room.w)
+        height = 1
+    }
+    let final_layout = asked
+    if set_w { final_layout.width = .Cells(width.to_f64()) }
+    if set_h { final_layout.height = .Cells(height.to_f64()) }
+    if asked.flex_shrink < 0.0 && (set_w || set_h) { final_layout.flex_shrink = 1.0 }
+    screen.set_layout(view.node, final_layout)
+    screen.render()
+    view.paint(mut screen)
+    view.fitted = .Some(view.space(screen))
+}
+
+priv fn View.dark_at(view: View, x: i32, y: i32, scale: i32) -> bool {
+    if x < 0 || y < 0 { return false }
+    let quiet = view.options.quiet_zone.to_i32()
+    let mx = x / scale - quiet
+    let my = y / scale - quiet
+    mx >= 0 && my >= 0 && view.code.module(mx.to_u32(), my.to_u32())
+}
+
+priv fn View.paint(view: View, mut screen: opentui.Ui) {
+    let rect = screen.rect_of(view.node)
+    let fg = opentui.parse_color(view.options.foreground_color)
+    let bg = opentui.parse_color(view.options.background_color)
+    let scale = view.scale_for(rect.w, rect.h)
+    screen.draw(view.node) { pixels =>
+        pixels.clear(opentui.TRANSPARENT)
+        if scale <= 0 {
+            let color = opentui.parse_color(view.options.fallback_color)
+            let chars = chars_of(view.options.fallback_content)
+            let n = std.num.min(chars.len().to_i32(), rect.w)
+            for i in 0..n {
+                let cell = opentui.Cell { ch: chars[i.to_u64()], fg: color, bg: opentui.TRANSPARENT }
+                pixels.set_cell((rect.w - n) / 2 + i, rect.h / 2, cell)
+            }
+            return
+        }
+        let side = view.side() * scale
+        let left = std.num.max((rect.w - side) / 2, 0)
+        let above = std.num.max((rect.h * 2 - side) / 2, 0)
+        for y in 0..rect.h {
+            let row = y * 2 - above
+            if row + 1 < 0 || row >= side { continue }
+            for x in 0..std.num.min(side, rect.w - left) {
+                let upper = view.dark_at(x, row, scale)
+                let lower = view.dark_at(x, row + 1, scale)
+                let ch: u32 = if upper && lower { '█' } else if upper { '▀' } else if lower { '▄' } else { ' ' }
+                pixels.set_cell(left + x, y, opentui.Cell { ch, fg: if ch == ' ' { opentui.WHITE } else { fg }, bg })
+            }
+        }
+    }
+}

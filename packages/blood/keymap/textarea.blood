@@ -1,0 +1,84 @@
+/// Text editing keys as keymap commands, so that apps can list and rebind them
+/// (`packages/keymap/src/addons/opentui/edit-buffer-bindings.ts`).
+namespace keymap
+
+/// Command, help text, the key that a text field handles for it, and OpenTUI's default keys.
+priv fn edit_commands() -> Vec<(str, str, str, str)> {
+    [
+        ("input.move.left", "Cursor left", "left", "left ctrl+b"),
+        ("input.move.right", "Cursor right", "right", "right ctrl+f"),
+        ("input.move.up", "Cursor up", "up", "up"),
+        ("input.move.down", "Cursor down", "down", "down"),
+        ("input.select.left", "Select left", "shift+left", "shift+left"),
+        ("input.select.right", "Select right", "shift+right", "shift+right"),
+        ("input.select.up", "Select up", "shift+up", "shift+up"),
+        ("input.select.down", "Select down", "shift+down", "shift+down"),
+        ("input.line.home", "Line start", "ctrl+a", "ctrl+a"),
+        ("input.line.end", "Line end", "ctrl+e", "ctrl+e"),
+        ("input.select.line.home", "Select to line start", "ctrl+shift+a", "ctrl+shift+a"),
+        ("input.select.line.end", "Select to line end", "ctrl+shift+e", "ctrl+shift+e"),
+        ("input.visual.line.home", "Visual line start", "meta+a", "meta+a super+left"),
+        ("input.visual.line.end", "Visual line end", "meta+e", "meta+e super+right"),
+        ("input.select.visual.line.home", "Select to visual line start", "shift+meta+a", "shift+meta+a super+shift+left"),
+        ("input.select.visual.line.end", "Select to visual line end", "shift+meta+e", "shift+meta+e super+shift+right"),
+        ("input.buffer.home", "Buffer start", "home", "home super+up"),
+        ("input.buffer.end", "Buffer end", "end", "end super+down"),
+        ("input.select.buffer.home", "Select to buffer start", "shift+home", "shift+home super+shift+up"),
+        ("input.select.buffer.end", "Select to buffer end", "shift+end", "shift+end super+shift+down"),
+        ("input.delete.line", "Delete line", "ctrl+shift+d", "ctrl+shift+d"),
+        ("input.delete.to.line.end", "Delete to line end", "ctrl+k", "ctrl+k"),
+        ("input.delete.to.line.start", "Delete to line start", "ctrl+u", "ctrl+u super+backspace"),
+        ("input.backspace", "Delete backward", "backspace", "backspace shift+backspace"),
+        ("input.delete", "Delete forward", "delete", "ctrl+d delete shift+delete"),
+        ("input.newline", "New line", "return", "return kpenter linefeed"),
+        ("input.undo", "Undo", "ctrl+-", "ctrl+- super+z"),
+        ("input.redo", "Redo", "ctrl+.", "ctrl+. super+shift+z"),
+        ("input.word.forward", "Next word", "meta+f", "meta+f meta+right ctrl+right"),
+        ("input.word.backward", "Previous word", "meta+b", "meta+b meta+left ctrl+left"),
+        ("input.select.word.forward", "Select next word", "shift+meta+f", "shift+meta+f shift+meta+right"),
+        ("input.select.word.backward", "Select previous word", "shift+meta+b", "shift+meta+b shift+meta+left"),
+        ("input.delete.word.forward", "Delete next word", "meta+d", "meta+d meta+delete ctrl+delete"),
+        ("input.delete.word.backward", "Delete previous word", "ctrl+w", "ctrl+w ctrl+backspace meta+backspace"),
+        ("input.select.all", "Select all", "super+a", "super+a"),
+        ("input.submit", "Submit", "meta+return", "meta+return meta+kpenter"),
+    ]
+}
+
+/// The `input.*` commands, which the keymap runs itself on the focused text field.
+pub fn textarea_commands() -> Vec<Command> {
+    let out: Vec<Command> = []
+    for (name, desc, key, _) in edit_commands() {
+        out.push(Command { name: name.clone(), desc: desc.clone(), category: "Text Editing", edit_key: key.clone() })
+    }
+    out
+}
+
+/// OpenTUI's default text editing bindings.
+pub fn textarea_bindings() -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for (name, desc, _, keys) in edit_commands() {
+        for key in pieces(keys) {
+            out.push(Binding { key: key.clone(), cmd: name.clone(), desc: desc.clone(), group: "Text Editing" })
+        }
+    }
+    out
+}
+
+/// Runs a text field's editing keys through the keymap while it has focus, `layer`'s bindings
+/// first: OpenTUI's `registerManagedTextareaLayer`. Keys you leave unbound do nothing.
+pub fn Keymap.register_managed_textarea(mut keymap: Keymap, field: opentui.NodeId, layer: Layer) -> LayerId {
+    let own = layer.clone()
+    own.target = .Some(field)
+    own.target_mode = TargetMode.Focus
+    for b in textarea_bindings() { own.bindings.push(b.clone()) }
+    for c in textarea_commands() { own.commands.push(c.clone()) }
+    keymap.add_layer(own, true)
+}
+
+/// Whether a managed layer's text field has focus.
+fn Keymap.manages_focus(keymap: Keymap) -> bool {
+    for i in 0..keymap.layers.len() {
+        if keymap.layers[i].managed && keymap.in_focus(i) { return true }
+    }
+    false
+}

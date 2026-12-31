@@ -1,0 +1,260 @@
+/// What apps build layers from (`packages/keymap/src/types.ts`). Commands are names: the app runs
+/// them in the closure it passes to `handle_key`, because Blood cannot store closures.
+namespace keymap
+
+@derive(Copy, Eq, Show)
+pub enum BindingEvent { Press, Release }
+
+pub struct Binding {
+    /// `"ctrl+s"`, `"gg"`, `"<leader>x"`, `"{count}w"`.
+    pub key: str = ""
+    /// A stroke to use as is, in place of `key`.
+    pub stroke: Option<Stroke> = Option<Stroke>.None
+    /// The command to run, live only while a layer that is active has a command of this name.
+    pub cmd: str = ""
+    /// Like `cmd`, but needs no registered command: OpenTUI's inline handler.
+    pub action: str = ""
+    pub event: BindingEvent = BindingEvent.Press
+    /// Keeps a handled key from the focused renderable.
+    pub prevent_default: bool = true
+    /// Goes on to later matching bindings after this one ran.
+    pub fallthrough: bool = false
+    /// Help text and its heading.
+    pub desc: str = ""
+    pub group: str = ""
+    /// Your own metadata, by name.
+    pub attrs: Vec<(str, str)> = []
+    /// Live only while `set_data` has set each name to its value.
+    pub when: Vec<(str, str)> = []
+}
+
+pub struct Command {
+    pub name: str
+    pub title: str = ""
+    pub desc: str = ""
+    pub category: str = ""
+    /// OpenTUI's `namespace`, a reserved word in Blood.
+    pub scope: str = ""
+    pub enabled: bool = true
+    pub attrs: Vec<(str, str)> = []
+    pub when: Vec<(str, str)> = []
+    /// Ex commands only: other names, and how many arguments (`"0"`, `"1"`, `"?"`, `"*"`, `"+"`).
+    pub aliases: Vec<str> = []
+    pub nargs: str = ""
+    /// The key the focused text field handles for this command; see `textarea.blood`.
+    edit_key: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetMode {
+    /// `FocusWithin` when the layer has a target.
+    Auto
+    /// Active while the target or something inside it has focus.
+    FocusWithin
+    /// Active only while the target itself has focus.
+    Focus
+}
+
+pub struct Layer {
+    /// Without a target the layer is active everywhere.
+    pub target: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    pub target_mode: TargetMode = TargetMode.Auto
+    /// Higher goes first; at the same priority the newest layer does.
+    pub priority: i64 = 0
+    pub bindings: Vec<Binding> = []
+    pub commands: Vec<Command> = []
+    pub enabled: bool = true
+    pub when: Vec<(str, str)> = []
+    /// Extra names for single keys in this layer: `("enter", "return")`.
+    pub aliases: Vec<(str, str)> = []
+    /// Replace this layer's bindings of the same commands.
+    pub binding_overrides: Vec<Binding> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayerId { order: u64 }
+
+/// What to do when keys are both a whole binding and the start of a longer one (`g` and `gg`).
+@derive(Copy, Eq, Show)
+pub enum Disambiguation {
+    /// Such bindings are an error in one layer; across layers the longer one wins.
+    Off
+    RunExact
+    ContinueSequence
+    Clear
+    /// Neovim's way: run the whole binding if no key follows within this many milliseconds.
+    Timeout(u64)
+}
+
+pub struct KeymapOptions {
+    /// `"j,down"` binds both keys.
+    pub comma_bindings: bool = false
+    /// What `mod+` stands for: `"ctrl"`, or `"super"` on a Mac. Empty leaves `mod` alone.
+    pub modifier: str = ""
+    /// `"ctrl+x ctrl+s"` chords.
+    pub emacs_bindings: bool = false
+    /// Key names to replace in every binding, such as `KEY_ALIASES`.
+    pub key_aliases: Vec<(str, str)> = []
+    /// `:write file` commands with `aliases` and `nargs`.
+    pub ex_commands: bool = false
+    pub escape_clears_pending: bool = false
+    pub backspace_pops_pending: bool = false
+    pub disambiguation: Disambiguation = Disambiguation.Off
+    /// Warn about bindings that can never run, and about commands that no layer has.
+    pub warn_dead_bindings: bool = false
+    pub warn_unresolved_commands: bool = false
+    /// Keep dispatch events for `take_dispatch_events`.
+    pub trace: bool = false
+}
+
+/// Names people write for keys that OpenTUI calls otherwise.
+pub fn common_key_aliases() -> Vec<(str, str)> {
+    [("enter", "return"), ("esc", "escape"), ("pgdown", "pagedown"), ("pgup", "pageup")]
+}
+
+/// A command to run, handed to the app's closure.
+pub struct Invocation {
+    pub command: str
+    /// The whole text the binding or caller asked for (`":write a.txt"`).
+    pub input: str
+    /// An ex command's arguments, or those given to `run_command`.
+    pub args: Vec<str> = []
+    /// What each `{pattern}` took, by payload name.
+    pub payload: Vec<(str, Vec<str>)> = []
+    /// The target of the layer that has the command, else of the binding's layer.
+    pub target: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    pub focused: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    /// The key that ran it; `None` when code did.
+    pub key: Option<opentui.KeyEvent> = Option<opentui.KeyEvent>.None
+}
+
+/// What `{name}` took, joined: `"12"` for the keys 1 and 2.
+pub fn Invocation.pattern_text(invocation: Invocation, name: str) -> str {
+    for (known, values) in invocation.payload {
+        if known == name { return std.text.join(values, "") }
+    }
+    ""
+}
+
+/// `pattern_text` as a number, or `fallback`.
+pub fn Invocation.pattern_number(invocation: Invocation, name: str, fallback: u64) -> u64 {
+    std.num.parse_u64(invocation.pattern_text(name)) catch { _ => fallback }
+}
+
+/// How the app's closure answers.
+pub enum Reply {
+    Handled
+    /// Not for me: the next command of the name, or the next binding, gets it.
+    Rejected
+    /// It went wrong. The key counts as handled and the reason becomes a diagnostic.
+    Failed { reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyReason {
+    InterceptConsumed, BindingHandled, BindingRejected, NoMatch, SequencePending, SequenceMiss, SequenceCleared,
+}
+
+/// What became of a key.
+pub struct KeyResult {
+    pub handled: bool
+    pub reason: KeyReason
+    pub sequence: Vec<Part>
+    /// The keys waiting for more, after this one.
+    pub pending: Vec<Part>
+    /// Whether the key should go no further.
+    pub consumed: bool
+}
+
+/// The answer for `opentui.run`'s handler.
+pub fn KeyResult.action(result: KeyResult) -> opentui.Action {
+    if result.consumed { .Handled } else { .Continue }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandResult { Ok, NotFound, Inactive, Disabled, InvalidArgs, Rejected, Error }
+
+@derive(Copy, Eq, Show)
+pub enum Severity { Warning, Error }
+
+pub struct Diagnostic {
+    pub severity: Severity
+    /// OpenTUI's code (`"unknown-token"`).
+    pub code: str
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum DispatchPhase { SequenceStart, SequenceAdvance, SequenceClear, BindingExecute, BindingReject }
+
+/// One step of dispatch, for debugging and key loggers.
+pub struct DispatchEvent {
+    pub phase: DispatchPhase
+    pub layer: Option<LayerId>
+    pub sequence: Vec<Part>
+    pub command: str
+}
+
+/// A binding as queries report it.
+pub struct ActiveBinding {
+    pub sequence: Vec<Part>
+    /// The command or action; empty for a binding that only carries help text.
+    pub command: str
+    /// Whether `command` came from `action`.
+    pub is_action: bool
+    pub event: BindingEvent
+    pub prevent_default: bool
+    pub fallthrough: bool
+    /// The binding's metadata (`desc`, `group`, your own) and its command's.
+    pub attrs: Vec<(str, str)>
+    pub command_attrs: Vec<(str, str)>
+}
+
+/// A key that would do something now, for which-key style help.
+pub struct ActiveKey {
+    pub stroke: Stroke
+    pub display: str
+    pub token: str
+    /// Whether longer sequences follow.
+    pub continues: bool
+    pub command: str
+    pub bindings: Vec<ActiveBinding>
+    pub attrs: Vec<(str, str)>
+    pub command_attrs: Vec<(str, str)>
+}
+
+/// The attribute called `name`, or an empty string.
+pub fn attr(attrs: [(str, str)], name: str) -> str {
+    for (known, value) in attrs {
+        if known == name { return value.clone() }
+    }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    /// The first active command of each name.
+    Reachable
+    /// Every command of an active layer, shadowed ones included.
+    Active
+    /// Everything registered.
+    Registered
+}
+
+pub struct CommandQuery {
+    pub visibility: Visibility = Visibility.Reachable
+    /// Any of these; empty takes all.
+    pub namespaces: Vec<str> = []
+    /// Text to find in the `search_in` fields, ignoring case.
+    pub search: str = ""
+    /// `name` unless given; also `title`, `desc`, `category`, `scope`, `aliases` or your own.
+    pub search_in: Vec<str> = []
+    /// The most to return; 0 returns all.
+    pub limit: u64 = 0
+}
+
+/// A command together with the bindings that run it.
+pub struct CommandEntry {
+    pub command: Command
+    pub bindings: Vec<ActiveBinding>
+}

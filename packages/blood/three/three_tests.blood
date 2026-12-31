@@ -1,0 +1,193 @@
+namespace three
+
+fn red() -> Material { Material { shading: Shading.Basic, color: math.Vec3.X } }
+
+fn front_camera() -> Camera {
+    let c = Camera.perspective(45.0)
+    c.position = math.Vec3.new(0.0, 0.0, 4.0)
+    c
+}
+
+fn middle(r: Renderer) -> opentui.Rgba {
+    r.target.pixels[(r.target.height / 2 * r.target.width + r.target.width / 2).to_u64()]
+}
+
+test "nearer meshes cover farther ones, whatever the order" {
+    for first in [true, false] {
+        let s = Scene.new()
+        let plane = s.add_geometry(Geometry.plane())
+        let blue = Material { shading: Shading.Basic, color: math.Vec3.Z }
+        let near = s.add_mesh(plane, if first { red() } else { blue })
+        let _ = s.add_mesh(plane, if first { blue } else { red() })
+        s.set_position(near, math.Vec3.new(0.0, 0.0, 1.0))
+        let r = Renderer.new(20, 10)
+        r.render(s, front_camera())
+        assert middle(r) == (if first { opentui.rgb(255, 0, 0) } else { opentui.rgb(0, 0, 255) })
+    }
+}
+
+test "back faces are skipped unless asked for" {
+    for (side, seen) in [(Side.Front, false), (Side.Back, true), (Side.Double, true)] {
+        let s = Scene.new()
+        let plane = s.add_geometry(Geometry.plane())
+        let m = red()
+        m.side = side
+        let id = s.add_mesh(plane, m)
+        s.set_rotation(id, 0.0, std.f32.PI, 0.0)
+        let r = Renderer.new(20, 10)
+        r.render(s, front_camera())
+        assert (middle(r).r == 255) == seen
+    }
+}
+
+test "triangles sharing an edge leave no gap and never overlap" {
+    let s = Scene.new()
+    let plane = s.add_geometry(Geometry.plane(2.0, 2.0, 5, 7))
+    let half = Material { shading: Shading.Basic, transparent: true, opacity: 0.5, depth_test: false }
+    let id = s.add_mesh(plane, half)
+    s.set_rotation(id, 0.2, 0.3, 0.4)
+    let r = Renderer.new(60, 30)
+    r.render(s, front_camera())
+    let covered: u64 = 0
+    for c in r.target.pixels {
+        assert c.r == 0 || c.r == 128
+        if c.r == 128 { covered += 1 }
+    }
+    assert covered > 500
+}
+
+test "removing an object removes what is under it, and old handles stay dead" {
+    let s = Scene.new()
+    let group = s.add_group()
+    let child = s.add_group(.Some(group))
+    s.remove(group)
+    assert !s.exists(child)
+    let next = s.add_group()
+    assert s.exists(next)
+    assert !s.exists(group)
+}
+
+test "children move with their parents" {
+    let s = Scene.new()
+    let group = s.add_group()
+    let child = s.add_group(.Some(group))
+    s.set_position(group, math.Vec3.X)
+    s.set_rotation(group, 0.0, 0.0, std.f32.PI / 2.0)
+    s.set_position(child, math.Vec3.X)
+    let at = (s.world_transform(child) ?? math.Transform.IDENTITY).translation
+    assert at.distance(math.Vec3.new(1.0, 1.0, 0.0)) < 0.001
+}
+
+test "an OBJ square becomes two flat triangles" {
+    let g = Geometry.from_obj("# square\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 1\nf 1/1 2/2 -2/2 -1/1\n") catch { std.Malformed { .. } => Geometry { vertices: [], indices: [] } }
+    assert g.vertices.len() == 4
+    assert g.indices.len() == 6
+    assert g.vertices[0].normal == math.Vec3.Z
+    assert g.vertices[2].position == math.Vec3.new(1.0, 1.0, 0.0)
+    assert g.vertices[1].uv == math.Vec2.ONE
+}
+
+test "a face naming a missing point is refused with its line" {
+    let line: u64 = 0
+    let _ = Geometry.from_obj("v 0 0 0\nf 1 2 3\n") catch { std.Malformed { at } => { line = at; Geometry { vertices: [], indices: [] } } }
+    assert line == 2
+}
+
+test "a PNG survives the trip through a texture, upside down" {
+    let r = Renderer.new(1, 1)
+    r.target.pixels = [opentui.rgb(1, 2, 3), opentui.BLACK, opentui.BLACK, opentui.rgb(9, 8, 7)]
+    let bytes = r.png() catch { _ => [] }
+    let t = Texture.decode(bytes) catch { _ => Texture.checkerboard(1) }
+    assert t.width == 2 && t.height == 2
+    assert t.texels[2] == opentui.rgb(1, 2, 3)
+    assert t.texels[1] == opentui.rgb(9, 8, 7)
+}
+
+test "linear filtering blends, and repeat wraps" {
+    let t = Texture { width: 2, height: 1, texels: [opentui.BLACK, opentui.WHITE], filter: Filter.Linear }
+    assert (t.sample(0.5, 0.5).x - 0.5).abs() < 0.001
+    assert t.sample(0.0, 0.5).x == 0.0
+    t.wrap = Wrap.Repeat
+    assert (t.sample(0.0, 0.5).x - 0.5).abs() < 0.001
+    t.filter = Filter.Nearest
+    assert t.sample(1.75, 0.0).x == 1.0
+    assert t.sample(-0.75, 0.0).x == 0.0
+}
+
+fn sheet_scene() -> (Scene, SpriteSheet) {
+    let s = Scene.new()
+    let t = s.add_texture(Texture { width: 2, height: 1, texels: [opentui.rgb(255, 0, 0), opentui.rgb(0, 255, 0)] })
+    let sheet = s.sprite_sheet(t, 2)
+    (move s, sheet)
+}
+
+test "an animated sprite steps through its sheet and stops at the end" {
+    let (s, sheet) = sheet_scene()
+    let a = SpriteAnimator.new()
+    let id = a.create_sprite(mut s, SpriteDefinition { animations: [Animation { name: "go", sheet, looping: false }] }) ?? SpriteId { number: 99 }
+    let r = Renderer.new(20, 10)
+    r.render(s, front_camera())
+    assert middle(r) == opentui.rgb(255, 0, 0)
+    a.update(mut s, 150.0)
+    r.render(s, front_camera())
+    assert middle(r) == opentui.rgb(0, 255, 0)
+    assert a.is_playing(id)
+    a.update(mut s, 150.0)
+    assert !a.is_playing(id)
+    assert a.current_frame(id) == 1
+}
+
+test "particles live out their lives" {
+    let (s, sheet) = sheet_scene()
+    let g = SpriteParticleGenerator.new(mut s, ParticleOptions { sheet, max_particles: 10, lifetime_ms_min: 500.0, lifetime_ms_max: 500.0 })
+    g.spawn(20)
+    assert g.active_count() == 10
+    g.update(mut s, 499.0)
+    assert g.active_count() == 10
+    g.update(mut s, 2.0)
+    assert g.active_count() == 0
+    g.set_auto_spawn(10.0)
+    g.update(mut s, 250.0)
+    assert g.active_count() == 2
+    g.update(mut s, 50.0)
+    assert g.active_count() == 3
+}
+
+test "a sprite bursts into pieces that start in place, and can be put back" {
+    let (s, sheet) = sheet_scene()
+    let a = SpriteAnimator.new()
+    let m = ExplosionManager.new()
+    let r = Renderer.new(40, 20)
+    let id = a.create_sprite(mut s, SpriteDefinition { animations: [Animation { name: "go", sheet }], scale: 2.0 }) ?? SpriteId { number: 99 }
+    r.render(s, front_camera())
+    let before = r.target.pixels.clone()
+    let boom = m.explode(mut s, mut a, id) ?? ExplosionId { number: 99 }
+    r.render(s, front_camera())
+    let same: u64 = 0
+    for i in 0..before.len() { if before[i].g == r.target.pixels[i].g { same += 1 } }
+    assert same > before.len() * 98 / 100
+    m.update(mut s, 1000.0)
+    assert m.is_active(boom)
+    m.update(mut s, 1000.0)
+    assert !m.is_active(boom)
+    r.render(s, front_camera())
+    assert middle(r) == opentui.BLACK
+    assert m.restore(mut s, mut a, boom).is_some()
+    r.render(s, front_camera())
+    assert r.target.pixels == before
+}
+
+test "a view fills its box and lets the background through when asked" {
+    let ui = opentui.Ui.new(20, 10)
+    ui.background = opentui.rgb(9, 9, 9)
+    let v = View.new(mut ui, ui.root(), opentui.Layout { flex_grow: 1.0 }, RendererOptions { background_color: opentui.TRANSPARENT, alpha: true })
+    let s = Scene.new()
+    let _ = s.add_mesh(s.add_geometry(Geometry.plane()), red())
+    let camera = front_camera()
+    ui.render()
+    v.draw(mut ui, s, mut camera)
+    ui.render()
+    assert ui.buffer.get(0, 0).bg == opentui.rgb(9, 9, 9)
+    assert ui.buffer.get(10, 5).fg == opentui.rgb(255, 0, 0)
+    assert camera.projection == Projection.Perspective { fov: 45.0, aspect: 1.0 }
+}

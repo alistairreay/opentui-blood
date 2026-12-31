@@ -1,0 +1,186 @@
+namespace keymap
+
+/// Presses keys one by one and returns the commands they ran.
+priv fn press_all(mut map: Keymap, mut screen: opentui.Ui, keys: [str]) -> Vec<str> {
+    let ran: Vec<str> = []
+    for key in keys {
+        let _ = map.handle_key(mut screen, opentui.KeyEvent.named(key)) { _, _, call =>
+            ran.push(call.command.clone())
+            if call.command.starts_with("reject") { .Rejected } else { .Handled }
+        }
+    }
+    ran
+}
+
+priv fn commands_named(names: [str]) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for n in names { out.push(Command { name: n.clone() }) }
+    out
+}
+
+test "layers go by priority, then newest first, and rejected commands pass on" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{})
+    let _ = map.register_layer(.{ commands: commands_named(["low", "mid", "high", "reject"]) })
+    let _ = map.register_layer(.{ priority: 1, bindings: [Binding { key: "x", cmd: "high", fallthrough: true }] })
+    let _ = map.register_layer(.{ bindings: [Binding { key: "x", cmd: "low" }] })
+    let newest = map.register_layer(.{ bindings: [Binding { key: "x", cmd: "reject" }, Binding { key: "x", cmd: "mid" }] })
+    assert press_all(mut map, mut screen, ["x"]) == ["high", "reject", "mid"]
+    map.unregister_layer(newest)
+    assert press_all(mut map, mut screen, ["x"]) == ["high", "low"]
+}
+
+test "sequences wait, miss and report what they wait for" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{ escape_clears_pending: true, backspace_pops_pending: true })
+    let _ = map.register_layer(.{
+        commands: [Command { name: "top", desc: "Go to the top" }, Command { name: "write" }],
+        bindings: [Binding { key: "gg", cmd: "top", group: "Go" }, Binding { key: "<leader>w", cmd: "write" }],
+    })
+    // The leader binding sleeps until the token exists.
+    assert press_all(mut map, mut screen, ["ctrl+x", "w"]).len() == 0
+    assert map.register_leader("ctrl+x")
+    assert press_all(mut map, mut screen, ["ctrl+x", "w", "g", "g"]) == ["write", "top"]
+    let _ = press_all(mut map, mut screen, ["g"])
+    assert sequence_text(map.pending_sequence(screen)) == "g"
+    let next = map.active_keys(screen)
+    assert next.len() == 1 && next[0].display == "g" && !next[0].continues
+    assert attr(next[0].command_attrs, "desc") == "Go to the top"
+    assert attr(next[0].attrs, "group") == "Go"
+    assert press_all(mut map, mut screen, ["escape", "g"]).len() == 0
+    assert press_all(mut map, mut screen, ["backspace", "g", "g"]) == ["top"]
+    let missed = map.handle_key(mut screen, opentui.KeyEvent.named("g")) { _, _, _ => .Handled }
+    assert missed.consumed && missed.reason == .SequencePending
+    let after = map.handle_key(mut screen, opentui.KeyEvent.named("z")) { _, _, _ => .Handled }
+    assert !after.consumed && after.reason == .SequenceMiss
+}
+
+test "a layer with a target follows focus" {
+    let screen = opentui.Ui.new(20, 6)
+    let outer = screen.box(screen.root(), .{ focusable: true })
+    let inner = screen.input(outer, .{})
+    let scroll = screen.scroll_box(screen.root(), .{})
+    let row = screen.box(screen.content_of(scroll), .{ focusable: true })
+    let map = Keymap.new(.{})
+    let _ = map.register_layer(.{ commands: commands_named(["within", "only", "scrolled"]) })
+    let _ = map.register_layer(.{ target: .Some(outer), bindings: [Binding { key: "up", cmd: "within" }] })
+    let _ = map.register_layer(.{ target: .Some(outer), target_mode: .Focus, bindings: [Binding { key: "down", cmd: "only" }] })
+    let _ = map.register_layer(.{ target: .Some(scroll), bindings: [Binding { key: "up", cmd: "scrolled" }] })
+    assert press_all(mut map, mut screen, ["up", "down"]).len() == 0
+    screen.focus(inner)
+    assert press_all(mut map, mut screen, ["up", "down"]) == ["within"]
+    screen.focus(outer)
+    assert press_all(mut map, mut screen, ["up", "down"]) == ["within", "only"]
+    screen.focus(row)
+    assert press_all(mut map, mut screen, ["up"]) == ["scrolled"]
+    screen.remove(outer)
+    screen.blur()
+    assert press_all(mut map, mut screen, ["up"]).len() == 0
+}
+
+test "modes, enabled layers and commands gate bindings" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{})
+    let layer = map.register_layer(.{
+        commands: commands_named(["go"]), bindings: [Binding { key: "x", cmd: "go", when: [("mode", "normal")] }],
+    })
+    assert press_all(mut map, mut screen, ["x"]).len() == 0
+    map.set_data("mode", "normal")
+    assert press_all(mut map, mut screen, ["x"]) == ["go"]
+    map.set_command_enabled(layer, "go", false)
+    assert press_all(mut map, mut screen, ["x"]).len() == 0
+    let result = map.dispatch_command(mut screen, "go", []) { _, _, _ => .Handled }
+    assert result == .Disabled
+    let forced = map.run_command(mut screen, "go", []) { _, _, _ => .Handled }
+    assert forced == .Ok
+}
+
+test "a timed leader and a timeout run out" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{ disambiguation: .Timeout(300) })
+    assert map.register_timed_leader("space", 1000)
+    let _ = map.register_layer(.{
+        commands: commands_named(["one", "two", "find"]),
+        bindings: [Binding { key: "g", cmd: "one" }, Binding { key: "gg", cmd: "two" }, Binding { key: "<leader>f", cmd: "find" }],
+    })
+    let ran: Vec<str> = []
+    assert press_all(mut map, mut screen, ["g", "g"]) == ["two"]
+    assert press_all(mut map, mut screen, ["g"]).len() == 0
+    for now in [1000u64, 1200, 1300] {
+        let _ = map.tick(mut screen, now) { _, _, call =>
+            ran.push("${call.command} at $now")
+            .Handled
+        }
+    }
+    assert ran == ["one at 1300"]
+    let _ = press_all(mut map, mut screen, ["space"])
+    assert map.leader_armed()
+    for now in [2000u64, 3000] { let _ = map.tick(mut screen, now) { _, _, _ => .Handled } }
+    assert !map.leader_armed()
+    assert press_all(mut map, mut screen, ["f"]).len() == 0
+}
+
+test "patterns and ex commands hand over what was typed" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{ ex_commands: true })
+    assert map.register_sequence_pattern(.{ name: "count", matches: .Digits })
+    let _ = map.register_layer(.{
+        commands: [Command { name: "down" }, Command { name: ":write", aliases: ["w"], nargs: "1" }],
+        bindings: [Binding { key: "{count}j", cmd: "down" }, Binding { key: "s", cmd: ":w notes.txt" }],
+    })
+    let seen: Vec<str> = []
+    for key in ["1", "2", "j", "s"] {
+        let _ = map.handle_key(mut screen, opentui.KeyEvent.named(key)) { _, _, call =>
+            seen.push("${call.command} ${call.pattern_number("count", 1)} ${std.text.join(call.args, ",")}")
+            .Handled
+        }
+    }
+    assert seen == ["down 12 ", ":w 1 notes.txt"]
+    let result = map.run_command(mut screen, ":write", []) { _, _, _ => .Handled }
+    assert result == .InvalidArgs
+}
+
+test "mistakes become diagnostics" {
+    let map = Keymap.new(.{ warn_dead_bindings: true, warn_unresolved_commands: true })
+    let _ = map.register_layer(.{ bindings: [
+        Binding { key: "ctrl+", cmd: "a" }, Binding { key: "<nope>x", cmd: "a" }, Binding { key: "g", cmd: "a" }, Binding { key: "gg", cmd: "a" },
+        Binding { key: "z", desc: "Nothing" },
+    ] })
+    let codes: Vec<str> = []
+    for d in map.take_diagnostics() { codes.push(d.code.clone()) }
+    assert codes == ["binding-parse-error", "unknown-token", "binding-compile-error", "dead-binding", "unresolved-command"]
+}
+
+test "a managed textarea can be rebound" {
+    let screen = opentui.Ui.new(20, 3)
+    let field = screen.textarea(screen.root(), .{ initial_value: "one two" })
+    screen.focus(field)
+    let map = Keymap.new(.{})
+    let _ = map.register_managed_textarea(field, .{ bindings: [Binding { key: "ctrl+t", cmd: "input.select.all" }, Binding { key: "ctrl+w", cmd: "quit" }] })
+    let _ = map.register_layer(.{ commands: commands_named(["quit"]) })
+    for key in ["end", "backspace", "ctrl+w"] {
+        let result = map.handle_key(mut screen, opentui.KeyEvent.named(key)) { _, _, _ => .Handled }
+        assert result.consumed
+    }
+    assert screen.value(field) == "one tw"
+    let _ = press_all(mut map, mut screen, ["ctrl+t", "backspace"])
+    assert screen.value(field) == ""
+    let typed = map.handle_key(mut screen, opentui.KeyEvent.named("a")) { _, _, _ => .Handled }
+    assert !typed.consumed
+}
+
+test "keys and bindings read well" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{ comma_bindings: true, modifier: "ctrl" })
+    let _ = map.register_leader("space")
+    assert map.format_key("<leader>s", " ")? == "space s"
+    assert map.format_key("<leader>s", "", true)? == "<leader>s"
+    assert map.key_matches("ctrl+s", opentui.KeyEvent.named("ctrl+s"))
+    let lookup = BindingLookup.new([("save", ["mod+s", "<leader>w"]), ("quit", ["none"])], [("save", "file.save")])
+    assert lookup.has("file.save") && !lookup.has("quit")
+    let _ = map.register_layer(.{ commands: [Command { name: "file.save", title: "Save", category: "File" }], bindings: lookup.all() })
+    let bindings = map.command_bindings(screen, "file.save", .Reachable)
+    assert format_command_bindings(bindings, .{ token_display: [("leader", "␣")] }) == "mod+s, ␣ w"
+    let found = map.commands(screen, .{ search: "sav", search_in: ["title"] }) { c => c.category == "File" }
+    assert found.len() == 1
+}

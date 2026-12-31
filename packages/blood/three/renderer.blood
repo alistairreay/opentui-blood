@@ -1,0 +1,270 @@
+/// `ThreeCliRenderer` and `ThreeRenderable`: drawing a scene into a buffer or a `Ui`.
+namespace three
+
+pub struct RendererOptions {
+    pub background_color: opentui.Rgba = opentui.BLACK
+    pub super_sample: SuperSample = SuperSample.Gpu
+    pub algorithm: SuperSampleAlgorithm = SuperSampleAlgorithm.Standard
+    /// Keeps the background's alpha, so that what is under the scene shows through.
+    pub alpha: bool = false
+}
+
+@derive(Copy)
+struct Draw {
+    object: u32
+    transparent: bool
+    order: i32
+    depth: f32
+}
+
+/// Draws scenes at a size in cells. Reuse one: it keeps its memory between frames.
+pub struct Renderer {
+    pub background_color: opentui.Rgba
+    pub super_sample: SuperSample
+    pub algorithm: SuperSampleAlgorithm
+    pub alpha: bool
+    width: u32
+    height: u32
+    target: Target
+    corners: Vec<Corner>
+    render_ns: u64
+    cells_ns: u64
+}
+
+pub fn Renderer.new(width: u32, height: u32, options: RendererOptions = RendererOptions {}) -> Renderer {
+    let r = Renderer {
+        background_color: options.background_color, super_sample: options.super_sample, algorithm: options.algorithm, alpha: options.alpha,
+        width: 0, height: 0, target: Target { width: 0, height: 0, pixels: [], depth: [] }, corners: [], render_ns: 0, cells_ns: 0,
+    }
+    r.set_size(width, height)
+    r
+}
+
+/// Changes the size, in cells.
+pub fn Renderer.set_size(mut r: Renderer, width: u32, height: u32) {
+    r.width = width
+    r.height = height
+    let scale: u32 = if r.super_sample == SuperSample.None { 1 } else { 2 }
+    if r.target.width == width * scale && r.target.height == height * scale { return }
+    r.target.width = width * scale
+    r.target.height = height * scale
+    let n = r.target.width.to_u64() * r.target.height.to_u64()
+    r.target.pixels = Vec.filled(n, opentui.BLACK)
+    r.target.depth = Vec.filled(n, 1.0)
+}
+
+/// The next of `None`, `Cpu`, `Gpu`.
+pub fn Renderer.toggle_super_sampling(mut r: Renderer) {
+    r.super_sample = match r.super_sample { .None => .Cpu, .Cpu => .Gpu, .Gpu => .None }
+    let (w, h) = (r.width, r.height)
+    r.set_size(w, h)
+}
+
+fn Renderer.clear(mut r: Renderer) {
+    let bg = r.background_color
+    let a = bg.a.to_u32()
+    // three.js multiplies a see-through background by its alpha.
+    let c = if r.alpha {
+        opentui.rgba(((bg.r.to_u32() * a + 127) / 255).to_u8(), ((bg.g.to_u32() * a + 127) / 255).to_u8(), ((bg.b.to_u32() * a + 127) / 255).to_u8(), bg.a)
+    } else {
+        opentui.rgb(bg.r, bg.g, bg.b)
+    }
+    for i in 0..r.target.pixels.len() { r.target.pixels[i] = c }
+    for i in 0..r.target.depth.len() { r.target.depth[i] = 1.0 }
+}
+
+fn gather_lights(scene: Scene) -> Lights {
+    let lights = Lights { ambient: math.Vec3.ZERO, lamps: [] }
+    for i in 0..scene.objects.len() {
+        let kind = scene.objects[i].kind
+        if kind is .Group | .Mesh { .. } | .Sprite { .. } | .Quads { continue }
+        let .Some(world) = scene.world_of(i) else { continue }
+        match kind {
+            .AmbientLight { color, intensity } => { lights.ambient = lights.ambient.add(color.scale(intensity)) },
+            .DirectionalLight { color, intensity, target } => {
+                let at = world.translation.sub(target).normalize_or_zero()
+                lights.lamps.push(Lamp { point: false, at, color: color.scale(intensity), distance: 0.0, decay: 0.0 })
+            },
+            .PointLight { color, intensity, distance, decay } => {
+                lights.lamps.push(Lamp { point: true, at: world.translation, color: color.scale(intensity), distance, decay })
+            },
+            _ => {},
+        }
+    }
+    lights
+}
+
+fn compare_draws(a: Draw, b: Draw) -> Ordering {
+    if a.transparent != b.transparent { return if b.transparent { .Less } else { .Greater } }
+    if a.order != b.order { return a.order.cmp(b.order) }
+    // Near to far where the depth buffer can then skip work, far to near where colours mix.
+    let (x, y) = if a.transparent { (b.depth, a.depth) } else { (a.depth, b.depth) }
+    if x < y { .Less } else if x > y { .Greater } else { a.object.cmp(b.object) }
+}
+
+fn list_draws(scene: Scene, view: math.Mat4) -> Vec<Draw> {
+    let draws: Vec<Draw> = []
+    for i in 0..scene.objects.len() {
+        let o = scene.objects.get_view(i) ?? continue
+        if !(o.kind is .Mesh { .. } | .Sprite { .. } | .Quads) { continue }
+        let .Some(world) = scene.world_of(i) else { continue }
+        let p = view.mul_vec4(world.translation.extend(1.0))
+        let depth = if p.w != 0.0 { p.z / p.w } else { 0.0 }
+        draws.push(Draw { object: i.to_u32(), transparent: o.material.transparent, order: o.render_order, depth })
+    }
+    draws.sort_by { (a: Draw, b: Draw) -> Ordering => compare_draws(a, b) }
+    draws
+}
+
+@inline
+fn corner(view: math.Mat4, world: math.Vec3, normal: math.Vec3, uv: math.Vec2) -> Corner {
+    Corner { clip: view.mul_vec4(world.extend(1.0)), world, normal, uv }
+}
+
+fn Renderer.quad(mut r: Renderer, scene: Scene, m: Material, lights: Lights, eye: Eye, view: math.Mat4, flipped: bool, center: math.Vec3, right: math.Vec3, up: math.Vec3) {
+    let normal = right.cross(up).normalize_or_zero()
+    let low = center.sub(right.scale(0.5)).sub(up.scale(0.5))
+    let a = corner(view, low, normal, math.Vec2.ZERO)
+    let b = corner(view, low.add(right), normal, math.Vec2.X)
+    let c = corner(view, low.add(right).add(up), normal, math.Vec2.ONE)
+    let d = corner(view, low.add(up), normal, math.Vec2.Y)
+    r.target.triangle(scene.textures, m, lights, eye, flipped, a, b, c)
+    r.target.triangle(scene.textures, m, lights, eye, flipped, a, c, d)
+}
+
+fn Renderer.object(mut r: Renderer, scene: Scene, i: u64, lights: Lights, eye: Eye, camera: Camera, view: math.Mat4) {
+    let .Some(world) = scene.world_of(i) else { return }
+    let kind = scene.objects[i].kind
+    let m = scene.objects[i].material
+    if m.map is .Some(id) && id.index.to_u64() >= scene.textures.len() { m.map = .None }
+    let shape = world.matrix3()
+    let flipped = shape.determinant() < 0.0
+    match kind {
+        .Mesh { geometry } => {
+            if geometry.index.to_u64() >= scene.geometries.len() { return }
+            let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+            let normals = match shape.try_inverse() { .Some(inverse) => inverse.transpose(), .None => shape }
+            r.corners.clear()
+            for v in g.vertices {
+                r.corners.push(corner(view, world.transform_point3(v.position), normals.mul_vec3(v.normal), v.uv))
+            }
+            for t in 0..g.indices.len() / 3 {
+                let a = r.corners[g.indices[t * 3].to_u64()]
+                let b = r.corners[g.indices[t * 3 + 1].to_u64()]
+                let c = r.corners[g.indices[t * 3 + 2].to_u64()]
+                r.target.triangle(scene.textures, m, lights, eye, flipped, a, b, c)
+            }
+        },
+        .Sprite { center, rotation, aspect } => {
+            let width = shape.x_axis.length() * aspect
+            let height = shape.y_axis.length()
+            let (s, c) = std.f32.sin_cos(rotation)
+            let x = camera.rotation.mul_vec3(math.Vec3.new(c, s, 0.0)).scale(width)
+            let y = camera.rotation.mul_vec3(math.Vec3.new(-s, c, 0.0)).scale(height)
+            let middle = world.translation.add(x.scale(0.5 - center.x)).add(y.scale(0.5 - center.y))
+            r.quad(scene, m, lights, eye, view, false, middle, x, y)
+        },
+        .Quads => {
+            for q in scene.objects[i].quads {
+                if q.opacity <= 0.0 { continue }
+                let own = m
+                own.uv_offset = q.uv_offset
+                own.uv_repeat = q.uv_repeat
+                own.opacity = m.opacity * q.opacity
+                r.quad(scene, own, lights, eye, view, flipped, world.transform_point3(q.center), world.transform_vector3(q.right), world.transform_vector3(q.up))
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Draws the scene into the renderer's own pixels; see `pixels`, `png` and `present`.
+pub fn Renderer.render(mut r: Renderer, scene: Scene, camera: Camera) {
+    let start = std.perf.now_ns()
+    r.clear()
+    let view = camera.view_projection()
+    let eye = Eye {
+        position: camera.position, back: camera.rotation.mul_vec3(math.Vec3.Z),
+        parallel: camera.projection is .Orthographic { .. },
+    }
+    let lights = gather_lights(scene)
+    for d in list_draws(scene, view) { r.object(scene, d.object.to_u64(), lights, eye, camera, view) }
+    r.render_ns = std.perf.now_ns() - start
+}
+
+/// Copies the last rendered picture into `b` as cells, with its top left at `(x, y)`.
+pub fn Renderer.present(mut r: Renderer, mut b: opentui.Buffer, x: i32 = 0, y: i32 = 0) {
+    let start = std.perf.now_ns()
+    draw_pixels(mut b, x, y, r.target.pixels, r.target.width, r.super_sample, r.algorithm)
+    r.cells_ns = std.perf.now_ns() - start
+}
+
+/// `drawScene`: renders and copies into `b`.
+pub fn Renderer.draw_scene(mut r: Renderer, scene: Scene, camera: Camera, mut b: opentui.Buffer, x: i32 = 0, y: i32 = 0) {
+    r.render(scene, camera)
+    r.present(mut b, x, y)
+}
+
+/// The last rendered picture: twice as many pixels each way as cells, unless `super_sample` is `None`.
+pub fn Renderer.pixels(r: Renderer) -> view Target { r.target }
+
+/// `saveToFile`: the last rendered picture as a PNG file's bytes.
+pub fn Renderer.png(r: Renderer) -> Vec<u8> fails { image.Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(r.target.pixels.len() * 4)
+    for c in r.target.pixels {
+        bytes.push(c.r)
+        bytes.push(c.g)
+        bytes.push(c.b)
+        bytes.push(c.a)
+    }
+    image.png_encode(image.Image { w: r.target.width, h: r.target.height, pixels: move bytes })?
+}
+
+/// Microseconds as milliseconds with two decimals.
+fn millis_text(ns: u64) -> str {
+    let hundredths = ns / 10_000
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// Writes how long the last frame took over the top left of `b`.
+pub fn Renderer.render_stats(r: Renderer, mut b: opentui.Buffer) {
+    let mode = match r.super_sample { .None => "none", .Gpu => "gpu", .Cpu => "cpu" }
+    let lines = [
+        "Software Renderer Stats:", " Render: ${millis_text(r.render_ns)}ms", " Cells: ${millis_text(r.cells_ns)}ms",
+        " Total Draw: ${millis_text(r.render_ns + r.cells_ns)}ms", " SuperSample: $mode",
+    ]
+    for i in 0..lines.len() {
+        let _ = b.draw_text(3, 4 + i.to_i32(), lines[i], opentui.rgb(230, 230, 230), opentui.rgb(26, 26, 26), 0)
+    }
+}
+
+/// `ThreeRenderable`: a scene shown in a frame buffer of a `Ui`, at whatever size layout gives it.
+pub struct View {
+    pub node: opentui.NodeId
+    pub renderer: Renderer
+    /// Keeps a perspective camera's aspect ratio that of the view.
+    pub auto_aspect: bool = true
+    pub show_stats: bool = false
+}
+
+/// Adds the view under `parent`. Set a size or `flex_grow` in `layout`.
+pub fn View.new(mut ui: opentui.Ui, parent: opentui.NodeId, layout: opentui.Layout, options: RendererOptions = RendererOptions {}) -> View {
+    let node = ui.frame_buffer(parent, opentui.FrameBufferOptions { layout })
+    View { node, renderer: Renderer.new(0, 0, options) }
+}
+
+/// Draws a frame. Call it when something changed, such as on each `Event.Tick`. Nothing is drawn
+/// before the view's first layout.
+pub fn View.draw(mut v: View, mut ui: opentui.Ui, scene: Scene, mut camera: Camera) {
+    let node = v.node
+    ui.draw(node) { mut pixels =>
+        if pixels.width > 0 && pixels.height > 0 {
+            v.renderer.set_size(pixels.width, pixels.height)
+            if v.auto_aspect { camera.set_aspect(cell_aspect(pixels.width, pixels.height)) }
+            pixels.clear(if v.renderer.alpha { opentui.TRANSPARENT } else { v.renderer.background_color })
+            v.renderer.draw_scene(scene, camera, mut pixels)
+            if v.show_stats { v.renderer.render_stats(mut pixels) }
+        }
+    }
+}

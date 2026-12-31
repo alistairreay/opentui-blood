@@ -1,0 +1,205 @@
+namespace extras_parity
+
+priv fn or_empty(text: str) -> str { if text == "-" { "" } else { text.clone() } }
+
+priv fn shown(parts: [keymap.Part]) -> str {
+    let text = keymap.sequence_text(parts, " ", true)
+    if text.len() == 0 { "-" } else { text }
+}
+
+/// What the harness keeps beside the keymap.
+struct Bench {
+    log: Vec<str> = []
+    names: Vec<opentui.NodeId> = []
+}
+
+priv fn node_name(names: [opentui.NodeId], id: Option<opentui.NodeId>) -> str {
+    let .Some(want) = id else { return "-" }
+    for i in 0..names.len() { if names[i] == want { return "$i" } }
+    "-"
+}
+
+priv fn answer(mut map: keymap.Keymap, mut ui: opentui.Ui, call: keymap.Invocation, names: [opentui.NodeId], mut log: Vec<str>) -> keymap.Reply {
+    let taken: Vec<str> = []
+    for (key, values) in call.payload { taken.push("$key=${std.text.join(values, "")}") }
+    let took: str = if taken.len() > 0 { std.text.join(taken, ",") } else { "-" }
+    log.push("run ${call.command} [${call.input}] [${std.text.join(call.args, ",")}] $took ${node_name(names, call.target)} ${node_name(names, call.focused)}")
+    if call.command.contains("rej") { return .Rejected }
+    if call.command.contains("err") { return .Failed { reason: "no" } }
+    if call.command.contains("mode.") { map.set_data("mode", if call.command.contains("insert") { "insert" } else { "normal" }) }
+    if call.command.contains("focus.") {
+        let inner = names[1]
+        ui.focus(if ui.is_focused(inner) { names[2] } else { inner })
+    }
+    .Handled
+}
+
+priv fn needs(w: str) -> Vec<(str, str)> { if w == "-" { [] } else { [("mode", w.clone())] } }
+
+priv fn read_bindings(text: str) -> Vec<keymap.Binding> {
+    let out: Vec<keymap.Binding> = []
+    if text == "-" { return out }
+    for row in text.split("|") {
+        let f = row.split(";")
+        out.push(keymap.Binding {
+            key: f[0].clone(), cmd: or_empty(f[1]), action: or_empty(f[2]), event: if f[3] == "release" { .Release } else { .Press },
+            prevent_default: f[4] == "1", fallthrough: f[5] == "1", desc: or_empty(f[6]), when: needs(f[7]),
+        })
+    }
+    out
+}
+
+priv fn read_commands(text: str) -> Vec<keymap.Command> {
+    let out: Vec<keymap.Command> = []
+    if text == "-" { return out }
+    for row in text.split("|") {
+        let f = row.split(";")
+        out.push(keymap.Command {
+            name: f[0].clone(), enabled: f[1] == "1", when: needs(f[2]), desc: or_empty(f[3]), nargs: or_empty(f[4]),
+            aliases: if f[5] == "-" { [] } else { [f[5].clone()] },
+        })
+    }
+    out
+}
+
+priv fn print_result(name: str, result: keymap.KeyResult, with_pending: bool) -> str {
+    let reason = match result.reason {
+        .InterceptConsumed => "intercept-consumed",
+        .BindingHandled => "binding-handled",
+        .BindingRejected => "binding-rejected",
+        .NoMatch => "no-match",
+        .SequencePending => "sequence-pending",
+        .SequenceMiss => "sequence-miss",
+        .SequenceCleared => "sequence-cleared",
+    }
+    let line = "$name $reason ${result.handled} ${result.consumed} ${shown(result.sequence)}"
+    if with_pending { "$line / ${shown(result.pending)}" } else { line }
+}
+
+/// Moves what the keymap reported into the log.
+priv fn flush(mut map: keymap.Keymap, mut log: Vec<str>) {
+    for e in map.take_dispatch_events() {
+        let phase = match e.phase {
+            .SequenceStart => "sequence-start",
+            .SequenceAdvance => "sequence-advance",
+            .SequenceClear => "sequence-clear",
+            .BindingExecute => "binding-execute",
+            .BindingReject => "binding-reject",
+        }
+        let layer: str = if e.layer is .Some(id) { "${id.order}" } else { "-" }
+        log.push("step $phase $layer ${shown(e.sequence)}")
+    }
+    for d in map.take_diagnostics() { log.push("${if d.severity == .Warning { "warning" } else { "error" }} ${d.code}") }
+}
+
+fn replay_keymap(script: str, mut out: std.bytes.Bytes) {
+    let round: u64 = 0
+    let now: u64 = 0
+    let map = keymap.Keymap.new(.{})
+    let ui = opentui.Ui.new(20, 5)
+    let nodes: Vec<opentui.NodeId> = []
+    let ids: Vec<keymap.LayerId> = []
+    let log: Vec<str> = []
+    for line in script.lines() {
+        let w = line.split("\t")
+        // A timer starts at the first tick after the key that armed it.
+        let _ = map.tick(mut ui, now) { m, u, call => answer(mut m, mut u, call, nodes, mut log) }
+        match w[0] {
+            "NEW" => {
+                map = keymap.Keymap.new(.{
+                    comma_bindings: w[1] == "1", modifier: if w[2] == "1" { "ctrl" } else { "" }, emacs_bindings: w[3] == "1",
+                    key_aliases: if w[4] == "1" { [("enter", "return"), ("esc", "escape")] } else { [] },
+                    ex_commands: w[5] == "1", escape_clears_pending: w[6] == "1", backspace_pops_pending: w[7] == "1",
+                    disambiguation: match w[8] {
+                        "exact" => .RunExact, "continue" => .ContinueSequence, "clear" => .Clear, "timeout" => .Timeout(300), _ => .Off,
+                    },
+                    warn_dead_bindings: w[9] == "1", warn_unresolved_commands: w[10] == "1", trace: true,
+                })
+                ui = opentui.Ui.new(20, 5)
+                let outer = ui.box(ui.root(), .{ focusable: true })
+                let inner = ui.box(outer, .{ focusable: true })
+                let side = ui.box(ui.root(), .{ focusable: true })
+                nodes = [outer, inner, side]
+                ids.clear()
+                now = 0
+                log.push("new $round")
+                round += 1
+            },
+            "L" => {
+                let aliases: Vec<(str, str)> = []
+                if w[6] != "-" {
+                    let pair = w[6].split("=")
+                    aliases.push((pair[0].clone(), pair[1].clone()))
+                }
+                ids.push(map.register_layer(.{
+                    target: if w[1] == "-" { Option<opentui.NodeId>.None } else { Option<opentui.NodeId>.Some(nodes[count(w[1])]) },
+                    target_mode: if w[2] == "focus" { .Focus } else { .Auto },
+                    priority: (std.num.parse_i64(w[3])) ?? 0, enabled: w[4] == "1", when: needs(w[5]), aliases,
+                    commands: read_commands(w[7]), bindings: read_bindings(w[8]), binding_overrides: read_bindings(w[9]),
+                }))
+            },
+            "T" => { let _ = map.register_leader(w[1]) },
+            "TL" => { let _ = map.register_timed_leader(w[1], 1000) },
+            "X" => map.unregister_leader(),
+            "P" => {
+                let _ = map.register_sequence_pattern(.{ name: "count", matches: .Digits, min: count(w[1]), max: count(w[2]) })
+            },
+            "D" => map.set_data(w[1], w[2]),
+            "F" => { if w[1] == "-" { ui.blur() } else { ui.focus(nodes[count(w[1])]) } },
+            "K" => {
+                let result = map.handle_key(mut ui, opentui.KeyEvent.named(w[1])) { m, u, call => answer(mut m, mut u, call, nodes, mut log) }
+                log.push(print_result("key", result, true))
+            },
+            "R" => {
+                let result = map.handle_release(mut ui, opentui.KeyEvent.named(w[1])) { m, u, call => answer(mut m, mut u, call, nodes, mut log) }
+                log.push(print_result("release", result, false))
+            },
+            "W" => {
+                now += count(w[1])
+                let _ = map.tick(mut ui, now) { m, u, call => answer(mut m, mut u, call, nodes, mut log) }
+            },
+            "B" => {
+                let popped = map.pop_pending_sequence(ui)
+                log.push("pop $popped ${shown(map.pending_sequence(ui))}")
+            },
+            "C" => map.clear_pending_sequence(),
+            "U" => map.unregister_layer(ids[count(w[1])]),
+            "RUN" | "DIS" => {
+                let result = if w[0] == "DIS" {
+                    map.dispatch_command(mut ui, w[1], []) { m, u, call => answer(mut m, mut u, call, nodes, mut log) }
+                } else {
+                    map.run_command(mut ui, w[1], []) { m, u, call => answer(mut m, mut u, call, nodes, mut log) }
+                }
+                let name = match result {
+                    .Ok => "ok", .NotFound => "not-found", .Inactive => "inactive", .Disabled => "disabled",
+                    .InvalidArgs => "invalid-args", .Rejected => "rejected", .Error => "error",
+                }
+                log.push("result $name")
+            },
+            "A" => {
+                for k in map.active_keys(ui) {
+                    let is_action = false
+                    for b in k.bindings { if b.command == k.command && b.is_action { is_action = true } }
+                    let command: str = if k.command.len() == 0 { "-" } else if is_action { "fn" } else { k.command.clone() }
+                    let token: str = if k.token.len() > 0 { k.token.clone() } else { "-" }
+                    let desc = keymap.attr(k.attrs, "desc")
+                    let about = keymap.attr(k.command_attrs, "desc")
+                    log.push("active ${k.display} $token ${k.continues} $command ${k.bindings.len()} ${if desc.len() > 0 { desc } else { "-" }} ${if about.len() > 0 { about } else { "-" }}")
+                }
+            },
+            "E" => {
+                let visibility: keymap.Visibility = match w[1] { "active" => .Active, "registered" => .Registered, _ => .Reachable }
+                let entries = map.command_entries(ui, .{ visibility, search: w[2].clone() }) { _ => true }
+                for e in entries {
+                    let keys: Vec<str> = []
+                    for b in e.bindings { keys.push("${shown(b.sequence)}${keymap.attr(b.attrs, "desc")}") }
+                    log.push("entry ${e.command.name} ${if keys.len() > 0 { std.text.join(keys, " & ") } else { "-" }}")
+                }
+            },
+            _ => {},
+        }
+        flush(mut map, mut log)
+        for entry in log { out.push_str("$entry\n") }
+        log.clear()
+    }
+}

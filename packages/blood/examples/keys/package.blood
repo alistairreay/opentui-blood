@@ -1,0 +1,12 @@
+Package {
+    name: "keys"
+    caps: [.Env]
+    entry: "keys.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "animation" },
+        Dep { name: "keymap", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "qrcode", caps: [.Env], allow_ffi: true },
+    ]
+}

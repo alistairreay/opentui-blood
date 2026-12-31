@@ -122,6 +122,8 @@ priv struct CodeState {
 
 priv struct CanvasState {
     pixels: Buffer
+    /// Where the terminal cursor shows while focused, from the canvas's corner.
+    cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
 }
 
 priv enum Widget {

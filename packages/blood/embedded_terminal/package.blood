@@ -1,0 +1,14 @@
+/// `embedded_terminal`: OpenTUI's `EmbeddedTerminalRenderable` for Blood. A terminal emulator
+/// drawn into an `opentui` frame buffer, and a process running in a pseudo-terminal to feed it.
+Package {
+    name: "embedded_terminal"
+    caps: [.Env]
+    test_caps: [.Clock, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+    ]
+    // No C symbols of its own: `pkg/pty` holds the pseudo-terminal calls.
+    ffi: Ffi {}
+}

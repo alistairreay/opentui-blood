@@ -1,0 +1,152 @@
+/// Images to wrap around meshes. Ported from `packages/three/src/TextureUtils.ts`.
+namespace three
+
+@derive(Copy, Eq, Show)
+pub enum Filter { Nearest, Linear }
+
+@derive(Copy, Eq, Show)
+pub enum Wrap { Clamp, Repeat }
+
+@derive(Copy, Eq, Show)
+pub enum GradientDirection { Horizontal, Vertical, Radial }
+
+/// Row 0 is the bottom of the picture, where `v` is 0.
+pub struct Texture {
+    pub width: u32
+    pub height: u32
+    pub texels: Vec<opentui.Rgba>
+    pub filter: Filter = Filter.Nearest
+    pub wrap: Wrap = Wrap.Clamp
+}
+
+/// A decoded image as a texture. An empty image becomes one transparent texel.
+pub fn Texture.from_image(source: image.Image) -> Texture {
+    let w = source.w.to_u64()
+    let h = source.h.to_u64()
+    if w == 0 || h == 0 || source.pixels.len() < w * h * 4 {
+        return Texture { width: 1, height: 1, texels: [opentui.TRANSPARENT] }
+    }
+    let texels: Vec<opentui.Rgba> = Vec.with_capacity(w * h)
+    let p: [u8] = source.pixels
+    for y in 0..h {
+        let row = (h - 1 - y) * w
+        for x in 0..w {
+            let at = (row + x) * 4
+            texels.push(opentui.rgba(p[at], p[at + 1], p[at + 2], p[at + 3]))
+        }
+    }
+    Texture { width: source.w, height: source.h, texels: move texels }
+}
+
+/// Decodes PNG, JPEG, GIF, WebP and the other formats of Blood's `image` package.
+pub fn Texture.decode(bytes: [u8]) -> Texture fails { image.Error } {
+    Texture.from_image(image.decode(bytes, image.Caps.default())?)
+}
+
+fn unit_byte(v: f64) -> u8 { (std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u8() }
+
+fn blend_texel(a: math.Vec3, b: math.Vec3, t: f64) -> opentui.Rgba {
+    opentui.rgb(
+        unit_byte(a.x.to_f64() * (1.0 - t) + b.x.to_f64() * t),
+        unit_byte(a.y.to_f64() * (1.0 - t) + b.y.to_f64() * t),
+        unit_byte(a.z.to_f64() * (1.0 - t) + b.z.to_f64() * t),
+    )
+}
+
+/// Squares of `check` texels in two colours.
+pub fn Texture.checkerboard(size: u32 = 256, color1: math.Vec3 = math.Vec3.ONE, color2: math.Vec3 = math.Vec3.ZERO, check: u32 = 32) -> Texture {
+    let n = std.num.max(size, 1)
+    let step = std.num.max(check, 1)
+    let texels: Vec<opentui.Rgba> = Vec.with_capacity(n.to_u64() * n.to_u64())
+    for y in 0..n {
+        for x in 0..n {
+            let same = (x / step) % 2 == (y / step) % 2
+            texels.push(blend_texel(color1, color2, if same { 0.0 } else { 1.0 }))
+        }
+    }
+    Texture { width: n, height: n, texels: move texels }
+}
+
+/// A blend from `start` to `end` across, up, or out from the middle.
+pub fn Texture.gradient(size: u32, start: math.Vec3, end: math.Vec3, direction: GradientDirection = GradientDirection.Vertical) -> Texture {
+    let n = std.num.max(size, 1)
+    let last = std.num.max(n - 1, 1).to_f64()
+    let half = n.to_f64() / 2.0
+    let texels: Vec<opentui.Rgba> = Vec.with_capacity(n.to_u64() * n.to_u64())
+    for y in 0..n {
+        for x in 0..n {
+            let dx = x.to_f64() - half
+            let dy = y.to_f64() - half
+            let t = match direction {
+                .Horizontal => x.to_f64() / last,
+                .Vertical => y.to_f64() / last,
+                .Radial => std.f64.min(1.0, (dx * dx + dy * dy).sqrt() / half),
+            }
+            texels.push(blend_texel(start, end, t))
+        }
+    }
+    Texture { width: n, height: n, texels: move texels }
+}
+
+/// Speckle mixing `color2` (dark) and `color1` (bright), always the same for the same arguments.
+pub fn Texture.noise(size: u32 = 256, scale: f64 = 1.0, octaves: u32 = 1, color1: math.Vec3 = math.Vec3.ONE, color2: math.Vec3 = math.Vec3.ZERO) -> Texture {
+    let n = std.num.max(size, 1)
+    let texels: Vec<opentui.Rgba> = Vec.with_capacity(n.to_u64() * n.to_u64())
+    for y in 0..n {
+        for x in 0..n {
+            let sum: f64 = 0.0
+            let amplitude: f64 = 1.0
+            let frequency: f64 = 1.0
+            for _i in 0..octaves {
+                let nx = x.to_f64() * frequency * scale / n.to_f64()
+                let ny = y.to_f64() * frequency * scale / n.to_f64()
+                let a = std.f64.sin(nx * 12.9898) * 43758.5453
+                let b = std.f64.cos(ny * 78.233) * 43758.5453
+                sum += (std.f64.sin(a + b) * 0.5 + 0.5) * amplitude
+                amplitude *= 0.5
+                frequency *= 2.0
+            }
+            texels.push(blend_texel(color2, color1, std.f64.clamp(sum, 0.0, 1.0)))
+        }
+    }
+    Texture { width: n, height: n, texels: move texels }
+}
+
+@inline
+fn texel_index(at: i32, size: u32, wrap: Wrap) -> u64 {
+    let n = size.to_i32()
+    if at >= 0 && at < n { return at.to_u64() }
+    match wrap {
+        .Clamp => if at < 0 { 0 } else { (n - 1).to_u64() },
+        .Repeat => (((at % n) + n) % n).to_u64(),
+    }
+}
+
+@inline
+fn unpack(c: opentui.Rgba) -> math.Vec4 {
+    let k: f32 = 1.0 / 255.0
+    math.Vec4 { x: c.r.to_f32() * k, y: c.g.to_f32() * k, z: c.b.to_f32() * k, w: c.a.to_f32() * k }
+}
+
+/// The colour at `(u, v)`, each 0 to 1 across the texture.
+pub fn Texture.sample(t: Texture, u: f32, v: f32) -> math.Vec4 {
+    let w = t.width.to_u64()
+    let x = u * t.width.to_f32()
+    let y = v * t.height.to_f32()
+    if t.filter == Filter.Nearest {
+        let tx = texel_index(std.f32.floor(x).to_i32_sat(), t.width, t.wrap)
+        let ty = texel_index(std.f32.floor(y).to_i32_sat(), t.height, t.wrap)
+        return unpack(t.texels[ty * w + tx])
+    }
+    let fx = std.f32.floor(x - 0.5)
+    let fy = std.f32.floor(y - 0.5)
+    let ix = std.num.clamp(fx.to_i32_sat(), -1_000_000_000, 1_000_000_000)
+    let iy = std.num.clamp(fy.to_i32_sat(), -1_000_000_000, 1_000_000_000)
+    let x0 = texel_index(ix, t.width, t.wrap)
+    let x1 = texel_index(ix + 1, t.width, t.wrap)
+    let y0 = texel_index(iy, t.height, t.wrap) * w
+    let y1 = texel_index(iy + 1, t.height, t.wrap) * w
+    let low = unpack(t.texels[y0 + x0]).lerp(unpack(t.texels[y0 + x1]), x - 0.5 - fx)
+    let high = unpack(t.texels[y1 + x0]).lerp(unpack(t.texels[y1 + x1]), x - 0.5 - fx)
+    low.lerp(high, y - 0.5 - fy)
+}

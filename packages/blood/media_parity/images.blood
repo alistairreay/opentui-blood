@@ -1,0 +1,64 @@
+/// The scenes of `images.ts`, drawn by this port. Run it from `packages/blood`.
+namespace media_parity.images
+
+const FILES: [str; 6] = ["photo.png", "alpha.png", "photo.webp", "photo.gif", "photo.jpg", "turned.jpg"]
+const SIZES: [(u32, u32); 4] = [(40, 12), (17, 9), (9, 20), (60, 5)]
+
+fn hex2(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4).to_u64()
+    let lo = (v & 15).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+fn color(c: opentui.Rgba) -> str {
+    if c.a == 0 { "none" } else { "${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}${hex2(c.a)}" }
+}
+
+fn dump(ui: opentui.Ui) -> str {
+    let out = ""
+    for y in 0..ui.height() {
+        for x in 0..ui.width() {
+            let cell = ui.buffer.get(x, y)
+            let ch = ui.buffer.cell_text(cell)
+            let fg = if cell.ch == ' ' { "-" } else { color(cell.fg) }
+            if x > 0 { out.push("\t") }
+            out.push("$ch|$fg|${color(cell.bg)}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn show(name: str, file: str, width: u32, height: u32, options: opentui.images.ImageOptions, plain: bool) -> str
+    needs { std.sys.Fs } fails { opentui.images.PictureError }
+{
+    let ui = opentui.Ui.new(width, height)
+    let pictures = opentui.images.Images.new()
+    let parent = ui.root()
+    let full = opentui.Layout { width: opentui.percent(100.0), height: opentui.percent(100.0) }
+    if !plain { parent = ui.box(parent, .{ layout: full, border: true, background_color: "#203040" }) }
+    let node = pictures.image(mut ui, parent, .{ layout: full, ..options.clone() })
+    if !plain {
+        let _ = ui.text(ui.root(), .{ content: "over", bg: "#ff0000", layout: .{ position: .Absolute, left: opentui.cells(3), top: opentui.cells(2) } })
+    }
+    pictures.load(node, "images/fixtures/$file")?
+    pictures.sync(mut ui)
+    "## $name\n${dump(ui)}"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, opentui.images.PictureError } {
+    let crop = opentui.images.Region { left: 10, top: 5, width: 50, height: 41 }
+    for file in FILES {
+        for size in SIZES {
+            let (w, h) = size
+            for pair in [("fit", opentui.images.Fit.Fit), ("cover", opentui.images.Fit.Cover), ("fill", opentui.images.Fit.Fill)] {
+                let (word, fit) = pair
+                std.sys.Stdio.write_out(show("$file $word ${w}x$h", file, w, h, .{ fit }, true)?)?
+            }
+            std.sys.Stdio.write_out(show("$file crop ${w}x$h", file, w, h, .{ crop: .Some(crop) }, true)?)?
+        }
+        std.sys.Stdio.write_out(show("$file box", file, 40, 14, .{}, false)?)?
+        std.sys.Stdio.write_out(show("$file faded", file, 40, 14, .{ opacity: 0.4 }, false)?)?
+    }
+}

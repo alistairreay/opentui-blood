@@ -1,0 +1,12 @@
+/// Pictures and sound from this port and from the original, for comparing the two.
+Package {
+    name: "media_parity"
+    caps: [.Env, .Stdio, .Fs]
+    entry: "media_parity.images.main"
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.audio", allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

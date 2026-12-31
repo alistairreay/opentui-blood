@@ -1,0 +1,7 @@
+/// `post`: OpenTUI's post-processing filters and effects, over a painted `opentui.Buffer`.
+Package {
+    name: "post"
+    caps: [.Env]
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+}

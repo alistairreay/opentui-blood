@@ -1,0 +1,63 @@
+/// Times the ports; `bench.ts` times the original on the same work.
+namespace extras_parity
+
+priv fn per_run(mut out: std.bytes.Bytes, name: str, start: u64, runs: u64) {
+    out.push_str("$name ${(std.perf.now_ns() - start) / runs} ns\n")
+}
+
+/// A layer of 244 commands, each on its own two-key sequence, as big as OpenCode's.
+priv fn big_keymap() -> keymap.Keymap {
+    let map = keymap.Keymap.new(.{})
+    let commands: Vec<keymap.Command> = []
+    let bindings: Vec<keymap.Binding> = []
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..244u64 {
+        let first = i / 26
+        let second = i % 26
+        commands.push(keymap.Command { name: "command.$i", desc: "Command $i" })
+        bindings.push(keymap.Binding { key: "ctrl+${letters[first..first + 1]}${letters[second..second + 1]}", cmd: "command.$i" })
+    }
+    let _ = map.register_layer(.{ commands, bindings })
+    map
+}
+
+fn time_everything(mut out: std.bytes.Bytes) {
+    let total: u64 = 0
+    for _ in 0..50u64 { total += (qrcode.Code.encode("https://opentui.com/docs?page=1", .M, .{}) catch { _ => return }).size.to_u64() }
+    let start = std.perf.now_ns()
+    for i in 0..300u64 { total += (qrcode.Code.encode("https://opentui.com/docs?page=$i", .M, .{}) catch { _ => return }).size.to_u64() }
+    per_run(mut out, "qr-encode", start, 300)
+
+    let map = big_keymap()
+    let ui = opentui.Ui.new(20, 5)
+    let first = opentui.KeyEvent.named("ctrl+c")
+    let second = opentui.KeyEvent.named("d")
+    for warm in 0..2u64 {
+        start = std.perf.now_ns()
+        for _ in 0..2000u64 {
+            let _ = map.handle_key(mut ui, first) { _, _, _ => .Handled }
+            let _ = map.handle_key(mut ui, second) { _, _, _ =>
+                total += 1
+                .Handled
+            }
+        }
+        if warm == 1 { per_run(mut out, "keymap-two-key-command", start, 2000) }
+    }
+    start = std.perf.now_ns()
+    for i in 0..300u64 {
+        map.set_data("n", "$i")
+        total += map.active_keys(ui).len()
+    }
+    per_run(mut out, "keymap-active-keys", start, 300)
+
+    let engine = animation.Engine.new()
+    let line = engine.timeline(.{ duration: 1000.0, loops: true }) catch { _ => return }
+    for _ in 0..100u64 {
+        let target = engine.target([("x", 0.0), ("y", 0.0)])
+        let _ = engine.add(line, [target], [("x", 100.0), ("y", 50.0)], .{ duration: 900.0, ease: .OutBounce })
+    }
+    start = std.perf.now_ns()
+    for _ in 0..20_000u64 { engine.update(16.0) }
+    per_run(mut out, "timeline-100-animations", start, 20_000)
+    out.push_str("ran $total\n")
+}

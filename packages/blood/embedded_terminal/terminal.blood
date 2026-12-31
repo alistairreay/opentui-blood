@@ -1,0 +1,247 @@
+/// The renderable: VT output in, cells and encoded input out. Ported from
+/// `EmbeddedTerminalRenderable` and `packages/native/src/embedded-terminal`.
+namespace embedded_terminal
+
+pub struct EmbeddedTerminalOptions {
+    pub id: str = ""
+    pub layout: opentui.Layout = opentui.Layout {}
+    /// The size before layout decides, and the size asked of layout when `layout` sets none. To
+    /// fill the parent, give `layout` a width and height of 100 percent.
+    pub cols: u32 = 80
+    pub rows: u32 = 24
+    /// Lines of history to keep.
+    pub max_scrollback: u64 = 10_000
+    /// Leaves cells with no background of their own see-through.
+    pub transparent_background: bool = false
+    /// Whether dragging selects text when the program does not use the mouse.
+    pub selectable: bool = true
+}
+
+/// Where outgoing bytes came from: the user, or the emulator answering a query.
+@derive(Copy, Eq, Show)
+pub enum DataSource { Input, Response }
+
+/// Bytes the program on the other end should receive (`onData`).
+pub struct Data {
+    pub bytes: std.bytes.Bytes
+    pub source: DataSource
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenCursor {
+    pub x: u32
+    pub y: u32
+    pub visible: bool
+}
+
+/// What `EmbeddedTerminal.screen` shows: the visible text without trailing blanks.
+pub struct TerminalScreen {
+    pub text: str
+    pub lines: Vec<str>
+    pub columns: u32
+    pub rows: u32
+    pub cursor: ScreenCursor
+}
+
+/// `offset` counts rows back from the live screen; `total` includes the `visible` ones.
+@derive(Copy, Eq, Show)
+pub struct Scroll {
+    pub offset: u64
+    pub total: u64
+    pub visible: u64
+}
+
+/// Rows per second a drag held above or below the pane scrolls.
+priv const AUTO_SCROLL_SPEED: u64 = 72
+/// Unsent bytes kept before new ones are dropped, as when nothing drains `take_data`.
+priv const OUTBOX_LIMIT: u64 = 4_194_304
+
+/// Ghostty's default palette, which OpenTUI's embedded terminal uses.
+priv const DEFAULT_ANSI: [vt.Rgb; 16] = [
+    vt.Rgb { r: 0x1d, g: 0x1f, b: 0x21 }, vt.Rgb { r: 0xcc, g: 0x66, b: 0x66 },
+    vt.Rgb { r: 0xb5, g: 0xbd, b: 0x68 }, vt.Rgb { r: 0xf0, g: 0xc6, b: 0x74 },
+    vt.Rgb { r: 0x81, g: 0xa2, b: 0xbe }, vt.Rgb { r: 0xb2, g: 0x94, b: 0xbb },
+    vt.Rgb { r: 0x8a, g: 0xbe, b: 0xb7 }, vt.Rgb { r: 0xc5, g: 0xc8, b: 0xc6 },
+    vt.Rgb { r: 0x66, g: 0x66, b: 0x66 }, vt.Rgb { r: 0xd5, g: 0x4e, b: 0x53 },
+    vt.Rgb { r: 0xb9, g: 0xca, b: 0x4a }, vt.Rgb { r: 0xe7, g: 0xc5, b: 0x47 },
+    vt.Rgb { r: 0x7a, g: 0xa6, b: 0xda }, vt.Rgb { r: 0xc3, g: 0x97, b: 0xd8 },
+    vt.Rgb { r: 0x70, g: 0xc0, b: 0xb1 }, vt.Rgb { r: 0xea, g: 0xea, b: 0xea },
+]
+
+/// Default colours for `EmbeddedTerminal.set_default_colors`; empty strings keep the built-in ones.
+pub struct TerminalColors {
+    /// Up to 16 ANSI colours.
+    pub palette: Vec<str> = []
+    pub default_foreground: str = ""
+    pub default_background: str = ""
+}
+
+/// A terminal emulator with a renderable to show it. Feed it with `write`, call `sync` before each
+/// frame, pass it events with `handle`, and send what `take_data` returns to the program.
+pub struct EmbeddedTerminal {
+    pub node: opentui.NodeId
+    pub transparent_background: bool
+    pub selectable: bool
+    priv term: vt.Terminal
+    priv data: Vec<Data> = []
+    priv data_bytes: u64 = 0
+    priv resized: bool = false
+    priv changed: bool = false
+    priv force_redraw: bool = true
+    priv drawn_generation: u64 = 0
+    priv last_fg: vt.Rgb = vt.Rgb { r: 0, g: 0, b: 0 }
+    priv last_bg: vt.Rgb = vt.Rgb { r: 0, g: 0, b: 0 }
+    priv reversed: bool = false
+    priv focused: bool = false
+    priv cursor_style: u8 = 0
+    /// The button a press in the pane holds down, so drags that leave it still arrive.
+    priv held: Option<u8> = Option<u8>.None
+    priv last_motion: Option<(u64, u64)> = Option<(u64, u64)>.None
+    priv anchor: Option<vt.AbsPoint> = Option<vt.AbsPoint>.None
+    priv selected: bool = false
+    priv auto_scroll: i32 = 0
+    priv auto_scroll_x: i32 = 0
+    priv auto_scroll_from: u64 = 0
+}
+
+priv fn to_vt_rgb(c: opentui.Rgba) -> vt.Rgb { vt.Rgb { r: c.r, g: c.g, b: c.b } }
+
+priv fn to_rgba(c: vt.Rgb) -> opentui.Rgba { opentui.rgb(c.r, c.g, c.b) }
+
+priv fn make_palette(colors: TerminalColors) -> vt.Palette {
+    let p = vt.Palette.default_dark()
+    p.base_ansi = DEFAULT_ANSI
+    for i in 0..std.num.min(colors.palette.len(), 16) {
+        if colors.palette[i].len() > 0 { p.base_ansi[i] = to_vt_rgb(opentui.parse_color(colors.palette[i])) }
+    }
+    p.base_fg = to_vt_rgb(opentui.color_or(colors.default_foreground, opentui.WHITE))
+    p.base_bg = to_vt_rgb(opentui.color_or(colors.default_background, opentui.BLACK))
+    p.base_cursor = p.base_fg
+    p
+}
+
+priv fn clamp_cells(n: u32) -> u64 { std.num.clamp<u64>(n.to_u64(), 1, 65535) }
+
+/// Adds an embedded terminal to `parent`.
+pub fn EmbeddedTerminal.new(mut view: opentui.Ui, parent: opentui.NodeId, options: EmbeddedTerminalOptions) -> EmbeddedTerminal {
+    let node = view.frame_buffer(parent, opentui.FrameBufferOptions {
+        id: options.id.clone(), layout: options.layout, width: options.cols, height: options.rows, focusable: true,
+    })
+    let term = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: clamp_cells(options.rows), cols: clamp_cells(options.cols) },
+        scrollback: if options.max_scrollback == 0 { vt.Scrollback.Disabled } else { vt.Scrollback.Lines(options.max_scrollback) },
+    })
+    term.set_palette(make_palette(TerminalColors {}))
+    // Programs count columns a character at a time until they ask for clusters.
+    term.feed_str("\x1b[?2027l")
+    EmbeddedTerminal { node, transparent_background: options.transparent_background, selectable: options.selectable, term: move term }
+}
+
+fn EmbeddedTerminal.send(mut t: EmbeddedTerminal, move bytes: std.bytes.Bytes, source: DataSource) {
+    let n = bytes.len()
+    if n == 0 || t.data_bytes + n > OUTBOX_LIMIT { return }
+    t.data_bytes += n
+    t.data.push(Data { bytes: move bytes, source })
+}
+
+fn EmbeddedTerminal.flush_responses(mut t: EmbeddedTerminal) {
+    let events: Vec<vt.Event> = []
+    t.term.drain_events(mut events)
+    for ev in move events {
+        if ev is .Reply(bytes) { t.send(bytes.clone(), .Response) }
+    }
+}
+
+/// Feeds program output to the emulator. Sequences may be split across calls.
+pub fn EmbeddedTerminal.write(mut t: EmbeddedTerminal, bytes: [u8]) {
+    t.term.feed(bytes)
+    t.flush_responses()
+}
+
+pub fn EmbeddedTerminal.write_str(mut t: EmbeddedTerminal, text: str) { t.write(text[0..text.len()]) }
+
+/// Takes the bytes to send to the program, oldest first.
+pub fn EmbeddedTerminal.take_data(mut t: EmbeddedTerminal) -> Vec<Data> {
+    t.data_bytes = 0
+    std.mem.replace(mut t.data, [])
+}
+
+/// The new size, once after each time layout changed it (`onTerminalResize`).
+pub fn EmbeddedTerminal.take_resize(mut t: EmbeddedTerminal) -> Option<(u32, u32)> {
+    if !t.resized { return .None }
+    t.resized = false
+    .Some((t.term.cols().to_u32(), t.term.rows().to_u32()))
+}
+
+/// Whether the screen was redrawn since the last call (`onScreenChange`).
+pub fn EmbeddedTerminal.take_screen_change(mut t: EmbeddedTerminal) -> bool {
+    std.mem.replace(mut t.changed, false)
+}
+
+/// The title the program set with OSC 0 or 2.
+pub fn EmbeddedTerminal.title(t: EmbeddedTerminal) -> str { t.term.title() }
+
+pub fn EmbeddedTerminal.columns(t: EmbeddedTerminal) -> u32 { t.term.cols().to_u32() }
+
+pub fn EmbeddedTerminal.rows(t: EmbeddedTerminal) -> u32 { t.term.rows().to_u32() }
+
+pub fn EmbeddedTerminal.set_default_colors(mut t: EmbeddedTerminal, colors: TerminalColors) {
+    t.term.set_palette(make_palette(colors))
+    t.force_redraw = true
+}
+
+/// Redraws every row on the next `sync`.
+pub fn EmbeddedTerminal.invalidate(mut t: EmbeddedTerminal) { t.force_redraw = true }
+
+/// The cursor's cell on the visible rows, or `None` while it is scrolled out of view.
+fn EmbeddedTerminal.cursor_cell(t: EmbeddedTerminal) -> Option<(u64, u64)> {
+    let c = t.term.cursor()
+    let row = c.row + t.term.viewport_offset()
+    if row >= t.term.rows() { return .None }
+    let col = std.num.min(c.col, t.term.cols() - 1)
+    if col > 0 && t.term.cell(row, col).width() is .WideTail { col -= 1 }
+    .Some((col, row))
+}
+
+fn EmbeddedTerminal.cursor_shown(t: EmbeddedTerminal) -> bool {
+    t.term.cursor().visible && t.term.modes().cursor_visible
+}
+
+pub fn EmbeddedTerminal.screen(t: EmbeddedTerminal) -> TerminalScreen {
+    let lines: Vec<str> = []
+    for y in 0..t.term.rows() { lines.push(std.text.trim_end(t.term.row_text(y)).clone()) }
+    while lines.len() > 0 && lines[lines.len() - 1].len() == 0 { lines.truncate(lines.len() - 1) }
+    let at = t.cursor_cell()
+    let (x, y) = at ?? (0, 0)
+    TerminalScreen {
+        text: std.text.join(lines, "\n"),
+        lines,
+        columns: t.columns(),
+        rows: t.rows(),
+        cursor: ScreenCursor { x: x.to_u32(), y: y.to_u32(), visible: (at is .Some(_)) && t.cursor_shown() },
+    }
+}
+
+pub fn EmbeddedTerminal.get_scroll(t: EmbeddedTerminal) -> Scroll {
+    Scroll { offset: t.term.viewport_offset(), total: t.term.total_rows(), visible: t.term.rows() }
+}
+
+/// Scrolls the history: negative rows go back, positive ones toward the live screen.
+pub fn EmbeddedTerminal.scroll_by(mut t: EmbeddedTerminal, rows: i64) { t.term.scroll(.Delta(0 - rows)) }
+
+/// Returns to the live screen.
+pub fn EmbeddedTerminal.scroll_to_bottom(mut t: EmbeddedTerminal) { t.term.scroll(.Bottom) }
+
+pub fn EmbeddedTerminal.has_selection(t: EmbeddedTerminal) -> bool { t.selected && (t.term.selection() is .Some(_)) }
+
+pub fn EmbeddedTerminal.selected_text(t: EmbeddedTerminal) -> str {
+    if t.has_selection() { t.term.selected_text() } else { "" }
+}
+
+pub fn EmbeddedTerminal.clear_selection(mut t: EmbeddedTerminal) {
+    t.auto_scroll = 0
+    if !t.selected { return }
+    t.selected = false
+    t.term.clear_selection()
+    t.force_redraw = true
+}

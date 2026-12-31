@@ -1,0 +1,131 @@
+namespace parity3d
+
+const WIDTH: u32 = 40
+const HEIGHT: u32 = 12
+
+priv fn byte(mut r: post.Random) -> u8 { (r.unit() * 256.0).to_u8() }
+
+/// Text cells in random colours, every third one white, some see-through.
+fn sample() -> opentui.Buffer {
+    let b = opentui.Buffer.new(WIDTH, HEIGHT)
+    let r = post.Random.new(42)
+    for i in 0..b.cells.len() {
+        let fg = opentui.rgba(byte(mut r), byte(mut r), byte(mut r), if i % 7 == 0 { 128 } else { 255 })
+        let bg = opentui.rgba(byte(mut r), byte(mut r), byte(mut r), if i % 5 == 0 { 64 } else { 255 })
+        b.cells[i] = opentui.Cell { ch: 65 + (i % 26).to_u32(), fg: if i % 3 == 0 { opentui.WHITE } else { fg }, bg, attrs: (i % 4).to_u16() }
+    }
+    b
+}
+
+fn push_hex(mut out: str, v: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4).to_u64()
+    let lo = (v & 15).to_u64()
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+fn push_color(mut out: str, c: opentui.Rgba) {
+    push_hex(mut out, c.r)
+    push_hex(mut out, c.g)
+    push_hex(mut out, c.b)
+    push_hex(mut out, c.a)
+}
+
+fn dump(b: opentui.Buffer) -> str {
+    let out = ""
+    for i in 0..b.cells.len() {
+        let c = b.cells[i]
+        out.push("${c.ch} ")
+        push_color(mut out, c.fg)
+        out.push(" ")
+        push_color(mut out, c.bg)
+        out.push(" ${c.attrs}\n")
+    }
+    out
+}
+
+const MASK: [post.MaskCell; 3] = [
+    post.MaskCell { x: 1, y: 1, strength: 0.5 },
+    post.MaskCell { x: 3, y: 2, strength: 1.0 },
+    post.MaskCell { x: 99, y: 2, strength: 1.0 },
+]
+
+fn filter(name: str, mut b: opentui.Buffer) {
+    match name {
+        "scanlines" => post.apply_scanlines(mut b),
+        "scanlines-3" => post.apply_scanlines(mut b, 0.35, 3),
+        "invert" => post.apply_invert(mut b, 0.7),
+        "noise" => {
+            let r = post.Random.new(7)
+            post.apply_noise(mut b, mut r, 0.4)
+        },
+        "chromatic" => post.apply_chromatic_aberration(mut b, 3.0),
+        "ascii" => post.apply_ascii_art(mut b),
+        "brightness" => post.apply_brightness(mut b, 0.2),
+        "brightness-mask" => post.apply_brightness(mut b, -0.3, MASK),
+        "gain" => post.apply_gain(mut b, 1.7),
+        "saturation" => post.apply_saturation(mut b, 0.4),
+        "bloom" => post.BloomEffect.new(0.6, 0.3, 2).apply(mut b),
+        "sepia" => post.color_matrix_uniform(mut b, post.SEPIA_MATRIX),
+        "technicolor" => post.color_matrix_uniform(mut b, post.TECHNICOLOR_MATRIX, 0.6, .Foreground),
+        "vignette" => {
+            let e = post.VignetteEffect.new(0.8)
+            e.apply(mut b)
+        },
+        "clouds" => {
+            let e = post.CloudsEffect.new(0.1, 0.5, 0.7, 0.9, 11)
+            e.apply(mut b, 1.5)
+        },
+        "flames" => {
+            let e = post.FlamesEffect.new(0.1, 0.5, 1.0, 11)
+            e.apply(mut b, 1.5)
+        },
+        "crt" => {
+            let e = post.CrtRollingBarEffect.new(0.5, 0.3, 0.6, 0.3)
+            for _i in 0..30u32 { e.apply(mut b, 400.0) }
+        },
+        "rainbow" => {
+            let e = post.RainbowTextEffect.new(0.5)
+            e.apply(mut b, 3.0)
+        },
+        "distortion" => {
+            let e = post.DistortionEffect.new(3)
+            e.glitch_chance_per_second = 40.0
+            e.max_glitch_lines = 6
+            for _i in 0..60u32 { e.apply(mut b, 0.05) }
+        },
+        _ => {},
+    }
+}
+
+const FILTERS: [str; 19] = [
+    "scanlines", "scanlines-3", "invert", "noise", "chromatic", "ascii", "brightness", "brightness-mask", "gain", "saturation",
+    "bloom", "sepia", "technicolor", "vignette", "clouds", "flames", "crt", "rainbow", "distortion",
+]
+
+/// Runs one group of cases: `filters`, `geometry`, `cells`, `pixels`, or `png` and a scene's name
+/// for a picture of it.
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    let args = std.os.args()
+    let group = if args.len() > 0 { args[0].clone() } else { "filters" }
+    match group {
+        "geometry" => geometry_cases()?,
+        "cells" => cell_cases()?,
+        "pixels" => pixel_cases()?,
+        "png" => {
+            let (scene, camera) = build(if args.len() > 1 { args[1].clone() } else { "lights" })
+            let r = three.Renderer.new(PIXEL_WIDTH / 2 * 4, PIXEL_HEIGHT / 2 * 4)
+            r.render(scene, camera)
+            let bytes = r.png()?
+            std.sys.Stdio.write_out(bytes)?
+        },
+        _ => {
+            for name in FILTERS {
+                let b = sample()
+                filter(name, mut b)
+                std.sys.Stdio.write_out("## $name\n${dump(b)}")?
+            }
+        },
+    }
+}

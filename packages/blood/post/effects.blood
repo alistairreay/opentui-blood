@@ -1,0 +1,381 @@
+/// Effects that keep state between frames: call `apply` once per painted frame with the time since
+/// the last one. Ported from `packages/core/src/post/effects.ts`; the unit of `delta` differs per
+/// effect there, and the same units are kept here.
+namespace post
+
+@derive(Copy, Eq)
+priv enum Glitch { Shift { by: i64 }, Flip, Color }
+
+@derive(Copy)
+priv struct ActiveGlitch { y: u32, kind: Glitch }
+
+/// Rows that jump, mirror or change colour in short bursts. `delta` is in seconds.
+pub struct DistortionEffect {
+    pub glitch_chance_per_second: f64
+    pub max_glitch_lines: u32
+    pub min_glitch_duration: f64
+    pub max_glitch_duration: f64
+    pub max_shift_amount: u32
+    /// The share of glitches without colour that shift; the rest flip.
+    pub shift_flip_ratio: f64
+    pub color_glitch_chance: f64
+    random: Random
+    elapsed: f64
+    duration: f64
+    active: Vec<ActiveGlitch>
+}
+
+pub fn DistortionEffect.new(seed: u32 = 1) -> DistortionEffect {
+    DistortionEffect {
+        glitch_chance_per_second: 0.5, max_glitch_lines: 3, min_glitch_duration: 0.05, max_glitch_duration: 0.2,
+        max_shift_amount: 10, shift_flip_ratio: 0.6, color_glitch_chance: 0.2,
+        random: Random.new(seed), elapsed: 0.0, duration: 0.0, active: [],
+    }
+}
+
+fn DistortionEffect.start(mut e: DistortionEffect, height: u32) {
+    e.elapsed = 0.0
+    e.duration = e.min_glitch_duration + e.random.unit() * (e.max_glitch_duration - e.min_glitch_duration)
+    let count = 1 + (e.random.unit() * e.max_glitch_lines.to_f64()).to_u32()
+    for _i in 0..count {
+        let y = (e.random.unit() * height.to_f64()).to_u32()
+        let roll = e.random.unit()
+        let kind = if roll < e.color_glitch_chance {
+            Glitch.Color
+        } else if (roll - e.color_glitch_chance) / (1.0 - e.color_glitch_chance) < e.shift_flip_ratio {
+            Glitch.Shift(std.f64.floor((e.random.unit() - 0.5) * 2.0 * e.max_shift_amount.to_f64()).to_i64())
+        } else {
+            Glitch.Flip
+        }
+        let taken = false
+        for g in e.active { if g.y == y { taken = true } }
+        if !taken { e.active.push(ActiveGlitch { y, kind }) }
+    }
+}
+
+/// Blanks halves of wide glyphs that moving cells about has separated.
+fn mend_row(mut row: [opentui.Cell], was_wide: Vec<bool>) {
+    for x in 0..row.len() {
+        let cont = row[x].ch == opentui.CH_CONT
+        let orphan = cont && (x == 0 || !was_wide[x - 1])
+        let cut = was_wide[x] && (x + 1 >= row.len() || row[x + 1].ch != opentui.CH_CONT)
+        if orphan || cut { row[x].ch = ' ' }
+    }
+}
+
+fn move_row(mut b: opentui.Buffer, y: u32, kind: Glitch) {
+    let width = b.width.to_u64()
+    let base = y.to_u64() * width
+    let old = b.cells.view_of()[base..base + width].to_vec()
+    let wide: Vec<bool> = Vec.with_capacity(width)
+    for x in 0..width {
+        let from = match kind {
+            .Shift(by) => std.num.max(((x.to_i64() - by) % width.to_i64() + width.to_i64()) % width.to_i64(), 0).to_u64(),
+            _ => width - 1 - x,
+        }
+        b.cells[base + x] = old[from]
+        wide.push(old[from].ch != opentui.CH_CONT && from + 1 < width && old[from + 1].ch == opentui.CH_CONT)
+    }
+    mend_row(mut b.cells.items.slice_mut(base, base + width), wide)
+}
+
+fn random_bit(mut r: Random) -> f64 { if r.unit() > 0.5 { 1.0 } else { 0.0 } }
+
+fn glitch_colors(mut r: Random) -> ([f64; 3], [f64; 3]) {
+    let mode = r.unit()
+    if mode < 0.33 {
+        let fg = [r.unit(), r.unit(), r.unit()]
+        return (fg, [r.unit(), r.unit(), r.unit()])
+    }
+    if mode < 0.66 {
+        let emphasis = r.unit()
+        let fg: [f64; 3] = [0.0, 0.0, 0.0]
+        if emphasis < 0.25 {
+            fg[0] = r.unit()
+        } else if emphasis < 0.5 {
+            fg[1] = r.unit()
+        } else if emphasis < 0.75 {
+            fg[2] = r.unit()
+        } else {
+            let roll = r.unit()
+            fg = if roll < 0.33 { [1.0, 0.0, 1.0] } else if roll < 0.66 { [0.0, 1.0, 1.0] } else { [1.0, 1.0, 0.0] }
+        }
+        if r.unit() < 0.5 { return (fg, [1.0 - fg[0], 1.0 - fg[1], 1.0 - fg[2]]) }
+        let bg = [fg[0] * (r.unit() * 0.5 + 0.2), fg[1] * (r.unit() * 0.5 + 0.2), fg[2] * (r.unit() * 0.5 + 0.2)]
+        return (fg, bg)
+    }
+    let fg = [random_bit(mut r), random_bit(mut r), random_bit(mut r)]
+    (fg, [1.0 - fg[0], 1.0 - fg[1], 1.0 - fg[2]])
+}
+
+fn color_row(mut b: opentui.Buffer, y: u32, mut r: Random) {
+    let width = b.width.to_u64()
+    let start = (r.unit() * width.to_f64()).to_u64()
+    let room = width - start
+    let length = (r.unit() * room.to_f64()).to_u64() + 1
+    if r.unit() < 0.2 { length = (r.unit() * (width.to_f64() / 4.0)).to_u64() + 1 }
+    for x in start..start + std.num.min(length, room) {
+        let (fg, bg) = glitch_colors(mut r)
+        let i = y.to_u64() * width + x
+        b.cells[i].fg = with_rgb(b.cells[i].fg, fg[0], fg[1], fg[2])
+        b.cells[i].bg = with_rgb(b.cells[i].bg, bg[0], bg[1], bg[2])
+    }
+}
+
+pub fn DistortionEffect.apply(mut e: DistortionEffect, mut b: opentui.Buffer, delta: f64) {
+    if b.width == 0 || b.height == 0 { return }
+    e.elapsed += delta
+    if e.active.len() > 0 && e.elapsed >= e.duration {
+        e.active.clear()
+        e.duration = 0.0
+    }
+    if e.active.len() == 0 && e.random.unit() < e.glitch_chance_per_second * delta { e.start(b.height) }
+    for i in 0..e.active.len() {
+        let g = e.active[i]
+        if g.y >= b.height { continue }
+        if g.kind == Glitch.Color { color_row(mut b, g.y, mut e.random) } else { move_row(mut b, g.y, g.kind) }
+    }
+}
+
+priv const ZERO_MATRIX: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+/// Darkens toward the corners.
+pub struct VignetteEffect {
+    pub strength: f64
+    computed: f64
+    width: u32
+    height: u32
+    attenuation: Vec<f32>
+}
+
+pub fn VignetteEffect.new(strength: f64 = 0.5) -> VignetteEffect {
+    VignetteEffect { strength, computed: 0.0, width: 0, height: 0, attenuation: [] }
+}
+
+fn VignetteEffect.compute(mut e: VignetteEffect, width: u32, height: u32) {
+    let strength = std.f64.max(0.0, e.strength)
+    let cx = width.to_f64() / 2.0
+    let cy = height.to_f64() / 2.0
+    let longest = cx * cx + cy * cy
+    e.attenuation.clear()
+    for y in 0..height {
+        let dy = y.to_f64() - cy
+        for x in 0..width {
+            let dx = x.to_f64() - cx
+            e.attenuation.push((std.f64.min(1.0, (dx * dx + dy * dy) / longest) * strength).to_f32())
+        }
+    }
+    e.width = width
+    e.height = height
+    e.computed = e.strength
+}
+
+/// Whether the cell at `i` is part of a glyph the terminal shapes from several code points or cells.
+@inline
+fn is_grapheme(b: opentui.Buffer, i: u64, row_end: u64) -> bool {
+    let ch = b.cells[i].ch
+    ch >= opentui.CH_CONT || (ch >= 0x300 && i + 1 < row_end && b.cells[i + 1].ch == opentui.CH_CONT)
+}
+
+pub fn VignetteEffect.apply(mut e: VignetteEffect, mut b: opentui.Buffer) {
+    if b.width == 0 || b.height == 0 { return }
+    if e.width != b.width || e.height != b.height || e.computed != e.strength { e.compute(b.width, b.height) }
+    let width = b.width.to_u64()
+    for y in 0..b.height.to_u64() {
+        let end = (y + 1) * width
+        let i = y * width
+        while i < end {
+            let start = i
+            // One tone for a run of joined glyphs: a colour change inside it can break shaping.
+            while i < end && is_grapheme(b, i, end) { i += 1 }
+            if i == start {
+                i += 1
+            }
+            let tone = e.attenuation[start + (i - start) / 2]
+            if tone == 0.0 { continue }
+            for k in start..i { transform_cell(mut b.cells[k], ZERO_MATRIX, tone, Target.Both) }
+        }
+    }
+}
+
+/// Drifting cloud shadows over the background.
+pub struct CloudsEffect {
+    pub scale: f64
+    pub speed: f64
+    pub density: f64
+    pub darkness: f64
+    noise: Perlin
+    time: f64
+}
+
+pub fn CloudsEffect.new(scale: f64 = 0.02, speed: f64 = 0.5, density: f64 = 0.6, darkness: f64 = 0.7, seed: u32 = 1) -> CloudsEffect {
+    let random = Random.new(seed)
+    CloudsEffect { scale, speed, density, darkness, noise: Perlin.new(mut random), time: 0.0 }
+}
+
+/// Octaves of noise, each half as strong and twice as fine, from 0 to 1.
+fn layered(n: Perlin, octaves: u32, x: f64, y: f64, z: f64, drift: f64) -> f64 {
+    let sum: f64 = 0.0
+    let most: f64 = 0.0
+    let amplitude: f64 = 1.0
+    let frequency: f64 = 1.0
+    for _i in 0..octaves {
+        sum += n.sample((x * frequency + drift) * 0.5, y * frequency * 0.5, z) * amplitude
+        most += amplitude
+        amplitude *= 0.5
+        frequency *= 2.0
+    }
+    (sum / most + 1.0) * 0.5
+}
+
+pub fn CloudsEffect.apply(mut e: CloudsEffect, mut b: opentui.Buffer, delta: f64) {
+    e.time += delta * std.f64.max(0.0, e.speed)
+    let scale = std.f64.max(0.001, e.scale)
+    let clear = 1.0 - std.f64.clamp(e.density, 0.0, 1.0)
+    let darkness = std.f64.clamp(e.darkness, 0.0, 1.0)
+    let i: u64 = 0
+    for y in 0..b.height {
+        for x in 0..b.width {
+            let value = layered(e.noise, 4, x.to_f64() * scale, y.to_f64() * scale, e.time * 0.3, e.time)
+            let tone = (std.f64.max(0.0, value - clear) * darkness).to_f32()
+            if tone != 0.0 { transform_cell(mut b.cells[i], ZERO_MATRIX, tone, Target.Background) }
+            i += 1
+        }
+    }
+}
+
+/// Fire rising from the bottom row, drawn into the background.
+pub struct FlamesEffect {
+    pub scale: f64
+    pub speed: f64
+    pub intensity: f64
+    noise: Perlin
+    time: f64
+}
+
+pub fn FlamesEffect.new(scale: f64 = 0.03, speed: f64 = 0.02, intensity: f64 = 0.8, seed: u32 = 1) -> FlamesEffect {
+    let random = Random.new(seed)
+    FlamesEffect { scale, speed, intensity, noise: Perlin.new(mut random), time: 0.0 }
+}
+
+pub fn FlamesEffect.apply(mut e: FlamesEffect, mut b: opentui.Buffer, delta: f64) {
+    e.time += delta * std.f64.max(0.0, e.speed)
+    let scale = std.f64.max(0.001, e.scale)
+    let intensity = std.f64.clamp(e.intensity, 0.0, 1.0)
+    let i: u64 = 0
+    for y in 0..b.height {
+        let rise = 1.0 - y.to_f64() / b.height.to_f64()
+        let up = (b.height - y).to_f64() * scale
+        for x in 0..b.width {
+            let heat = layered(e.noise, 3, x.to_f64() * scale, up * 2.0, e.time * 2.0, e.time) * rise * intensity
+            if heat > 0.0 {
+                let (r, g, u): (f64, f64, f64) = if heat > 0.7 {
+                    (1.0, 1.0, 0.3 + (heat - 0.7) * 2.3)
+                } else if heat > 0.4 {
+                    (1.0, 0.5 + (heat - 0.4) * 1.67, 0.0)
+                } else {
+                    (0.3 + heat * 1.75, heat * 0.5, 0.0)
+                }
+                let c = b.cells[i].bg
+                b.cells[i].bg = with_rgb(
+                    c,
+                    std.f64.max(channel(c.r), r * heat),
+                    std.f64.max(channel(c.g), g * heat),
+                    std.f64.max(channel(c.b), u * heat),
+                )
+            }
+            i += 1
+        }
+    }
+}
+
+/// A bright bar rolling down the screen, as on an old monitor. `delta` is in milliseconds.
+pub struct CrtRollingBarEffect {
+    pub speed: f64
+    /// The bar's height as a share of the screen.
+    pub height: f64
+    pub intensity: f64
+    pub fade_distance: f64
+    position: f64
+}
+
+pub fn CrtRollingBarEffect.new(speed: f64 = 0.5, height: f64 = 0.15, intensity: f64 = 0.3, fade_distance: f64 = 0.3) -> CrtRollingBarEffect {
+    CrtRollingBarEffect { speed, height, intensity, fade_distance, position: 0.0 }
+}
+
+@inline
+fn scale_light(c: opentui.Rgba, by: f64) -> opentui.Rgba {
+    with_rgb(c, channel(c.r) * by, channel(c.g) * by, channel(c.b) * by)
+}
+
+pub fn CrtRollingBarEffect.apply(mut e: CrtRollingBarEffect, mut b: opentui.Buffer, delta: f64) {
+    if b.height == 0 { return }
+    let rows = b.height.to_f64()
+    let share = std.f64.clamp(e.height, 0.01, 0.5)
+    e.position += delta / 1000.0 * e.speed
+    let cycle = rows + share * rows * 2.0
+    e.position -= std.f64.trunc(e.position / cycle) * cycle
+    let bar = share * rows
+    let total = bar + std.f64.clamp(e.fade_distance, 0.0, 1.0) * bar * 2.0
+    let center = e.position - total / 2.0 + bar / 2.0
+    let width = b.width.to_u64()
+    for y in 0..b.height.to_u64() {
+        let away = (y.to_f64() - center).abs()
+        if away > total / 2.0 { continue }
+        let factor = std.f64.cos(away / (total / 2.0) * std.f64.PI / 2.0)
+        if factor <= 0.001 { continue }
+        let gain = 1.0 + std.f64.clamp(e.intensity, 0.0, 1.0) * factor
+        for i in y * width..(y + 1) * width {
+            b.cells[i].fg = scale_light(b.cells[i].fg, gain)
+            b.cells[i].bg = scale_light(b.cells[i].bg, gain)
+        }
+    }
+}
+
+/// A moving rainbow over white text; other text keeps its colour.
+pub struct RainbowTextEffect {
+    pub speed: f64
+    pub saturation: f64
+    pub value: f64
+    pub repeats: f64
+    time: f64
+}
+
+pub fn RainbowTextEffect.new(speed: f64 = 0.01, saturation: f64 = 1.0, value: f64 = 1.0, repeats: f64 = 3.0) -> RainbowTextEffect {
+    RainbowTextEffect { speed, saturation, value, repeats, time: 0.0 }
+}
+
+fn hsv(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    let i = std.f64.floor(h * 6.0)
+    let f = h * 6.0 - i
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - f * s)
+    let t = v * (1.0 - (1.0 - f) * s)
+    match i.to_u64() % 6 {
+        0 => (v, t, p), 1 => (q, v, p), 2 => (p, v, t), 3 => (p, q, v), 4 => (t, p, v), _ => (v, p, q),
+    }
+}
+
+pub fn RainbowTextEffect.apply(mut e: RainbowTextEffect, mut b: opentui.Buffer, delta: f64) {
+    e.time += delta * std.f64.max(0.0, e.speed)
+    let saturation = std.f64.clamp(e.saturation, 0.0, 1.0)
+    let value = std.f64.clamp(e.value, 0.0, 1.0)
+    let repeats = std.f64.max(0.1, e.repeats)
+    let angle = 25.0 * std.f64.PI / 180.0
+    let across = std.f64.cos(angle)
+    let down = std.f64.sin(angle)
+    let longest = b.width.to_f64() * across + b.height.to_f64() * down
+    let i: u64 = 0
+    for y in 0..b.height {
+        for x in 0..b.width {
+            let c = b.cells[i].fg
+            // 0.9 of full brightness, as a byte.
+            if c.r >= 230 && c.g >= 230 && c.b >= 230 {
+                let hue = (x.to_f64() * across + y.to_f64() * down) / longest * repeats + e.time * 0.1
+                let (r, g, u) = hsv(hue - std.f64.trunc(hue), saturation, value)
+                b.cells[i].fg = with_rgb(c, r, g, u)
+            }
+            i += 1
+        }
+    }
+}

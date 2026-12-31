@@ -176,3 +176,33 @@ test "children can be reordered" {
     assert ui.rect_of(b).y == 1
     assert ui.rect_of(a).y == 2
 }
+
+test "a focused frame buffer takes pastes and shows its cursor" {
+    let ui = opentui.Ui.new(10, 3)
+    let f = ui.frame_buffer(ui.root(), .{ width: 4, height: 2, focusable: true })
+    ui.set_canvas_cursor(f, .Some((1, 1)))
+    ui.render()
+    assert ui.cursor_position() == .None
+    ui.focus(f)
+    ui.render()
+    assert ui.cursor_position() == .Some((1, 1))
+    assert ui.paste("hi")
+    let pasted = ""
+    for ev in ui.take_events() {
+        if ev is .Paste { node, text } && node == f { pasted = text.clone() }
+    }
+    assert pasted == "hi"
+}
+
+test "rect_of follows scrolling and translation" {
+    let ui = Ui.new(20, 4)
+    let list = ui.scroll_box(ui.root(), ScrollBoxOptions { layout: Layout { height: cells(4) } })
+    let first = ui.text(ui.content_of(list), TextOptions { content: "first" })
+    for i in 0..9u64 { let _ = ui.text(ui.content_of(list), TextOptions { content: "line $i" }) }
+    ui.render()
+    ui.scroll_to(list, 2)
+    ui.set_translate(first, 3, 0)
+    ui.render()
+    ui.render()
+    assert ui.rect_of(first).y == -2 && ui.rect_of(first).x == 3
+}

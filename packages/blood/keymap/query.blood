@@ -1,0 +1,247 @@
+/// What can be done now: active keys, commands and their bindings, for help screens, which-key
+/// panels and command palettes (`services/activation.ts`, `services/command-catalog.ts`).
+namespace keymap
+
+fn Command.all_attrs(command: Command) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in [("title", command.title.clone()), ("desc", command.desc.clone()), ("category", command.category.clone())] {
+        if value.len() > 0 { out.push((name.clone(), value.clone())) }
+    }
+    for (name, value) in command.attrs { out.push((name.clone(), value.clone())) }
+    out
+}
+
+/// The metadata of the command a binding would run.
+priv fn Keymap.command_attrs(mut keymap: Keymap, i: u64, b: u64) -> Vec<(str, str)> {
+    keymap.refresh()
+    if keymap.layers[i].bindings[b].is_action { return [] }
+    let name: str = keymap.layers[i].bindings[b].command.clone()
+    let found = keymap.view.reachable.lookup(name)
+    if found is .None && keymap.options.ex_commands { found = keymap.view.reachable.lookup(ex_name(name)) }
+    let .Some((order, k)) = found else { return [] }
+    let .Some(at) = keymap.find_layer(order) else { return [] }
+    keymap.layers[at].commands[k].all_attrs()
+}
+
+priv fn report_binding(b: Compiled, move command_attrs: Vec<(str, str)>) -> ActiveBinding {
+    ActiveBinding {
+        sequence: b.parts.clone(), command: b.command.clone(), is_action: b.is_action, event: b.event,
+        prevent_default: b.prevent_default, fallthrough: b.fallthrough, attrs: b.attrs.clone(), command_attrs,
+    }
+}
+
+/// One way on from here: a step of a binding.
+priv struct Choice {
+    layer: u64
+    binding: u64
+    part: Part
+    exact: bool
+}
+
+/// An active key being put together.
+priv struct Draft {
+    part: Part
+    display: str
+    token: str
+    continues: bool = false
+    stopped: bool = false
+    bindings: Vec<(u64, u64)> = []
+    command: Option<(u64, u64)> = Option<(u64, u64)>.None
+}
+
+/// Adds the choices of one key to its draft. After a pending sequence the matching bindings were
+/// checked already, so `checked` shows them all.
+priv fn Keymap.collect_key(mut keymap: Keymap, mut drafts: Vec<Draft>, choices: [Choice], continues: bool, checked: bool) {
+    let key: str = choices[0].part.matches.clone()
+    let at = drafts.len()
+    for i in 0..drafts.len() { if drafts[i].part.matches == key { at = i } }
+    if at < drafts.len() && drafts[at].stopped { return }
+    let live: Vec<Choice> = []
+    let picked: Vec<Choice> = []
+    let command = Option<(u64, u64)>.None
+    let stopped = false
+    for c in choices {
+        let .Some(i) = keymap.find_layer(c.layer) else { continue }
+        if !keymap.binding_live(i, c.binding) { continue }
+        live.push(c.clone())
+        if stopped || !c.exact { continue }
+        picked.push(c.clone())
+        if keymap.layers[i].bindings[c.binding].command.len() == 0 { continue }
+        if command is .None { command = .Some((c.layer, c.binding)) }
+        if !keymap.layers[i].bindings[c.binding].fallthrough { stopped = true }
+    }
+    let shown: Vec<Choice> = if checked { choices.to_vec() } else if continues { live } else { picked.clone() }
+    if shown.len() == 0 || (!continues && picked.len() == 0) { return }
+    if at == drafts.len() {
+        let first = shown[0].part.clone()
+        let draft = Draft { part: choices[0].part.clone(), display: first.display.clone(), token: first.token.clone() }
+        for c in shown {
+            if c.part.display != first.display { draft.display = first.stroke.text() }
+            if c.part.token != first.token { draft.token = "" }
+        }
+        drafts.push(draft)
+    }
+    drafts[at].continues = drafts[at].continues || continues
+    drafts[at].stopped = continues || stopped
+    if drafts[at].command is .None { drafts[at].command = command }
+    for c in picked { drafts[at].bindings.push((c.layer, c.binding)) }
+}
+
+/// Collects `choices` key by key: at the root plain keys come before patterns.
+priv fn Keymap.collect_choices(mut keymap: Keymap, mut drafts: Vec<Draft>, choices: [Choice], root: bool) {
+    let order: Vec<str> = []
+    for pass in 0..2u64 {
+        for c in choices {
+            if root && (c.part.pattern.len() > 0) != (pass == 1) { continue }
+            if !order.contains(c.part.matches) { order.push(c.part.matches.clone()) }
+        }
+    }
+    for key in order {
+        let same: Vec<Choice> = []
+        let continues = false
+        for c in choices {
+            if c.part.matches != key { continue }
+            same.push(c.clone())
+            if !c.exact { continues = true }
+        }
+        keymap.collect_key(mut drafts, same, continues, !root)
+    }
+}
+
+/// Every key that would do something now: after a pending sequence, the keys that continue it.
+pub fn Keymap.active_keys(mut keymap: Keymap, screen: opentui.Ui) -> Vec<ActiveKey> {
+    keymap.sync(screen)
+    keymap.validate_pending()
+    keymap.refresh()
+    let drafts: Vec<Draft> = []
+    if keymap.pending.len() > 0 {
+        let choices: Vec<Choice> = []
+        for c in keymap.pending {
+            if !keymap.has_minimum_now(c) { continue }
+            let .Some(i) = keymap.find_layer(c.layer) else { continue }
+            let parts = keymap.layers[i].bindings[c.binding].parts.len()
+            if c.index + 1 >= parts { continue }
+            choices.push(Choice {
+                layer: c.layer, binding: c.binding, part: keymap.layers[i].bindings[c.binding].parts[c.index + 1].clone(),
+                exact: c.index + 2 == parts,
+            })
+        }
+        keymap.collect_choices(mut drafts, choices, false)
+    } else {
+        for order in keymap.view.layers.clone() {
+            let .Some(i) = keymap.find_layer(order) else { continue }
+            if !keymap.layer_on(i) { continue }
+            let choices: Vec<Choice> = []
+            for b in 0..keymap.layers[i].bindings.len() {
+                if keymap.layers[i].bindings[b].event != BindingEvent.Press { continue }
+                choices.push(Choice {
+                    layer: order, binding: b, part: keymap.layers[i].bindings[b].parts[0].clone(),
+                    exact: keymap.layers[i].bindings[b].parts.len() == 1,
+                })
+            }
+            keymap.collect_choices(mut drafts, choices, true)
+        }
+    }
+    let out: Vec<ActiveKey> = []
+    for d in drafts {
+        if d.command is .None && !d.continues { continue }
+        let key = ActiveKey {
+            stroke: d.part.stroke.clone(), display: d.display.clone(), token: d.token.clone(), continues: d.continues,
+            command: "", bindings: [], attrs: [], command_attrs: [],
+        }
+        for (order, b) in d.bindings {
+            let .Some(i) = keymap.find_layer(order) else { continue }
+            let attrs = keymap.command_attrs(i, b)
+            key.bindings.push(report_binding(keymap.layers[i].bindings[b], attrs))
+        }
+        if key.bindings.len() > 0 { key.attrs = key.bindings[0].attrs.clone() }
+        if d.command is .Some((order, b)) && keymap.find_layer(order) is .Some(i) {
+            key.command = keymap.layers[i].bindings[b].command.clone()
+            key.command_attrs = keymap.command_attrs(i, b)
+        }
+        out.push(key)
+    }
+    out
+}
+
+priv fn field_matches(command: Command, field: str, search: str) -> bool {
+    let value: str = match field {
+        "name" => command.name.clone(),
+        "title" => command.title.clone(),
+        "desc" => command.desc.clone(),
+        "category" => command.category.clone(),
+        "scope" => command.scope.clone(),
+        "aliases" => std.text.join(command.aliases, "\n"),
+        _ => attr(command.attrs, field),
+    }
+    std.text.ascii_lower_str(value).contains(search)
+}
+
+/// Where the commands a query asks for are: layer and place there.
+priv fn Keymap.find_commands(mut keymap: Keymap, query: CommandQuery, filter: (Command) -> bool) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    let order: Vec<u64> = []
+    for i in 0..keymap.layers.len() { order.push(i) }
+    if query.visibility == Visibility.Registered {
+        order.sort_by { a, b => keymap.layers[a].order.cmp(keymap.layers[b].order) }
+    }
+    let search = std.text.ascii_lower_str(query.search.trim())
+    let fields: Vec<str> = if query.search_in.len() > 0 { query.search_in.clone() } else { ["name"] }
+    let seen: Set<str> = Set.new()
+    for i in order {
+        if query.visibility != Visibility.Registered && !(keymap.in_focus(i) && keymap.layer_on(i)) { continue }
+        for k in 0..keymap.layers[i].commands.len() {
+            let command = keymap.layers[i].commands[k].clone()
+            if query.visibility != Visibility.Registered && !keymap.command_on(i, k) { continue }
+            if query.visibility == Visibility.Reachable && !seen.insert(command.name.clone()) { continue }
+            if query.namespaces.len() > 0 && !query.namespaces.contains(command.scope) { continue }
+            if search.len() > 0 {
+                let hit = false
+                for field in fields { if field_matches(command, field, search) { hit = true } }
+                if !hit { continue }
+            }
+            if !filter(command) { continue }
+            found.push((i, k))
+            if query.limit > 0 && found.len() >= query.limit { return found }
+        }
+    }
+    found
+}
+
+/// The commands a palette would list, in order of precedence. `filter` has the last word.
+pub fn Keymap.commands(mut keymap: Keymap, screen: opentui.Ui, query: CommandQuery, filter: (Command) -> bool) -> Vec<Command> {
+    keymap.sync(screen)
+    let out: Vec<Command> = []
+    for (i, k) in keymap.find_commands(query, filter) { out.push(keymap.layers[i].commands[k].clone()) }
+    out
+}
+
+/// The bindings of a command, those that work now unless `visibility` is `Registered`.
+pub fn Keymap.command_bindings(mut keymap: Keymap, screen: opentui.Ui, name: str, visibility: Visibility) -> Vec<ActiveBinding> {
+    keymap.sync(screen)
+    let order: Vec<u64> = []
+    for i in 0..keymap.layers.len() { order.push(i) }
+    let everything = visibility == Visibility.Registered
+    if everything { order.sort_by { a, b => keymap.layers[a].order.cmp(keymap.layers[b].order) } }
+    let out: Vec<ActiveBinding> = []
+    for i in order {
+        if !everything && !(keymap.in_focus(i) && keymap.layer_on(i)) { continue }
+        for b in 0..keymap.layers[i].bindings.len() {
+            if keymap.layers[i].bindings[b].command != name || keymap.layers[i].bindings[b].is_action { continue }
+            if !everything && !keymap.binding_live(i, b) { continue }
+            let attrs = keymap.command_attrs(i, b)
+            out.push(report_binding(keymap.layers[i].bindings[b], attrs))
+        }
+    }
+    out
+}
+
+/// `commands`, each with its bindings.
+pub fn Keymap.command_entries(mut keymap: Keymap, screen: opentui.Ui, query: CommandQuery, filter: (Command) -> bool) -> Vec<CommandEntry> {
+    let out: Vec<CommandEntry> = []
+    for command in keymap.commands(screen, query, filter) {
+        let bindings = keymap.command_bindings(screen, command.name, query.visibility)
+        out.push(CommandEntry { command: command.clone(), bindings })
+    }
+    out
+}

@@ -1,0 +1,18 @@
+# animation
+
+OpenTUI's `Timeline` and easing functions for Blood. An `Engine` owns the timelines and the numbers they change.
+
+```blood
+let engine = animation.Engine.new()
+let panel = engine.target([("x", 30.0)])
+let slide = engine.timeline(.{ duration: 700.0 })?
+let _ = engine.add(slide, [panel], [("x", 0.0)], .{ duration: 700.0, ease: .OutBounce, on_complete: true })
+// On Event.Tick (opentui.run(mut ui, .{ tick_ms: 16 })):
+if engine.tick(elapsed_ms) {
+    ui.set_translate(node, engine.value(panel, "x").to_i32(), 0)
+    for event in engine.take_events() { if event is .Complete { .. } { done = true } }
+}
+```
+
+The original's callbacks are events here: set `on_start`, `on_update`, `on_loop` or `on_complete` to get them, and use
+`engine.call(timeline, "name", at)` for a callback at a time. `sync` plays one timeline inside another.

@@ -190,7 +190,8 @@ pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
     used
 }
 
-/// Pastes text into the focused text field. Returns whether it took it.
+/// Pastes text into the focused text field, or hands it to the app as `Event.Paste` for a focused
+/// frame buffer. Returns whether either took it.
 pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
     let .Some(id) = ui.focused else { return false }
     if !ui.exists(id) { return false }
@@ -203,6 +204,11 @@ pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
             if s.editor.insert(text) { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
             used = true
             Widget.Editor(move s)
+        },
+        .Canvas(state) => {
+            ui.events.push(Event.Paste { node: id, text: text.clone() })
+            used = true
+            Widget.Canvas(move state)
         },
         other => move other,
     }

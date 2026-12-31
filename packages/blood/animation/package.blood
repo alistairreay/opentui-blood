@@ -1,0 +1,6 @@
+/// `animation`: OpenTUI's timelines and easing functions for Blood (`namespace animation`).
+/// Pure values: no capabilities, no dependencies.
+Package {
+    name: "animation"
+    ffi: Ffi {}
+}

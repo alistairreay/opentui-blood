@@ -1,0 +1,95 @@
+/// Where a scene is seen from.
+namespace three
+
+@derive(Copy, Eq, Show)
+pub enum Projection {
+    /// `fov` is the vertical angle in degrees; `aspect` is width over height.
+    Perspective { fov: f32, aspect: f32 }
+    Orthographic { left: f32, right: f32, top: f32, bottom: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct Camera {
+    pub projection: Projection
+    pub near: f32
+    pub far: f32
+    pub position: math.Vec3 = math.Vec3.ZERO
+    /// Unturned, a camera looks along -Z with +Y up.
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub zoom: f32 = 1.0
+}
+
+pub fn Camera.perspective(fov: f32 = 50.0, aspect: f32 = 1.0, near: f32 = 0.1, far: f32 = 2000.0) -> Camera {
+    Camera { projection: Projection.Perspective { fov, aspect }, near, far }
+}
+
+pub fn Camera.orthographic(left: f32 = -1.0, right: f32 = 1.0, top: f32 = 1.0, bottom: f32 = -1.0, near: f32 = 0.1, far: f32 = 2000.0) -> Camera {
+    Camera { projection: Projection.Orthographic { left, right, top, bottom }, near, far }
+}
+
+/// Turns the camera toward `target`, with `up` upward.
+pub fn Camera.look_at(mut c: Camera, target: math.Vec3, up: math.Vec3 = math.Vec3.Y) {
+    let z = c.position.sub(target).try_normalize() ?? math.Vec3.Z
+    let side = up.cross(z)
+    // Looking straight up or down: any sideways direction will do.
+    let x = side.try_normalize() ?? (if z.x.abs() > 0.9 { math.Vec3.Y } else { math.Vec3.X }).cross(z).normalize_or_zero()
+    c.rotation = quat_from_axes(x, z.cross(x), z)
+}
+
+fn quat_from_axes(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        let s = 0.5 / std.f32.sqrt(trace + 1.0)
+        math.Quat.from_xyzw((y.z - z.y) * s, (z.x - x.z) * s, (x.y - y.x) * s, 0.25 / s)
+    } else if x.x > y.y && x.x > z.z {
+        let s = 2.0 * std.f32.sqrt(1.0 + x.x - y.y - z.z)
+        math.Quat.from_xyzw(0.25 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    } else if y.y > z.z {
+        let s = 2.0 * std.f32.sqrt(1.0 + y.y - x.x - z.z)
+        math.Quat.from_xyzw((y.x + x.y) / s, 0.25 * s, (z.y + y.z) / s, (z.x - x.z) / s)
+    } else {
+        let s = 2.0 * std.f32.sqrt(1.0 + z.z - x.x - y.y)
+        math.Quat.from_xyzw((z.x + x.z) / s, (z.y + y.z) / s, 0.25 * s, (x.y - y.x) / s)
+    }
+    q.normalize_or_identity()
+}
+
+/// Sets a perspective camera's width over height; an orthographic one keeps its edges.
+pub fn Camera.set_aspect(mut c: Camera, aspect: f32) {
+    if c.projection is .Perspective { fov, .. } { c.projection = Projection.Perspective { fov, aspect } }
+}
+
+/// World to clip space, with depth from 0 (near) to 1 (far).
+pub fn Camera.view_projection(c: Camera) -> math.Mat4 {
+    let view = math.Transform.from_rotation_translation(c.rotation, c.position).inverse().to_mat4()
+    let depth = 1.0 / (c.near - c.far)
+    let projection = match c.projection {
+        .Perspective { fov, aspect } => {
+            let half = fov * std.f32.PI / 360.0
+            let f = c.zoom * std.f32.cos(half) / std.f32.sin(half)
+            math.Mat4.from_cols(
+                math.Vec4.new(f / aspect, 0.0, 0.0, 0.0),
+                math.Vec4.new(0.0, f, 0.0, 0.0),
+                math.Vec4.new(0.0, 0.0, c.far * depth, -1.0),
+                math.Vec4.new(0.0, 0.0, c.near * c.far * depth, 0.0),
+            )
+        },
+        .Orthographic { left, right, top, bottom } => {
+            let w = 1.0 / (right - left)
+            let h = 1.0 / (top - bottom)
+            math.Mat4.from_cols(
+                math.Vec4.new(2.0 * w * c.zoom, 0.0, 0.0, 0.0),
+                math.Vec4.new(0.0, 2.0 * h * c.zoom, 0.0, 0.0),
+                math.Vec4.new(0.0, 0.0, depth, 0.0),
+                math.Vec4.new(-(right + left) * w * c.zoom, -(top + bottom) * h * c.zoom, c.near * depth, 1.0),
+            )
+        },
+    }
+    projection.mul(view)
+}
+
+/// The aspect ratio a `width` by `height` block of cells has on screen: cells are twice as tall as wide.
+pub fn cell_aspect(width: u32, height: u32) -> f32 {
+    if width == 0 || height == 0 { return 1.0 }
+    width.to_f32() / (height.to_f32() * 2.0)
+}

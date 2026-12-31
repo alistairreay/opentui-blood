@@ -1,0 +1,58 @@
+/// Plays a video: `blood run cinema.main -- clip.mp4`. Needs ffmpeg.
+namespace cinema
+
+fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    let rest = s % 60
+    if rest < 10 { "${s / 60}:0$rest" } else { "${s / 60}:$rest" }
+}
+
+fn on_key(mut v: opentui.video.Video, key: str) needs { std.sys.Process, opentui.audio.Mixer } {
+    match key {
+        "space" => v.toggle(),
+        "left" => v.seek_by_ms(-5000),
+        "right" => v.seek_by_ms(5000),
+        "home" => v.seek_ms(0),
+        "m" => v.set_muted(true),
+        "u" => v.set_muted(false),
+        _ => {},
+    }
+}
+
+pub fn main() -> u8 {
+    provide { opentui.Live, opentui.audio.Mixer } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: cinema <video>")
+            return 2
+        }
+        let ui = opentui.Ui.new(80, 24)
+        let images = opentui.images.Images.new()
+        try {
+            let video = opentui.video.Video.open(mut ui, mut images, ui.root(), args[0], .{ autoplay: true, image: .{ layout: .{ flex_grow: 1.0 } } })?
+            let bar = ui.text(ui.root(), .{ content: "", layout: .{ height: opentui.cells(1), flex_shrink: 0.0 } })
+            let _ = opentui.run(mut ui, .{ tick_ms: 10 }) { mut ui, ev =>
+                let next = opentui.Action.Continue
+                if ev is .Key(key) {
+                    on_key(mut video, key.name)
+                    if key.name == "q" { next = opentui.Action.Quit }
+                }
+                if next == opentui.Action.Quit {
+                    images.close(mut ui)
+                } else {
+                    let _ = video.update(ui, mut images)
+                    let (shown, dropped) = video.frame_counts()
+                    let state = if video.is_playing() { ">" } else { "||" }
+                    ui.set_text(bar, "$state ${clock(video.current_ms())} / ${clock(video.metadata.duration_ms)}  shown $shown skipped $dropped  tier ${video.quality_tier()}  space, arrows, m/u mute, q")
+                    images.sync(mut ui)
+                }
+                next
+            }
+            video.close()
+            0
+        } catch {
+            opentui.video.VideoError.NoFfmpeg => { std.sys.Stdio.eprintln("cinema: ffmpeg and ffprobe must be installed"); 1 },
+            opentui.video.VideoError.Open { reason } => { std.sys.Stdio.eprintln("cinema: $reason"); 1 },
+        }
+    }
+}

@@ -1,0 +1,317 @@
+/// Sprites thrown about: a particle fountain, and sprites that burst into pieces. Ported from
+/// `SpriteParticleGenerator.ts` and `ExplodingSpriteEffect.ts` in `packages/three/src/animation`.
+namespace three
+
+pub struct ParticleOptions {
+    pub sheet: SpriteSheet
+    /// How many of the sheet's frames to play, or 0 for all, from `frame_offset`.
+    pub frames: u32 = 0
+    pub frame_offset: u32 = 0
+    /// Milliseconds.
+    pub frame_duration: f64 = 100.0
+    pub looping: bool = true
+    pub scale: f32 = 1.0
+    pub render_order: i32 = 0
+    pub depth_write: bool = true
+    pub max_particles: u32 = 256
+    pub lifetime_ms_min: f64 = 1000.0
+    pub lifetime_ms_max: f64 = 2000.0
+    /// Particles start from each in turn.
+    pub origins: Vec<math.Vec3> = [math.Vec3.ZERO]
+    pub spawn_radius: math.Vec3 = math.Vec3.ZERO
+    pub velocity_min: math.Vec3 = math.Vec3 { x: -1.0, y: 1.0, z: -1.0 }
+    pub velocity_max: math.Vec3 = math.Vec3 { x: 1.0, y: 3.0, z: 1.0 }
+    pub angular_velocity_min: math.Vec3 = math.Vec3.ZERO
+    pub angular_velocity_max: math.Vec3 = math.Vec3.ZERO
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.8, z: 0.0 }
+    pub gravity_factor_min: f32 = 1.0
+    pub gravity_factor_max: f32 = 1.0
+    /// Size at birth and at death, times `scale`, if set.
+    pub scale_over_life: Option<math.Vec2> = .None
+    /// Fades over the last 30% of a life.
+    pub fade_out: bool = false
+}
+
+@derive(Copy)
+struct Particle {
+    origin: math.Vec3
+    velocity: math.Vec3
+    spin: math.Vec3
+    gravity_factor: f32
+    born: f64
+    lifespan: f64
+}
+
+pub struct SpriteParticleGenerator {
+    pub options: ParticleOptions
+    object: ObjectId
+    particles: Vec<Particle>
+    random: std.rand.Rng
+    now: f64
+    next_origin: u64
+    rate: f64
+    owed: f64
+}
+
+/// Adds a generator to the scene. Nothing appears until `spawn` or `set_auto_spawn`.
+pub fn SpriteParticleGenerator.new(mut scene: Scene, move options: ParticleOptions, seed: u64 = 1) -> SpriteParticleGenerator {
+    let material = Material {
+        shading: Shading.Basic, map: .Some(options.sheet.texture), transparent: true, alpha_test: 0.01, side: Side.Double,
+        depth_write: options.depth_write,
+    }
+    let object = scene.add(Object { kind: Kind.Quads, material, render_order: options.render_order })
+    SpriteParticleGenerator {
+        options: move options, object, particles: [], random: std.rand.seeded(seed), now: 0.0, next_origin: 0, rate: 0.0, owed: 0.0,
+    }
+}
+
+fn between(mut r: std.rand.Rng, lo: f32, hi: f32) -> f32 { lo + r.unit().to_f32() * (hi - lo) }
+
+fn between3(mut r: std.rand.Rng, lo: math.Vec3, hi: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(between(mut r, lo.x, hi.x), between(mut r, lo.y, hi.y), between(mut r, lo.z, hi.z))
+}
+
+/// Adds up to `count` particles, as far as `max_particles` allows.
+pub fn SpriteParticleGenerator.spawn(mut g: SpriteParticleGenerator, count: u32) {
+    let starts = g.options.origins.len()
+    if starts == 0 { return }
+    for _i in 0..count {
+        if g.particles.len() >= g.options.max_particles.to_u64() { return }
+        let origin = g.options.origins[g.next_origin % starts]
+        g.next_origin = (g.next_origin + 1) % starts
+        let spread = g.options.spawn_radius
+        let lifetime = g.options.lifetime_ms_min + g.random.unit() * (g.options.lifetime_ms_max - g.options.lifetime_ms_min)
+        g.particles.push(Particle {
+            origin: origin.add(between3(mut g.random, spread.neg(), spread)),
+            velocity: between3(mut g.random, g.options.velocity_min, g.options.velocity_max),
+            spin: between3(mut g.random, g.options.angular_velocity_min, g.options.angular_velocity_max),
+            gravity_factor: between(mut g.random, g.options.gravity_factor_min, g.options.gravity_factor_max),
+            born: g.now, lifespan: std.f64.max(lifetime / 1000.0, 0.001),
+        })
+    }
+}
+
+/// Spawns this many particles a second from now on; 0 stops.
+pub fn SpriteParticleGenerator.set_auto_spawn(mut g: SpriteParticleGenerator, per_second: f64) {
+    g.rate = std.f64.max(per_second, 0.0)
+    g.owed = 0.0
+}
+
+pub fn SpriteParticleGenerator.has_auto_spawn(g: SpriteParticleGenerator) -> bool { g.rate > 0.0 }
+
+pub fn SpriteParticleGenerator.active_count(g: SpriteParticleGenerator) -> u64 { g.particles.len() }
+
+/// The rotation OpenTUI's particle shader makes from three angles.
+fn tumble(a: math.Vec3) -> math.Mat3 {
+    let (sx, cx) = std.f32.sin_cos(a.x)
+    let (sy, cy) = std.f32.sin_cos(a.y)
+    let (sz, cz) = std.f32.sin_cos(a.z)
+    math.Mat3.from_cols(
+        math.Vec3.new(cy * cz, -cy * sz, sy),
+        math.Vec3.new(sx * sy * cz + cx * sz, cx * cz - sx * sy * sz, -sx * cy),
+        math.Vec3.new(sx * sz - cx * sy * cz, cx * sy * sz + sx * cz, cx * cy),
+    )
+}
+
+/// Full until 70% of a life, then down to nothing.
+fn life_opacity(age: f32, fade: bool) -> f32 {
+    if age > 1.0 { 0.0 } else if fade { 1.0 - std.f32.max(0.0, (age - 0.7) / 0.3) } else { 1.0 }
+}
+
+fn SpriteParticleGenerator.quad(g: SpriteParticleGenerator, p: Particle) -> Quad {
+    let age = g.now - p.born
+    let t = age.to_f32()
+    let share = (age / p.lifespan).to_f32()
+    let length = std.num.max(if g.options.frames == 0 { g.options.sheet.frames } else { g.options.frames }, 1)
+    let played = std.f64.floor(age * 1000.0 / std.f64.max(g.options.frame_duration, 0.001)).to_u32()
+    let frame = if g.options.looping { played % length } else { std.num.min(played, length - 1) }
+    let (offset, repeat) = sheet_part(g.options.sheet, g.options.frame_offset + frame, false, false)
+    // The original applies `scale` to the shape and again per particle (and once more with
+    // `scale_over_life`); keeping that keeps scenes the same size.
+    let s = g.options.scale
+    let size = match g.options.scale_over_life { .Some(r) => s * s * s * (r.x + (r.y - r.x) * share), .None => s * s }
+    let turn = tumble(p.spin.scale(t))
+    Quad {
+        center: p.origin.add(p.velocity.scale(t)).add(g.options.gravity.scale(p.gravity_factor * t * t * 0.5)),
+        right: turn.x_axis.scale(size * g.options.sheet.aspect), up: turn.y_axis.scale(size),
+        uv_offset: offset, uv_repeat: repeat, opacity: life_opacity(share, g.options.fade_out),
+    }
+}
+
+/// Moves time on by `delta_ms`, spawning and retiring particles, and puts the rest in the scene.
+pub fn SpriteParticleGenerator.update(mut g: SpriteParticleGenerator, mut scene: Scene, delta_ms: f64) {
+    g.now += delta_ms / 1000.0
+    if g.rate > 0.0 {
+        g.owed += delta_ms * g.rate / 1000.0
+        let count = std.f64.floor(g.owed)
+        g.owed -= count
+        g.spawn(count.to_u32())
+    }
+    let now = g.now
+    g.particles.retain { p => now - p.born < p.lifespan }
+    let .Some(i) = scene.slot(g.object) else { return }
+    scene.objects[i].quads.clear()
+    for p in g.particles { scene.objects[i].quads.push(g.quad(p)) }
+}
+
+/// Removes the particles from the scene.
+pub fn SpriteParticleGenerator.dispose(mut g: SpriteParticleGenerator, mut scene: Scene) {
+    scene.remove(g.object)
+    g.particles.clear()
+    g.rate = 0.0
+}
+
+/// `DEFAULT_EXPLOSION_PARAMETERS`.
+@derive(Copy, Eq)
+pub struct ExplosionOptions {
+    pub rows: u32 = 5
+    pub cols: u32 = 5
+    pub duration_ms: f64 = 2000.0
+    pub strength: f32 = 5.0
+    pub strength_variation: f32 = 0.5
+    pub gravity: f32 = 9.8
+    pub gravity_scale: f32 = 0.15
+    pub fade_out: bool = true
+    pub angular_velocity_min: math.Vec3 = math.Vec3 { x: -3.1415927, y: -3.1415927, z: -3.1415927 }
+    pub angular_velocity_max: math.Vec3 = math.Vec3 { x: 3.1415927, y: 3.1415927, z: 3.1415927 }
+    pub initial_velocity_y_boost: f32 = 1.0
+    pub z_variation_strength: f32 = 0.3
+}
+
+@derive(Copy)
+struct Piece {
+    at: math.Vec3
+    velocity: math.Vec3
+    spin: math.Vec3
+    life: f32
+    uv_offset: math.Vec2
+    uv_repeat: math.Vec2
+}
+
+struct Explosion {
+    number: u64
+    options: ExplosionOptions
+    object: ObjectId
+    pieces: Vec<Piece>
+    elapsed_ms: f64
+    active: bool
+    /// Kept so that the sprite can be put back.
+    sprite: TiledSprite
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExplosionId { number: u64 }
+
+/// Breaks sprites into pieces and can put them back. A finished explosion stays restorable until
+/// `forget`.
+pub struct ExplosionManager {
+    explosions: Vec<Explosion>
+    random: std.rand.Rng
+    last: u64
+}
+
+pub fn ExplosionManager.new(seed: u64 = 1) -> ExplosionManager {
+    ExplosionManager { explosions: [], random: std.rand.seeded(seed), last: 0 }
+}
+
+fn make_pieces(mut r: std.rand.Rng, o: ExplosionOptions, world: math.Transform, uv_offset: math.Vec2, uv_repeat: math.Vec2) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let w = 1.0 / std.num.max(o.cols, 1).to_f32()
+    let h = 1.0 / std.num.max(o.rows, 1).to_f32()
+    let size = math.Vec2.new(w, h).mul(uv_repeat)
+    for row in 0..o.rows {
+        for col in 0..o.cols {
+            let at = math.Vec3.new((col.to_f32() + 0.5) * w - 0.5, (row.to_f32() + 0.5) * h - 0.5, 0.0)
+            let away = world.transform_vector3(at)
+            if away.length_sq() < 0.0001 { away = between3(mut r, math.Vec3.splat(-0.5), math.Vec3.splat(0.5)) }
+            let half = o.strength_variation * 0.5
+            let push = o.strength * between(mut r, 1.0 - half, 1.0 + half) * 0.1
+            let velocity = away.normalize_or_zero().scale(push)
+            if world.z_axis.z.abs() < 0.1 { velocity.z += between(mut r, -0.5, 0.5) * push * o.z_variation_strength }
+            velocity.y += o.strength * o.initial_velocity_y_boost * between(mut r, 0.0, 1.0)
+            pieces.push(Piece {
+                at, velocity, spin: between3(mut r, o.angular_velocity_min, o.angular_velocity_max), life: between(mut r, 0.8, 1.2),
+                uv_offset: uv_offset.add(size.mul(math.Vec2.new(col.to_f32(), row.to_f32()))), uv_repeat: size,
+            })
+        }
+    }
+    pieces
+}
+
+fn Explosion.sync(e: Explosion, mut scene: Scene) {
+    let .Some(i) = scene.slot(e.object) else { return }
+    scene.objects[i].quads.clear()
+    let t = (e.elapsed_ms / 1000.0).to_f32()
+    let seconds = (e.options.duration_ms / 1000.0).to_f32()
+    let fall = math.Vec3.new(0.0, -e.options.gravity * e.options.gravity_scale * t * t * 0.5, 0.0)
+    for p in e.pieces {
+        let turn = tumble(p.spin.scale(t))
+        scene.objects[i].quads.push(Quad {
+            center: p.at.add(p.velocity.scale(t)).add(fall),
+            right: turn.x_axis.scale(1.0 / e.options.cols.to_f32()), up: turn.y_axis.scale(1.0 / e.options.rows.to_f32()),
+            uv_offset: p.uv_offset, uv_repeat: p.uv_repeat, opacity: life_opacity(t / (seconds * p.life), e.options.fade_out),
+        })
+    }
+}
+
+/// Replaces a sprite with flying pieces of its current frame. Returns `None` if the sprite is gone.
+pub fn ExplosionManager.explode(mut m: ExplosionManager, mut scene: Scene, mut animator: SpriteAnimator, id: SpriteId, options: ExplosionOptions = ExplosionOptions {}) -> Option<ExplosionId> {
+    let .Some(sprite) = animator.take(mut scene, id) else { return .None }
+    let current = sprite.current
+    let sheet = sprite.definition.animations[current].sheet
+    let frame = sprite.definition.animations[current].frame_offset + sprite.frame
+    let (uv_offset, uv_repeat) = sheet_part(sheet, frame, false, false)
+    let scale = math.Vec3.new(sprite.scale.y * sheet.aspect, sprite.scale.y, sprite.scale.z)
+    let world = math.Transform.from_scale_rotation_translation(scale, sprite.rotation, sprite.position)
+    let material = Material { shading: Shading.Basic, map: .Some(sheet.texture), transparent: true, alpha_test: 0.01, side: Side.Double }
+    let object = scene.add(Object { kind: Kind.Quads, material, position: sprite.position, rotation: sprite.rotation, scale })
+    m.last += 1
+    let pieces = make_pieces(mut m.random, options, world, uv_offset, uv_repeat)
+    let e = Explosion { number: m.last, options, object, pieces: move pieces, elapsed_ms: 0.0, active: true, sprite: move sprite }
+    e.sync(mut scene)
+    m.explosions.push(move e)
+    .Some(ExplosionId { number: m.last })
+}
+
+/// Moves every explosion on by `delta_ms`; one that reaches its duration leaves the scene.
+pub fn ExplosionManager.update(mut m: ExplosionManager, mut scene: Scene, delta_ms: f64) {
+    for i in 0..m.explosions.len() {
+        if !m.explosions[i].active { continue }
+        m.explosions[i].elapsed_ms += delta_ms
+        if m.explosions[i].elapsed_ms >= m.explosions[i].options.duration_ms {
+            m.explosions[i].active = false
+            scene.remove(m.explosions[i].object)
+        } else {
+            m.explosions[i].sync(mut scene)
+        }
+    }
+}
+
+fn ExplosionManager.take(mut m: ExplosionManager, mut scene: Scene, id: ExplosionId) -> Option<Explosion> {
+    for i in 0..m.explosions.len() {
+        if m.explosions[i].number == id.number {
+            scene.remove(m.explosions[i].object)
+            return try m.explosions.remove(i)
+        }
+    }
+    .None
+}
+
+/// Whether pieces are still flying.
+pub fn ExplosionManager.is_active(m: ExplosionManager, id: ExplosionId) -> bool {
+    for e in m.explosions { if e.number == id.number { return e.active } }
+    false
+}
+
+/// `restoreSprite`: ends an explosion and puts its sprite back, playing its first animation.
+pub fn ExplosionManager.restore(mut m: ExplosionManager, mut scene: Scene, mut animator: SpriteAnimator, id: ExplosionId) -> Option<SpriteId> {
+    let .Some(e) = m.take(mut scene, id) else { return .None }
+    let Explosion { sprite, .. } = move e
+    let TiledSprite { definition, position, rotation, scale, .. } = move sprite
+    let made = animator.create_sprite(mut scene, move definition)
+    if made is .Some(new) { animator.set_transform(mut scene, new, position, rotation, scale) }
+    made
+}
+
+/// Drops an explosion and its sprite for good.
+pub fn ExplosionManager.forget(mut m: ExplosionManager, mut scene: Scene, id: ExplosionId) { let _ = m.take(mut scene, id) }

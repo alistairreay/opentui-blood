@@ -1,0 +1,14 @@
+/// Replays scripts that the `.ts` files here ran through the original animation, QR code and keymap code,
+/// and prints what the Blood ports do with them.
+Package {
+    name: "extras_parity"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "extras_parity.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "animation" },
+        Dep { name: "keymap", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "qrcode", caps: [.Env], allow_ffi: true },
+    ]
+}

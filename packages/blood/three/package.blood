@@ -1,0 +1,11 @@
+/// `three`: 3D scenes in the terminal, drawn by a software renderer (`namespace three`).
+Package {
+    name: "three"
+    caps: [.Env]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "math", source: .Blood },
+        Dep { name: "image", source: .Blood },
+    ]
+    ffi: Ffi {}
+}

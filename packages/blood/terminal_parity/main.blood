@@ -1,0 +1,134 @@
+/// Prints what the Blood port makes of `cases.txt`: cells, encoded keys, pastes and mouse events,
+/// and answers to queries. `cases.ts` prints the same from the original.
+namespace terminal_parity
+
+fn unescape(s: str) -> str {
+    let out = s.replace("\\e", "\x1b").replace("\\r", "\r").replace("\\n", "\n").replace("\\t", "\t")
+    out.replace("\\a", "\x07").replace("\\u0301", "\u{301}").replace("\\\\", "\\")
+}
+
+fn show(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        if b >= 0x20 && b < 0x7f { opentui.push_scalar(mut out, b.to_u32()) } else { out.push("<${b}>") }
+    }
+    out
+}
+
+fn sent(mut t: embedded_terminal.EmbeddedTerminal) -> str {
+    let all = std.bytes.Bytes.new()
+    for d in t.take_data() { all.push_bytes(d.bytes.view_of()) }
+    show(all.view_of())
+}
+
+fn color(c: opentui.Rgba) -> str { "${c.r},${c.g},${c.b},${c.a}" }
+
+fn dump(view: opentui.Ui) -> str {
+    let out = ""
+    for y in 0..view.height() {
+        for x in 0..view.width() {
+            let cell = view.buffer.get(x, y)
+            if cell.ch == opentui.CH_CONT { continue }
+            let ch = view.buffer.cell_text(cell)
+            let fg = if cell.ch == ' ' && (cell.attrs & (8 | 32 | 128)) == 0 { "-" } else { color(cell.fg) }
+            out.push("$x,$y [$ch] $fg ${color(cell.bg)} ${cell.attrs}\n")
+        }
+    }
+    out
+}
+
+fn mouse_kind(name: str) -> opentui.MouseKind {
+    match name {
+        "press" => .Press,
+        "release" => .Release,
+        "drag" => .Drag,
+        "scrollup" => .ScrollUp,
+        "scrolldown" => .ScrollDown,
+        _ => .Move,
+    }
+}
+
+fn number(s: str) -> i32 {
+    let n: u64 = try { std.text.parse_u64(s)? } catch { _ => 0 }
+    n.to_i64().to_i32()
+}
+
+fn run(line: str) -> str {
+    let f = line.split("\t")
+    let grid = f[0] == "grid"
+    let cols: u32 = if grid { number(f[2]).to_u32() } else { 20 }
+    let rows: u32 = if grid { number(f[3]).to_u32() } else { 5 }
+    let view = opentui.Ui.new(cols, rows)
+    let t = embedded_terminal.EmbeddedTerminal.new(mut view, view.root(), .{ cols, rows })
+    view.focus(t.node)
+    view.render()
+    t.sync(mut view)
+    t.write_str(unescape(f[if grid { 4u64 } else { 1 }]))
+    let out = "## $line\n"
+    match f[0] {
+        "grid" => {
+            t.sync(mut view)
+            view.render()
+            out.push(dump(view))
+            let c = t.screen().cursor
+            out.push("cursor ${c.x} ${c.y} ${c.visible}\n")
+        },
+        "key" => {
+            let key = opentui.KeyEvent.named(f[2])
+            // A shifted letter arrives from a terminal as the capital it types.
+            if key.shift && key.text.len() == 1 { key.text = std.text.ascii_upper_str(key.text) }
+            out.push("${show(t.encode_key(key).view_of())}\n")
+        },
+        "paste" => { out.push("${show(t.encode_paste(unescape(f[2])).view_of())}\n") },
+        "mouse" => {
+            let p = f[2].split(" ")
+            let _ = t.take_data()
+            t.handle(mut view, .Mouse { node: t.node, kind: mouse_kind(p[0]), button: number(p[1]).to_u8(), x: number(p[2]), y: number(p[3]) })
+            out.push("${sent(mut t)}\n")
+        },
+        _ => { out.push("${sent(mut t)}\n") },
+    }
+    out
+}
+
+/// Coloured output, `lines` lines of it.
+fn listing(lines: u64) -> str {
+    let out = ""
+    for n in 0..lines { out.push("\x1b[1;34mdir-$n\x1b[0m  \x1b[32mrun-$n.sh\x1b[0m  plain file $n  \x1b[38;5;208morange\x1b[0m\r\n") }
+    out
+}
+
+/// Times the two costs of an embedded terminal: taking output in, and drawing a changed screen.
+fn bench() -> str {
+    let view = opentui.Ui.new(120, 40)
+    let t = embedded_terminal.EmbeddedTerminal.new(mut view, view.root(), .{ cols: 120, rows: 40 })
+    view.render()
+    let chunk = listing(1000)
+    let began = std.perf.now_ns()
+    for _ in 0..200 { t.write_str(chunk) }
+    let fed = std.perf.now_ns()
+    let screenful = listing(40)
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-256color", "truecolor", .None, .None), ui.tokens.Theme.Dark, 120, 40)
+    screen.fit(120, 40)
+    for n in 0..1000 {
+        t.write_str(screenful)
+        t.sync(mut view)
+        // Lays out, paints, and encodes what changed for the terminal, as the original's frame does.
+        let _ = view.frame(mut screen, n + 1)
+    }
+    let drawn = std.perf.now_ns()
+    "feed ${chunk.len() * 200 / 1_000_000} MB: ${(fed - began) / 1_000_000} ms\n1000 full redraws at 120x40: ${(drawn - fed) / 1_000_000} ms\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = std.os.args()[0]
+    if path == "bench" {
+        let _ = try std.sys.Stdio.write_out(bench())
+        return 0
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if line.len() > 0 { let _ = try std.sys.Stdio.write_out(run(line)) }
+    }
+    0
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "shell"
+    caps: [.Env]
+    entry: "shell.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "embedded_terminal", caps: [.Env], allow_ffi: true },
+    ]
+}

@@ -43,14 +43,21 @@ pub enum Event {
     Change { node: NodeId, value: str }
     /// Enter in an `Input`, or meta+return in a `Textarea`.
     Submit { node: NodeId, value: str }
+    /// Text pasted while a focusable frame buffer has focus.
+    Paste { node: NodeId, text: str }
     SelectionChanged { node: NodeId, index: u64 }
     ItemSelected { node: NodeId, index: u64 }
     SliderChange { node: NodeId, value: f64 }
     /// A mouse event on the topmost renderable under the pointer; `button` 0 is the left one.
     Mouse { node: NodeId, kind: MouseKind, button: u8, x: i32, y: i32 }
     Resize { width: u32, height: u32 }
+    /// Sent before the first frame, and when the terminal's replies change `Ui.caps`.
+    Capabilities
     /// Sent every `RunOptions.tick_ms`, for animation; `elapsed_ms` counts from the start of `run`.
     Tick { elapsed_ms: u64 }
+    /// Sent with `RunOptions.frame_events` when `Ui.buffer` holds a painted frame that is about to be
+    /// shown, for post-processing it in place.
+    Frame { elapsed_ms: u64 }
 }
 
 /// What an event handler wants next.
@@ -81,6 +88,11 @@ pub struct Ui {
     cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
     dragging: Option<NodeId> = Option<NodeId>.None
     raw: str = ""
+    /// What the terminal said it can do; `None` without a terminal.
+    pub caps: Option<terminal.Caps> = Option<terminal.Caps>.None
+    /// The terminal's size in pixels, 0 when it does not say.
+    pub pixel_width: u32 = 0
+    pub pixel_height: u32 = 0
 }
 
 /// A renderer `width` by `height` cells, with an empty root that fills it.

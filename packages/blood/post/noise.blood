@@ -1,0 +1,66 @@
+/// Classic Perlin noise, as the clouds and flames use it.
+namespace post
+
+/// A shuffled permutation, repeated twice so that lookups never wrap.
+struct Perlin { perm: Vec<u64> }
+
+fn Perlin.new(mut random: Random) -> Perlin {
+    let p: Vec<u64> = Vec.with_capacity(512)
+    for i in 0..256u64 { p.push(i) }
+    for k in 0..255u64 {
+        let i = 255 - k
+        let r = (random.unit() * (i + 1).to_f64()).to_u64()
+        let old = p[i]
+        p[i] = p[r]
+        p[r] = old
+    }
+    for i in 0..256u64 { p.push(p[i]) }
+    Perlin { perm: move p }
+}
+
+@inline
+fn gradient(hash: u64, x: f64, y: f64, z: f64) -> f64 {
+    match hash % 12 {
+        0 => x + y, 1 => y - x, 2 => x - y, 3 => -x - y,
+        4 => x + z, 5 => z - x, 6 => x - z, 7 => -x - z,
+        8 => y + z, 9 => z - y, 10 => y - z, _ => -y - z,
+    }
+}
+
+@inline
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+@inline
+fn fade(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+@inline
+fn lattice(v: f64) -> u64 { (std.f64.floor(v).to_i64() & 255).to_u64() }
+
+/// About -1 to 1 at `(x, y, z)`.
+fn Perlin.sample(n: Perlin, x: f64, y: f64, z: f64) -> f64 {
+    let yi = lattice(y)
+    let zi = lattice(z)
+    let xf = x - std.f64.floor(x)
+    let yf = y - std.f64.floor(y)
+    let zf = z - std.f64.floor(z)
+    let u = fade(xf)
+    let v = fade(yf)
+    let p: [u64] = n.perm
+    let a = p[lattice(x)] + yi
+    let b = p[lattice(x) + 1] + yi
+    let aa = p[a] + zi
+    let ab = p[a + 1] + zi
+    let ba = p[b] + zi
+    let bb = p[b + 1] + zi
+    let near = mix(
+        mix(gradient(p[aa], xf, yf, zf), gradient(p[ba], xf - 1.0, yf, zf), u),
+        mix(gradient(p[ab], xf, yf - 1.0, zf), gradient(p[bb], xf - 1.0, yf - 1.0, zf), u),
+        v,
+    )
+    let far = mix(
+        mix(gradient(p[aa + 1], xf, yf, zf - 1.0), gradient(p[ba + 1], xf - 1.0, yf, zf - 1.0), u),
+        mix(gradient(p[ab + 1], xf, yf - 1.0, zf - 1.0), gradient(p[bb + 1], xf - 1.0, yf - 1.0, zf - 1.0), u),
+        v,
+    )
+    mix(near, far, fade(zf))
+}

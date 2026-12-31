@@ -1,0 +1,144 @@
+/// A lit, textured cube with a ball around it and a fountain of sparks. `e` changes the effect
+/// over the whole screen, space pauses, `s` changes the supersampling, `i` shows timings, `q` quits.
+namespace cube
+
+const EFFECTS: [str; 9] = ["none", "scanlines", "vignette", "bloom", "crt", "clouds", "distortion", "sepia", "ascii"]
+const TICK_MS: u64 = 33
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    cube: three.ObjectId
+    orbit: three.ObjectId
+    sparks: three.SpriteParticleGenerator
+    status: opentui.NodeId
+    angle: f32
+    paused: bool
+    effect: u64
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    ui.background = opentui.parse_color("#0a0e14")
+    let _ = ui.text(ui.root(), .{ content: "e effect | space pause | s supersampling | i timings | q quit", fg: "#94a3b8" })
+    let frame = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: " three ", layout: .{ flex_grow: 1.0 } })
+    let status = ui.text(ui.root(), .{ content: "effect: none", fg: "#ffffff" })
+    let view = three.View.new(mut ui, frame, opentui.Layout { flex_grow: 1.0 }, .{ background_color: ui.background })
+
+    let scene = three.Scene.new()
+    let checks = scene.add_texture(three.Texture.checkerboard(64, math.Vec3.new(1.0, 0.8, 0.3), math.Vec3.new(0.2, 0.3, 0.8), 16))
+    let shape = scene.add_geometry(three.Geometry.r#box(1.6, 1.6, 1.6))
+    let ball = scene.add_geometry(three.Geometry.sphere(0.35, 24, 16))
+    let cube = scene.add_mesh(shape, three.Material { map: .Some(checks) })
+    let orbit = scene.add_group()
+    let moon = scene.add_mesh(ball, three.Material { color: math.Vec3.new(0.9, 0.3, 0.3), specular: math.Vec3.splat(0.6) }, .Some(orbit))
+    scene.set_position(moon, math.Vec3.new(1.9, 0.0, 0.0))
+    let _ = scene.add_ambient_light(math.Vec3.ONE, 0.8)
+    let _ = scene.add_directional_light(math.Vec3.ONE, 2.6, math.Vec3.new(2.0, 3.0, 4.0))
+
+    let glow = scene.add_texture(three.Texture.gradient(8, math.Vec3.new(1.0, 1.0, 0.6), math.Vec3.new(1.0, 0.4, 0.0), .Radial))
+    let sparks = three.SpriteParticleGenerator.new(mut scene, three.ParticleOptions {
+        sheet: scene.sprite_sheet(glow, 1), scale: 0.3, origins: [math.Vec3.new(0.0, -1.4, 0.0)], fade_out: true,
+        velocity_min: math.Vec3.new(-1.2, 1.5, -1.2), velocity_max: math.Vec3.new(1.2, 3.5, 1.2),
+        gravity: math.Vec3.new(0.0, -4.0, 0.0),
+    })
+    sparks.set_auto_spawn(15.0)
+
+    let camera = three.Camera.perspective(45.0)
+    camera.position = math.Vec3.new(0.0, 1.0, 5.0)
+    camera.look_at(math.Vec3.ZERO)
+    App { view, scene: move scene, camera, cube, orbit, sparks: move sparks, status, angle: 0.0, paused: false, effect: 0 }
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui, delta_ms: u64) {
+    if !app.paused {
+        app.angle += delta_ms.to_f32() / 1000.0
+        app.scene.set_rotation(app.cube, app.angle * 0.7, app.angle, 0.0)
+        app.scene.set_rotation(app.orbit, 0.3, app.angle * 1.5, 0.0)
+        app.sparks.update(mut app.scene, delta_ms.to_f64())
+    }
+    app.view.draw(mut ui, app.scene, mut app.camera)
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui, TICK_MS),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "space" => { app.paused = !app.paused },
+            "s" => app.view.renderer.toggle_super_sampling(),
+            "i" => { app.view.show_stats = !app.view.show_stats },
+            "e" => {
+                app.effect = (app.effect + 1) % EFFECTS.len()
+                ui.set_text(app.status, "effect: ${EFFECTS[app.effect]}")
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+struct Effects {
+    vignette: post.VignetteEffect
+    crt: post.CrtRollingBarEffect
+    clouds: post.CloudsEffect
+    distortion: post.DistortionEffect
+    last_ms: u64
+}
+
+fn Effects.new() -> Effects {
+    let distortion = post.DistortionEffect.new()
+    distortion.glitch_chance_per_second = 3.0
+    Effects {
+        vignette: post.VignetteEffect.new(0.9), crt: post.CrtRollingBarEffect.new(8.0), clouds: post.CloudsEffect.new(0.05),
+        distortion: move distortion, last_ms: 0,
+    }
+}
+
+fn Effects.apply(mut fx: Effects, name: str, mut b: opentui.Buffer, now_ms: u64) {
+    let delta = (now_ms - fx.last_ms).to_f64()
+    fx.last_ms = now_ms
+    match name {
+        "scanlines" => post.apply_scanlines(mut b, 0.6),
+        "vignette" => fx.vignette.apply(mut b),
+        "bloom" => post.BloomEffect.new(0.6, 0.25).apply(mut b),
+        "crt" => fx.crt.apply(mut b, delta),
+        "clouds" => fx.clouds.apply(mut b, delta / 1000.0),
+        "distortion" => fx.distortion.apply(mut b, delta / 1000.0),
+        "sepia" => post.color_matrix_uniform(mut b, post.SEPIA_MATRIX),
+        "ascii" => post.apply_ascii_art(mut b),
+        _ => {},
+    }
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let fx = Effects.new()
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{ tick_ms: TICK_MS, frame_events: true }) { mut ui, ev =>
+            if ev is .Frame(now) {
+                fx.apply(EFFECTS[app.effect], mut ui.buffer, now)
+                .Continue
+            } else {
+                app.on(mut ui, ev)
+            }
+        }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the scene draws and every effect leaves the size alone" {
+    let ui = opentui.Ui.new(60, 24)
+    let app = build(mut ui)
+    let fx = Effects.new()
+    ui.render()
+    for i in 0..EFFECTS.len() {
+        app.step(mut ui, 100)
+        ui.render()
+        assert ui.buffer.char_frame().contains("▀") || ui.buffer.char_frame().contains("█")
+        fx.apply(EFFECTS[i], mut ui.buffer, i * 100)
+        assert ui.buffer.cells.len() == 60 * 24
+    }
+}

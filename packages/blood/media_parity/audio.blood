@@ -1,0 +1,32 @@
+/// The mix of `audio.ts`, made by this port: raw 32-bit floats on stdout. Give it three sound files.
+namespace media_parity.audio
+
+fn emit(a: opentui.audio.Audio, frames: u64, channels: u32) needs { std.sys.Stdio, opentui.audio.Mixer } fails { std.sys.IoError, opentui.audio.AudioError } {
+    let out = std.bytes.Bytes.new()
+    for v in a.mix(frames, channels)? { out.push_u32_le(v.to_bits()) }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() fails { std.sys.IoError, opentui.audio.AudioError } {
+    provide { std.sys.Host, opentui.audio.Mixer } {
+        let files = std.os.args()
+        let a = opentui.audio.Audio.open(.{ sample_rate: 48000 })?
+        a.start_mixer()?
+        let one = a.load_sound_file(files[0])?
+        let two = a.load_sound_file(files[1])?
+        let three = a.load_sound_file(files[2])?
+        let music = a.group("music")?
+        let first = a.play(one, .{ volume: 0.7, pan: -0.4 })?
+        emit(a, 5000, 2)?
+        let _ = a.play(two, .{ volume: 0.5, pan: 0.8, loop_sound: true, group: music })?
+        emit(a, 7000, 2)?
+        a.stop_voice(first)?
+        a.set_group_volume(music, 0.3)?
+        let _ = a.play(three, .{ volume: 1.5 })?
+        emit(a, 9000, 2)?
+        a.set_master_volume(0.6)?
+        emit(a, 3000, 1)?
+        emit(a, 60000, 2)?
+        a.close()
+    }
+}

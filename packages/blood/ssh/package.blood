@@ -1,0 +1,20 @@
+/// `opentui_ssh`: serves `opentui` apps over SSH, one `Ui` per session, like `@opentui/ssh`. The
+/// SSH protocol and all cryptography are libssh's (0.10 or later; Debian and Ubuntu:
+/// `apt install libssh-dev`); this package binds its server API.
+Package {
+    name: "opentui_ssh"
+    caps: [.Env]
+    test_caps: [.Clock, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    // The tests drive the server with a real `ssh` client in a pseudo-terminal.
+    test_deps: [Dep { name: "embedded_terminal", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["ssh_*", "open", "link", "poll", "strlen", "memcpy"]
+        linux: Link { libs: ["ssh"] }
+        macos: Link { libs: ["ssh"] }
+    }
+}

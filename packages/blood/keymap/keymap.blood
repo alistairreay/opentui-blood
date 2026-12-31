@@ -1,0 +1,588 @@
+/// The keymap: layers, tokens, patterns, conditions and compiled bindings
+/// (`packages/keymap/src/keymap.ts` and `services/`).
+namespace keymap
+
+/// A binding ready to match.
+struct Compiled {
+    /// Its place in the layer's source bindings.
+    source: u64
+    parts: Vec<Part>
+    command: str
+    is_action: bool
+    event: BindingEvent
+    prevent_default: bool
+    fallthrough: bool
+    attrs: Vec<(str, str)>
+    when: Vec<(str, str)>
+}
+
+struct Registered {
+    order: u64
+    target: Option<opentui.NodeId>
+    mode: TargetMode
+    priority: i64
+    enabled: bool
+    when: Vec<(str, str)>
+    aliases: Vec<(str, str)>
+    commands: Vec<Command>
+    source: Vec<Binding>
+    bindings: Vec<Compiled>
+    has_tokens: bool
+    /// Keeps keys its editor would handle itself from it; see `textarea.blood`.
+    managed: bool = false
+}
+
+/// Values a pattern has taken so far.
+struct Taken {
+    name: str
+    payload_key: str
+    values: Vec<str>
+}
+
+/// A binding that has matched the keys so far.
+struct Capture {
+    layer: u64
+    binding: u64
+    /// The step of the binding it stands on.
+    index: u64
+    parts: Vec<Part>
+    taken: Vec<Taken> = []
+}
+
+/// Where dispatch goes on after an exact match that turned out to win.
+enum Resume {
+    Root { layers: Vec<u64>, index: u64 }
+    Pending { captures: Vec<Capture>, index: u64, handled_exact: bool }
+}
+
+/// An exact match waiting for `Disambiguation.Timeout`.
+struct Deferred {
+    wait_ms: u64
+    /// Set by the first `tick` after the key.
+    deadline: Option<u64> = Option<u64>.None
+    exact: Vec<Capture>
+    resume: Resume
+    key: opentui.KeyEvent
+}
+
+struct TimedLeader {
+    matches: str
+    timeout_ms: u64
+    armed: bool = false
+    deadline: Option<u64> = Option<u64>.None
+}
+
+/// The layers that are active for the current focus, and their commands.
+struct ActiveView {
+    version: u64 = 0
+    layers: Vec<u64> = []
+    /// The first active command of each name: its layer and place there.
+    reachable: Map<str, (u64, u64)>
+}
+
+pub struct Keymap {
+    options: KeymapOptions
+    /// Highest priority first, then newest.
+    layers: Vec<Registered> = []
+    tokens: Vec<Token> = []
+    patterns: Vec<SequencePattern> = []
+    data: Map<str, str>
+    next_order: u64 = 0
+    /// Goes up with every change that could alter what a key does.
+    version: u64 = 1
+    pending: Vec<Capture> = []
+    deferred: Option<Deferred> = Option<Deferred>.None
+    leader: Option<TimedLeader> = Option<TimedLeader>.None
+    focused: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    /// The focused renderable and its ancestors, or the root.
+    path: Vec<opentui.NodeId> = []
+    view: ActiveView
+    diagnostics: Vec<Diagnostic> = []
+    warned: Set<str>
+    events: Vec<DispatchEvent> = []
+}
+
+/// A keymap with OpenTUI's default key language and `enabled` and metadata fields.
+pub fn Keymap.new(options: KeymapOptions) -> Keymap {
+    Keymap { options: options.clone(), data: Map.new(), view: ActiveView { reachable: Map.new() }, warned: Set.new() }
+}
+
+/// Problems found since the last call: bad keys, unknown tokens, failed commands.
+pub fn Keymap.take_diagnostics(mut keymap: Keymap) -> Vec<Diagnostic> { std.mem.replace(mut keymap.diagnostics, []) }
+
+/// Dispatch steps since the last call, when `trace` is on.
+pub fn Keymap.take_dispatch_events(mut keymap: Keymap) -> Vec<DispatchEvent> { std.mem.replace(mut keymap.events, []) }
+
+/// A number that changes whenever active keys or commands may have. Redraw key hints when it does.
+pub fn Keymap.revision(keymap: Keymap) -> u64 { keymap.version }
+
+fn Keymap.report(mut keymap: Keymap, severity: Severity, code: str, message: str) {
+    keymap.diagnostics.push(Diagnostic { severity, code: code.clone(), message: message.clone() })
+}
+
+fn Keymap.warn_once(mut keymap: Keymap, key: str, code: str, message: str) {
+    if keymap.warned.insert(key.clone()) { keymap.report(Severity.Warning, code, message) }
+}
+
+/// Where the layer with this order is.
+fn Keymap.find_layer(keymap: Keymap, order: u64) -> Option<u64> {
+    for i in 0..keymap.layers.len() {
+        if keymap.layers[i].order == order { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_attr(mut attrs: Vec<(str, str)>, name: str, value: str) fails { Invalid } {
+    if value.len() == 0 { return }
+    let clean: str = value.trim().clone()
+    if clean.len() == 0 { fail Invalid { message: "Keymap metadata field \"$name\" cannot be empty" } }
+    attrs.push((name.clone(), clean))
+}
+
+fn command_name(name: str) -> str fails { Invalid } {
+    let clean: str = name.trim().clone()
+    if clean.len() == 0 { fail Invalid { message: "Invalid keymap command name: name cannot be empty" } }
+    if pieces(clean).len() > 1 {
+        fail Invalid { message: "Invalid keymap command name \"$name\": command names cannot contain whitespace" }
+    }
+    clean
+}
+
+priv fn check_ambiguity(done: [Compiled], next: Compiled) fails { Invalid } {
+    for old in done {
+        if old.event != BindingEvent.Press { continue }
+        let old_first = old.command.len() > 0 && old.parts.len() < next.parts.len() && starts_with_parts(next.parts, old.parts)
+        let next_first = next.command.len() > 0 && next.parts.len() < old.parts.len() && starts_with_parts(old.parts, next.parts)
+        if old_first || next_first {
+            fail Invalid { message: "Keymap bindings cannot use the same sequence as both an exact match and a prefix in the same layer" }
+        }
+    }
+}
+
+priv fn Keymap.compile_one(keymap: Keymap, binding: Binding, source: u64, move parts: Vec<Part>, done: [Compiled]) -> Compiled fails { Invalid } {
+    let attrs: Vec<(str, str)> = []
+    add_attr(mut attrs, "desc", binding.desc)?
+    add_attr(mut attrs, "group", binding.group)?
+    for (name, value) in binding.attrs { attrs.push((name.clone(), value.clone())) }
+    let command: str = (if binding.cmd.len() > 0 { binding.cmd } else { binding.action }).trim().clone()
+    if command.len() == 0 && binding.cmd.len() + binding.action.len() > 0 {
+        fail Invalid { message: "Invalid keymap command: command cannot be empty" }
+    }
+    let next = Compiled {
+        source, parts, command, is_action: binding.cmd.len() == 0 && binding.action.len() > 0, event: binding.event,
+        prevent_default: binding.prevent_default, fallthrough: binding.fallthrough, attrs, when: binding.when.clone(),
+    }
+    let n = next.parts.len()
+    if n == 0 { return next }
+    if next.event == BindingEvent.Release && n > 1 {
+        fail Invalid { message: "Keymap release bindings only support a single key stroke" }
+    }
+    if keymap.pattern(next.parts[n - 1].pattern) is .Some(p) && keymap.patterns[p].min != keymap.patterns[p].max {
+        fail Invalid { message: "Keymap unbounded sequence patterns must be followed by a concrete continuation" }
+    }
+    if next.event == BindingEvent.Press && keymap.options.disambiguation == Disambiguation.Off { check_ambiguity(done, next)? }
+    next
+}
+
+/// The registered pattern called `name`.
+fn Keymap.pattern(keymap: Keymap, name: str) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    for i in 0..keymap.patterns.len() {
+        if keymap.patterns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn Keymap.expand_options(keymap: Keymap) -> ExpandOptions {
+    ExpandOptions {
+        comma: keymap.options.comma_bindings, modifier: keymap.options.modifier.clone(), aliases: keymap.options.key_aliases.clone(),
+    }
+}
+
+/// Parses one expanded key, with its displays.
+priv fn Keymap.parse_expanded(keymap: Keymap, expansion: Expansion) -> Parsed fails { Invalid } {
+    let parsed = parse_sequence(expansion.key, keymap.tokens, keymap.patterns, keymap.options.emacs_bindings)?
+    if expansion.displays is .Some(displays) {
+        if displays.len() != parsed.parts.len() {
+            fail Invalid { message: "Keymap binding expansion displays length must match parsed sequence length for \"${expansion.key}\"" }
+        }
+        for i in 0..displays.len() { parsed.parts[i].display = displays[i].clone() }
+    }
+    parsed
+}
+
+/// Compiles a layer's bindings. Returns them and whether any used a token or pattern.
+priv fn Keymap.compile(mut keymap: Keymap, source: [Binding], aliases: [(str, str)]) -> (Vec<Compiled>, bool) {
+    let out: Vec<Compiled> = []
+    let has_tokens = false
+    for i in 0..source.len() {
+        let binding = source[i]
+        if binding.stroke is .Some(stroke) {
+            match try part_of(stroke, "") {
+                .Ok(part) => keymap.compile_variants(binding, i, [part], aliases, mut out),
+                .Err(e) => keymap.report(Severity.Error, "binding-parse-error", e.message),
+            }
+            continue
+        }
+        let expansions = expand_key(binding.key, keymap.expand_options()) catch {
+            Invalid { message } => {
+                keymap.report(Severity.Error, "binding-expand-error", message)
+                continue
+            }
+        }
+        for expansion in expansions {
+            let parsed = keymap.parse_expanded(expansion) catch {
+                Invalid { message } => {
+                    keymap.report(Severity.Error, "binding-parse-error", message)
+                    continue
+                }
+            }
+            if parsed.has_tokens { has_tokens = true }
+            for name in parsed.unknown { keymap.warn_unknown_token(name, expansion.key) }
+            if parsed.unknown.len() == 0 { keymap.compile_variants(binding, i, parsed.parts, aliases, mut out) }
+        }
+    }
+    (out, has_tokens)
+}
+
+/// Compiles one sequence of a binding, and again for a layer alias of its key.
+priv fn Keymap.compile_variants(
+    mut keymap: Keymap, binding: Binding, source: u64, parts: [Part], aliases: [(str, str)], mut out: Vec<Compiled>,
+) {
+    let variants: Vec<Vec<Part>> = [parts.to_vec()]
+    if parts.len() == 1 {
+        for (alias, value) in aliases {
+            if std.text.ascii_lower_str(alias.trim()) != parts[0].stroke.name { continue }
+            let stroke = parts[0].stroke.clone()
+            stroke.name = value.clone()
+            if (try part_of(stroke, "")).ok() is .Some(part) { variants.push([part]) }
+            break
+        }
+    }
+    for variant in variants {
+        match try keymap.compile_one(binding, source, variant.clone(), out) {
+            .Ok(compiled) => { if compiled.parts.len() > 0 { out.push(compiled) } },
+            .Err(e) => keymap.report(Severity.Error, "binding-compile-error", e.message),
+        }
+    }
+}
+
+fn Keymap.warn_unknown_token(mut keymap: Keymap, name: str, key: str) {
+    keymap.warn_once("token:$name", "unknown-token",
+        "[Keymap] Unknown token \"$name\" in key sequence \"$key\"; binding was skipped until the token is registered")
+}
+
+priv fn Keymap.prepare_commands(mut keymap: Keymap, source: [Command]) -> Vec<Command> {
+    let expanded: Vec<Command> = []
+    for command in source {
+        if !keymap.options.ex_commands || !is_ex_command(command) {
+            expanded.push(command.clone())
+            continue
+        }
+        match try ex_registrations(command) {
+            .Ok(all) => { for c in all { expanded.push(c.clone()) } },
+            .Err(e) => {
+                keymap.report(Severity.Error, "command-transformer-error", e.message)
+            },
+        }
+    }
+    let out: Vec<Command> = []
+    for command in expanded {
+        let checked = try {
+            let own = command.clone()
+            own.name = command_name(command.name)?
+            let checked_only: Vec<(str, str)> = []
+            add_attr(mut checked_only, "title", command.title)?
+            add_attr(mut checked_only, "desc", command.desc)?
+            add_attr(mut checked_only, "category", command.category)?
+            own.title = command.title.trim().clone()
+            own.desc = command.desc.trim().clone()
+            own.category = command.category.trim().clone()
+            own
+        }
+        match checked {
+            .Ok(own) => {
+                let twice = false
+                for old in out { if old.name == own.name { twice = true } }
+                if twice {
+                    keymap.report(Severity.Error, "duplicate-command", "Duplicate keymap command \"${own.name}\" in the same layer")
+                } else {
+                    out.push(own.clone())
+                }
+            },
+            .Err(e) => keymap.report(Severity.Error, "register-command-failed", e.message),
+        }
+    }
+    out
+}
+
+/// Adds a layer. Mistakes in it become diagnostics, and the rest of the layer still works.
+pub fn Keymap.register_layer(mut keymap: Keymap, layer: Layer) -> LayerId { keymap.add_layer(layer, false) }
+
+fn Keymap.add_layer(mut keymap: Keymap, layer: Layer, managed: bool) -> LayerId {
+    let order = keymap.next_order
+    let id = LayerId { order }
+    if layer.target is .None && layer.target_mode != TargetMode.Auto {
+        keymap.report(Severity.Error, "register-layer-failed", "Keymap targetMode when a target")
+        return id
+    }
+    let source: Vec<Binding> = layer.binding_overrides.clone()
+    let replaced: Vec<str> = []
+    for b in layer.binding_overrides { if b.cmd.len() > 0 { replaced.push(b.cmd.trim().clone()) } }
+    for b in layer.bindings {
+        let cmd: str = b.cmd.trim().clone()
+        if cmd.len() == 0 || !replaced.contains(cmd) { source.push(b.clone()) }
+    }
+    let commands = keymap.prepare_commands(layer.commands)
+    keymap.next_order += 1
+    let (bindings, has_tokens) = keymap.compile(source, layer.aliases)
+    if bindings.len() == 0 && !has_tokens && commands.len() == 0 { return id }
+    let next = Registered {
+        order, target: layer.target, mode: if layer.target_mode == TargetMode.Auto { TargetMode.FocusWithin } else { layer.target_mode },
+        priority: layer.priority, enabled: layer.enabled, when: layer.when.clone(), aliases: layer.aliases.clone(),
+        commands, source, bindings, has_tokens, managed,
+    }
+    keymap.analyze(next)
+    keymap.layers.push(next)
+    let at = keymap.layers.len() - 1
+    while at > 0 && keymap.layers[at - 1].priority <= layer.priority {
+        keymap.layers.swap(at - 1, at)
+        at -= 1
+    }
+    keymap.version += 1
+    id
+}
+
+/// Removes a layer and clears a pending sequence that uses it.
+pub fn Keymap.unregister_layer(mut keymap: Keymap, id: LayerId) {
+    let .Some(i) = keymap.find_layer(id.order) else { return }
+    let _ = (try keymap.layers.remove(i))
+    keymap.version += 1
+    if keymap.pending_uses(id.order) { keymap.set_pending([]) }
+}
+
+pub fn Keymap.has_layer(keymap: Keymap, id: LayerId) -> bool { keymap.find_layer(id.order).is_some() }
+
+/// Turns a layer on or off, OpenTUI's `enabled` callback.
+pub fn Keymap.set_layer_enabled(mut keymap: Keymap, id: LayerId, enabled: bool) {
+    let .Some(i) = keymap.find_layer(id.order) else { return }
+    if keymap.layers[i].enabled == enabled { return }
+    keymap.layers[i].enabled = enabled
+    keymap.version += 1
+}
+
+/// Turns one of a layer's commands on or off.
+pub fn Keymap.set_command_enabled(mut keymap: Keymap, id: LayerId, name: str, enabled: bool) {
+    let .Some(i) = keymap.find_layer(id.order) else { return }
+    for k in 0..keymap.layers[i].commands.len() {
+        if keymap.layers[i].commands[k].name == name && keymap.layers[i].commands[k].enabled != enabled {
+            keymap.layers[i].commands[k].enabled = enabled
+            keymap.version += 1
+        }
+    }
+}
+
+/// Sets a value that `when` compares with, such as the input mode.
+pub fn Keymap.set_data(mut keymap: Keymap, name: str, value: str) {
+    if keymap.data.lookup(name) is .Some(old) && old == value { return }
+    keymap.data.insert(name.clone(), value.clone())
+    keymap.version += 1
+}
+
+pub fn Keymap.remove_data(mut keymap: Keymap, name: str) {
+    if keymap.data.remove(name).is_some() { keymap.version += 1 }
+}
+
+pub fn Keymap.get_data(keymap: Keymap, name: str) -> Option<str> { keymap.data.lookup(name) }
+
+/// Compiles again the layers with tokens or patterns, or all of them, oldest first.
+priv fn Keymap.recompile(mut keymap: Keymap, only_tokens: bool) {
+    let orders: Vec<u64> = []
+    for layer in keymap.layers {
+        if layer.source.len() > 0 && (layer.has_tokens || !only_tokens) { orders.push(layer.order) }
+    }
+    orders.sort()
+    let clear = false
+    for order in orders {
+        let .Some(i) = keymap.find_layer(order) else { continue }
+        let source = keymap.layers[i].source.clone()
+        let aliases = keymap.layers[i].aliases.clone()
+        let (bindings, has_tokens) = keymap.compile(source, aliases)
+        keymap.layers[i].bindings = bindings
+        keymap.layers[i].has_tokens = has_tokens
+        if keymap.pending_uses(order) { clear = true }
+        if !only_tokens { keymap.analyze(keymap.layers[i].clone()) }
+    }
+    if only_tokens {
+        for order in orders { if keymap.find_layer(order) is .Some(i) { keymap.analyze(keymap.layers[i].clone()) } }
+    }
+    if clear { keymap.set_pending([]) }
+    keymap.version += 1
+}
+
+priv fn Keymap.name_taken(keymap: Keymap, name: str) -> bool {
+    for t in keymap.tokens { if t.name == name { return true } }
+    keymap.pattern(name).is_some()
+}
+
+/// Parses exactly one key.
+fn Keymap.parse_single(keymap: Keymap, key: str) -> Part fails { Invalid } {
+    let parsed = parse_sequence(key, keymap.tokens, keymap.patterns, keymap.options.emacs_bindings)?
+    if parsed.parts.len() != 1 { fail Invalid { message: "Invalid key \"$key\": expected a single key stroke" } }
+    parsed.parts[0].clone()
+}
+
+/// Names a key, so that bindings can say `<name>`. Returns whether it was registered.
+pub fn Keymap.register_token(mut keymap: Keymap, name: str, key: str) -> bool {
+    let clean = token_name(name) catch {
+        Invalid { message } => {
+            keymap.report(Severity.Error, "token-name-normalize-error", message)
+            return false
+        }
+    }
+    if keymap.name_taken(clean) {
+        keymap.report(Severity.Error, "duplicate-token", "Keymap token \"$clean\" is already registered")
+        return false
+    }
+    let part = keymap.parse_single(key) catch {
+        Invalid { message } => {
+            keymap.report(Severity.Error, "token-parse-error", message)
+            return false
+        }
+    }
+    if part.pattern.len() > 0 {
+        keymap.report(Severity.Error, "token-parse-error", "Invalid key \"$key\": expected a concrete key stroke")
+        return false
+    }
+    keymap.tokens.push(Token { name: clean, stroke: part.stroke.clone(), matches: part.matches.clone() })
+    keymap.recompile(true)
+    true
+}
+
+/// Forgets a token. Bindings that use it sleep until it is registered again.
+pub fn Keymap.unregister_token(mut keymap: Keymap, name: str) {
+    let clean = std.text.ascii_lower_str(name.trim())
+    let before = keymap.tokens.len()
+    keymap.tokens.retain { t => t.name != clean }
+    if keymap.tokens.len() != before { keymap.recompile(true) }
+}
+
+/// Makes `<leader>` stand for `key`.
+pub fn Keymap.register_leader(mut keymap: Keymap, key: str) -> bool { keymap.register_token("leader", key) }
+
+/// A leader that lets go when no key follows within `timeout_ms`. Needs `tick`.
+pub fn Keymap.register_timed_leader(mut keymap: Keymap, key: str, timeout_ms: u64 = 1500) -> bool {
+    if !keymap.register_token("leader", key) { return false }
+    let part = keymap.parse_single(key) catch { _ => return false }
+    keymap.leader = .Some(TimedLeader { matches: part.matches.clone(), timeout_ms })
+    keymap.sync_leader()
+    true
+}
+
+pub fn Keymap.unregister_leader(mut keymap: Keymap) {
+    keymap.unregister_token("leader")
+    keymap.leader = .None
+}
+
+/// Whether the timed leader was pressed and waits for the next key.
+pub fn Keymap.leader_armed(keymap: Keymap) -> bool {
+    if keymap.leader is .Some(leader) { leader.armed } else { false }
+}
+
+fn Keymap.sync_leader(mut keymap: Keymap) {
+    let first: str = if keymap.pending.len() > 0 && keymap.pending[0].parts.len() > 0 { keymap.pending[0].parts[0].matches.clone() } else { "" }
+    if keymap.leader is .Some(leader) {
+        let next = leader.clone()
+        next.armed = first.len() > 0 && first == leader.matches
+        next.deadline = .None
+        keymap.leader = .Some(next)
+    }
+}
+
+/// Adds a dynamic step that bindings write as `{name}`. Returns whether it was registered.
+pub fn Keymap.register_sequence_pattern(mut keymap: Keymap, pattern: SequencePattern) -> bool {
+    let clean = token_name(pattern.name) catch {
+        Invalid { message } => {
+            keymap.report(Severity.Error, "sequence-pattern-register-error", message)
+            return false
+        }
+    }
+    if pattern.max < pattern.min {
+        keymap.report(Severity.Error, "sequence-pattern-register-error",
+            "Keymap sequence pattern \"$clean\" max must be greater than or equal to min")
+        return false
+    }
+    if keymap.name_taken(clean) {
+        keymap.report(Severity.Error, "duplicate-sequence-pattern", "Keymap sequence pattern \"$clean\" is already registered")
+        return false
+    }
+    let own = pattern.clone()
+    own.name = clean
+    keymap.patterns.push(own)
+    keymap.recompile(false)
+    true
+}
+
+pub fn Keymap.unregister_sequence_pattern(mut keymap: Keymap, name: str) {
+    let clean = std.text.ascii_lower_str(name.trim())
+    let before = keymap.patterns.len()
+    keymap.patterns.retain { p => p.name != clean }
+    if keymap.patterns.len() != before { keymap.recompile(false) }
+}
+
+/// Reads a key string with this keymap's tokens and patterns; empty if it uses an unknown one.
+pub fn Keymap.parse_key_sequence(mut keymap: Keymap, key: str) -> Vec<Part> fails { Invalid } {
+    let parsed = parse_sequence(key, keymap.tokens, keymap.patterns, keymap.options.emacs_bindings)?
+    for name in parsed.unknown { keymap.warn_unknown_token(name, key) }
+    if parsed.unknown.len() > 0 { return [] }
+    parsed.parts
+}
+
+/// A key string for people: `"<leader>s"` as `"space s"`, or as written with `prefer_display`.
+pub fn Keymap.format_key(mut keymap: Keymap, key: str, separator: str = "", prefer_display: bool = false) -> str fails { Invalid } {
+    sequence_text(keymap.parse_key_sequence(key)?, separator, prefer_display)
+}
+
+/// Whether `event` is the single key `key` names.
+pub fn Keymap.key_matches(keymap: Keymap, key: str, event: opentui.KeyEvent) -> bool {
+    let part = keymap.parse_single(key) catch { _ => return false }
+    part.matches == Stroke.from_event(event).matches()
+}
+
+/// The warnings of `registerDeadBindingWarnings` and `registerUnresolvedCommandWarnings`.
+priv fn Keymap.analyze(mut keymap: Keymap, layer: Registered) {
+    if keymap.options.warn_dead_bindings {
+        for b in layer.bindings {
+            if b.command.len() > 0 { continue }
+            let live = false
+            for other in layer.bindings {
+                if b.event == BindingEvent.Release || other.event != BindingEvent.Press { continue }
+                if same_parts(other.parts, b.parts) && other.command.len() > 0 { live = true }
+                if other.parts.len() > b.parts.len() && starts_with_parts(other.parts, b.parts) { live = true }
+            }
+            if live { continue }
+            let shown = sequence_text(b.parts, "", true)
+            keymap.warn_once("dead-binding:${layer.order}:${b.source}:${layer.source[b.source].key}", "dead-binding",
+                "[Keymap] Binding \"$shown\" has no command and no reachable continuations; it will never trigger")
+        }
+    }
+    if keymap.options.warn_unresolved_commands {
+        for b in layer.bindings {
+            if b.command.len() == 0 || b.is_action { continue }
+            let known = keymap.command_known(b.command)
+            for c in layer.commands { if c.name == b.command || (keymap.options.ex_commands && c.name == ex_name(b.command)) { known = true } }
+            if known { continue }
+            let shown = sequence_text(b.parts, "", true)
+            keymap.warn_once("unresolved:${layer.order}:${b.source}:${b.command}:${layer.source[b.source].key}", "unresolved-command",
+                "[Keymap] Unresolved command \"${b.command}\" for binding \"$shown\"")
+        }
+    }
+}
+
+priv fn Keymap.command_known(keymap: Keymap, name: str) -> bool {
+    let ex: str = if keymap.options.ex_commands { ex_name(name) } else { "" }
+    for layer in keymap.layers {
+        for c in layer.commands { if c.name == name || c.name == ex { return true } }
+    }
+    false
+}

@@ -1,0 +1,175 @@
+/// Host keys, fingerprints and authorized keys.
+namespace opentui_ssh
+
+/// A server that could not start because of its options.
+@derive(Show)
+pub struct ConfigError { pub message: str }
+
+/// Where the server's own key comes from.
+pub enum HostKey {
+    /// A new key each start. Clients will see a changed key, so for development only.
+    Ephemeral
+    /// A private key file, generated (ed25519, mode 0600) when it is missing.
+    Path(str)
+    /// A private key in PEM or OpenSSH form.
+    Pem(str)
+}
+
+/// A public key as an `authorized_keys` line has it.
+@derive(Eq)
+pub struct PublicKey {
+    /// Such as `ssh-ed25519`.
+    pub algorithm: str
+    pub base64: str
+}
+
+priv fn key_failed(what: str) -> ConfigError { ConfigError { message: what.clone() } }
+
+fn key_algorithm(key: SshKey) -> str needs { LibSsh } {
+    borrowed_text(LibSsh.key_type_name(LibSsh.key_type(key))) ?? "unknown"
+}
+
+/// The public half of `key`, or `None` when libssh cannot write it out.
+fn public_half(key: SshKey) -> Option<PublicKey> needs { LibSsh } {
+    let text: u64 = 0
+    if LibSsh.key_export_public(key, mut text) != SSH_OK || text == 0 { return .None }
+    .Some(PublicKey { algorithm: key_algorithm(key), base64: take_text(SshText { raw: text }) })
+}
+
+/// `SHA256:...`, as `ssh-keygen -l` prints it.
+fn fingerprint_of(key: SshKey) -> Option<str> needs { LibSsh } {
+    let hash: u64 = 0
+    let len: u64 = 0
+    if LibSsh.key_hash(key, HASH_SHA256, mut hash, mut len) != SSH_OK || hash == 0 { return .None }
+    let text = LibSsh.hash_text(HASH_SHA256, hash, len)
+    LibSsh.hash_free(mut hash)
+    let .Some(t) = text else { return .None }
+    .Some(take_text(t))
+}
+
+priv fn generate_key() -> SshKey needs { LibSsh } fails { ConfigError } {
+    let key: u64 = 0
+    if LibSsh.key_generate(KEY_ED25519, 0, mut key) != SSH_OK || key == 0 { fail key_failed("could not generate a host key") }
+    SshKey { raw: key }
+}
+
+priv fn parse_private(pem: str, source: str) -> SshKey needs { LibSsh } fails { ConfigError } {
+    let key: u64 = 0
+    provide { std.mem.Arena } {
+        let code: i32 = try { LibSsh.key_import_private(std.ffi.CStr.from_str(pem)?, .None, 0, 0, mut key) } catch { std.Malformed { .. } => -1 }
+        if code != SSH_OK { key = 0 }
+    }
+    if key == 0 { fail key_failed("could not read the host key ($source); it must be a private key without a passphrase") }
+    SshKey { raw: key }
+}
+
+/// `O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC`.
+priv fn create_flags() -> i32 {
+    if std.os.target() is .MacOs { 0x1 | 0x200 | 0x800 | 0x100_0000 } else { 0x1 | 0x40 | 0x80 | 0x8_0000 }
+}
+
+/// Writes a new file that only its owner can read. Fails if the path exists.
+priv fn write_private(path: str, text: str) needs { LibSsh, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let raw = provide { std.mem.Arena } { LibSsh.open_new(std.ffi.CStr.from_str(path)?, create_flags(), 0x180)? }
+    let fd = std.os.from_raw(raw)
+    let failed: Option<i32> = try {
+        std.os.write_all(fd, text[0..text.len()])?
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    let _ = try std.os.close(move fd)
+    if failed is .Some(code) { fail std.os.Errno { code } }
+}
+
+/// Saves a generated key without replacing one another process saved first. Returns whether this
+/// key is the one now at `path`.
+priv fn save_key(path: str, key: SshKey) -> bool needs { LibSsh, std.os.Libc } fails { ConfigError } {
+    let text: u64 = 0
+    if LibSsh.key_export_private(key, .None, 0, 0, mut text) != SSH_OK || text == 0 { fail key_failed("could not write out the host key") }
+    let pem = take_text(SshText { raw: text })
+    let temporary = "$path.${std.perf.now_ns()}.tmp"
+    let result: Option<i32> = try {
+        write_private(temporary, pem)?
+        provide { std.mem.Arena } { let _ = LibSsh.link(std.ffi.CStr.from_str(temporary)?, std.ffi.CStr.from_str(path)?)? }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+        std.Malformed { .. } => .Some(std.os.EINVAL),
+    }
+    let _ = try std.os.Libc.unlink(temporary)
+    match result {
+        .None => true,
+        .Some(code) => {
+            if code != std.os.EEXIST { fail key_failed("could not save the host key at $path (errno $code)") }
+            false
+        },
+    }
+}
+
+/// The key to serve with and where it came from, for the banner.
+fn load_host_key(from: HostKey) -> (SshKey, str) needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } {
+    match from {
+        .Ephemeral => (generate_key()?, "ephemeral"),
+        .Pem(text) => (parse_private(text, "provided")?, "provided"),
+        .Path(path) => {
+            if path.len() == 0 { fail key_failed("the host key path is empty") }
+            let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .NotFound) { fail key_failed("could not read the host key at $path") }
+                    .None
+                },
+                std.Malformed { .. } => fail key_failed("the host key at $path is not text"),
+            }
+            if text is .Some(pem) { return (parse_private(pem, path)?, "loaded $path") }
+            let key = generate_key()?
+            let saved = try { save_key(path, key)? } catch { e => {
+                LibSsh.key_free(key)
+                fail e
+            } }
+            if saved { return (key, "generated $path") }
+            LibSsh.key_free(key)
+            let pem = try { std.sys.Fs.read_text(path)? } catch { _ => fail key_failed("could not read the host key at $path") }
+            (parse_private(pem, path)?, "loaded $path")
+        },
+    }
+}
+
+/// Parses `authorized_keys` lines: blank lines and `#` comments are skipped, and anything else
+/// must be a plain key, so a line with options is refused rather than its limits ignored.
+fn parse_authorized(lines: [str]) -> Vec<PublicKey> needs { LibSsh } fails { ConfigError } {
+    let out: Vec<PublicKey> = []
+    for raw in lines {
+        let line = std.text.trim(raw)
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let fields: Vec<str> = []
+        for f in line.replace("\t", " ").split(" ") {
+            if f.len() > 0 { fields.push(f.clone()) }
+        }
+        let parsed: Option<PublicKey> = if fields.len() < 2 { .None } else { parse_public(fields[0], fields[1]) }
+        let .Some(key) = parsed else {
+            fail key_failed("invalid authorized_keys entry: ${fields[0]}")
+        }
+        out.push(key)
+    }
+    if out.len() == 0 { fail key_failed("the authorized keys hold no public key") }
+    out
+}
+
+priv fn parse_public(kind: str, base64: str) -> Option<PublicKey> needs { LibSsh } {
+    let key: u64 = 0
+    provide { std.mem.Arena } {
+        let code: i32 = try {
+            let t = LibSsh.key_type_from_name(std.ffi.CStr.from_str(kind)?)
+            if t == 0 { -1 } else { LibSsh.key_import_public(std.ffi.CStr.from_str(base64)?, t, mut key) }
+        } catch { std.Malformed { .. } => -1 }
+        if code != SSH_OK { key = 0 }
+    }
+    if key == 0 { return .None }
+    let half = public_half(SshKey { raw: key })
+    LibSsh.key_free(SshKey { raw: key })
+    half
+}
+
+fn read_authorized(path: str) -> Vec<PublicKey> needs { LibSsh, std.sys.Fs } fails { ConfigError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail key_failed("could not read the authorized keys at $path") }
+    parse_authorized(text.split("\n"))?
+}

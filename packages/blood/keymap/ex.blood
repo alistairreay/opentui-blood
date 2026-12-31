@@ -1,0 +1,49 @@
+/// Ex commands such as `:write file` (`addons/universal/ex-commands.ts`).
+namespace keymap
+
+fn is_ex_command(command: Command) -> bool { command.name.trim().starts_with(":") || command.scope == "excommands" }
+
+priv fn ex_command_name(name: str) -> str fails { Invalid } {
+    let clean = command_name(name)?
+    if clean.starts_with(":") { clean } else { ":$clean" }
+}
+
+/// One command per name and alias.
+fn ex_registrations(command: Command) -> Vec<Command> fails { Invalid } {
+    let nargs: str = command.nargs.clone()
+    if nargs.len() > 0 && nargs != "0" && nargs != "1" && nargs != "?" && nargs != "*" && nargs != "+" {
+        fail Invalid { message: "Keymap ex-command field \"nargs\" must be \"0\", \"1\", \"?\", \"*\", or \"+\"" }
+    }
+    let names: Vec<str> = [command.name.clone()]
+    for alias in command.aliases { names.push(alias.clone()) }
+    let out: Vec<Command> = []
+    for name in names {
+        let own = command.clone()
+        own.name = ex_command_name(name)?
+        own.scope = "excommands"
+        out.push(own)
+    }
+    out
+}
+
+/// The command name in `:name args`, empty if `input` is no ex command.
+fn ex_name(input: str) -> str {
+    if !input.starts_with(":") { return "" }
+    pieces(input)[0].clone()
+}
+
+fn ex_args(input: str) -> Vec<str> {
+    let all = pieces(input)
+    all.slice(1, all.len())
+}
+
+/// Whether `count` arguments suit `nargs`.
+fn nargs_fit(nargs: str, count: u64) -> bool {
+    match nargs {
+        "0" => count == 0,
+        "1" => count == 1,
+        "?" => count <= 1,
+        "+" => count >= 1,
+        _ => true,
+    }
+}

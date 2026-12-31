@@ -1,0 +1,35 @@
+namespace extras_parity
+
+/// Splits a script line into its words.
+fn words(line: str) -> Vec<str> { line.split(" ") }
+
+fn number(text: str) -> f64 { (std.num.parse_f64(text)) ?? 0.0 }
+
+fn count(text: str) -> u64 { (std.num.parse_u64(text)) ?? 0 }
+
+/// A number to six places, as a whole number, so both languages print it the same way.
+fn micro(value: f64) -> str {
+    let scaled = value * 1_000_000.0
+    let rounded = std.f64.floor(scaled + 0.5).to_i64()
+    "$rounded"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let script = std.sys.Fs.read_text(args[1]) catch { _ => return 3 }
+        let out = std.bytes.Bytes.new()
+        match args[0] {
+            "timeline" => replay_timeline(script, mut out),
+            "qrcode" => replay_qrcode(script, mut out),
+            "qrview" => replay_qrview(script, mut out),
+            "keymap" => replay_keymap(script, mut out),
+            "bench" => time_everything(mut out),
+            "ease" => print_eases(mut out),
+            _ => return 2,
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 4 }
+        0
+    }
+}

@@ -1,0 +1,146 @@
+namespace opentui.audio
+
+/// A WAV of `frames` stereo frames that hold `left` and `right`.
+fn level(frames: u64, left: f64, right: f64) -> Vec<u8> {
+    let samples: Vec<f32> = []
+    for _ in 0..frames {
+        samples.push(left.to_f32())
+        samples.push(right.to_f32())
+    }
+    encode_wav(samples, 48000, 2)
+}
+
+/// The last frame of the next `frames` of the mix, in hundredths.
+fn last_frame(a: Audio, frames: u64) -> (i64, i64) needs { Mixer } fails { AudioError } {
+    let out = a.mix(frames, 2)?
+    let n = out.len()
+    (std.f64.round(out[n - 2].to_f64() * 100.0).to_i64(), std.f64.round(out[n - 1].to_f64() * 100.0).to_i64())
+}
+
+test "volume, pan, group and master volume multiply" {
+    provide { Mixer } {
+        let a = Audio.open(.{})?
+        a.start_mixer()?
+        let sound = a.load_sound(level(48000, 0.5, 0.25))?
+        let voice = a.play(sound, .{})?
+        assert last_frame(a, 2000)? == (50, 25)
+        a.set_voice_volume(voice, 0.5)?
+        assert last_frame(a, 2000)? == (25, 13)
+        a.set_voice_pan(voice, -1.0)?
+        assert last_frame(a, 2000)? == (25, 0)
+        let music = a.group("music")?
+        assert music == a.group("music")?
+        a.set_group_volume(music, 0.5)?
+        a.set_voice_group(voice, music)?
+        assert last_frame(a, 2000)?.0 == 13
+        a.set_master_volume(2.0)?
+        assert last_frame(a, 2000)?.0 == 25
+        let _ = a.play(sound, .{ pan: 1.0 })?
+        assert last_frame(a, 2000)? == (25, 50)
+        assert a.stats()?.voices_active == 2
+        a.close()
+    }
+}
+
+test "a voice ends, a loop does not, and an old voice stays old" {
+    provide { Mixer } {
+        let a = Audio.open(.{})?
+        a.start_mixer()?
+        let sound = a.load_sound(level(100, 0.5, 0.5))?
+        let once = a.play(sound, .{})?
+        let round = a.play(sound, .{ loop_sound: true })?
+        let _ = a.mix(1000, 2)?
+        assert !a.is_playing(once)
+        assert a.is_playing(round)
+        a.stop_voice(round)?
+        let next = a.play(sound, .{})?
+        assert next != once && !a.is_playing(once)
+        a.unload_sound(sound)?
+        assert !a.is_playing(next)
+        assert (try a.play(sound, .{})) == Result.Err(AudioError.NotFound)
+        a.close()
+        assert (try a.start_mixer()) == Result.Err(AudioError.Invalid)
+    }
+}
+
+test "32 voices at most, and only audio files" {
+    provide { Mixer } {
+        let a = Audio.open(.{})?
+        a.start_mixer()?
+        let sound = a.load_sound(level(100, 0.1, 0.1))?
+        for _ in 0..32 { let _ = a.play(sound, .{ loop_sound: true })? }
+        assert (try a.play(sound, .{})) == Result.Err(AudioError.NoSpace)
+        assert (try a.load_sound(b"not a sound")) == Result.Err(AudioError.Decode)
+        a.close()
+    }
+}
+
+/// Mixes blocks until the stream reaches `want`, for at most two seconds.
+fn wait_for(a: Audio, s: Stream, want: StreamState) -> bool needs { Mixer, std.sys.Clock } fails { AudioError } {
+    for _ in 0..2000 {
+        if a.stream_stats(s)?.state() == want { return true }
+        let _ = a.mix(480, 2)?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a PCM stream buffers, plays, runs dry and ends with every frame played" {
+    provide { std.sys.Host, Mixer } {
+        let a = Audio.open(.{})?
+        a.start_mixer()?
+        let s = a.open_stream(.{ format: .Pcm { sample_rate: 24000, channels: 1 }, startup_ms: 100, resume_ms: 50 })?
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..12000 { bytes.push_u32_le(0x3f00_0000) }
+        assert a.write_stream(s, bytes.view_of())? == 48000
+        assert wait_for(a, s, .Playing)?
+        let _ = a.mix(4800, 2)?
+        assert a.stats()?.last_peak > 0.4
+        assert wait_for(a, s, .Buffering)?
+        assert a.stream_stats(s)?.underruns == 1
+        a.end_stream(s)?
+        assert wait_for(a, s, .Ended)?
+        let done = a.stream_stats(s)?
+        assert done.frames_played == done.frames_decoded
+        assert done.frames_played >= 24000 && done.frames_played < 24100
+        a.close_stream(s)?
+        a.close()
+    }
+}
+
+test "a stream that is not MP3 fails" {
+    provide { std.sys.Host, Mixer } {
+        let a = Audio.open(.{})?
+        a.start_mixer()?
+        let s = a.open_stream(.{})?
+        let junk: Vec<u8> = Vec.filled(9000, 7)
+        let _ = a.write_stream(s, junk)?
+        a.end_stream(s)?
+        assert wait_for(a, s, .Failed)?
+        a.close()
+    }
+}
+
+test "a device drives the mix, the tap hears it, and capture fills" {
+    provide { std.sys.Host, Mixer } {
+        let a = Audio.open(.{ silent: true })?
+        a.enable_tap(4800)?
+        let voice = a.play(a.load_sound(level(48000, 0.5, 0.5))?, .{ loop_sound: true })?
+        a.start(.{})?
+        a.start_capture(1, 48000)?
+        std.sys.Clock.sleep(std.time.millis(400))
+        assert a.backend()? == "Null"
+        assert a.is_playing(voice)
+        let stats = a.stats()?
+        assert stats.frames_mixed > 4800
+        let heard = a.read_tap(100)?
+        assert heard.len() == 200 && heard[199] > 0.49
+        a.stop_capture()?
+        let taken = a.capture_stats()?
+        assert taken.frames_received > 4800
+        assert a.read_capture(1_000_000)?.len() == taken.buffered_frames.to_u64()
+        a.stop()?
+        assert a.devices(.Playback)?.len() == 1
+        a.close()
+    }
+}
