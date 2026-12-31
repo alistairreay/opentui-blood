@@ -1,0 +1,109 @@
+/// Reviewing a change: edit the text on the left and the diff on the right follows.
+namespace review
+
+priv const BEFORE: str = "pub fn greet(name: str) -> str {
+    let words = \"Hello, \"
+    words.push(name)
+    words
+}
+
+pub fn main() {
+    greet(\"world\")
+}
+"
+
+priv struct App {
+    editor: opentui.NodeId
+    diff: diff_view.DiffView
+    bar: scroll_bar.ScrollBar
+}
+
+/// The patch from the first version to `after`.
+priv fn patch(after: str) -> str {
+    std.text.from_utf8_lossy(diff.format_unified(BEFORE, after, "a/greet.blood", "b/greet.blood", 3).view_of())
+}
+
+priv fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let row = ui.box(root, .{ layout: .{ flex_direction: .Row, flex_grow: 1.0, flex_shrink: 1.0 } })
+    let half = opentui.percent(50.0)
+    let left = ui.box(row, .{ border: true, title: "Edit", layout: .{ width: half } })
+    let lines = ui.line_numbers(left, .{ layout: .{ flex_grow: 1.0 } })
+    let after = BEFORE.replace("Hello, ", "Good morning, ")
+    let editor = ui.textarea(lines, .{ initial_value: after.clone(), wrap_mode: .None, layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
+    let right = ui.box(row, .{ border: true, title: "Diff", layout: .{ width: half, flex_direction: .Row } })
+    let view = diff_view.DiffView.new(mut ui, right, .{
+        diff: patch(after), filetype: "blood", wrap_mode: .Word, sync_scroll: true, layout: .{ flex_grow: 1.0, flex_shrink: 1.0 },
+    })
+    let bar = scroll_bar.ScrollBar.new(mut ui, right, .{ show_arrows: true })
+    let _ = ui.text(root, .{ content: "F2 unified or split   F3 wrap   Ctrl-C quit", fg: "#888888", layout: .{ height: .Cells(1.0), flex_shrink: 0.0 } })
+    ui.focus(editor)
+    App { editor, diff: view, bar }
+}
+
+/// Fits the scrollbar to the diff, after either changed.
+priv fn App.sync(mut app: App, mut ui: opentui.Ui) {
+    let .Some(pane) = app.diff.left else { return }
+    app.bar.set_sizes(mut ui, ui.line_sources(pane.code).len().to_f64(), ui.rect_of(pane.code).h.to_f64())
+    app.bar.set_position(mut ui, ui.code_scroll(pane.code).1)
+}
+
+priv fn App.scroll(app: App, mut ui: opentui.Ui, row: i32) {
+    if app.diff.left is .Some(p) { ui.set_code_scroll(p.code, 0, row) }
+    if app.diff.right is .Some(p) { ui.set_code_scroll(p.code, 0, row) }
+}
+
+priv fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    if app.bar.handle(mut ui, ev) is .Some(row) { app.scroll(mut ui, row) }
+    match ev {
+        .Key(key) => {
+            if key.name == "f2" {
+                app.diff.change(mut ui) { o => { o.view = if o.view == .Split { .Unified } else { .Split } } }
+                return .Handled
+            }
+            if key.name == "f3" {
+                app.diff.change(mut ui) { o => { o.wrap_mode = if o.wrap_mode == .Word { .None } else { .Word } } }
+                return .Handled
+            }
+        },
+        .Input { node, value } => { if node == app.editor { app.diff.set_diff(mut ui, patch(value)) } },
+        .Tick(_) => app.sync(mut ui),
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{ tick_ms: 100 }) { mut ui, ev => app.on(mut ui, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "typing changes the diff" {
+    let ui = opentui.Ui.new(120, 16)
+    let app = build(mut ui)
+    assert ui.capture_char_frame().contains(" 2 +     let words = \"Good morning, \"")
+    let _ = ui.press_key("end")
+    ui.type_text("// end")
+    for ev in ui.take_events() { let _ = app.on(mut ui, ev) }
+    assert ui.capture_char_frame().contains("+ // end")
+}
+
+test "F2 splits the view and the bar scrolls both sides" {
+    let ui = opentui.Ui.new(100, 8)
+    let app = build(mut ui)
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("f2")) { mut ui, ev => app.on(mut ui, ev) }
+    ui.render()
+    let _ = app.on(mut ui, .Tick(100))
+    ui.render()
+    ui.focus(app.bar.node)
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("end")) { mut ui, ev => app.on(mut ui, ev) }
+    let .Some(left) = app.diff.left else { return }
+    let .Some(right) = app.diff.right else { return }
+    assert app.bar.position() > 0
+    assert ui.code_scroll(left.code).1 == app.bar.position()
+    assert ui.code_scroll(right.code).1 == app.bar.position()
+}

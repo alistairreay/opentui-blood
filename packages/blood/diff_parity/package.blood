@@ -1,0 +1,14 @@
+/// The scenes and timings of `scenes.ts`, with the Blood port.
+Package {
+    name: "diff_parity"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "diff_parity.main"
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "diff_view", caps: [.Env], allow_ffi: true },
+        Dep { name: "scroll_bar", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {}
+}

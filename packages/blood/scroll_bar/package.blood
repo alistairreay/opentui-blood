@@ -1,0 +1,7 @@
+/// `scroll_bar`: OpenTUI's `ScrollBarRenderable`, a scrollbar for content you draw yourself.
+Package {
+    name: "scroll_bar"
+    caps: [.Env]
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+}

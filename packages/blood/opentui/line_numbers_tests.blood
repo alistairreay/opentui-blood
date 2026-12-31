@@ -1,0 +1,52 @@
+namespace opentui
+
+test "wrapped lines get one number, with signs on both sides" {
+    let ui = Ui.new(18, 5)
+    let view = ui.line_numbers(ui.root(), .{ line_number_offset: 8 })
+    let code = ui.code(view, .{ content: "one\ntwo three four\nfive", wrap_mode: .Word, layout: .{ flex_shrink: 1.0 } })
+    ui.set_line_sign(view, 1, .{ before: "!", after: " +" })
+    ui.set_hide_line_numbers(view, [0])
+    assert ui.capture_char_frame() == "       one        \n! 10 + two three  \n       four       \n  11   five       \n                  \n"
+    assert ui.line_sources(code) == [0, 1, 1, 2]
+}
+
+test "a line colour fills its row, darker behind the text" {
+    let ui = Ui.new(12, 2)
+    let view = ui.line_numbers(ui.root(), .{})
+    let _ = ui.code(view, .{ content: "a\nb", layout: .{ flex_grow: 1.0 } })
+    ui.set_line_color(view, 1, .{ gutter: "#646464" })
+    ui.render()
+    assert ui.buffer.get(0, 0).bg == TRANSPARENT
+    assert ui.buffer.get(0, 1).bg == rgb(100, 100, 100)
+    assert ui.buffer.get(11, 1).bg == rgb(80, 80, 80)
+    ui.clear_line_color(view, 1)
+    ui.render()
+    assert ui.buffer.get(11, 1).bg == TRANSPARENT
+}
+
+test "the gutter follows a textarea as it is typed in and scrolls" {
+    let ui = Ui.new(10, 3)
+    let view = ui.line_numbers(ui.root(), .{})
+    let area = ui.textarea(view, .{ initial_value: "a\nb\nc", layout: .{ flex_grow: 1.0 } })
+    ui.focus(area)
+    let _ = ui.press_key("return")
+    ui.type_text("d")
+    assert ui.capture_char_frame() == " 2 b      \n 3 c      \n 4 d      \n"
+    ui.set_show_line_numbers(view, false)
+    assert ui.capture_char_frame() == "b         \nc         \nd         \n"
+}
+
+test "code scrolls both ways and hands the wheel on at its end" {
+    let ui = Ui.new(6, 2)
+    let outer = ui.scroll_box(ui.root(), .{ layout: .{ height: .Cells(2.0) } })
+    let inside = ui.content_of(outer)
+    let code = ui.code(inside, .{ content: "abcdefgh\n2\n3", layout: .{ height: .Cells(2.0) } })
+    let _ = ui.text(inside, .{ content: "end" })
+    ui.render()
+    ui.mouse(.ScrollRight, 0, 0, 0)
+    ui.mouse(.ScrollDown, 0, 0, 0)
+    assert ui.code_scroll(code) == (1, 1)
+    assert ui.scroll_top(outer) == 0
+    ui.mouse(.ScrollDown, 0, 0, 0)
+    assert ui.scroll_top(outer) == 1
+}

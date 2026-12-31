@@ -1,0 +1,67 @@
+namespace scroll_bar
+
+/// Hands the bar what the `Ui` queued and returns the last position it reported.
+priv fn pump(mut ui: opentui.Ui, mut bar: ScrollBar) -> Option<i32> {
+    let last = Option<i32>.None
+    for ev in ui.take_events() {
+        if bar.handle(mut ui, ev) is .Some(at) { last = .Some(at) }
+    }
+    last
+}
+
+priv fn key(name: str) -> opentui.Event { .Key(opentui.KeyEvent { name: name.clone() }) }
+
+test "keys scroll a focused bar only" {
+    let ui = opentui.Ui.new(4, 10)
+    let bar = ScrollBar.new(mut ui, ui.root(), .{ scroll_size: 100.0, viewport_size: 10.0, layout: .{ flex_grow: 1.0 } })
+    assert bar.handle(mut ui, key("down")) is .None
+    ui.focus(bar.node)
+    assert bar.handle(mut ui, key("down")) == Option<i32>.Some(2)
+    assert bar.handle(mut ui, key("pagedown")) == Option<i32>.Some(7)
+    assert bar.handle(mut ui, key("end")) == Option<i32>.Some(90)
+    assert bar.handle(mut ui, key("j")) is .None
+    assert bar.handle(mut ui, key("left")) is .None
+    assert bar.handle(mut ui, key("home")) == Option<i32>.Some(0)
+}
+
+test "pressing the track jumps and dragging the thumb follows" {
+    let ui = opentui.Ui.new(1, 10)
+    let bar = ScrollBar.new(mut ui, ui.root(), .{ scroll_size: 110.0, viewport_size: 10.0, layout: .{ flex_grow: 1.0 } })
+    ui.render()
+    ui.mouse(.Press, 0, 0, 5)
+    assert pump(mut ui, mut bar) == Option<i32>.Some(50)
+    ui.mouse(.Drag, 0, 0, 9)
+    assert pump(mut ui, mut bar) is .Some(_)
+    ui.mouse(.Drag, 0, 0, 0)
+    ui.mouse(.Release, 0, 0, 0)
+    assert pump(mut ui, mut bar) == Option<i32>.Some(0)
+}
+
+test "a held arrow repeats on ticks until it is let go" {
+    let ui = opentui.Ui.new(1, 10)
+    let bar = ScrollBar.new(mut ui, ui.root(), .{ scroll_size: 110.0, viewport_size: 10.0, show_arrows: true, layout: .{ flex_grow: 1.0 } })
+    ui.render()
+    assert ui.buffer.char_frame().ends_with("▼\n")
+    ui.mouse(.Press, 0, 0, 9)
+    assert pump(mut ui, mut bar) == Option<i32>.Some(5)
+    assert bar.handle(mut ui, .Tick(1000)) is .None
+    assert bar.handle(mut ui, .Tick(1499)) is .None
+    assert bar.handle(mut ui, .Tick(1500)) == Option<i32>.Some(10)
+    assert bar.handle(mut ui, .Tick(1700)) == Option<i32>.Some(12)
+    ui.mouse(.Release, 0, 0, 9)
+    let _ = pump(mut ui, mut bar)
+    assert bar.handle(mut ui, .Tick(2500)) is .None
+}
+
+test "the bar hides while everything fits, unless told otherwise" {
+    let ui = opentui.Ui.new(1, 4)
+    let bar = ScrollBar.new(mut ui, ui.root(), .{ scroll_size: 4.0, viewport_size: 4.0, layout: .{ flex_grow: 1.0 } })
+    assert ui.capture_char_frame() == " \n \n \n \n"
+    bar.set_visible(mut ui, .Some(true))
+    assert ui.capture_char_frame() == "█\n█\n█\n█\n"
+    bar.set_visible(mut ui, .None)
+    bar.set_position(mut ui, 3)
+    assert bar.position() == 0
+    bar.set_sizes(mut ui, 8.0, 4.0)
+    assert ui.capture_char_frame() == "█\n█\n \n \n"
+}

@@ -1,0 +1,52 @@
+namespace diff_view
+
+/// The first file's hunks, one line per hunk line with its sign and `|` between hunks, or `error`.
+priv fn shown(patch: str) -> str {
+    let files = parse_patch(patch) catch { _ => return "error" }
+    let out = ""
+    if files.len() == 0 { return out }
+    for h in 0..files[0].len() {
+        if h > 0 { out.push("|\n") }
+        for line in files[0][h].lines {
+            out.push(match line.kind { .Context => " ", .Add => "+", .Remove => "-" })
+            out.push(line.text)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn message(patch: str) -> str {
+    let _ = parse_patch(patch) catch { ParseError { message } => return message.clone() }
+    ""
+}
+
+// The rows of OpenTUI's `diff.conformance.json`, in order.
+test "diff conformance vectors" {
+    assert shown("@@ -1,2 +1,2 @@\n a\n-b\n+c\n") == " a\n-b\n+c\n"
+    assert shown("@@ -1,2 +1,2 @@\n a\n-b\n+b2\n@@ -10 +10,2 @@\n x\n+y\n") == " a\n-b\n+b2\n|\n x\n+y\n"
+    assert shown("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n") == "-a\n+b\n"
+    assert shown("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n") == "-a\n+b\n"
+    assert shown("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n---\ta/y\n+++\tb/y\n@@ -1 +1 @@\n-c\n+d\n") == "-a\n+b\n"
+    assert shown("@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n") == " a\n \n-b\n+c\n"
+    assert shown("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n") == "-a\n+b\n"
+    assert shown("@@ -1 +1 @@\n-a\n+b\n\n  some prose\n") == "-a\n+b\n"
+    assert shown("@@ -1,3 +1,3 @@\n a\n-b\n+c\n") == "error"
+    assert shown("@@ -1,2 +1,2 @@\n a\n*b\n+c\n") == "error"
+    assert shown("@@ -1 +1 @@\n-a\n+b\n+e\n") == "-a\n+b\n"
+    assert shown("@@ -1 +1 @@\n-a\n+b\n e\n") == "-a\n+b\n"
+    assert shown("@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n+c\n") == "-a\n+b\n"
+    assert shown("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n-- \n2.56.0\n") == "-a\n+b\n"
+    assert shown("@@ -1 +1 @@\n-a\n+b\n--- comment\n+next\n") == "-a\n+b\n"
+}
+
+test "errors read like the diff package's" {
+    assert message("@@ -1,2 +1,2 @@\n a\n*b\n+c\n") == "Hunk at line 1 contained invalid line *b"
+    assert message("--- a/only\n@@ -1 +1 @@\n-a\n+b\n") == "Missing \"+++ ...\" file header for a/only"
+    assert message("@@ -1,2 +1 @@\n-a\n+b\n+c\n-d") == "Added line count did not match for hunk at line 1"
+}
+
+test "text that is no patch has no hunks" {
+    assert shown("") == ""
+    assert shown("just some prose\nover two lines") == ""
+}

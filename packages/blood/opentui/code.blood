@@ -38,13 +38,13 @@ priv fn tone_look(tone: syntax.Tone, plain: Rgba, theme: [ToneStyle]) -> (Rgba, 
 }
 
 /// `content` as coloured runs.
-priv fn highlight(content: str, filetype: str, plain: Rgba, theme: [ToneStyle] = []) -> Vec<Run> {
+fn highlight(content: str, filetype: str, plain: Rgba, theme: [ToneStyle] = []) -> Vec<Run> {
     let runs: Vec<Run> = []
     let lexer = syntax.start(filetype)
     let spans: Vec<syntax.Span> = []
     let lines = content.split("\n")
     for n in 0..lines.len() {
-        let line: str = lines[n].clone()
+        let line: str = (if lines[n].ends_with("\r") { lines[n][..lines[n].len() - 1] } else { lines[n][..] }).clone()
         spans.clear()
         syntax.lex_line(mut lexer, line, mut spans)
         let done: u64 = 0

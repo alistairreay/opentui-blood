@@ -192,6 +192,8 @@ pub struct Piece {
 pub struct Line {
     pub pieces: Vec<Piece> = []
     pub width: i32 = 0
+    /// Which line of the text this is a part of, from 0.
+    pub source: i32 = 0
 }
 
 /// The runs broken into visual lines `width` columns wide.
@@ -216,8 +218,10 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
     }
     let rows = wrap_rows(widths, kinds, width, mode)
     let lines: Vec<Line> = []
+    let source: i32 = 0
     for row in rows {
-        let line = Line {}
+        if row.0 > 0 && kinds[row.0 - 1] == BREAK { source += 1 }
+        let line = Line { source }
         let piece = ""
         let piece_width: i32 = 0
         let owner: u64 = 0
@@ -254,9 +258,17 @@ pub struct WrapCache {
     pub lines: Vec<Line> = []
     /// The width `lines` were wrapped at.
     pub width: i32 = -2
+    /// The columns of the widest line.
+    pub widest: i32 = 0
+    /// The width of the pane these lines were lined up with, or -1.
+    pub partner: i32 = -1
 }
 
+pub fn WrapCache.is_wrapped(cache: WrapCache) -> bool { cache.width != -2 }
+
 pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapMode) -> (i32, i32) {
+    // Blank rows that line up a pair count. Layout's width can round to a column less than the pane's.
+    if cache.partner >= 0 && limit <= cache.width && limit >= cache.width - 1 { return (cache.widest, cache.lines.len().to_i32()) }
     for entry in cache.sizes {
         if entry.0 == limit { return (entry.1, entry.2) }
     }
@@ -270,4 +282,7 @@ pub fn WrapCache.wrap(mut cache: WrapCache, runs: [Run], width: i32, mode: WrapM
     if cache.width == width { return }
     cache.lines = wrap_runs(runs, width, mode)
     cache.width = width
+    cache.partner = -1
+    cache.widest = 0
+    for line in cache.lines { cache.widest = std.num.max(cache.widest, line.width) }
 }

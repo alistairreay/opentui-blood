@@ -1,0 +1,7 @@
+/// `diff_view`: OpenTUI's `DiffRenderable`, a unified or split view of a patch.
+Package {
+    name: "diff_view"
+    caps: [.Env]
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+}

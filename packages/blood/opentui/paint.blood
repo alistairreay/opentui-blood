@@ -20,7 +20,7 @@ priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
         _ => Edges {},
     }
     let leaf = match ui.nodes[i].widget {
-        .Text(_) | .Editor(_) | .Code(_) | .Table(_) => true,
+        .Text(_) | .Editor(_) | .Code(_) | .Table(_) | .Gutter(_) => true,
         _ => false,
     }
     let index = frame.boxes.len().to_u32()
@@ -37,7 +37,7 @@ priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
     index
 }
 
-priv fn gutter_width(lines: u64) -> i32 {
+fn gutter_width(lines: u64) -> i32 {
     let digits: i32 = 1
     let n = lines
     while n >= 10 {
@@ -47,7 +47,7 @@ priv fn gutter_width(lines: u64) -> i32 {
     std.num.max(digits, 2) + 2
 }
 
-priv fn line_count(runs: [Run]) -> u64 {
+fn line_count(runs: [Run]) -> u64 {
     let n: u64 = 1
     for r in runs {
         if r.text == "\n" { n += 1 }
@@ -83,6 +83,10 @@ priv fn Ui.measure_leaf(mut ui: Ui, i: u64, limit: f64) -> (f64, f64) {
             let s = move state
             size = measure_editor(s, most)
             Widget.Editor(move s)
+        },
+        .Gutter(owner) => {
+            size = ui.measure_gutter(owner)
+            Widget.Gutter(owner)
         },
         other => move other,
     }
@@ -192,11 +196,14 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
                 s.editor.scroll_y = std.num.clamp(s.editor.scroll_y, 0, std.num.max(rows.len().to_i32() - rect.h, 0))
                 if col < s.editor.scroll_x { s.editor.scroll_x = col }
                 if rect.w > 0 && col >= s.editor.scroll_x + rect.w { s.editor.scroll_x = col - rect.w + 1 }
+                // Wrapped text never moves sideways, not even for a cursor after a full row.
+                if s.editor.multiline && s.wrap != WrapMode.None { s.editor.scroll_x = 0 }
                 Widget.Editor(move s)
             },
             other => move other,
         }
     }
+    if ui.settle_lines() { relayout = true }
     relayout
 }
 
@@ -206,10 +213,10 @@ priv fn select_item_rows(s: SelectState) -> i32 {
 
 /// Lays out and paints the tree into `ui.buffer`.
 pub fn Ui.render(mut ui: Ui) {
-    ui.arrange()
-    if ui.settle() {
+    // Bars, wrapping and gutters change each other's room; a few rounds settle them.
+    for _ in 0..4 {
         ui.arrange()
-        let _ = ui.settle()
+        if !ui.settle() { break }
     }
     ui.buffer.clear(ui.background)
     ui.buffer.backdrop = Rgba { r: ui.background.r, g: ui.background.g, b: ui.background.b }
@@ -288,11 +295,12 @@ priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
 }
 
 priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
+    let layout = ui.nodes[i].layout
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
-            paint_text(mut ui.buffer, r, mut s)
+            paint_text(mut ui.buffer, content_rect(layout, r), mut s)
             Widget.Text(move s)
         },
         .Code(state) => {
@@ -315,6 +323,8 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
         .Group | .Text(_) | .Code(_) | .Table(_) => {},
+        .Lines(s) => ui.paint_line_colors(r, s),
+        .Gutter(owner) => ui.paint_gutter(r, owner),
         .Canvas(s) => {
             paint_canvas(mut ui.buffer, r, s.pixels)
             if focused && s.cursor is .Some((cx, cy)) && r.contains(r.x + cx, r.y + cy) && ui.buffer.scissor().contains(r.x + cx, r.y + cy) {
@@ -345,7 +355,7 @@ priv fn border_chars(style: BorderStyle) -> BorderChars {
     }
 }
 
-priv fn text_width(s: str) -> i32 {
+fn text_width(s: str) -> i32 {
     let w: i32 = 0
     let at: u64 = 0
     while at < s.len() {
@@ -488,47 +498,35 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState) {
     b.pop_scissor()
 }
 
+/// Code from its scroll offset.
 priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState) {
     if culled(b, r) { return }
-    b.push_scissor(r)
     b.fill_rect(r, s.bg)
+    let columns = text_columns(s, r.w)
+    s.cache.wrap(s.runs, columns, s.wrap)
+    b.push_scissor(r)
+    let clip = b.scissor()
+    let first = (clip.y - r.y + s.scroll_y).to_u64()
+    let end = std.num.min((clip.y + clip.h - r.y + s.scroll_y).to_u64(), s.cache.lines.len())
     let gutter = if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }
-    s.cache.wrap(s.runs, std.num.max(r.w - gutter, 1), s.wrap)
-    let number: u64 = 1
-    let line_start = true
-    let run_at: u64 = 0
-    for row in 0..s.cache.lines.len() {
-        let y = r.y + row.to_i32()
-        if y >= r.y + r.h { break }
-        if s.line_numbers {
-            // A new source line starts when the previous row ended at a newline run.
-            if s.cache.lines[row].pieces.len() > 0 {
-                let first = s.cache.lines[row].pieces[0].run
-                while run_at < first {
-                    if s.runs[run_at].text == "\n" {
-                        number += 1
-                        line_start = true
-                    }
-                    run_at += 1
-                }
-            } else if row > 0 {
-                while run_at < s.runs.len() && s.runs[run_at].text != "\n" { run_at += 1 }
-                number += 1
-                run_at += 1
-                line_start = true
-            }
-            if line_start {
-                let label = "$number"
-                let _ = b.draw_text(r.x + gutter - 2 - label.len().to_i32(), y, label, rgb(0x6e, 0x76, 0x81), s.bg, 0)
-                line_start = false
-            }
-        }
-        let x = r.x + gutter
-        for piece in s.cache.lines[row].pieces {
-            let k = piece.run
-            x += b.draw_text(x, y, piece.text, s.runs[k].fg, s.bg, s.runs[k].attrs)
+    let top = r.y - s.scroll_y
+    if s.line_numbers {
+        for row in first..end {
+            let source = s.cache.lines[row].source
+            if row > 0 && s.cache.lines[row - 1].source == source { continue }
+            let label = "${source + 1}"
+            let _ = b.draw_text(r.x + gutter - 2 - label.len().to_i32(), top + row.to_i32(), label, rgb(0x6e, 0x76, 0x81), s.bg, 0)
         }
     }
+    b.push_scissor(Rect { x: r.x + gutter, y: r.y, w: r.w - gutter, h: r.h })
+    for row in first..end {
+        let x = r.x + gutter - (if s.wrap == WrapMode.None { s.scroll_x } else { 0 })
+        for piece in s.cache.lines[row].pieces {
+            let k = piece.run
+            x += b.draw_text(x, top + row.to_i32(), piece.text, s.runs[k].fg, s.bg, s.runs[k].attrs)
+        }
+    }
+    b.pop_scissor()
     b.pop_scissor()
 }
 
@@ -658,7 +656,7 @@ priv fn paint_tabs(mut b: Buffer, r: Rect, s: TabsState, focused: bool) {
 }
 
 /// The thumb's start and size in half cells along the track.
-priv fn slider_thumb(orientation: Orientation, r: Rect, value: f64, min: f64, max: f64, viewport: f64) -> (f64, f64) {
+fn slider_thumb(orientation: Orientation, r: Rect, value: f64, min: f64, max: f64, viewport: f64) -> (f64, f64) {
     let track = (if orientation == Orientation.Horizontal { r.w } else { r.h }).to_f64() * 2.0
     let range = max - min
     if range == 0.0 { return (0.0, track) }

@@ -1,0 +1,695 @@
+/// OpenTUI's `LineNumberRenderable`: a gutter of line numbers and signs beside a `Code`, `Text` or
+/// `Textarea`, with a colour behind any line. Also the scrolling and pairing of code panes.
+namespace opentui
+
+/// A line's colours. With only `gutter`, the text gets the same colour a fifth darker.
+pub struct LineColor {
+    pub gutter: str = ""
+    pub content: str = ""
+}
+
+/// Marks before and after a line's number. Empty colours take the gutter's.
+pub struct LineSign {
+    pub before: str = ""
+    pub before_color: str = ""
+    pub after: str = ""
+    pub after_color: str = ""
+}
+
+/// How a gutter divides its columns.
+@derive(Copy, Eq, Show)
+pub struct GutterLayout {
+    pub min_width: i32 = 3
+    /// Columns before the numbers, painted in each line's gutter colour.
+    pub padding_left: i32 = 1
+    pub padding_right: i32 = 1
+    /// Reserve room for at least this many digits.
+    pub min_digits: i32 = 0
+    /// Reserve at least this many columns for `after` signs, even when no line has one.
+    pub min_after_width: i32 = 0
+}
+
+pub struct LineNumberOptions {
+    pub id: str = ""
+    /// The height always follows the content.
+    pub layout: Layout = Layout {}
+    pub fg: str = ""
+    pub bg: str = ""
+    pub min_width: i32 = UNSET
+    /// As in OpenTUI, setting this also pads the renderable's own right side.
+    pub padding_right: i32 = UNSET
+    pub line_number_offset: i64 = 0
+    pub show_line_numbers: bool = true
+}
+
+/// A `LineSign` with its colours resolved.
+pub struct Sign {
+    pub before: str = ""
+    pub before_color: Option<Rgba> = Option<Rgba>.None
+    pub after: str = ""
+    pub after_color: Option<Rgba> = Option<Rgba>.None
+}
+
+/// What each line looks like, by its index from 0, for setting many lines at once.
+pub struct LineStyles {
+    pub gutter: Map<i64, Rgba> = Map.new()
+    pub content: Map<i64, Rgba> = Map.new()
+    /// A sign on line -1 never shows but reserves its width.
+    pub signs: Map<i64, Sign> = Map.new()
+    /// Numbers that differ from the line's own.
+    pub numbers: Map<i64, i64> = Map.new()
+    /// Lines without a number.
+    pub hidden: Set<i64> = Set.new()
+}
+
+priv struct LinesState {
+    fg: Rgba
+    bg: Rgba
+    gutter: u64 = 0
+    layout: GutterLayout
+    offset: i64 = 0
+    styles: LineStyles = LineStyles {}
+    /// The target's visual rows and how high its numbers may go, at the last layout; -1 before it.
+    rows: i32 = -1
+    count: i32 = 0
+    // Kept by `refresh`.
+    before_width: i32 = 0
+    after_width: i32 = 0
+    highest: i64 = 0
+}
+
+/// The source line of a blank row that lines up two panes.
+priv const NO_LINE: i32 = -1
+
+priv fn LinesState.refresh(mut s: LinesState) {
+    s.before_width = 0
+    s.after_width = s.layout.min_after_width
+    for sign in s.styles.signs.values_view() {
+        s.before_width = std.num.max(s.before_width, text_width(sign.before))
+        s.after_width = std.num.max(s.after_width, text_width(sign.after))
+    }
+    s.highest = 0
+    for n in s.styles.numbers.values_view() { s.highest = std.num.max(s.highest, n) }
+}
+
+priv fn LinesState.gutter_width(s: LinesState) -> i32 {
+    let last = std.num.max(s.count.to_i64() + s.offset, s.highest)
+    let digits: i32 = 1
+    while last >= 10 {
+        last /= 10
+        digits += 1
+    }
+    digits = std.num.max(digits, s.layout.min_digits)
+    std.num.max(s.layout.min_width, digits + s.layout.padding_left + s.layout.padding_right) + s.before_width + s.after_width
+}
+
+priv fn darker(c: Rgba) -> Rgba {
+    Rgba { r: fifth_off(c.r), g: fifth_off(c.g), b: fifth_off(c.b), a: c.a }
+}
+
+priv fn fifth_off(v: u8) -> u8 { (v.to_f64() * 0.8 + 0.5).to_u8() }
+
+priv fn LineStyles.put_color(mut s: LineStyles, line: i64, color: LineColor) {
+    if color.gutter.len() > 0 {
+        let gutter = parse_color(color.gutter)
+        s.gutter.insert(line, gutter)
+        s.content.insert(line, darker(gutter))
+    }
+    if color.content.len() > 0 { s.content.insert(line, parse_color(color.content)) }
+}
+
+priv fn sign_color(c: str) -> Option<Rgba> { if c.len() > 0 { .Some(parse_color(c)) } else { .None } }
+
+/// A gutter for the first `code`, `text` or `textarea` added to the returned node.
+pub fn Ui.line_numbers(mut ui: Ui, parent: NodeId, options: LineNumberOptions) -> NodeId {
+    let outer = options.layout
+    outer.flex_direction = Direction.Row
+    outer.height = Size.Auto
+    let layout = GutterLayout {}
+    if options.min_width != UNSET {
+        layout.min_width = options.min_width
+        if outer.min_width == Size.Auto { outer.min_width = cells(options.min_width) }
+    }
+    if options.padding_right != UNSET {
+        layout.padding_right = options.padding_right
+        if outer.padding_right == UNSET { outer.padding_right = options.padding_right }
+    }
+    let id = ui.attach(parent, Node { name: options.id.clone(), layout: outer, parent: 0, widget: Widget.Group })
+    let owner = id.index.to_u64()
+    let gutter = ui.attach(id, Node { layout: Layout { flex_shrink: 0.0 }, parent: 0, widget: Widget.Gutter(owner) })
+    ui.nodes[gutter.index.to_u64()].visible = options.show_line_numbers
+    ui.nodes[owner].widget = Widget.Lines(LinesState {
+        fg: color_or(options.fg, rgb(0x88, 0x88, 0x88)), bg: color_or(options.bg, TRANSPARENT),
+        gutter: gutter.index.to_u64(), layout, offset: options.line_number_offset,
+    })
+    id
+}
+
+priv fn Ui.edit_lines(mut ui: Ui, id: NodeId, change: (mut LinesState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Lines(state) => {
+            let s = move state
+            change(mut s)
+            s.refresh()
+            Widget.Lines(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Colours the row of one line, gutter and text.
+pub fn Ui.set_line_color(mut ui: Ui, id: NodeId, line: i64, color: LineColor) {
+    ui.highlight_lines(id, line, line, color)
+}
+
+pub fn Ui.clear_line_color(mut ui: Ui, id: NodeId, line: i64) { ui.clear_highlight_lines(id, line, line) }
+
+pub fn Ui.clear_all_line_colors(mut ui: Ui, id: NodeId) {
+    ui.edit_lines(id) { s =>
+        s.styles.gutter.clear()
+        s.styles.content.clear()
+    }
+}
+
+/// Colours every line from `first` to `last`, both included.
+pub fn Ui.highlight_lines(mut ui: Ui, id: NodeId, first: i64, last: i64, color: LineColor) {
+    ui.edit_lines(id) { s =>
+        for line in first..last + 1 { s.styles.put_color(line, color) }
+    }
+}
+
+pub fn Ui.clear_highlight_lines(mut ui: Ui, id: NodeId, first: i64, last: i64) {
+    ui.edit_lines(id) { s =>
+        for line in first..last + 1 {
+            let _ = s.styles.gutter.remove(line)
+            let _ = s.styles.content.remove(line)
+        }
+    }
+}
+
+/// A line's gutter and text colours, where it has them.
+pub fn Ui.line_colors(ui: Ui, id: NodeId, line: i64) -> (Option<Rgba>, Option<Rgba>) {
+    let .Some(i) = ui.slot(id) else { return (.None, .None) }
+    match ui.nodes[i].widget {
+        .Lines(s) => (s.styles.gutter.lookup(line), s.styles.content.lookup(line)),
+        _ => (.None, .None),
+    }
+}
+
+pub fn Ui.set_line_sign(mut ui: Ui, id: NodeId, line: i64, sign: LineSign) {
+    ui.edit_lines(id) { s =>
+        s.styles.signs.insert(line, Sign {
+            before: sign.before.clone(), before_color: sign_color(sign.before_color),
+            after: sign.after.clone(), after_color: sign_color(sign.after_color),
+        })
+    }
+}
+
+pub fn Ui.clear_line_sign(mut ui: Ui, id: NodeId, line: i64) {
+    ui.edit_lines(id) { s => { let _ = s.styles.signs.remove(line) } }
+}
+
+pub fn Ui.clear_all_line_signs(mut ui: Ui, id: NodeId) {
+    ui.edit_lines(id) { s => s.styles.signs.clear() }
+}
+
+/// Shows other numbers than the lines' own: pairs of a line and its number.
+pub fn Ui.set_line_numbers(mut ui: Ui, id: NodeId, numbers: [(i64, i64)]) {
+    ui.edit_lines(id) { s =>
+        s.styles.numbers.clear()
+        for pair in numbers { s.styles.numbers.insert(pair.0, pair.1) }
+    }
+}
+
+pub fn Ui.set_hide_line_numbers(mut ui: Ui, id: NodeId, lines: [i64]) {
+    ui.edit_lines(id) { s =>
+        s.styles.hidden.clear()
+        for line in lines { let _ = s.styles.hidden.insert(line) }
+    }
+}
+
+/// Replaces every line's colours, signs, number and hidden mark at once.
+pub fn Ui.set_line_styles(mut ui: Ui, id: NodeId, move styles: LineStyles) {
+    let next = Option<LineStyles>.Some(move styles)
+    ui.edit_lines(id) { s =>
+        if std.mem.replace(mut next, .None) is .Some(all) { s.styles = move all }
+    }
+}
+
+pub fn Ui.set_line_number_offset(mut ui: Ui, id: NodeId, offset: i64) {
+    ui.edit_lines(id) { s => { s.offset = offset } }
+}
+
+pub fn Ui.set_gutter_colors(mut ui: Ui, id: NodeId, fg: Option<str> = .None, bg: Option<str> = .None) {
+    ui.edit_lines(id) { s =>
+        if fg is .Some(c) { s.fg = color_or(c, rgb(0x88, 0x88, 0x88)) }
+        if bg is .Some(c) { s.bg = color_or(c, TRANSPARENT) }
+    }
+}
+
+pub fn Ui.gutter_layout(ui: Ui, id: NodeId) -> GutterLayout {
+    let .Some(i) = ui.slot(id) else { return GutterLayout {} }
+    match ui.nodes[i].widget {
+        .Lines(s) => s.layout,
+        _ => GutterLayout {},
+    }
+}
+
+pub fn Ui.set_gutter_layout(mut ui: Ui, id: NodeId, layout: GutterLayout) {
+    ui.edit_lines(id) { s => { s.layout = layout } }
+}
+
+pub fn Ui.show_line_numbers(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    match ui.nodes[i].widget {
+        .Lines(s) => ui.nodes[s.gutter].visible,
+        _ => false,
+    }
+}
+
+pub fn Ui.set_show_line_numbers(mut ui: Ui, id: NodeId, show: bool) {
+    let .Some(i) = ui.slot(id) else { return }
+    let gutter: u64 = match ui.nodes[i].widget {
+        .Lines(s) => s.gutter,
+        _ => return,
+    }
+    ui.nodes[gutter].visible = show
+}
+
+/// The renderable the gutter of `owner` numbers.
+priv fn Ui.lines_target(ui: Ui, owner: u64) -> Option<u64> {
+    for c in ui.nodes[owner].children {
+        let k = c.to_u64()
+        if ui.nodes[k].widget is .Code(_) || ui.nodes[k].widget is .Editor(_) || ui.nodes[k].widget is .Text(_) { return .Some(k) }
+    }
+    .None
+}
+
+/// The part of `r` inside the paddings `l` sets. Only `Text` leaves its padding out, as in OpenTUI.
+fn content_rect(l: Layout, r: Rect) -> Rect {
+    let p = l.paddings()
+    Rect { x: r.x + p.left, y: r.y + p.top, w: std.num.max(r.w - p.left - p.right, 0), h: std.num.max(r.h - p.top - p.bottom, 0) }
+}
+
+/// How many visual rows node `i` has. Before its first layout, how many lines.
+priv fn Ui.visual_rows(ui: Ui, i: u64) -> i32 {
+    let laid_out = ui.nodes[i].rect.w > 0
+    match ui.nodes[i].widget {
+        .Code(s) => if s.cache.is_wrapped() { s.cache.lines.len().to_i32() } else { line_count(s.runs).to_i32() },
+        .Text(s) => if s.cache.is_wrapped() { s.cache.lines.len().to_i32() } else { line_count(s.runs).to_i32() },
+        .Editor(s) => if laid_out { s.editor.rows(ui.nodes[i].rect.w, s.wrap).len().to_i32() } else { s.editor.value().split("\n").len().to_i32() },
+        _ => 0,
+    }
+}
+
+/// The source line of each of `count` visual rows of node `i`, from row `from`.
+priv fn Ui.window_sources(ui: Ui, i: u64, from: i32, count: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    match ui.nodes[i].widget {
+        .Code(s) => cache_sources(s.cache, from, count, mut out),
+        .Text(s) => cache_sources(s.cache, from, count, mut out),
+        .Editor(s) => {
+            let source: i32 = 0
+            let at: i32 = 0
+            for row in s.editor.rows(ui.nodes[i].rect.w, s.wrap) {
+                if row.0 > 0 && s.editor.text[row.0 - 1] == "\n" { source += 1 }
+                if at >= from + count { break }
+                if at >= from { out.push(source) }
+                at += 1
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn cache_sources(cache: WrapCache, from: i32, count: i32, mut out: Vec<i32>) {
+    for k in std.num.max(from, 0)..std.num.min(from + count, cache.lines.len().to_i32()) { out.push(cache.lines[k.to_u64()].source) }
+}
+
+/// The source line of every visual row of a `Code`, `Text` or `Textarea`, from the last `render`; -1
+/// for a blank row that only lines up a paired pane.
+pub fn Ui.line_sources(ui: Ui, id: NodeId) -> Vec<i32> {
+    let .Some(i) = ui.slot(id) else { return [] }
+    ui.window_sources(i, 0, ui.visual_rows(i))
+}
+
+/// The rows a gutter should be high and the number it should have room for. As in OpenTUI, only the
+/// rows in view count for a text field, so its gutter is no wider than its lines need.
+priv fn Ui.target_extent(ui: Ui, i: u64) -> (i32, i32) {
+    let rows = ui.visual_rows(i)
+    match ui.nodes[i].widget {
+        .Editor(s) => {
+            let shown = if ui.nodes[i].rect.h > 0 { std.num.min(rows, ui.nodes[i].rect.h) } else { rows }
+            let lines: i32 = 1
+            for c in s.editor.text { if c == "\n" { lines += 1 } }
+            (shown, std.num.max(lines, shown))
+        },
+        _ => (rows, rows),
+    }
+}
+
+/// The gutter's size, for layout.
+fn Ui.measure_gutter(mut ui: Ui, owner: u64) -> (f64, f64) {
+    let .Some(target) = ui.lines_target(owner) else { return (0.0, 0.0) }
+    let known = ui.target_extent(target)
+    let size: (f64, f64) = (0.0, 0.0)
+    let w = take_widget(mut ui, owner)
+    ui.nodes[owner].widget = match move w {
+        .Lines(state) => {
+            let s = move state
+            if s.rows < 0 {
+                s.rows = known.0
+                s.count = known.1
+            }
+            size = (s.gutter_width().to_f64(), s.rows.to_f64())
+            Widget.Lines(move s)
+        },
+        other => move other,
+    }
+    size
+}
+
+/// Wraps code to the width it got, lines up paired panes and follows the number of
+/// rows in each gutter. Returns whether that changed a size.
+fn Ui.settle_lines(mut ui: Ui) -> bool {
+    let panes: Vec<u64> = []
+    let views: Vec<u64> = []
+    for i in 0..ui.nodes.len() {
+        match ui.nodes[i].widget {
+            .Code(_) => panes.push(i),
+            .Lines(_) => views.push(i),
+            _ => {},
+        }
+    }
+    let relayout = false
+    for i in panes {
+        let r = ui.nodes[i].rect
+        ui.with_code(i) { s => s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap) }
+    }
+    for i in panes {
+        let pair: Option<NodeId> = match ui.nodes[i].widget {
+            .Code(s) => s.pair,
+            _ => .None,
+        }
+        if pair is .Some(other) && ui.slot(other) is .Some(k) && i < k && ui.align_panes(i, k) { relayout = true }
+    }
+    for i in views {
+        let .Some(target) = ui.lines_target(i) else { continue }
+        ui.wrap_text(target)
+        let extent = ui.target_extent(target)
+        let w = take_widget(mut ui, i)
+        ui.nodes[i].widget = match move w {
+            .Lines(state) => {
+                let s = move state
+                if (s.rows, s.count) != extent {
+                    s.rows = extent.0
+                    s.count = extent.1
+                    relayout = true
+                }
+                Widget.Lines(move s)
+            },
+            other => move other,
+        }
+    }
+    relayout
+}
+
+/// Wraps a `Text` before it paints, for its gutter.
+priv fn Ui.wrap_text(mut ui: Ui, i: u64) {
+    let r = content_rect(ui.nodes[i].layout, ui.nodes[i].rect)
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.cache.wrap(s.runs, r.w, s.wrap)
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
+}
+
+/// The columns `total` leaves for text beside a code's own line numbers. Without any, nothing wraps.
+fn text_columns(s: CodeState, total: i32) -> i32 {
+    std.num.max(total - (if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }), 0)
+}
+
+/// Visual rows per source line.
+priv fn row_counts(lines: [Line]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for line in lines {
+        while out.len() <= line.source.to_u64() { out.push(0) }
+        out[line.source.to_u64()] += 1
+    }
+    out
+}
+
+/// Adds blank rows after each source line that has fewer rows than in the other pane.
+priv fn pad_lines(move lines: Vec<Line>, own: [i32], other: [i32]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let last: u64 = 0
+    for line in move lines {
+        let n = line.source.to_u64()
+        if n != last { pad_after(mut out, last, own, other) }
+        last = n
+        out.push(move line)
+    }
+    pad_after(mut out, last, own, other)
+    out
+}
+
+priv fn pad_after(mut out: Vec<Line>, n: u64, own: [i32], other: [i32]) {
+    if n < other.len() { for _ in own[n]..other[n] { out.push(Line { source: NO_LINE }) } }
+}
+
+priv fn Ui.with_code(mut ui: Ui, i: u64, change: (mut CodeState) -> ()) {
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Code(state) => {
+            let s = move state
+            change(mut s)
+            Widget.Code(move s)
+        },
+        other => move other,
+    }
+}
+
+/// The width code was wrapped at and the width of the pane it was lined up with.
+priv fn Ui.wrapped_at(ui: Ui, i: u64) -> (i32, i32) {
+    match ui.nodes[i].widget {
+        .Code(s) => (s.cache.width, s.cache.partner),
+        _ => (-2, -1),
+    }
+}
+
+/// Wraps code again without the blank rows, and counts the rows of each line.
+priv fn Ui.recount(mut ui: Ui, i: u64) -> Vec<i32> {
+    let r = ui.nodes[i].rect
+    let counts: Vec<i32> = []
+    ui.with_code(i) { s =>
+        if s.cache.partner >= 0 { s.cache.width = -2 }
+        s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap)
+        counts = row_counts(s.cache.lines)
+    }
+    counts
+}
+
+/// Gives each source line the same number of rows in both panes. Returns whether anything moved.
+priv fn Ui.align_panes(mut ui: Ui, a: u64, b: u64) -> bool {
+    let (aw, ap) = ui.wrapped_at(a)
+    let (bw, bp) = ui.wrapped_at(b)
+    if ap == bw && bp == aw { return false }
+    let an = ui.recount(a)
+    let bn = ui.recount(b)
+    ui.with_code(a) { s =>
+        s.cache.lines = pad_lines(std.mem.replace(mut s.cache.lines, []), an, bn)
+        s.cache.partner = bw
+    }
+    ui.with_code(b) { s =>
+        s.cache.lines = pad_lines(std.mem.replace(mut s.cache.lines, []), bn, an)
+        s.cache.partner = aw
+    }
+    true
+}
+
+priv fn Ui.edit_code(mut ui: Ui, id: NodeId, change: (mut CodeState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s =>
+        change(mut s)
+        s.cache = WrapCache {}
+    }
+}
+
+/// Changes how a `Code` highlights and wraps.
+pub fn Ui.set_code(mut ui: Ui, id: NodeId, filetype: Option<str> = .None, wrap_mode: Option<WrapMode> = .None, fg: Option<str> = .None) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s =>
+        if wrap_mode is .Some(mode) && mode != s.wrap {
+            s.wrap = mode
+            s.cache = WrapCache {}
+            if mode != WrapMode.None { s.scroll_x = 0 }
+        }
+        let name: str = if filetype is .Some(f) { f.clone() } else { s.filetype.clone() }
+        let plain = if fg is .Some(c) { color_or(c, tone_color(.Plain)) } else { s.plain }
+        if name == s.filetype && plain == s.plain { return }
+        s.filetype = name
+        s.plain = plain
+        s.runs = highlight(s.content, s.filetype, s.plain)
+        s.cache = WrapCache {}
+    }
+}
+
+/// Shows two `Code`s side by side: a line that wraps in one gets blank rows in the other, and with
+/// `sync_scroll` the wheel moves both.
+pub fn Ui.pair_code(mut ui: Ui, left: NodeId, right: NodeId, sync_scroll: bool = false) {
+    ui.edit_code(left) { s =>
+        s.pair = .Some(right)
+        s.sync_scroll = sync_scroll
+    }
+    ui.edit_code(right) { s =>
+        s.pair = .Some(left)
+        s.sync_scroll = sync_scroll
+    }
+}
+
+pub fn Ui.unpair_code(mut ui: Ui, id: NodeId) {
+    let .Some(i) = ui.slot(id) else { return }
+    let pair: Option<NodeId> = match ui.nodes[i].widget {
+        .Code(s) => s.pair,
+        _ => .None,
+    }
+    ui.edit_code(id) { s => { s.pair = .None } }
+    if pair is .Some(other) { ui.edit_code(other) { s => { s.pair = .None } } }
+}
+
+/// Scrolls code to a column, a row or both, as far as its text goes. Returns whether it moved.
+priv fn Ui.scroll_code(mut ui: Ui, i: u64, x: Option<i32>, y: Option<i32>) -> bool {
+    let r = ui.nodes[i].rect
+    let moved = false
+    ui.with_code(i) { s =>
+        if !s.cache.is_wrapped() { return }
+        let before = (s.scroll_x, s.scroll_y)
+        if x is .Some(to) && s.wrap == WrapMode.None {
+            s.scroll_x = std.num.clamp(to, 0, std.num.max(s.cache.widest - text_columns(s, r.w), 0))
+        }
+        if y is .Some(to) { s.scroll_y = std.num.clamp(to, 0, std.num.max(s.cache.lines.len().to_i32() - r.h, 0)) }
+        moved = before.0 != s.scroll_x || before.1 != s.scroll_y
+    }
+    moved
+}
+
+/// A `Code`'s first visible column and row.
+pub fn Ui.code_scroll(ui: Ui, id: NodeId) -> (i32, i32) {
+    let .Some(i) = ui.slot(id) else { return (0, 0) }
+    match ui.nodes[i].widget {
+        .Code(s) => (s.scroll_x, s.scroll_y),
+        _ => (0, 0),
+    }
+}
+
+/// Scrolls a `Code` to a column and row, as far as its text goes. Call it after a `render`.
+pub fn Ui.set_code_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    let .Some(i) = ui.slot(id) else { return }
+    let _ = ui.scroll_code(i, .Some(x), .Some(y))
+}
+
+/// One wheel step on the code at node `i`, and on its pair when they scroll together.
+fn Ui.wheel_code(mut ui: Ui, i: u64, dx: i32, dy: i32) -> bool {
+    let id = id_of(ui, i)
+    let (x, y) = ui.code_scroll(id)
+    let moved = if dy != 0 { ui.scroll_code(i, .None, .Some(y + dy)) } else { ui.scroll_code(i, .Some(x + dx), .None) }
+    let pair: Option<NodeId> = match ui.nodes[i].widget {
+        .Code(s) => if s.sync_scroll { s.pair } else { .None },
+        _ => .None,
+    }
+    if pair is .Some(other) {
+        let (to_x, to_y) = ui.code_scroll(id)
+        ui.set_code_scroll(other, to_x, to_y)
+    }
+    moved
+}
+
+/// The rows of `r` the clip leaves, counted from its top.
+priv fn shown_rows(b: Buffer, r: Rect) -> (i32, i32) {
+    let clip = Rect.intersect(b.scissor(), r)
+    if clip.is_empty() { (0, 0) } else { (clip.y - r.y, clip.y - r.y + clip.h) }
+}
+
+/// Where a gutter's target text starts, how many rows it shows and how far it is scrolled.
+priv fn Ui.target_window(ui: Ui, target: u64) -> (i32, i32, i32) {
+    let r = ui.nodes[target].rect
+    match ui.nodes[target].widget {
+        .Code(s) => (0, r.h, s.scroll_y),
+        .Text(_) => (ui.nodes[target].layout.paddings().top, content_rect(ui.nodes[target].layout, r).h, 0),
+        .Editor(s) => (0, r.h, s.editor.scroll_y),
+        _ => (0, 0, 0),
+    }
+}
+
+/// The colours behind the lines' text, painted before the text.
+fn Ui.paint_line_colors(mut ui: Ui, r: Rect, s: LinesState) {
+    if s.styles.content.len() == 0 { return }
+    let .Some(target) = ui.lines_target(ui.nodes[s.gutter].parent.to_u64()) else { return }
+    let (start, end) = shown_rows(ui.buffer, r)
+    let (top, rows, scroll) = ui.target_window(target)
+    let from = std.num.max(start, top)
+    let to = std.num.min(end, top + rows)
+    if to <= from { return }
+    let gutter = if ui.nodes[s.gutter].visible { ui.nodes[s.gutter].rect.w } else { 0 }
+    let sources = ui.window_sources(target, scroll + from - top, to - from)
+    for k in 0..sources.len() {
+        if s.styles.content.lookup(sources[k].to_i64()) is .Some(bg) {
+            ui.buffer.fill_rect(Rect { x: r.x + gutter, y: r.y + from + k.to_i32(), w: r.w - gutter, h: 1 }, bg)
+        }
+    }
+}
+
+fn Ui.paint_gutter(mut ui: Ui, r: Rect, owner: u64) {
+    let .Some(target) = ui.lines_target(owner) else { return }
+    let (start, end) = shown_rows(ui.buffer, r)
+    if end <= start { return }
+    let (top, rows, scroll) = ui.target_window(target)
+    let from = std.num.max(start, top)
+    let to = std.num.max(from, std.num.min(end, top + rows))
+    // The row above the window tells whether the first row continues a wrapped line.
+    let first = scroll + from - top
+    let above = if first > 0 { 1 } else { 0 }
+    let sources = ui.window_sources(target, first - above, to - from + above)
+    let w = take_widget(mut ui, owner)
+    ui.nodes[owner].widget = match move w {
+        .Lines(state) => {
+            for row in start..end {
+                let k = (row - from + above).to_i64()
+                let line: i32 = if row >= from && row < to && k < sources.len().to_i64() { sources[k.to_u64()] } else { NO_LINE }
+                let y = r.y + row
+                let color = if line >= 0 { state.styles.gutter.lookup(line.to_i64()) } else { Option<Rgba>.None }
+                let opaque = color is .Some(c) && c.a == 255
+                if !opaque { ui.buffer.fill_rect(Rect { x: r.x, y, w: r.w, h: 1 }, state.bg) }
+                if color is .Some(c) { ui.buffer.fill_rect(Rect { x: r.x, y, w: r.w, h: 1 }, c) }
+                if line >= 0 && (k == 0 || sources[(k - 1).to_u64()] != line) { paint_mark(mut ui.buffer, r, y, state, line.to_i64()) }
+            }
+            Widget.Lines(move state)
+        },
+        other => move other,
+    }
+}
+
+/// The number and signs of the first row of `line`.
+priv fn paint_mark(mut b: Buffer, r: Rect, y: i32, s: LinesState, line: i64) {
+    let sign = s.styles.signs.lookup(line)
+    if sign is .Some(m) && m.before.len() > 0 {
+        let _ = b.draw_text(r.x + s.before_width - text_width(m.before), y, m.before, m.before_color ?? s.fg, TRANSPARENT, 0)
+    }
+    let after_x = r.w - s.layout.padding_right - s.after_width
+    if !s.styles.hidden.contains(line) {
+        let number = s.styles.numbers.lookup(line) ?? (line + 1 + s.offset)
+        let label = "$number"
+        let x = after_x - label.len().to_i32()
+        if x >= s.before_width + s.layout.padding_left { let _ = b.draw_text(r.x + x, y, label, s.fg, TRANSPARENT, 0) }
+    }
+    if sign is .Some(m) && m.after.len() > 0 {
+        let _ = b.draw_text(r.x + after_x, y, m.after, m.after_color ?? s.fg, TRANSPARENT, 0)
+    }
+}

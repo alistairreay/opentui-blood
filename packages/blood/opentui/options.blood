@@ -168,9 +168,9 @@ pub struct CodeOptions {
     pub filetype: str = ""
     pub wrap_mode: WrapMode = WrapMode.None
     pub line_numbers: bool = false
-    pub background_color: str = ""
     /// The colour of text that is no particular token.
     pub fg: str = ""
+    pub background_color: str = ""
     /// How tokens look. Those left out look like plain text; empty takes OpenTUI's dark theme.
     pub theme: Vec<ToneStyle> = []
 }

@@ -237,7 +237,12 @@ priv fn ancestor(ui: Ui, id: NodeId, want: (u64) -> bool) -> Option<NodeId> {
     .None
 }
 
-priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+/// Moves a slider to the pointer. A press on the track puts the value there; a press on the thumb
+/// holds it where it is, and later moves carry it along. A release counts as a move only on the slider or
+/// after a drag.
+priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32, kind: MouseKind) {
+    let press = kind == MouseKind.Press
+    let outside = ui.hit(x, y) != Option<NodeId>.Some(id)
     let i = id.index.to_u64()
     let r = ui.nodes[i].rect
     let w = take_widget(mut ui, i)
@@ -246,49 +251,71 @@ priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32) {
             let s = move state
             let horizontal = s.orientation == Orientation.Horizontal
             let length = if horizontal { r.w } else { r.h }
-            let along = std.num.clamp(if horizontal { x - r.x } else { y - r.y }, 0, std.num.max(length - 1, 0))
-            let ratio = if length <= 1 { 0.0 } else { along.to_f64() / (length - 1).to_f64() }
-            let value = s.min + ratio * (s.max - s.min)
-            if value != s.value {
-                s.value = value
-                ui.events.push(Event.SliderChange { node: id, value })
+            let at = if horizontal { x } else { y }
+            let along = std.num.clamp(at - (if horizontal { r.x } else { r.y }), 0, std.num.max(length, 0))
+            let range = s.max - s.min
+            let before = s.value
+            s.dragged = kind == MouseKind.Drag || (s.dragged && !press)
+            let (start, size) = slider_thumb(s.orientation, r, s.value, s.min, s.max, s.viewport)
+            let free = std.num.max(length.to_f64() * 2.0 - size, 0.0)
+            if press {
+                let first = (start / 2.0).to_i32()
+                let end = std.num.max(((start + size + 1.0) / 2.0).to_i32(), first + 1)
+                if along < first || along >= end { s.value = s.min + along.to_f64() / length.to_f64() * range }
+                let ratio = if range == 0.0 { 0.0 } else { (s.value - s.min) / range }
+                s.grab = std.num.clamp(along.to_f64() * 2.0 - ratio * free, 0.0, size)
+                s.applied = at
+            } else if at != s.applied && (kind == MouseKind.Drag || s.dragged || !outside) {
+                s.applied = at
+                let thumb = std.num.clamp(along.to_f64() * 2.0 - s.grab, 0.0, free)
+                s.value = s.min + (if free == 0.0 { 0.0 } else { thumb / free }) * range
             }
+            if s.value != before { ui.events.push(Event.SliderChange { node: id, value: s.value }) }
             Widget.Slider(move s)
         },
         other => move other,
     }
 }
 
+/// Scrolls the innermost code or scroll box around `id` that can still move that way.
+priv fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32) {
+    let i = id.index.to_u64()
+    loop {
+        if ui.nodes[i].widget is .Code(_) && ui.wheel_code(i, dx, dy) { return }
+        if ui.nodes[i].widget is .ScrollBox(_) && dy != 0 {
+            let node = id_of(ui, i)
+            let before = ui.scroll_top(node)
+            ui.scroll_by(node, dy)
+            if ui.scroll_top(node) != before { return }
+        }
+        let p = ui.nodes[i].parent
+        if p == NO_NODE { return }
+        i = p.to_u64()
+    }
+}
+
 /// Delivers a mouse event: clicking focuses, the wheel scrolls, dragging moves sliders.
 pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32) {
-    if kind == MouseKind.Release { ui.dragging = .None }
-    if kind == MouseKind.Drag && ui.dragging is .Some(d) && ui.exists(d) {
-        slider_drag(mut ui, d, x, y)
-        return
+    if (kind == MouseKind.Drag || kind == MouseKind.Release) && ui.dragging is .Some(d) && ui.exists(d) {
+        slider_drag(mut ui, d, x, y, kind)
+        if kind == MouseKind.Drag { return }
     }
+    if kind == MouseKind.Release { ui.dragging = .None }
     let .Some(id) = ui.hit(x, y) else { return }
     ui.events.push(Event.Mouse { node: id, kind, button, x, y })
     if kind == MouseKind.Press && button == 0 {
         if ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
         if ui.nodes[id.index.to_u64()].widget is .Slider(_) {
             ui.dragging = .Some(id)
-            slider_drag(mut ui, id, x, y)
+            slider_drag(mut ui, id, x, y, kind)
         }
     }
-    let wheel: i32 = if kind == MouseKind.ScrollUp { -1 } else if kind == MouseKind.ScrollDown { 1 } else { 0 }
-    if wheel == 0 { return }
-    let box = ancestor(ui, id, { i => ui.nodes[i].widget is .ScrollBox(_) })
-    if box is .Some(b) {
-        let i = b.index.to_u64()
-        let w = take_widget(mut ui, i)
-        ui.nodes[i].widget = match move w {
-            .ScrollBox(state) => {
-                let s = move state
-                scroll_state_by(mut s, wheel)
-                Widget.ScrollBox(move s)
-            },
-            other => move other,
-        }
+    match kind {
+        .ScrollUp => wheel(mut ui, id, 0, -1),
+        .ScrollDown => wheel(mut ui, id, 0, 1),
+        .ScrollLeft => wheel(mut ui, id, -1, 0),
+        .ScrollRight => wheel(mut ui, id, 1, 0),
+        _ => {},
     }
 }
 

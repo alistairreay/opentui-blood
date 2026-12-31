@@ -1,0 +1,62 @@
+namespace diff_parity
+
+priv fn median(mut times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2] / 1000
+}
+
+priv fn screen(cols: u32, rows: u32) -> terminal.Screen needs { std.sys.Env } {
+    let out = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cols.to_u16(), rows.to_u16())
+    out.fit(cols.to_u16(), rows.to_u16())
+    out
+}
+
+/// Times opening, redrawing and scrolling `patch`, and dragging a scrollbar. `bench.ts` does the same.
+fn bench(patch: str, mut out: std.bytes.Bytes) needs { std.sys.Env } {
+    for split in [false, true] {
+        let name = if split { "split" } else { "unified" }
+        let opens: Vec<u64> = []
+        for _ in 0..15u64 {
+            let start = std.perf.now_ns()
+            let view = opentui.Ui.new(120, 40)
+            let target = screen(120, 40)
+            let _ = diff_view.DiffView.new(mut view, view.root(), .{
+                diff: patch.clone(), view: if split { .Split } else { .Unified }, wrap_mode: .Word, layout: .{ flex_grow: 1.0 },
+            })
+            let _ = view.frame(mut target, 1)
+            opens.push(std.perf.now_ns() - start)
+        }
+        out.push_str("open $name median_us=${median(mut opens)}\n")
+
+        let view = opentui.Ui.new(120, 40)
+        let target = screen(120, 40)
+        let _ = diff_view.DiffView.new(mut view, view.root(), .{
+            diff: patch.clone(), view: if split { .Split } else { .Unified }, sync_scroll: true, wrap_mode: .Word, layout: .{ flex_grow: 1.0 },
+        })
+        for wheel in [false, true] {
+            let frames: Vec<u64> = []
+            for i in 0..600u64 {
+                let start = std.perf.now_ns()
+                if wheel { view.mouse(.ScrollDown, 0, 20, 10) }
+                let _ = view.frame(mut target, i + 1)
+                if i >= 100 { frames.push(std.perf.now_ns() - start) }
+            }
+            let _ = view.take_events()
+            out.push_str("${if wheel { "scroll" } else { "redraw" }} $name median_us=${median(mut frames)}\n")
+        }
+    }
+    let view = opentui.Ui.new(120, 40)
+    let target = screen(120, 40)
+    let bar = scroll_bar.ScrollBar.new(mut view, view.root(), .{ scroll_size: 5000.0, viewport_size: 40.0, layout: .{ height: opentui.percent(100.0) } })
+    let _ = view.frame(mut target, 1)
+    view.mouse(.Press, 0, 119, 0)
+    let frames: Vec<u64> = []
+    for i in 0..600u64 {
+        let start = std.perf.now_ns()
+        view.mouse(.Drag, 0, 119, (i % 40).to_i64().to_i32())
+        for ev in view.take_events() { let _ = bar.handle(mut view, ev) }
+        let _ = view.frame(mut target, i + 2)
+        if i >= 100 { frames.push(std.perf.now_ns() - start) }
+    }
+    out.push_str("drag scrollbar median_us=${median(mut frames)}\n")
+}
