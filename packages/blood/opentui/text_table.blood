@@ -1,0 +1,487 @@
+/// OpenTUI's `TextTableRenderable`: styled cells in columns that size themselves to the text and
+/// the space there is, with borders, padding, wrapping and alignment.
+namespace opentui
+
+/// `Content` columns are as wide as their text; `Full` ones share out the rest of the width too.
+@derive(Copy, Eq, Show)
+pub enum ColumnWidthMode { Content, Full }
+
+/// How columns shrink when the text is wider than the table.
+@derive(Copy, Eq, Show)
+pub enum ColumnFitter { Proportional, Balanced }
+
+pub struct TextTableOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    /// Rows of cells of styled spans. Short rows are filled with empty cells.
+    pub content: Vec<Vec<Vec<Span>>> = []
+    pub wrap_mode: WrapMode = WrapMode.Word
+    pub column_width_mode: ColumnWidthMode = ColumnWidthMode.Full
+    pub column_fitter: ColumnFitter = ColumnFitter.Proportional
+    /// Each column's alignment; a missing one is left.
+    pub column_alignments: Vec<TextAlign> = []
+    pub cell_padding: i32 = 0
+    /// Overrides `cell_padding` left and right.
+    pub cell_padding_x: i32 = UNSET
+    /// Overrides `cell_padding` above and below.
+    pub cell_padding_y: i32 = UNSET
+    /// Columns between cells when no inner border separates them.
+    pub column_gap: i32 = 0
+    /// Off keeps the borders' room but draws none.
+    pub show_borders: bool = true
+    pub border: bool = true
+    /// `None` follows `border`.
+    pub outer_border: Option<bool> = Option<bool>.None
+    pub border_style: BorderStyle = BorderStyle.Unset
+    pub border_color: str = ""
+    pub border_background_color: str = ""
+    pub background_color: str = ""
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+}
+
+priv struct TableCell {
+    runs: Vec<Run> = []
+    cache: WrapCache = WrapCache {}
+}
+
+priv struct TableStyle {
+    wrap: WrapMode
+    mode: ColumnWidthMode
+    fitter: ColumnFitter
+    align: Vec<TextAlign>
+    pad_x: i32
+    pad_y: i32
+    gap: i32
+    show_borders: bool
+    inner: bool
+    outer: bool
+    border_style: BorderStyle
+    border_color: Rgba
+    border_bg: Rgba
+    background: Rgba
+    fg: Rgba
+    bg: Rgba
+    attrs: u16
+}
+
+/// Where everything goes at one width. Offsets are the border lines' places: cell `n` lies
+/// between `columns[n]` and `columns[n + 1]`, and the first is -1 without an outer border.
+priv struct TablePlan {
+    limit: i32
+    widths: Vec<i32> = []
+    heights: Vec<i32> = []
+    columns: Vec<i32> = []
+    rows: Vec<i32> = []
+    width: i32 = 0
+    height: i32 = 0
+}
+
+priv struct TableState {
+    style: TableStyle
+    /// `rows * columns` cells, row by row.
+    cells: Vec<TableCell> = []
+    rows: u64 = 0
+    columns: u64 = 0
+    /// The plans of the widths layout asked about last.
+    plans: Vec<TablePlan> = []
+}
+
+priv fn table_style(o: TextTableOptions) -> TableStyle {
+    let align: Vec<TextAlign> = []
+    for a in o.column_alignments { align.push(a) }
+    TableStyle {
+        wrap: o.wrap_mode, mode: o.column_width_mode, fitter: o.column_fitter, align,
+        pad_x: std.num.max(if o.cell_padding_x == UNSET { o.cell_padding } else { o.cell_padding_x }, 0),
+        pad_y: std.num.max(if o.cell_padding_y == UNSET { o.cell_padding } else { o.cell_padding_y }, 0),
+        gap: std.num.max(o.column_gap, 0),
+        show_borders: o.show_borders, inner: o.border, outer: o.outer_border ?? o.border,
+        border_style: border_style_of(o.border_style),
+        border_color: color_or(o.border_color, WHITE), border_bg: color_or(o.border_background_color, TRANSPARENT),
+        background: color_or(o.background_color, TRANSPARENT),
+        fg: color_or(o.fg, WHITE), bg: color_or(o.bg, TRANSPARENT), attrs: o.attributes,
+    }
+}
+
+priv fn same_runs(a: [Run], b: [Run]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].fg != b[i].fg || a[i].bg != b[i].bg || a[i].attrs != b[i].attrs || a[i].text != b[i].text { return false }
+    }
+    true
+}
+
+/// Puts `content` in the table. A cell that shows what it showed before keeps its measurements.
+priv fn fill_table(mut s: TableState, content: [Vec<Vec<Span>>]) {
+    let columns: u64 = 0
+    for row in content { columns = std.num.max(columns, row.len()) }
+    let before = std.mem.replace(mut s.cells, [])
+    let keep = columns == s.columns
+    let cells: Vec<TableCell> = Vec.with_capacity(content.len() * columns)
+    for r in 0..content.len() {
+        for c in 0..columns {
+            let runs: Vec<Run> = if c < content[r].len() {
+                text_runs("", content[r][c], s.style.fg, s.style.bg, s.style.attrs)
+            } else {
+                []
+            }
+            let old = r * columns + c
+            if keep && old < before.len() && same_runs(before[old].runs, runs) {
+                cells.push(std.mem.replace(mut before[old], TableCell {}))
+            } else {
+                cells.push(TableCell { runs })
+            }
+        }
+    }
+    s.cells = cells
+    s.rows = content.len()
+    s.columns = columns
+    s.plans.clear()
+}
+
+priv fn sum_of(values: [i32]) -> i32 {
+    let n: i32 = 0
+    for v in values { n += v }
+    n
+}
+
+priv fn compare_priority(left: i32, left_room: i32, right: i32, right_room: i32) -> i32 {
+    let a = left.to_i64() * left.to_i64() * right_room.to_i64()
+    let b = right.to_i64() * right.to_i64() * left_room.to_i64()
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// Shares `target` columns by the square root of what each column wants, and gives short columns
+/// all they want (`allocateProportionalColumnWidths`).
+pub fn proportional_widths(widths: [i32], target: i32, least: i32) -> Vec<i32> {
+    let n = widths.len()
+    let base: Vec<i32> = []
+    let room: Vec<i32> = []
+    let growth: Vec<i32> = Vec.filled(n, 0)
+    for w in widths {
+        let b = std.num.max(least, w)
+        base.push(b)
+        room.push(b - least)
+    }
+    let total = sum_of(room)
+    let available = std.num.min(std.num.max(0, target - least * n.to_i32()), total)
+    if available == 0 { return Vec.filled(n, least) }
+    if available == total { return base }
+
+    // The columns that want more, the least first.
+    let order: Vec<u64> = []
+    for i in 0..n {
+        if room[i] <= 0 { continue }
+        order.push(i)
+        let k = order.len() - 1
+        while k > 0 && room[order[k - 1]] > room[i] {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[k] = i
+    }
+    let equal = order.len() == n
+    for r in room { if r != room[0] { equal = false } }
+    if equal {
+        let share = available / n.to_i32()
+        let rest = available % n.to_i32()
+        for i in 0..n { growth[i] = least + share + (if i.to_i32() < rest { 1 } else { 0 }) }
+        return growth
+    }
+
+    let remaining = available.to_f64()
+    let weight = 0.0
+    for i in order { weight += std.f64.sqrt(room[i].to_f64()) }
+    for i in order {
+        let own = std.f64.sqrt(room[i].to_f64())
+        if remaining / weight <= own { break }
+        growth[i] = room[i]
+        remaining -= room[i].to_f64()
+        weight -= own
+    }
+    let level = remaining / weight
+    for i in order {
+        if growth[i] == room[i] { continue }
+        growth[i] = std.num.min(room[i], (level * std.f64.sqrt(room[i].to_f64())).to_i32())
+    }
+    let used = sum_of(growth)
+    while used > available {
+        let worst: Option<u64> = .None
+        for i in 0..n {
+            if growth[i] == 0 { continue }
+            if worst is .Some(w) && compare_priority(growth[i], room[i], growth[w], room[w]) < 0 { continue }
+            worst = .Some(i)
+        }
+        let .Some(w) = worst else { break }
+        growth[w] -= 1
+        used -= 1
+    }
+    while used < available {
+        let best: Option<u64> = .None
+        for i in 0..n {
+            if growth[i] >= room[i] { continue }
+            if best is .Some(b) && compare_priority(growth[i] + 1, room[i], growth[b] + 1, room[b]) >= 0 { continue }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { break }
+        growth[b] += 1
+        used += 1
+    }
+    for i in 0..n { growth[i] += least }
+    growth
+}
+
+/// Shrinks wide columns toward an even share, which narrower ones keep (`fitColumnWidthsBalanced`).
+pub fn balanced_widths(widths: [i32], target: i32, least: i32) -> Vec<i32> {
+    let n = widths.len()
+    let base: Vec<i32> = []
+    for w in widths { base.push(std.num.max(1, w)) }
+    let total = sum_of(base)
+    if n == 0 || total <= target { return base }
+    let even = std.num.max(least, target / n.to_i32())
+    let floors: Vec<i32> = []
+    for w in base { floors.push(std.num.min(w, even)) }
+    if sum_of(floors) > target { floors = Vec.filled(n, least) }
+    let goal = std.num.max(sum_of(floors), target)
+    if total <= goal { return base }
+
+    let room: Vec<i32> = []
+    let weight = 0.0
+    for i in 0..n {
+        let r = base[i] - floors[i]
+        room.push(r)
+        if r > 0 { weight += std.f64.sqrt(r.to_f64()) }
+    }
+    if sum_of(room) <= 0 { return floors }
+    let wanted = total - goal
+    let shrink: Vec<i32> = Vec.filled(n, 0)
+    let fractions: Vec<f64> = Vec.filled(n, 0.0)
+    let used: i32 = 0
+    for i in 0..n {
+        if room[i] <= 0 { continue }
+        let exact = std.f64.sqrt(room[i].to_f64()) / weight * wanted.to_f64()
+        let whole = std.num.min(room[i], exact.to_i32())
+        shrink[i] = whole
+        fractions[i] = exact - whole.to_f64()
+        used += whole
+    }
+    while used < wanted {
+        let best: Option<u64> = .None
+        for i in 0..n {
+            if room[i] - shrink[i] <= 0 { continue }
+            if best is .Some(b) && !(fractions[i] > fractions[b] || (fractions[i] == fractions[b] && room[i] > room[b])) { continue }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { break }
+        shrink[b] += 1
+        fractions[b] = 0.0
+        used += 1
+    }
+    let out: Vec<i32> = []
+    for i in 0..n { out.push(std.num.max(floors[i], base[i] - shrink[i])) }
+    out
+}
+
+/// The widest line of every cell, column by column, fitted to `limit` columns (negative: no limit).
+priv fn column_widths(s: TableState, wanted: [i32], limit: i32) -> Vec<i32> {
+    let widths = wanted.to_vec()
+    if limit <= 0 { return widths }
+    let n = s.columns.to_i32()
+    let lines = (if s.style.outer { 2 } else { 0 }) + (if s.style.inner { n - 1 } else { (n - 1) * s.style.gap })
+    let room = std.num.max(1, limit - lines)
+    let total = sum_of(widths)
+    if total < room {
+        if s.style.mode == ColumnWidthMode.Content { return widths }
+        let extra = room - total
+        for i in 0..widths.len() { widths[i] += extra / n + (if i.to_i32() < extra % n { 1 } else { 0 }) }
+        return widths
+    }
+    if total == room || s.style.wrap == WrapMode.None { return widths }
+    let least = 1 + s.style.pad_x * 2
+    match s.style.fitter {
+        .Proportional => proportional_widths(widths, room, least),
+        .Balanced => balanced_widths(widths, room, least),
+    }
+}
+
+priv fn table_offsets(parts: [i32], outer: bool, inner: bool, gap: i32) -> Vec<i32> {
+    let at: i32 = if outer { 0 } else { -1 }
+    let out: Vec<i32> = []
+    out.push(at)
+    for i in 0..parts.len() {
+        at += parts[i] + (if i + 1 < parts.len() { if inner { 1 } else { gap } } else if outer { 1 } else { 0 })
+        out.push(at)
+    }
+    out
+}
+
+/// The index in `s.plans` of the plan for a table `width` columns wide (0 or less: as it likes).
+priv fn plan_table(mut s: TableState, width: i32) -> u64 {
+    let limit = if width > 0 && (s.style.wrap != WrapMode.None || s.style.mode == ColumnWidthMode.Full) { width } else { 0 }
+    for i in 0..s.plans.len() {
+        if s.plans[i].limit == limit { return i }
+    }
+    let plan = TablePlan { limit }
+    if s.rows > 0 && s.columns > 0 {
+        let pad = s.style.pad_x * 2
+        let natural: Vec<(i32, i32)> = Vec.with_capacity(s.cells.len())
+        let wanted: Vec<i32> = Vec.filled(s.columns, 1 + pad)
+        for i in 0..s.cells.len() {
+            let size = s.cells[i].cache.size(s.cells[i].runs, -1, s.style.wrap)
+            natural.push(size)
+            let c = i % s.columns
+            wanted[c] = std.num.max(wanted[c], std.num.max(size.0, 1) + pad)
+        }
+        plan.widths = column_widths(s, wanted, limit)
+        for r in 0..s.rows {
+            let tallest: i32 = 1
+            for c in 0..s.columns {
+                let i = r * s.columns + c
+                let inside = std.num.max(plan.widths[c] - pad, 1)
+                let rows = if s.style.wrap == WrapMode.None || natural[i].0 <= inside {
+                    natural[i].1
+                } else {
+                    s.cells[i].cache.size(s.cells[i].runs, inside, s.style.wrap).1
+                }
+                tallest = std.num.max(tallest, rows)
+            }
+            plan.heights.push(tallest + s.style.pad_y * 2)
+        }
+        plan.columns = table_offsets(plan.widths, s.style.outer, s.style.inner, s.style.gap)
+        plan.rows = table_offsets(plan.heights, s.style.outer, s.style.inner, 0)
+        plan.width = plan.columns[s.columns] + 1
+        plan.height = plan.rows[s.rows] + 1
+    }
+    if s.plans.len() >= 4 { s.plans.clear() }
+    s.plans.push(move plan)
+    s.plans.len() - 1
+}
+
+/// The size of a table that may be at most `most` columns wide (negative: no limit).
+priv fn measure_table(mut s: TableState, most: i32, clamp: bool) -> (f64, f64) {
+    let k = plan_table(mut s, if most < 0 { 0 } else { std.num.max(most, 1) })
+    let width = std.num.max(s.plans[k].width, 1)
+    if clamp && most >= 0 { width = std.num.min(width, std.num.max(most, 1)) }
+    (width.to_f64(), std.num.max(s.plans[k].height, 1).to_f64())
+}
+
+/// The character where border lines meet, by the sides they leave on: `┼`, `┬` and so on.
+priv fn border_joint(style: BorderStyle, up: bool, down: bool, left: bool, right: bool) -> u32 {
+    let corners = border_chars(style)
+    let (down_t, up_t, right_t, left_t, cross): (u32, u32, u32, u32, u32) = match style {
+        .Double => (0x2566, 0x2569, 0x2560, 0x2563, 0x256c),
+        .Heavy => (0x2533, 0x253b, 0x2523, 0x252b, 0x254b),
+        _ => (0x252c, 0x2534, 0x251c, 0x2524, 0x253c),
+    }
+    if up && down { return if left && right { cross } else if right { right_t } else { left_t } }
+    if down { return if left && right { down_t } else if right { corners.tl } else { corners.tr } }
+    if left && right { up_t } else if right { corners.bl } else { corners.br }
+}
+
+priv fn paint_grid(mut b: Buffer, x: i32, y: i32, s: TableStyle, plan: TablePlan) {
+    let clip = b.scissor()
+    let columns = plan.widths.len()
+    let rows = plan.heights.len()
+    let chars = border_chars(s.border_style)
+    let line = Cell { ch: chars.horizontal, fg: s.border_color, bg: s.border_bg }
+    let post = Cell { ch: chars.vertical, fg: s.border_color, bg: s.border_bg }
+    for r in 0..rows + 1 {
+        let at = y + plan.rows[r]
+        if at >= clip.y + clip.h { break }
+        if (if r == 0 || r == rows { s.outer } else { s.inner }) && at >= clip.y {
+            for c in 0..columns + 1 {
+                if if c == 0 || c == columns { s.outer } else { s.inner } {
+                    let ch = border_joint(s.border_style, r > 0, r < rows, c > 0, c < columns)
+                    b.set_cell(x + plan.columns[c], at, Cell { ch, fg: s.border_color, bg: s.border_bg })
+                }
+                if c == columns { break }
+                let closed = if c + 1 < columns { s.inner } else { s.outer }
+                let end = x + plan.columns[c + 1] + (if closed { 0 } else { 1 })
+                for k in std.num.max(x + plan.columns[c] + 1, clip.x)..std.num.min(end, clip.x + clip.w) { b.set_cell(k, at, line) }
+            }
+        }
+        if r == rows { break }
+        let closed = if r + 1 < rows { s.inner } else { s.outer }
+        let end = y + plan.rows[r + 1] + (if closed { 0 } else { 1 })
+        for k in std.num.max(at + 1, clip.y)..std.num.min(end, clip.y + clip.h) {
+            for c in 0..columns + 1 {
+                if if c == 0 || c == columns { s.outer } else { s.inner } { b.set_cell(x + plan.columns[c], k, post) }
+            }
+        }
+    }
+}
+
+priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
+    if culled(b, r) { return }
+    let k = plan_table(mut s, r.w)
+    b.push_scissor(r)
+    b.fill_rect(r, s.style.background)
+    if s.rows > 0 && s.columns > 0 {
+        let clip = b.scissor()
+        if s.style.show_borders { paint_grid(mut b, r.x, r.y, s.style, s.plans[k]) }
+        for row in 0..s.rows {
+            let y = r.y + s.plans[k].rows[row] + 1 + s.style.pad_y
+            let height = std.num.max(s.plans[k].heights[row] - s.style.pad_y * 2, 1)
+            if y >= clip.y + clip.h { break }
+            if y + height <= clip.y { continue }
+            for c in 0..s.columns {
+                let i = row * s.columns + c
+                let x = r.x + s.plans[k].columns[c] + 1 + s.style.pad_x
+                let width = std.num.max(s.plans[k].widths[c] - s.style.pad_x * 2, 1)
+                s.cells[i].cache.wrap(s.cells[i].runs, width, s.style.wrap)
+                let align = if c < s.style.align.len() { s.style.align[c] } else { TextAlign.Left }
+                b.push_scissor(Rect { x, y, w: width, h: height })
+                for n in 0..s.cells[i].cache.lines.len() {
+                    let at = x + align_offset(align, width, s.cells[i].cache.lines[n].width)
+                    for piece in s.cells[i].cache.lines[n].pieces {
+                        let p = piece.run
+                        at += b.draw_text(at, y + n.to_i32(), piece.text, s.cells[i].runs[p].fg, s.cells[i].runs[p].bg, s.cells[i].runs[p].attrs)
+                    }
+                }
+                b.pop_scissor()
+            }
+        }
+    }
+    b.pop_scissor()
+}
+
+/// A table of styled text, with a border grid and columns that fit the width it is given.
+pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> NodeId {
+    let state = TableState { style: table_style(options) }
+    fill_table(mut state, options.content)
+    let layout = options.layout
+    if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
+    ui.attach(parent, Node { name: options.id.clone(), layout, parent: 0, widget: Widget.Table(move state) })
+}
+
+/// Replaces a table's rows. Cells that stay the same keep their measurements.
+pub fn Ui.set_table_content(mut ui: Ui, id: NodeId, content: [Vec<Vec<Span>>]) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Table(state) => {
+            let s = move state
+            fill_table(mut s, content)
+            Widget.Table(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Replaces all of a table's options but `id` and `layout`, its content included.
+pub fn Ui.set_table_options(mut ui: Ui, id: NodeId, options: TextTableOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Table(state) => {
+            let s = move state
+            // Cells measured under another wrap mode measure again.
+            if s.style.wrap != options.wrap_mode { s.cells.clear() }
+            s.style = table_style(options)
+            fill_table(mut s, options.content)
+            Widget.Table(move s)
+        },
+        other => move other,
+    }
+}

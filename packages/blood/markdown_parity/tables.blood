@@ -1,0 +1,99 @@
+namespace markdown_parity
+
+@derive(std.Json)
+struct SpanScript { text: str, fg: str, bg: str, attrs: u64 }
+
+/// One table of `tables.ts`. -1 leaves an option out.
+@derive(std.Json)
+struct TableScript {
+    width: u64
+    height: u64
+    box: u64
+    boxed: bool
+    border: bool
+    row: bool
+    stretch: bool
+    before: bool
+    table_width: u64
+    rows: Vec<Vec<Vec<SpanScript>>>
+    again: Vec<Vec<Vec<SpanScript>>>
+    wrap: str
+    mode: str
+    fitter: str
+    align: Vec<str>
+    pad: i64
+    pad_x: i64
+    pad_y: i64
+    gap: i64
+    show: bool
+    inner: bool
+    outer: i64
+    style: str
+    border_color: str
+    border_bg: str
+    background: str
+    fg: str
+    bg: str
+    attrs: u64
+}
+
+fn table_rows(rows: [Vec<Vec<SpanScript>>]) -> Vec<Vec<Vec<opentui.Span>>> {
+    let out: Vec<Vec<Vec<opentui.Span>>> = []
+    for row in rows {
+        let cells: Vec<Vec<opentui.Span>> = []
+        for cell in row {
+            let spans: Vec<opentui.Span> = []
+            for s in cell { spans.push(opentui.Span { text: s.text.clone(), fg: s.fg.clone(), bg: s.bg.clone(), attrs: s.attrs.to_u16() }) }
+            cells.push(move spans)
+        }
+        out.push(move cells)
+    }
+    out
+}
+
+fn optional(value: i64) -> i32 { if value < 0 { opentui.UNSET } else { value.to_i32() } }
+
+fn wrap_named(name: str) -> opentui.WrapMode {
+    match name { "none" => .None, "char" => .Char, _ => .Word }
+}
+
+fn style_named(name: str) -> opentui.BorderStyle {
+    match name { "double" => .Double, "rounded" => .Rounded, "heavy" => .Heavy, _ => .Single }
+}
+
+fn draw_table(t: TableScript) -> opentui.Ui {
+    let ui = opentui.Ui.new(t.width.to_u32(), t.height.to_u32())
+    let parent = ui.root()
+    if t.boxed {
+        parent = ui.box(parent, .{ border: t.border, layout: .{
+            width: .Cells(t.box.to_f64()), flex_direction: if t.row { .Row } else { .Column },
+            align_items: if t.stretch { .Stretch } else { .FlexStart },
+        } })
+    }
+    if t.before { let _ = ui.text(parent, .{ content: "above" }) }
+    let align: Vec<opentui.TextAlign> = []
+    for a in t.align { align.push(match a { "center" => .Center, "right" => .Right, _ => .Left }) }
+    let table = ui.text_table(parent, .{
+        content: table_rows(t.rows), wrap_mode: wrap_named(t.wrap), column_width_mode: if t.mode == "full" { .Full } else { .Content },
+        column_fitter: if t.fitter == "balanced" { .Balanced } else { .Proportional }, column_alignments: align,
+        cell_padding: t.pad.to_i32(), cell_padding_x: optional(t.pad_x), cell_padding_y: optional(t.pad_y), column_gap: t.gap.to_i32(),
+        show_borders: t.show, border: t.inner, outer_border: if t.outer < 0 { .None } else { .Some(t.outer == 1) },
+        border_style: style_named(t.style), border_color: t.border_color.clone(), border_background_color: t.border_bg.clone(),
+        background_color: t.background.clone(), fg: t.fg.clone(), bg: t.bg.clone(), attributes: t.attrs.to_u16(),
+        layout: .{ width: if t.table_width > 0 { .Cells(t.table_width.to_f64()) } else { .Auto } },
+    })
+    ui.render()
+    if t.again.len() > 0 {
+        ui.set_table_content(table, table_rows(t.again))
+        ui.render()
+    }
+    ui
+}
+
+fn replay_tables(script: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let tables = std.json.decode<Vec<TableScript>>(script)?
+    for i in 0..tables.len() {
+        out.push_str("## $i\n")
+        dump(draw_table(tables[i]), mut out)
+    }
+}

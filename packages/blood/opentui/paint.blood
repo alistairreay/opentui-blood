@@ -20,7 +20,7 @@ priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
         _ => Edges {},
     }
     let leaf = match ui.nodes[i].widget {
-        .Text(_) | .Editor(_) | .Code(_) => true,
+        .Text(_) | .Editor(_) | .Code(_) | .Table(_) => true,
         _ => false,
     }
     let index = frame.boxes.len().to_u32()
@@ -73,6 +73,11 @@ priv fn Ui.measure_leaf(mut ui: Ui, i: u64, limit: f64) -> (f64, f64) {
             let (w, h) = s.cache.size(s.runs, if most < 0 { -1 } else { std.num.max(most - gutter, 1) }, s.wrap)
             size = ((w + gutter).to_f64(), h.to_f64())
             Widget.Code(move s)
+        },
+        .Table(state) => {
+            let s = move state
+            size = measure_table(mut s, most, ui.nodes[i].layout.position != Position.Absolute)
+            Widget.Table(move s)
         },
         .Editor(state) => {
             let s = move state
@@ -295,6 +300,11 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
             paint_code(mut ui.buffer, r, mut s)
             Widget.Code(move s)
         },
+        .Table(state) => {
+            let s = move state
+            paint_table(mut ui.buffer, r, mut s)
+            Widget.Table(move s)
+        },
         other => {
             ui.paint_other(r, other, focused)
             move other
@@ -304,7 +314,7 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
 
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
-        .Group | .Text(_) | .Code(_) => {},
+        .Group | .Text(_) | .Code(_) | .Table(_) => {},
         .Canvas(s) => {
             paint_canvas(mut ui.buffer, r, s.pixels)
             if focused && s.cursor is .Some((cx, cy)) && r.contains(r.x + cx, r.y + cy) && ui.buffer.scissor().contains(r.x + cx, r.y + cy) {

@@ -26,33 +26,92 @@ pub struct Run {
 /// What a cluster means to the wrapper.
 pub const GLYPH: u8 = 0
 pub const SPACE: u8 = 1
+/// Punctuation a line may end after, unless closing punctuation follows it.
 pub const PUNCT: u8 = 2
 pub const BREAK: u8 = 3
+/// A letter, digit or underscore of ASCII.
+pub const WORD: u8 = 4
+/// A Chinese, Japanese or Korean character: a line may break on either side of it.
+pub const CJK: u8 = 5
+/// Kana marks that stay with the character before them.
+pub const CJK_MARK: u8 = 6
+/// Punctuation that stays with what it closes, and that a line may end after.
+pub const CLOSE: u8 = 7
+/// A closing bracket or quote that is no reason to break.
+pub const QUOTE: u8 = 8
+
+/// Closing brackets and final quotes outside ASCII (general categories Pe and Pf).
+priv const CLOSERS: [u32; 84] = [
+    0xbb, 0xf3b, 0xf3d, 0x169c, 0x2019, 0x201d, 0x203a, 0x2046, 0x207e, 0x208e, 0x2309, 0x230b, 0x232a, 0x2769,
+    0x276b, 0x276d, 0x276f, 0x2771, 0x2773, 0x2775, 0x27c6, 0x27e7, 0x27e9, 0x27eb, 0x27ed, 0x27ef, 0x2984, 0x2986,
+    0x2988, 0x298a, 0x298c, 0x298e, 0x2990, 0x2992, 0x2994, 0x2996, 0x2998, 0x29d9, 0x29db, 0x29fd, 0x2e03, 0x2e05,
+    0x2e0a, 0x2e0d, 0x2e1d, 0x2e21, 0x2e23, 0x2e25, 0x2e27, 0x2e29, 0x2e56, 0x2e58, 0x2e5a, 0x2e5c, 0x3009, 0x300b,
+    0x300d, 0x300f, 0x3011, 0x3015, 0x3017, 0x3019, 0x301b, 0x301e, 0x301f, 0xfd3e, 0xfe18, 0xfe36, 0xfe38, 0xfe3a,
+    0xfe3c, 0xfe3e, 0xfe40, 0xfe42, 0xfe44, 0xfe48, 0xfe5a, 0xfe5c, 0xfe5e, 0xff09, 0xff3d, 0xff5d, 0xff60, 0xff63,
+]
+
+priv fn is_cjk(c: u32) -> bool {
+    (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0x20000 && c <= 0x2a6df) || (c >= 0x2a700 && c <= 0x2ee5d) || (c >= 0x2f800 && c <= 0x2fa1f)
+        || (c >= 0x3040 && c <= 0x30ff) || (c >= 0x31f0 && c <= 0x31ff) || (c >= 0xff66 && c <= 0xff9d)
+        || (c >= 0x1100 && c <= 0x11ff) || (c >= 0x3130 && c <= 0x318f) || (c >= 0xa960 && c <= 0xa97f)
+        || (c >= 0xac00 && c <= 0xd7ff)
+}
 
 pub fn break_kind(cluster: str) -> u8 {
     if cluster.len() == 0 { return GLYPH }
     let b = cluster.byte(0)
     if b == '\n' || b == '\r' { return BREAK }
-    if cluster.len() > 1 { return GLYPH }
-    if b == ' ' || b == '\t' { return SPACE }
-    if b == '-' || b == '/' || b == '\\' || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?'
-        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' { return PUNCT }
+    if b < 0x80 {
+        if std.text.is_ascii_alnum(b) || b == '_' { return WORD }
+        if cluster.len() > 1 { return GLYPH }
+        if b == ' ' || b == '\t' { return SPACE }
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' || b == '}' { return CLOSE }
+        if b == '-' || b == '/' || b == '\\' || b == '(' || b == '[' || b == '{' { return PUNCT }
+        return GLYPH
+    }
+    let c: u32 = std.text.decode_char(cluster, 0).c
+    if is_cjk(c) { return if c == 0x3099 || c == 0x309a || c == 0x30a0 || c == 0x30fb { CJK_MARK } else { CJK } }
+    if c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200b) || c == 0x202f || c == 0x205f || c == 0x3000 { return SPACE }
+    if c == 0xad || c == 0x2010 { return PUNCT }
+    if c == 0x3001 || c == 0x3002 || c == 0xff01 || c == 0xff0c || c == 0xff1a || c == 0xff1f { return CLOSE }
+    let low: u64 = 0
+    let high = CLOSERS.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if CLOSERS[mid] == c { return QUOTE }
+        if CLOSERS[mid] < c { low = mid + 1 } else { high = mid }
+    }
     GLYPH
 }
 
+/// Whether a word may end between two clusters of these kinds.
+priv fn may_break(kind: u8, next: u8) -> bool {
+    if kind == PUNCT || kind == CLOSE { return next != CLOSE && next != QUOTE }
+    if kind == CJK || kind == CJK_MARK { return next == WORD || next == CJK }
+    kind == WORD && (next == CJK || next == CJK_MARK)
+}
+
 /// Where clusters of the given widths and kinds wrap: each row's first and end index. A row
-/// ends before its newline, and a space that does not fit is dropped.
-pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode) -> Vec<(u64, u64)> {
+/// ends before its newline. Spaces that do not fit, or that would start a wrapped row, are dropped
+/// unless `keep_spaces`, as in a text field.
+pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_spaces: bool = false) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let n = widths.len()
     let start: u64 = 0
     let used: i32 = 0
     let i: u64 = 0
+    // Where the source line starts, and whether anything but indentation came since.
+    let line_start: u64 = 0
+    let inked = false
     while i < n {
         if kinds[i] == BREAK {
-            out.push((start, i))
+            // Spaces dropped at the end of a wrapped line leave no row of their own.
+            if i > start || start == line_start { out.push((start, i)) }
             i += 1
             start = i
+            line_start = i
+            inked = false
             used = 0
             continue
         }
@@ -71,25 +130,31 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode) -> Vec<
             continue
         }
         if kinds[i] == SPACE {
-            if used + widths[i] > width && i > start {
-                out.push((start, i))
+            if inked && !keep_spaces && (used == 0 || used + widths[i] > width) {
+                if used > 0 { out.push((start, i)) }
                 i += 1
                 start = i
                 used = 0
                 continue
             }
+            if used + widths[i] > width && i > start {
+                out.push((start, i))
+                start = i
+                used = 0
+            }
             used += widths[i]
             i += 1
             continue
         }
-        // A word runs to the next space or newline, or through its first punctuation mark.
+        // A word runs to the next space, newline or place inside it where a line may break.
         let end = i
         let size: i32 = 0
         while end < n && kinds[end] != SPACE && kinds[end] != BREAK {
             size += widths[end]
             end += 1
-            if kinds[end - 1] == PUNCT { break }
+            if end < n && may_break(kinds[end - 1], kinds[end]) { break }
         }
+        inked = true
         if used + size > width && used > 0 {
             out.push((start, i))
             start = i
@@ -110,7 +175,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode) -> Vec<
             i += 1
         }
     }
-    out.push((start, n))
+    if n > start || start == line_start { out.push((start, n)) }
     out
 }
 

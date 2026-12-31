@@ -138,4 +138,5 @@ priv enum Widget {
     ScrollBox { state: ScrollState }
     Font { state: FontState }
     Code { state: CodeState }
+    Table { state: TableState }
 }

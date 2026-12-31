@@ -18,6 +18,7 @@ Workspace {
         "parity3d",
         "terminal_parity",
         "media_parity",
+        "markdown_parity",
         "examples/*",
     ]
 }

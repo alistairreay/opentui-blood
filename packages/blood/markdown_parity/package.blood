@@ -1,0 +1,11 @@
+/// Replays the scripts that the `.ts` files here ran through the original text table and Markdown renderables, and
+/// prints every cell the Blood ports draw for them.
+Package {
+    name: "markdown_parity"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "markdown_parity.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+}
