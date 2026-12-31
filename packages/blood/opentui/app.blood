@@ -70,6 +70,40 @@ priv fn mouse_kind(kind: u8) -> MouseKind {
     else { .Move }
 }
 
+/// Decodes what was read from a terminal and dispatches it, for `run` and for callers with their
+/// own transport, such as an SSH channel.
+pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut Ui, Event) -> Action) -> Action {
+    loop {
+        let ev = screen.read_event(input)
+        let quit = false
+        match ev {
+            .None => break,
+            .Key { code, mods, kind, .. } => {
+                if KeyEvent.from_terminal(code, mods, kind) is .Some(key) {
+                    if view.dispatch_key(key, on) == Action.Quit { quit = true }
+                }
+            },
+            .Mouse { kind, button, col, row, .. } => {
+                view.mouse(mouse_kind(kind), button, col.to_i64().to_i32(), row.to_i64().to_i32())
+                if view.drain(on) == Action.Quit { quit = true }
+            },
+            .Paste { span } => {
+                let text = std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()])
+                let _ = view.paste(text)
+                if view.drain(on) == Action.Quit { quit = true }
+            },
+            _ => {},
+        }
+        if quit { return .Quit }
+        // The screen has already followed a resize; make the Ui match it.
+        if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
+            view.resize(size_u32(screen.cols), size_u32(screen.rows))
+            if view.drain(on) == Action.Quit { return .Quit }
+        }
+    }
+    .Continue
+}
+
 /// Opens the terminal (alternate screen, raw mode, mouse, Kitty keyboard), then renders and
 /// dispatches input until `on` returns `Quit`, Ctrl-C, or the terminal closes. Restores the
 /// terminal before returning 0, or an errno.
@@ -95,36 +129,16 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
         revision += 1
         let bytes = view.frame(mut screen, revision)
         if !host.show(mut screen, bytes) { break }
+        let extra = view.take_raw()
+        if extra.len() > 0 {
+            let out = std.bytes.Bytes.with_capacity(extra.len())
+            out.push_str(extra)
+            if !host.write(out.view_of()) { break }
+        }
         let got = host.read(screen.wait_deadline(next_tick), mut scratch)
         if got < 0 { break }
         screen.keys_from_host(host)
-        loop {
-            let ev = screen.read_event(scratch[0..got.to_u64()])
-            match ev {
-                .None => break,
-                .Key { code, mods, kind, .. } => {
-                    if KeyEvent.from_terminal(code, mods, kind) is .Some(key) {
-                        if view.dispatch_key(key, on) == Action.Quit { quit = true }
-                    }
-                },
-                .Mouse { kind, button, col, row, .. } => {
-                    view.mouse(mouse_kind(kind), button, col.to_i64().to_i32(), row.to_i64().to_i32())
-                    if view.drain(on) == Action.Quit { quit = true }
-                },
-                .Paste { span } => {
-                    let text = std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()])
-                    let _ = view.paste(text)
-                    if view.drain(on) == Action.Quit { quit = true }
-                },
-                _ => {},
-            }
-            if quit { break }
-            // The screen has already followed a resize; make the Ui match it.
-            if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
-                view.resize(size_u32(screen.cols), size_u32(screen.rows))
-                if view.drain(on) == Action.Quit { quit = true }
-            }
-        }
+        if view.feed(mut screen, scratch[0..got.to_u64()], on) == Action.Quit { quit = true }
         if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
             view.resize(size_u32(screen.cols), size_u32(screen.rows))
         }

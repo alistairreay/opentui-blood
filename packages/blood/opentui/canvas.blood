@@ -1,0 +1,83 @@
+/// OpenTUI's `FrameBufferRenderable`: a renderable you draw into yourself. Images, video, 3D
+/// scenes and embedded terminals are built on it.
+namespace opentui
+
+pub struct FrameBufferOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    /// The size to ask layout for when `layout` sets none.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Whether it can take focus, as an embedded terminal or a game does.
+    pub focusable: bool = false
+}
+
+pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) -> NodeId {
+    let layout = options.layout
+    if options.width > 0 && layout.width == Size.Auto { layout.width = cells(options.width.to_i32()) }
+    if options.height > 0 && layout.height == Size.Auto { layout.height = cells(options.height.to_i32()) }
+    let pixels = Buffer.new(options.width, options.height)
+    ui.attach(parent, Node {
+        name: options.id.clone(), layout, parent: 0, focusable: options.focusable,
+        widget: Widget.Canvas(CanvasState { pixels: move pixels }),
+    })
+}
+
+/// Draws into a frame buffer. It keeps what was drawn until it is drawn over or resized, and
+/// takes its size from layout, so draw after the first `render` or give it a size.
+pub fn Ui.draw(mut ui: Ui, id: NodeId, paint: (mut Buffer) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Canvas(state) => {
+            let s = move state
+            paint(mut s.pixels)
+            Widget.Canvas(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Queues bytes to send to the terminal after the next frame, for protocols that cells cannot
+/// carry, such as Kitty images or the OSC 52 clipboard.
+pub fn Ui.write_raw(mut ui: Ui, sequence: str) { ui.raw.push(sequence) }
+
+/// Takes the queued bytes, for a caller that writes frames itself.
+pub fn Ui.take_raw(mut ui: Ui) -> str { std.mem.replace(mut ui.raw, "") }
+
+/// Makes a canvas the size layout gave it, keeping what still fits.
+priv fn fit_canvas(mut pixels: Buffer, width: i32, height: i32) {
+    let w = std.num.max(width, 0).to_u32()
+    let h = std.num.max(height, 0).to_u32()
+    if w == pixels.width && h == pixels.height { return }
+    let next = Buffer.new(w, h)
+    next.backdrop = pixels.backdrop
+    let cols = std.num.min(w, pixels.width)
+    let rows = std.num.min(h, pixels.height)
+    for y in 0..rows {
+        for x in 0..cols { copy_cell(pixels, x, y, mut next, x.to_i32(), y.to_i32()) }
+    }
+    pixels = next
+}
+
+/// Draws the cell at `(x, y)` of `from` at `(dx, dy)` of `to`, with blending and clipping.
+pub fn copy_cell(from: Buffer, x: u32, y: u32, mut to: Buffer, dx: i32, dy: i32) {
+    let cell = from.get(x, y)
+    if cell.ch == CH_CONT { return }
+    let ch = cell.ch
+    if (ch & CH_CLUSTER) != 0 {
+        let (code, _) = to.encode(from.cell_text(cell))
+        ch = code
+    }
+    to.set_cell(dx, dy, Cell { ch, fg: cell.fg, bg: cell.bg, attrs: cell.attrs })
+}
+
+priv fn paint_canvas(mut b: Buffer, r: Rect, pixels: Buffer) {
+    b.push_scissor(r)
+    let rows = std.num.min(pixels.height, std.num.max(r.h, 0).to_u32())
+    let cols = std.num.min(pixels.width, std.num.max(r.w, 0).to_u32())
+    for y in 0..rows {
+        for x in 0..cols { copy_cell(pixels, x, y, mut b, r.x + x.to_i32(), r.y + y.to_i32()) }
+    }
+    b.pop_scissor()
+}

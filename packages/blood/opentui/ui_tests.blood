@@ -151,3 +151,28 @@ test "a scroll box without a height takes its parent's room" {
     assert frame.contains("only line")
     assert ui.rect_of(s).h == 10
 }
+
+test "a frame buffer keeps what was drawn and takes its layout size" {
+    let ui = opentui.Ui.new(12, 4)
+    let f = ui.frame_buffer(ui.root(), .{ width: 8, height: 2 })
+    ui.draw(f) { mut b =>
+        let _ = b.draw_text(1, 0, "hi 漢", opentui.WHITE, opentui.TRANSPARENT, 0)
+    }
+    assert ui.capture_char_frame().contains(" hi 漢")
+    ui.set_layout(f, .{ width: .Cells(3.0), height: .Cells(1.0) })
+    assert ui.capture_char_frame().starts_with(" hi ")
+}
+
+test "children can be reordered" {
+    let ui = opentui.Ui.new(10, 3)
+    let a = ui.text(ui.root(), .{ content: "a" })
+    let b = ui.text(ui.root(), .{ content: "b" })
+    let c = ui.text(ui.root(), .{ content: "c" })
+    ui.move_to(c, 0)
+    ui.move_to(a, 2)
+    let frame = ui.capture_char_frame()
+    assert frame.starts_with("c")
+    assert ui.children_of(ui.root()).len() == 3
+    assert ui.rect_of(b).y == 1
+    assert ui.rect_of(a).y == 2
+}

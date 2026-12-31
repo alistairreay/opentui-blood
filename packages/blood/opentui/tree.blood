@@ -80,6 +80,7 @@ pub struct Ui {
     /// Where the terminal cursor belongs, when a text field has focus.
     cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
     dragging: Option<NodeId> = Option<NodeId>.None
+    raw: str = ""
 }
 
 /// A renderer `width` by `height` cells, with an empty root that fills it.
@@ -101,14 +102,14 @@ pub fn Ui.exists(ui: Ui, id: NodeId) -> bool {
     i < ui.nodes.len() && ui.nodes[i].alive && ui.nodes[i].generation == id.generation
 }
 
-priv fn Ui.slot(ui: Ui, id: NodeId) -> Option<u64> {
+fn Ui.slot(ui: Ui, id: NodeId) -> Option<u64> {
     if ui.exists(id) { .Some(id.index.to_u64()) } else { .None }
 }
 
 priv fn id_of(ui: Ui, i: u64) -> NodeId { NodeId { index: i.to_u32(), generation: ui.nodes[i].generation } }
 
 /// Adds `node` as the last child of `parent`, or of the root if `parent` is gone.
-priv fn Ui.attach(mut ui: Ui, parent: NodeId, move node: Node) -> NodeId {
+fn Ui.attach(mut ui: Ui, parent: NodeId, move node: Node) -> NodeId {
     let p = ui.slot(parent) ?? 0
     node.parent = p.to_u32()
     let index: u64 = 0
@@ -140,6 +141,32 @@ pub fn Ui.remove(mut ui: Ui, id: NodeId) {
         ui.free.push(n.to_u32())
     }
     if ui.focused is .Some(f) && !ui.exists(f) { ui.focused = .None }
+}
+
+/// A node's children, in layout order.
+pub fn Ui.children_of(ui: Ui, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let .Some(i) = ui.slot(ui.host_of(id)) else { return out }
+    for c in ui.nodes[i].children { out.push(id_of(ui, c.to_u64())) }
+    out
+}
+
+/// Moves a node to position `at` among its siblings.
+pub fn Ui.move_to(mut ui: Ui, id: NodeId, at: u64) {
+    let .Some(i) = ui.slot(id) else { return }
+    if i == 0 { return }
+    let p = ui.nodes[i].parent.to_u64()
+    ui.nodes[p].children.retain { c => c.to_u64() != i }
+    let n = ui.nodes[p].children.len()
+    let k = std.num.min(at, n)
+    ui.nodes[p].children.push(i.to_u32())
+    let last = n
+    while last > k {
+        let before = ui.nodes[p].children[last - 1]
+        ui.nodes[p].children[last - 1] = ui.nodes[p].children[last]
+        ui.nodes[p].children[last] = before
+        last -= 1
+    }
 }
 
 /// The first node with this `id` option, in creation order.
@@ -437,7 +464,7 @@ pub fn Ui.rect_of(ui: Ui, id: NodeId) -> Rect {
     ui.nodes[i].rect
 }
 
-priv fn take_widget(mut ui: Ui, i: u64) -> Widget { std.mem.replace(mut ui.nodes[i].widget, Widget.Group) }
+fn take_widget(mut ui: Ui, i: u64) -> Widget { std.mem.replace(mut ui.nodes[i].widget, Widget.Group) }
 
 /// Replaces the text of a `Text`, `Code`, `Input`, `Textarea` or `AsciiFont`.
 pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {

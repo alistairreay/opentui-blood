@@ -156,6 +156,11 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
                 }
                 Widget.ScrollBox(move s)
             },
+            .Canvas(state) => {
+                let s = move state
+                fit_canvas(mut s.pixels, rect.w, rect.h)
+                Widget.Canvas(move s)
+            },
             .Select(state) => {
                 let s = move state
                 let per = select_item_rows(s)
@@ -298,6 +303,7 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
         .Group | .Text(_) | .Code(_) => {},
+        .Canvas(s) => paint_canvas(mut ui.buffer, r, s.pixels),
         .Box(s) => paint_box(mut ui.buffer, r, s, focused),
         .ScrollBox(s) => paint_box(mut ui.buffer, r, s.frame, focused),
         .Editor(s) => {

@@ -120,7 +120,12 @@ priv struct CodeState {
     cache: WrapCache = WrapCache {}
 }
 
+priv struct CanvasState {
+    pixels: Buffer
+}
+
 priv enum Widget {
+    Canvas { state: CanvasState }
     Group
     Box { state: BoxState }
     Text { state: TextState }
