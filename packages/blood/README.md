@@ -93,6 +93,8 @@ Package {
 - `plugins/`: slots that plugins fill, and the slot tree. Plugins are compiled in; Blood cannot load code at run time.
 - `render` and `frame` redo only what changed since the last call: nothing, a text's rows, the painting, or layout and
   painting. `Ui.touch` forces all of it. `retained/` checks this against full redraws over random changes.
+  Truecolour full-screen frames go to the terminal through OpenTUI's own kind of writer (`opentui/output.blood`);
+  others through Blood's `terminal` package.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; [`bench/`](bench/README.md) times both.
   `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
 

@@ -116,7 +116,8 @@ fn change(mut s: Side, mut seed: u64, light: bool) -> u64 {
         },
         5 => {
             let id = any(mut seed, s.ids.texts)
-            let spans = [opentui.Span { text: words(mut seed), fg: color(mut seed), attrs: (v % 8).to_u16() }, opentui.Span { text: "!", bg: color(mut seed) }]
+            let spans = [opentui.Span { text: words(mut seed), fg: color(mut seed), attrs: (v % 8).to_u16() },
+                opentui.Span { text: "!", bg: color(mut seed), link: if v % 3 == 0 { "" } else { "https://example.com/${v % 3}" } }]
             s.view.set_spans(id, spans)
         },
         6 => { s.view.background = opentui.parse_color(color(mut seed)) },
@@ -195,9 +196,78 @@ fn difference(a: Side, b: Side) -> str {
     for id in a.ids.texts {
         if a.view.rect_of(id) != b.view.rect_of(id) { return "rect ${a.view.rect_of(id)} and ${b.view.rect_of(id)}" }
     }
-    let left = a.term.format_vt(0)
-    let right = b.term.format_vt(0)
-    if left != right { return "terminals:\n${a.term.format_plain(0)}\n---\n${b.term.format_plain(0)}" }
+    ""
+}
+
+fn same_color(shown: vt.Color, want: opentui.Rgba) -> bool {
+    match shown {
+        .Default => want.a == 0,
+        .Rgb { r, g, b } => want.a != 0 && r == want.r && g == want.g && b == want.b,
+        .Indexed(_) => false,
+    }
+}
+
+fn attributes(style: vt.Style) -> u16 {
+    let out: u16 = 0
+    if style.has_attr(vt.ATTR_BOLD) { out |= opentui.BOLD }
+    if style.has_attr(vt.ATTR_DIM) { out |= opentui.DIM }
+    if style.has_attr(vt.ATTR_ITALIC) { out |= opentui.ITALIC }
+    if !(style.underline() is .None) { out |= opentui.UNDERLINE }
+    if style.has_attr(vt.ATTR_BLINK) { out |= opentui.BLINK }
+    if style.has_attr(vt.ATTR_REVERSE) { out |= opentui.INVERSE }
+    if style.has_attr(vt.ATTR_HIDDEN) { out |= opentui.HIDDEN }
+    if style.has_attr(vt.ATTR_STRIKE) { out |= opentui.STRIKETHROUGH }
+    out
+}
+
+/// Where the terminal differs from the buffer it was meant to show, or an empty string.
+fn astray(s: Side, colors: bool) -> str {
+    let cursor = s.term.cursor()
+    let width = s.view.buffer.width
+    let height = s.view.buffer.height
+    let want_cursor: Option<(u32, u32)> = .None
+    if s.view.cursor_position() is .Some((x, y)) {
+        if x >= 0 && y >= 0 {
+            let cx = x.to_u32()
+            let cy = y.to_u32()
+            if cx < width && cy < height { want_cursor = .Some((cx, cy)) }
+        }
+    }
+    if want_cursor is .Some((x, y)) {
+        if !cursor.visible || cursor.col != x.to_u64() || cursor.row != y.to_u64() { return "cursor at ${cursor.col},${cursor.row}, wanted $x,$y" }
+    } else if cursor.visible {
+        return "a cursor shows where there is none"
+    }
+    for y in 0..s.view.buffer.height {
+        for x in 0..s.view.buffer.width {
+            let want = s.view.buffer.get(x, y)
+            let shown = s.term.cell(y.to_u64(), x.to_u64())
+            if shown.width() is .WideTail { continue }
+            let style = s.term.style_at(y.to_u64(), x.to_u64())
+            let text = match shown.content() {
+                .Grapheme(_) => s.term.grapheme_at(y.to_u64(), x.to_u64()),
+                _ => {
+                    let code = shown.codepoint()
+                    let t = ""
+                    opentui.push_scalar(mut t, if code == 0 { ' ' } else { code })
+                    t
+                },
+            }
+            let meant = if want.ch == 0 || want.ch == opentui.CH_CONT { " " } else { s.view.buffer.cell_text(want) }
+            // A tab or other control character is shown as a space.
+            if meant.len() == 1 && meant.byte(0) < 0x20 { meant = " " }
+            if text != meant { return "text at $x,$y: '$text' for '$meant'" }
+            if !colors { continue }
+            let attrs = want.attrs & 0xff
+            if attributes(style) != attrs { return "attributes at $x,$y" }
+            let blank = meant == " " && (attrs & (opentui.UNDERLINE | opentui.INVERSE | opentui.STRIKETHROUGH)) == 0
+            if !blank && !same_color(style.fg(), want.fg) { return "foreground at $x,$y of '$text': ${style.fg()} for ${want.fg}" }
+            if !same_color(style.bg(), want.bg) { return "background at $x,$y: ${style.bg()} for ${want.bg}" }
+            let url = s.view.buffer.link_of(want)
+            if shown.has_hyperlink() != (url.len() > 0) { return "link at $x,$y" }
+            if s.term.hyperlink_at(y.to_u64(), x.to_u64()) is .Some(h) && h.uri != url { return "link to ${h.uri} at $x,$y, wanted $url" }
+        }
+    }
     ""
 }
 
@@ -222,6 +292,10 @@ fn run(first: u64, rounds: u64, steps: u64, light: bool) needs { std.test.Assert
             show(mut a)
             b.view.touch()
             show(mut b)
+            let wrong = astray(a, true)
+            std.test.assert_msg(wrong.len() == 0, "round $round step $step: $wrong\nchanges:$log")
+            let other = astray(b, true)
+            std.test.assert_msg(other.len() == 0, "round $round step $step, redrawn: $other\nchanges:$log")
             let found = difference(a, b)
             std.test.assert_msg(found.len() == 0, "round $round step $step: $found\nchanges:$log")
         }
@@ -234,4 +308,58 @@ test "redrawing only what changed matches redrawing everything" {
 
 test "redrawing only the changed rows and sizes matches redrawing everything" {
     run(1000, 120, 60, true)
+}
+
+/// The frames of one view through everything that makes the writer start again: a new size, a
+/// terminal with fewer colours (which the terminal package writes) and back, and something else
+/// having written to the screen.
+fn switching(round: u64, steps: u64) needs { std.test.Asserts } {
+    let s = side()
+    let seed = round * 104_729 + 3
+    let log = ""
+    for step in 0..steps {
+        let kind = change(mut s, mut seed, step % 3 != 0)
+        log.push(" $kind")
+        let event = pick(mut seed, 12)
+        if event == 0 {
+            let cols = 40 + pick(mut seed, 40).to_u32()
+            let rows = 16 + pick(mut seed, 16).to_u32()
+            s.view.resize(cols, rows)
+            s.screen.fit(cols.to_u16(), rows.to_u16())
+            s.term.resize(rows.to_u64(), cols.to_u64())
+            log.push(" resize")
+        } else if event == 1 {
+            s.screen.look.depth = if s.screen.look.depth == std.sys.ColorDepth.Truecolor { std.sys.ColorDepth.C256 } else { std.sys.ColorDepth.Truecolor }
+            log.push(" depth")
+        } else if event == 2 {
+            s.term.feed_str("\x1b[0;41m\x1b[2Jsomething else\x1b[?25h")
+            terminal.redraw(mut s.screen.grid, mut s.screen.enc)
+            log.push(" scrawl")
+        }
+        show(mut s)
+        let wrong = astray(s, s.screen.look.depth == std.sys.ColorDepth.Truecolor)
+        std.test.assert_msg(wrong.len() == 0, "round $round step $step: $wrong\nchanges:$log")
+    }
+}
+
+test "the terminal matches the buffer through resizes, colour depths and outside writes" {
+    for round in 0..40u64 { switching(round, 60) }
+}
+
+fn link_shown(s: Side) -> str {
+    match s.term.hyperlink_at(0, 0) {
+        .Some(h) => h.uri.clone(),
+        .None => "",
+    }
+}
+
+test "a link that changes under the same text is rewritten" {
+    let s = side()
+    let text = s.view.text(s.view.root(), .{ content: "here", layout: .{ position: .Absolute, top: .Cells(0.0), left: .Cells(0.0) }, z_index: 9 })
+    for url in ["https://example.com/a", "https://example.com/b", "", "https://example.com/a"] {
+        let spans = [opentui.Span { text: "here", link: url.clone() }]
+        s.view.set_spans(text, spans)
+        show(mut s)
+        assert link_shown(s) == url
+    }
 }

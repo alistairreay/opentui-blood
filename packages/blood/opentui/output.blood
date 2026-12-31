@@ -1,0 +1,368 @@
+/// OpenTUI's own terminal writer, after `prepareRenderFrame` in `packages/native/src/renderer.zig`: it
+/// compares the buffer with what the terminal shows and writes the difference straight into
+/// `screen.out`, without going through the terminal package's grid. It takes truecolour, full-screen
+/// frames; `Ui.present_frame` leaves everything else to the grid.
+namespace opentui
+
+/// What the terminal shows, as far as this writer knows.
+struct Output {
+    cells: Vec<Cell> = []
+    /// The URLs the link slots of `cells` stand for.
+    links: Vec<str> = []
+    cols: u32 = 0
+    rows: u32 = 0
+    revision: u64 = 0
+    /// Whether the terminal holds `cells`; false after anything else wrote frames.
+    live: bool = false
+    /// The style the terminal was left in.
+    pen: Pen = Pen {}
+    /// Where the cursor was left, when it shows.
+    cursor: Option<(u32, u32)> = Option<(u32, u32)>.None
+}
+
+/// Marks the screen's last frame as one of this writer's, so that a resize or a repaint asked for by
+/// the terminal package shows as a different stamp.
+priv const OUR_STAMP: u32 = 0x0701_00d1
+
+/// A cell no buffer holds, for places whose content on the terminal is not known.
+priv const UNKNOWN_CH: u32 = 0x2000_0000
+
+/// Attribute bits the terminal is told about; higher ones are markers of the renderables' own.
+priv const SHOWN_ATTRS: u16 = 0xff
+
+/// The style and place the terminal is in while a frame is written.
+priv struct Pen {
+    styled: bool = false
+    fg: Rgba = WHITE
+    bg: Rgba = BLACK
+    attrs: u16 = 0
+    placed: bool = false
+    x: u32 = 0
+    y: u32 = 0
+    link: str = ""
+}
+
+/// Whether frames for `screen` can be written directly.
+fn Ui.writes_direct(ui: Ui, screen: terminal.Screen) -> bool {
+    screen.inline == 0 && !screen.enc.inline && !screen.enc.explicit_width && !screen.enc.rows_clamped
+        && screen.look.depth == std.sys.ColorDepth.Truecolor
+        && screen.cols.to_u32() == ui.buffer.width && screen.rows.to_u32() == ui.buffer.height
+}
+
+priv fn csi(mut out: std.bytes.Bytes) {
+    out.push_byte(0x1b)
+    out.push_byte('[')
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, n: u32) {
+    if n >= 100 { out.push_byte('0' + (n / 100 % 10).to_u8()) }
+    if n >= 10 { out.push_byte('0' + (n / 10 % 10).to_u8()) }
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
+/// Puts the cursor at `(x, y)`, where `x` and `y` may be up to 999.
+priv fn move_to(mut out: std.bytes.Bytes, mut pen: Pen, x: u32, y: u32) {
+    csi(mut out)
+    if pen.placed && pen.y == y && x > pen.x {
+        if x - pen.x > 1 { push_number(mut out, x - pen.x) }
+        out.push_byte('C')
+    } else {
+        push_number(mut out, y + 1)
+        if x > 0 {
+            out.push_byte(';')
+            push_number(mut out, x + 1)
+        }
+        out.push_byte('H')
+    }
+    pen.placed = true
+    pen.x = x
+    pen.y = y
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, c: Rgba, base: u8) {
+    out.push_byte(base)
+    if c.a == 0 {
+        out.push_byte('9')
+        return
+    }
+    out.push_byte('8')
+    out.push_byte(';')
+    out.push_byte('2')
+    out.push_byte(';')
+    push_number(mut out, c.r.to_u32())
+    out.push_byte(';')
+    push_number(mut out, c.g.to_u32())
+    out.push_byte(';')
+    push_number(mut out, c.b.to_u32())
+}
+
+/// Whether a space with `attrs` looks the same in any foreground.
+@inline
+priv fn ignores_fg(attrs: u16) -> bool { (attrs & (UNDERLINE | INVERSE | STRIKETHROUGH)) == 0 }
+
+@inline
+priv fn same_color(a: Rgba, b: Rgba) -> bool { a == b || (a.a == 0 && b.a == 0) }
+
+/// Changes the pen to draw `cell`, writing only what differs. `blank` cells need no foreground.
+@inline(always)
+priv fn set_style(mut out: std.bytes.Bytes, mut pen: Pen, fg: Rgba, bg: Rgba, attrs: u16, blank: bool) {
+    if pen.styled && pen.attrs == attrs && pen.bg == bg && (blank || pen.fg == fg) && (!blank || ignores_fg(attrs) || pen.fg == fg) { return }
+    change_style(mut out, mut pen, fg, bg, attrs, blank)
+}
+
+priv fn change_style(mut out: std.bytes.Bytes, mut pen: Pen, fg: Rgba, bg: Rgba, attrs: u16, blank: bool) {
+    let reset = !pen.styled || pen.attrs != attrs
+    let new_fg = reset || (!(blank && ignores_fg(attrs)) && !same_color(pen.fg, fg))
+    let new_bg = reset || !same_color(pen.bg, bg)
+    if !new_fg && !new_bg { return }
+    csi(mut out)
+    if reset {
+        out.push_byte('0')
+        let codes: [u8; 8] = ['1', '2', '3', '4', '5', '7', '8', '9']
+        for i in 0..8u16 {
+            if (attrs & (1u16 << i)) != 0 {
+                out.push_byte(';')
+                out.push_byte(codes[i.to_u64()])
+            }
+        }
+        out.push_byte(';')
+    }
+    if new_fg {
+        push_color(mut out, fg, '3')
+        pen.fg = fg
+        if new_bg { out.push_byte(';') }
+    }
+    if new_bg {
+        push_color(mut out, bg, '4')
+        pen.bg = bg
+    }
+    out.push_byte('m')
+    pen.styled = true
+    pen.attrs = attrs
+}
+
+/// A link's OSC 8 `id`, the same for one URL, so that cells written at different times are one link.
+priv fn link_id(url: str) -> u32 {
+    let hash: u32 = 0x811c_9dc5
+    let bytes: [u8] = url
+    for byte in bytes { hash = (hash ^ byte.to_u32()).wrapping_mul(0x0100_0193) }
+    (hash >> 1) | 1
+}
+
+/// Opens or closes the hyperlink so that it is `url`.
+priv fn set_link_url(mut out: std.bytes.Bytes, mut pen: Pen, url: str) {
+    if url == pen.link { return }
+    if url.len() == 0 { terminal.write_link_close(mut out) } else { terminal.write_link_open(mut out, link_id(url), url) }
+    pen.link = url.clone()
+}
+
+/// Whether `text` could be taken for anything but text by a terminal.
+priv fn hazardous(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let c: u32 = next.c
+        if c < 0x20 || std.text.is_term_hazard(c) && c != 0x200d { return true }
+        at += next.len
+    }
+    false
+}
+
+/// Whether the terminal shows `new` where it already shows `old`.
+priv fn Output.shows(o: Output, old: Cell, new: Cell, links: Vec<str>) -> bool {
+    if old.ch != new.ch || (old.attrs & SHOWN_ATTRS) != (new.attrs & SHOWN_ATTRS) || !same_color(old.bg, new.bg) { return false }
+    if !same_color(old.fg, new.fg) && !(new.ch == ' ' && ignores_fg(new.attrs)) { return false }
+    if old.link == 0 && new.link == 0 { return true }
+    url_of(o.links, old.link) == url_of(links, new.link)
+}
+
+priv fn url_of(links: Vec<str>, slot: u16) -> str {
+    let i = slot.to_u64()
+    if i == 0 || i > links.len() { "" } else { links[i - 1].clone() }
+}
+
+/// Columns from `x` to the end of the row, all spaces in the same background with nothing to see.
+priv fn Ui.blank_run(ui: Ui, x: u32, y: u32) -> u32 {
+    let first = ui.buffer.get(x, y)
+    let at = x
+    while at < ui.buffer.width {
+        let c = ui.buffer.get(at, y)
+        if c.ch != ' ' || c.link != 0 || !same_color(c.bg, first.bg) || !ignores_fg(c.attrs & SHOWN_ATTRS) || (c.attrs & SHOWN_ATTRS) != (first.attrs & SHOWN_ATTRS) { break }
+        at += 1
+    }
+    at - x
+}
+
+/// Writes the changed cells of row `y`.
+priv fn Ui.write_row(ui: Ui, mut o: Output, mut out: std.bytes.Bytes, mut pen: Pen, y: u32, bce: bool) -> u64 {
+    let w = ui.buffer.width
+    let base = y.to_u64() * w.to_u64()
+    let x: u32 = 0
+    let drawn: u64 = 0
+    let blanks_end: u32 = 0
+    while x < w {
+        let i = base + x.to_u64()
+        let cell = ui.buffer.cells[i]
+        // The right half of a wide cell is drawn by its left one, in the left one's style.
+        let wide = x + 1 < w && ui.buffer.cells[i + 1].ch == CH_CONT
+        // Most cells are bit for bit what was written last time.
+        if (o.cells[i] == cell && cell.link == 0) || o.shows(o.cells[i], cell, ui.buffer.links) {
+            x += 1
+            continue
+        }
+        let attrs = cell.attrs & SHOWN_ATTRS
+        let ch = cell.ch
+        if !(pen.placed && pen.x == x && pen.y == y) { move_to(mut out, mut pen, x, y) }
+        if x >= blanks_end && ch == ' ' && cell.link == 0 && ignores_fg(attrs) && (bce || cell.bg.a == 0) {
+            let run = ui.blank_run(x, y)
+            // A short run is not measured again from its next cell.
+            blanks_end = x + run
+            // Erasing is shorter than printing this many spaces.
+            if run >= 8 {
+                set_link_url(mut out, mut pen, "")
+                set_style(mut out, mut pen, cell.fg, cell.bg, attrs, true)
+                csi(mut out)
+                if x + run == w {
+                    out.push_byte('K')
+                } else {
+                    push_number(mut out, run)
+                    out.push_byte('X')
+                }
+                for k in 0..run { o.cells[base + (x + k).to_u64()] = ui.buffer.get(x + k, y) }
+                drawn += run.to_u64()
+                x += run
+                continue
+            }
+        }
+        if cell.link != 0 || pen.link.len() != 0 { set_link_url(mut out, mut pen, url_of(ui.buffer.links, cell.link)) }
+        set_style(mut out, mut pen, cell.fg, cell.bg, attrs, ch == ' ')
+        let step: u32 = 1
+        if ch < 0x7f {
+            out.push_byte(if ch < 0x20 { ' ' } else { ch.to_u8() })
+        } else if (ch & CH_CLUSTER) != 0 {
+            let text = ui.buffer.cell_text(cell)
+            step = if wide { 2 } else { 1 }
+            if hazardous(text) {
+                for _ in 0..step { out.push_byte(' ') }
+            } else {
+                out.push_str(text)
+            }
+            // Terminals disagree on how wide a cluster is, so say where the next cell goes.
+            pen.placed = false
+        } else if ch == CH_CONT || ch < 0xa0 || std.text.is_term_hazard(ch) {
+            // A right half with no left one, or something that is not text.
+            out.push_byte(' ')
+        } else {
+            let _ = out.push_scalar(ch)
+            step = if wide { 2 } else { 1 }
+            // Box drawing and blocks are one column everywhere; other characters may not be.
+            if !(ch >= 0x2500 && ch < 0x25a0) { pen.placed = false }
+        }
+        o.cells[base + x.to_u64()] = cell
+        if step == 2 { o.cells[base + x.to_u64() + 1] = ui.buffer.get(x + 1, y) }
+        drawn += 1
+        x += step
+        // Past the last column terminals differ on where the cursor is.
+        if x >= w { pen.placed = false } else if pen.placed { pen.x = x }
+    }
+    drawn
+}
+
+/// Writes what the terminal needs to show the rendered buffer into `screen.out`, and returns its length.
+fn Ui.write_frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
+    terminal.encoder_follow(mut screen.enc, screen.look)
+    let o = std.mem.replace(mut ui.output, Output {})
+    let w = ui.buffer.width
+    let h = ui.buffer.height
+    let held = o.live && o.cols == w && o.rows == h && screen.enc.pen_known && !screen.enc.pal_dirty && !screen.enc.depth_dirty
+        && screen.drawn is .Some(d) && d.ground == OUR_STAMP && d.rev == o.revision
+    if !held {
+        let unknown = Cell { ch: UNKNOWN_CH, fg: WHITE, bg: BLACK }
+        o.cells = Vec.filled(w.to_u64() * h.to_u64(), unknown)
+        o.cursor = .None
+        o.pen = Pen {}
+        screen.enc.cursor_known = false
+    }
+    // A write to the buffer since `render`, by a frame handler say, could be on any row.
+    let narrow = held && !ui.buffer.scribbled
+    let from = if narrow { ui.unshown_from } else { 0 }
+    let to = if narrow { std.num.min(ui.unshown_to, h) } else { h }
+
+    let out = std.mem.replace(mut screen.out, std.bytes.Bytes.new())
+    out.clear()
+    let sync = screen.enc.sync
+    if sync { terminal.write_private_mode(mut out, 2026, true) }
+    let empty = out.len()
+    let pen = std.mem.replace(mut o.pen, Pen {})
+    // Something else may have moved the cursor since, so the first move says where it goes.
+    pen.placed = false
+    let cells: u64 = 0
+    if from < to {
+        for y in from..to { cells += ui.write_row(mut o, mut out, mut pen, y, screen.enc.bce) }
+    }
+    set_link_url(mut out, mut pen, "")
+
+    let cursor: Option<(u32, u32)> = if ui.cursor is .Some((cx, cy)) && cx >= 0 && cy >= 0 && cx.to_u32() < w && cy.to_u32() < h {
+        .Some((cx.to_u32(), cy.to_u32()))
+    } else {
+        .None
+    }
+    let wrote = out.len() != empty
+    if cursor is .Some((cx, cy)) {
+        if wrote || cursor != o.cursor || !screen.enc.cursor_known {
+            move_to(mut out, mut pen, cx, cy)
+        }
+        if !screen.enc.cursor_known || !screen.enc.cursor_shown { terminal.write_private_mode(mut out, 25, true) }
+        screen.enc.cursor_shown = true
+    } else {
+        if !screen.enc.cursor_known || screen.enc.cursor_shown { terminal.write_private_mode(mut out, 25, false) }
+        screen.enc.cursor_shown = false
+    }
+
+    if out.len() == empty {
+        out.clear()
+    } else if sync {
+        terminal.write_private_mode(mut out, 2026, false)
+    }
+    let n = out.len()
+    screen.out = move out
+
+    screen.enc.cursor_known = true
+    // `pen_known` stays true until something else makes the terminal package forget what it holds.
+    screen.enc.pen_known = true
+    screen.enc.pos_known = false
+    screen.enc.pal_dirty = false
+    screen.enc.depth_dirty = false
+    screen.enc.stats.cells += cells
+    screen.dirty = false
+    screen.drawn = .Some(terminal.Drawn { rev: revision, look: 0, hover: .None, ground: OUR_STAMP })
+
+    o.links = ui.buffer.links.clone()
+    o.cols = w
+    o.rows = h
+    o.revision = revision
+    o.live = true
+    o.cursor = cursor
+    o.pen = move pen
+    ui.output = move o
+    ui.unshown_from = 0
+    ui.unshown_to = 0
+    ui.shown_revision = 0
+    n
+}
+
+/// Puts the rendered buffer on `screen` and returns how many bytes of `screen.out` show it.
+fn Ui.present_frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
+    if ui.writes_direct(screen) { return ui.write_frame(mut screen, revision) }
+    ui.leave_direct(mut screen)
+    ui.update_screen(mut screen, revision)
+    screen.present(revision)
+}
+
+/// Hands the terminal back to the grid: its idea of what the terminal shows is out of date.
+fn Ui.leave_direct(mut ui: Ui, mut screen: terminal.Screen) {
+    if !ui.output.live { return }
+    ui.output.live = false
+    ui.shown_revision = 0
+    terminal.redraw(mut screen.grid, mut screen.enc)
+}

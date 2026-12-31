@@ -153,6 +153,8 @@ pub struct Ui {
     /// The rows painted since `frame` last showed the buffer, `unshown_from..unshown_to`.
     unshown_from: u32 = 0
     unshown_to: u32 = 0
+    /// What `output.blood` has put on the terminal.
+    output: Output = Output {}
     /// The revision and size of the screen that holds the last frame shown, to copy only new rows.
     shown_revision: u64 = 0
     shown_cols: u16 = 0

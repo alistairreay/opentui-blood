@@ -374,6 +374,24 @@ pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: 
         let code: u32 = 0
         let width: i32 = 1
         let next = at + 1
+        if direct && first >= 0x20 && first < 0x7f && x + col >= clip.x {
+            // As many ASCII characters as fit before the clip, `max_width` and anything else.
+            let room = std.num.min(clip.x + clip.w - x - col, max_width - col)
+            let ux = (x + col).to_u32()
+            let slot = row_start + ux.to_u64()
+            let k: u64 = 0
+            while at + k < n && k.to_i64() < room.to_i64() {
+                let c = bytes[at + k]
+                if c < 0x20 || c >= 0x7f || (at + k + 1 < n && bytes[at + k + 1] >= 0x80) { break }
+                if !b.write_narrow(ux + k.to_u32(), slot + k, Cell { ch: c.to_u32(), fg, bg, attrs, link }) { break }
+                k += 1
+            }
+            if k > 0 {
+                at += k
+                col += k.to_u32().to_i32()
+                continue
+            }
+        }
         if first < 0x80 && (at + 1 >= n || bytes[at + 1] < 0x80) {
             code = if first < 0x20 || first == 0x7f { ' ' } else { first.to_u32() }
         } else {
@@ -388,13 +406,6 @@ pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: 
         if width == 0 { continue }
         if col + width > max_width { break }
         if x + col >= clip.x + clip.w { break }
-        if direct && code < 0x80 && x + col >= clip.x {
-            let ux = (x + col).to_u32()
-            if b.write_narrow(ux, row_start + ux.to_u64(), Cell { ch: code, fg, bg, attrs, link }) {
-                col += width
-                continue
-            }
-        }
         if width == 2 && (x + col + 1 >= clip.x + clip.w || x + col < clip.x) {
             b.set_cell(x + col, y, Cell { ch: ' ', fg, bg, attrs, link })
             b.set_cell(x + col + 1, y, Cell { ch: ' ', fg, bg, attrs, link })

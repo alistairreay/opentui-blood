@@ -52,7 +52,7 @@ pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) { ui.copy_rows(mut grid,
 
 /// Copies only the rows painted since the last frame shown on `screen`. `revision` is the one the
 /// frame is about to be presented with; a screen that last showed something else gets every row.
-priv fn Ui.update_screen(mut ui: Ui, mut screen: terminal.Screen, revision: u64) {
+fn Ui.update_screen(mut ui: Ui, mut screen: terminal.Screen, revision: u64) {
     // A write to the buffer since `render`, by a frame handler say, could be on any row.
     let held = !ui.buffer.scribbled && screen.cols == ui.shown_cols && screen.rows == ui.shown_rows
         && screen.drawn is .Some(d) && d.rev == ui.shown_revision
@@ -132,8 +132,7 @@ priv fn Ui.copy_rows(view: Ui, mut grid: terminal.Grid, from: u32, to: u32) {
 pub fn Ui.frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
     ui.render()
     ui.paint_debug_overlay()
-    ui.update_screen(mut screen, revision)
-    screen.present(revision)
+    ui.present_frame(mut screen, revision)
 }
 
 /// Asks `run` for one `Event.Tick` this many milliseconds from now, for what moves only at times and
@@ -372,20 +371,17 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
         }
         let called = std.perf.now_ns()
         view.paint_debug_overlay()
-        if split {
-            view.present_into(mut screen.grid)
-            view.shown_revision = 0
-        } else {
-            view.update_screen(mut screen, revision)
-        }
         let cells = screen.enc.stats.cells + screen.enc.stats.erase_cells + screen.enc.stats.rep_cells
         let encoded: u64 = 0
         if split {
+            view.leave_direct(mut screen)
+            view.present_into(mut screen.grid)
+            view.shown_revision = 0
             let (went, at) = view.show_split(mut host, mut screen, revision)
             if !went { break }
             encoded = at
         } else {
-            let bytes = screen.present(revision)
+            let bytes = view.present_frame(mut screen, revision)
             encoded = std.perf.now_ns()
             if !host.show(mut screen, bytes) { break }
         }
