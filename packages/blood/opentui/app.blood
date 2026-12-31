@@ -31,6 +31,9 @@ priv fn terminal_attr(attrs: u16) -> terminal.Attr {
 pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) {
     let w = ui.buffer.width
     let h = ui.buffer.height
+    // The grid's slots for the buffer's links.
+    let slots: Vec<u64> = []
+    for url in ui.buffer.links { slots.push(terminal.link_slot(mut grid, url)) }
     for y in 0..h {
         for x in 0..w {
             let cell = ui.buffer.get(x, y)
@@ -41,6 +44,10 @@ pub fn Ui.present_into(ui: Ui, mut grid: terminal.Grid) {
                 terminal.put_grapheme(mut grid, x.to_u64(), y.to_u64(), text, style)
             } else {
                 terminal.put_char(mut grid, x.to_u64(), y.to_u64(), std.text.Char(cell.ch), style)
+            }
+            let link = cell.link.to_u64()
+            if link > 0 && link <= slots.len() {
+                terminal.set_link(mut grid, x.to_u64(), y.to_u64(), ui.buffer.ch_width(cell.ch).to_u64(), slots[link - 1])
             }
         }
     }
@@ -72,10 +79,10 @@ priv fn mouse_kind(kind: u8) -> MouseKind {
     else { .Move }
 }
 
-/// Copies what the terminal can do from `screen` and queues `Event.Capabilities` if its graphics
-/// changed. The first call always queues it.
+/// Copies what the terminal can do from `screen` and queues `Event.Capabilities` if its graphics or
+/// links changed. The first call always queues it.
 pub fn Ui.sync_caps(mut view: Ui, screen: terminal.Screen) -> bool {
-    if view.caps is .Some(old) && old.kitty_graphics == screen.caps.kitty_graphics && old.sixel == screen.caps.sixel
+    if view.caps is .Some(old) && old.kitty_graphics == screen.caps.kitty_graphics && old.sixel == screen.caps.sixel && old.osc8 == screen.caps.osc8
         && old.kind == screen.caps.kind && old.from_xtversion == screen.caps.from_xtversion { return false }
     view.caps = .Some(screen.caps.clone())
     view.events.push(Event.Capabilities)

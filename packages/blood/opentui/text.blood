@@ -13,6 +13,8 @@ pub struct Span {
     pub fg: str = ""
     pub bg: str = ""
     pub attrs: u16 = 0
+    /// Where the text links to (OSC 8), in terminals that can.
+    pub link: str = ""
 }
 
 /// A span with its colours resolved.
@@ -21,6 +23,7 @@ pub struct Run {
     pub fg: Rgba
     pub bg: Rgba
     pub attrs: u16 = 0
+    pub link: str = ""
 }
 
 /// What a cluster means to the wrapper.

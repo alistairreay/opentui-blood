@@ -1,19 +1,19 @@
 // Draws Markdown documents with the original, streamed in chunks, and writes every cell of every frame.
 // Usage: bun docs.ts <output folder> <corpus.json> [seed] [count], from a folder with @opentui/core 0.9.19 installed.
-// The corpus is packages/core/src/renderables/markdown.conformance.json. With a seed, random documents follow it.
+// The corpus is packages/core/src/renderables/markdown.conformance.json. With a seed, random documents are drawn instead.
 import { readFileSync, writeFileSync } from "node:fs"
 import { core, dump, random, testing } from "./dump.ts"
 
 const [out, corpusPath, seedText, countText] = process.argv.slice(2)
 const corpus = JSON.parse(readFileSync(corpusPath!, "utf8"))
 
-type Case = { name: string; chunks: string[]; streaming: boolean; conceal: boolean; math: boolean; width: number; columns: boolean }
+type Case = { name: string; chunks: string[]; streaming: boolean; conceal: boolean; math: boolean; width: number; columns: boolean; links: boolean }
 const cases: Case[] = []
 if (!seedText) {
   for (const [name, source] of corpus.rows) {
     // The original highlights few languages without its downloads: leave out those only Blood's highlighter knows.
     const chunks = source.map((chunk: string) => chunk.replace(/(`{3}|~{3})(python|rust|sh)\b/g, "$1text"))
-    const base = { name, conceal: !name.startsWith("source "), math: name.startsWith("math "), width: 60, columns: false }
+    const base = { name, conceal: !name.startsWith("source "), math: name.startsWith("math "), width: 60, columns: false, links: false }
     cases.push({ ...base, chunks, streaming: chunks.length > 1 })
     if (chunks.length === 1) {
       cases.push({ ...base, name: `${name} (shown)`, chunks, streaming: false, conceal: false })
@@ -22,6 +22,7 @@ if (!seedText) {
       const parts: string[] = []
       for (let i = 0; i < points.length; i += size) parts.push(points.slice(i, i + size).join(""))
       cases.push({ ...base, name: `${name} (streamed)`, chunks: parts, streaming: true })
+      cases.push({ ...base, name: `${name} (linked)`, chunks: parts, streaming: true, links: true })
     }
   }
 } else {
@@ -67,7 +68,7 @@ if (!seedText) {
     const points = [...text]
     if (streaming) for (let at = 0; at < points.length; ) { const n = int(1, 40); chunks.push(points.slice(at, at + n).join("")); at += n }
     else chunks.push(text)
-    cases.push({ name: `random ${i}`, chunks, streaming, conceal: chance(0.8), math: false, width: int(20, 100), columns: chance(0.3) })
+    cases.push({ name: `random ${i}`, chunks, streaming, conceal: chance(0.8), math: false, width: int(20, 100), columns: chance(0.3), links: chance(0.5) })
   }
 }
 
@@ -75,6 +76,7 @@ const { theme } = corpus
 const log: string[] = []
 for (const c of cases) {
   const { renderer, renderOnce, captureSpans } = await testing.createTestRenderer({ width: c.width, height: 60 })
+  testing.setRendererCapabilities(renderer, { hyperlinks: c.links })
   const syntaxStyle = core.SyntaxStyle.fromStyles(theme.scopes, renderer.nativeScene)
   const md = new core.MarkdownRenderable(renderer, {
     syntaxStyle, fg: theme.text, conceal: c.conceal, streaming: c.streaming, extensions: c.math ? ["math"] : [],

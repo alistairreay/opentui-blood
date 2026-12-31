@@ -84,7 +84,7 @@ pub fn copy_cell(from: Buffer, x: u32, y: u32, mut to: Buffer, dx: i32, dy: i32)
         let (code, _) = to.encode(from.cell_text(cell))
         ch = code
     }
-    to.set_cell(dx, dy, Cell { ch, fg: cell.fg, bg: cell.bg, attrs: cell.attrs })
+    to.set_cell(dx, dy, Cell { ch, fg: cell.fg, bg: cell.bg, attrs: cell.attrs, link: to.link_slot(from.link_of(cell)) })
 }
 
 priv fn paint_canvas(mut b: Buffer, r: Rect, pixels: Buffer) {

@@ -50,9 +50,9 @@ priv struct Document {
     committed: u64 = 0
 }
 
-/// Sets the source, and answers the first block that may show something else. A source that only grew
-/// is parsed again from its last top-level block.
-priv fn write_source(mut d: Document, source: str, streaming: bool) -> u64 {
+/// Sets the source, and answers the first block that may show something else and the blocks there were
+/// from there on. A source that only grew is parsed again from its last top-level block.
+priv fn write_source(mut d: Document, source: str, streaming: bool) -> (u64, Vec<Block>) {
     let grew = source.starts_with(d.source) && d.blocks.len() > 0
     let added = source[if grew { d.source.len() } else { 0u64 }..]
     d.definitions = (grew && (d.definitions || (d.source.ends_with("]") && added.starts_with(":")))) || added.contains("]:")
@@ -65,10 +65,14 @@ priv fn write_source(mut d: Document, source: str, streaming: bool) -> u64 {
         while d.blocks[first].parent is .Some(_) { first -= 1 }
         from = line_start_of(source, d.blocks[first].start)
     }
+    let before: Vec<Block> = []
+    for i in first..d.blocks.len() {
+        before.push(std.mem.replace(mut d.blocks[i], Block { kind: .Rule, parent: .None, start: 0, end: 0 }))
+    }
     d.blocks.truncate(first)
     parse_blocks(mut d, from)
     d.committed = committed_blocks(d)
-    first
+    (first, before)
 }
 
 /// Parses everything again, after `show` changed.
@@ -384,10 +388,9 @@ priv fn committed_blocks(d: Document) -> u64 {
     let tops: u64 = 0
     let last: u64 = 0
     for i in 0..d.blocks.len() {
-        if d.blocks[i].parent is .None {
-            tops += 1
-            last = i
-        }
+        if d.blocks[i].parent is .Some(_) { continue }
+        tops += 1
+        last = i
     }
     if !d.streaming || tops == 0 { return tops }
     let rest = d.source[d.blocks[last].end..]

@@ -1,0 +1,123 @@
+/// A Markdown document that arrives a few characters at a time, as from a model. `c` shows or hides
+/// the markers, `t` changes the tables, space starts again, the arrows scroll, `q` quits.
+namespace reader
+
+const DOCUMENT: str = """
+# OpenTUI for Blood
+
+Markdown with **strong**, *emphasised* and ~~struck~~ text, `code`, and [links](https://opentui.com).
+
+## A list
+
+1. Numbers line up
+2. Items nest
+   - like this
+   - [x] or as tasks
+   - [ ] still to do
+
+> Quotes hold any block,
+> with a bar beside them.
+
+| Column | Aligned | Notes |
+| ------ | ------: | :---: |
+| one    |       1 | wraps to the width it is given |
+| two    |      22 | **styled** |
+
+```blood
+pub fn main() -> u8 {
+    let answer = 42 // highlighted by Blood's own lexer
+    0
+}
+```
+
+---
+
+The end.
+"""
+
+const TICK_MS: u64 = 30
+
+struct App {
+    view: markdown.Markdown
+    scroll: opentui.NodeId
+    /// Bytes of the document shown so far.
+    at: u64
+    conceal: bool
+    columns: bool
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    ui.background = opentui.parse_color("#0d1117")
+    let root = ui.root()
+    let scroll = ui.scroll_box(root, .{ border: true, border_style: .Rounded, title: " reader ", sticky_start: .Bottom, layout: .{ flex_grow: 1.0, padding: 1 } })
+    let _ = ui.text(root, .{ content: "c markers | t tables | space again | arrows scroll | q quit", fg: "#8b949e" })
+    ui.focus(scroll)
+    let view = markdown.Markdown.new(mut ui, ui.content_of(scroll), .{ streaming: true })
+    App { view, scroll, at: 0, conceal: true, columns: false }
+}
+
+/// Shows a few more characters.
+fn arrive(mut app: App, mut ui: opentui.Ui) {
+    if app.at >= DOCUMENT.len() { return }
+    let end = DOCUMENT.floor_char_boundary(std.num.min(app.at + 6, DOCUMENT.len()))
+    app.view.append(mut ui, DOCUMENT[app.at..end])
+    app.at = end
+    if end == DOCUMENT.len() { app.view.set_streaming(mut ui, false) }
+}
+
+fn handle(mut app: App, mut ui: opentui.Ui, name: str) -> opentui.Action {
+    match name {
+        "q" | "escape" => return .Quit,
+        "c" => {
+            app.conceal = !app.conceal
+            app.view.set_conceal(mut ui, app.conceal)
+        },
+        "t" => {
+            app.columns = !app.columns
+            app.view.set_table_options(mut ui, .{ style: if app.columns { .Columns } else { .Grid } })
+        },
+        "space" => {
+            app.at = 0
+            app.view.set_streaming(mut ui, true)
+            app.view.set_content(mut ui, "")
+        },
+        _ => return .Continue,
+    }
+    .Handled
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut view, ev =>
+            match ev {
+                .Key(key) => handle(mut app, mut view, key.name),
+                .Tick(_) => {
+                    arrive(mut app, mut view)
+                    .Handled
+                },
+                .Capabilities => {
+                    app.view.follow_caps(mut view)
+                    .Handled
+                },
+                _ => .Continue,
+            }
+        }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the whole document arrives" {
+    let ui = opentui.Ui.new(80, 60)
+    let app = build(mut ui)
+    for _ in 0..1000u64 { arrive(mut app, mut ui) }
+    let frame = ui.capture_char_frame()
+    assert app.at == DOCUMENT.len()
+    assert frame.contains("The end.")
+    assert frame.contains("\u{2611} or as tasks")
+    assert handle(mut app, mut ui, "c") == opentui.Action.Handled
+    assert ui.capture_char_frame().contains("**strong**")
+    assert handle(mut app, mut ui, "space") == opentui.Action.Handled
+    assert !ui.capture_char_frame().contains("strong")
+}

@@ -24,6 +24,8 @@ pub struct Cell {
     pub fg: Rgba
     pub bg: Rgba
     pub attrs: u16 = 0
+    /// The slot of the cell's link in its buffer, one-based (see `Buffer.link_slot`).
+    pub link: u16 = 0
 }
 
 /// A rectangle in cells. It may start off screen.
@@ -57,6 +59,8 @@ pub struct Buffer {
     cluster_ids: Map<str, u32>
     scissors: Vec<Rect>
     opacities: Vec<u8>
+    /// The URLs that cells link to, by slot. `clear` empties it.
+    links: Vec<str> = []
     /// What see-through colours blend with over an unpainted cell: the renderer's background.
     pub backdrop: Rgba = BLACK
 }
@@ -84,6 +88,7 @@ pub fn Buffer.resize(mut b: Buffer, width: u32, height: u32) {
 pub fn Buffer.clear(mut b: Buffer, bg: Rgba) {
     let cell = blank_cell(bg)
     for i in 0..b.cells.len() { b.cells[i] = cell }
+    b.links.clear()
     b.scissors.clear()
     b.opacities.clear()
 }
@@ -103,6 +108,25 @@ pub fn Buffer.cell_text(b: Buffer, cell: Cell) -> str {
     let s = ""
     push_scalar(mut s, cell.ch)
     s
+}
+
+/// The slot that links the cells drawn with it to `url`, or 0 for an empty `url`.
+pub fn Buffer.link_slot(mut b: Buffer, url: str) -> u16 {
+    if url.len() == 0 { return 0 }
+    let i = b.links.len()
+    while i > 0 {
+        if b.links[i - 1] == url { return i.to_u16() }
+        i -= 1
+    }
+    if b.links.len() >= 65_535 { return 0 }
+    b.links.push(url.clone())
+    b.links.len().to_u16()
+}
+
+/// The URL a cell links to, or an empty string.
+pub fn Buffer.link_of(b: Buffer, cell: Cell) -> str {
+    let slot = cell.link.to_u64()
+    if slot == 0 || slot > b.links.len() { "" } else { b.links[slot - 1].clone() }
 }
 
 /// Appends the UTF-8 encoding of scalar `c`.
@@ -168,22 +192,22 @@ pub fn Buffer.set_raw(mut b: Buffer, x: u32, y: u32, cell: Cell) {
     let old = b.cells[i]
     if old.ch == CH_CONT && x > 0 {
         let left = b.cells[i - 1]
-        b.cells[i - 1] = Cell { ch: ' ', fg: left.fg, bg: left.bg, attrs: left.attrs }
+        b.cells[i - 1] = Cell { ch: ' ', fg: left.fg, bg: left.bg, attrs: left.attrs, link: left.link }
     }
     if old.ch >= 0x300 && old.ch != CH_CONT && x + 1 < b.width && b.cells[i + 1].ch == CH_CONT {
         let right = b.cells[i + 1]
-        b.cells[i + 1] = Cell { ch: ' ', fg: right.fg, bg: right.bg, attrs: right.attrs }
+        b.cells[i + 1] = Cell { ch: ' ', fg: right.fg, bg: right.bg, attrs: right.attrs, link: right.link }
     }
     b.cells[i] = cell
     if cell.ch >= 0x300 && cell.ch != CH_CONT && b.ch_width(cell.ch) == 2 {
         if x + 1 < b.width {
             if x + 2 < b.width && b.cells[i + 2].ch == CH_CONT {
                 let next = b.cells[i + 2]
-                b.cells[i + 2] = Cell { ch: ' ', fg: next.fg, bg: next.bg, attrs: next.attrs }
+                b.cells[i + 2] = Cell { ch: ' ', fg: next.fg, bg: next.bg, attrs: next.attrs, link: next.link }
             }
-            b.cells[i + 1] = Cell { ch: CH_CONT, fg: cell.fg, bg: cell.bg, attrs: cell.attrs }
+            b.cells[i + 1] = Cell { ch: CH_CONT, fg: cell.fg, bg: cell.bg, attrs: cell.attrs, link: cell.link }
         } else {
-            b.cells[i] = Cell { ch: ' ', fg: cell.fg, bg: cell.bg, attrs: cell.attrs }
+            b.cells[i] = Cell { ch: ' ', fg: cell.fg, bg: cell.bg, attrs: cell.attrs, link: cell.link }
         }
     }
 }
@@ -236,7 +260,7 @@ priv fn blend_cells(over: Cell, dest: Cell, backdrop: Rgba) -> Cell {
     } else {
         over.fg
     }
-    Cell { ch: if keep { dest.ch } else { over.ch }, fg, bg, attrs: if keep { dest.attrs } else { over.attrs } }
+    Cell { ch: if keep { dest.ch } else { over.ch }, fg, bg, attrs: if keep { dest.attrs } else { over.attrs }, link: if keep { dest.link } else { over.link } }
 }
 
 /// Draws one cell with the scissor, opacity and alpha blending applied.
@@ -255,6 +279,7 @@ pub fn Buffer.set_cell(mut b: Buffer, x: i32, y: i32, cell: Cell) {
         fg: apply_opacity(cell.fg, opacity),
         bg: apply_opacity(cell.bg, opacity),
         attrs: cell.attrs,
+        link: cell.link,
     }
     let dest = b.get(ux, uy)
     let out = blend_cells(over, dest, b.backdrop)
@@ -279,8 +304,8 @@ pub fn Buffer.fill_rect(mut b: Buffer, r: Rect, bg: Rgba) {
 }
 
 /// Draws one line of text at `(x, y)`, stopping after `max_width` columns or at the clip.
-/// Returns the columns it covered.
-pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, max_width: i32 = 1_000_000) -> i32 {
+/// `link` is a `link_slot`. Returns the columns it covered.
+pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, max_width: i32 = 1_000_000, link: u16 = 0) -> i32 {
     let at: u64 = 0
     let col: i32 = 0
     let n = text.len()
@@ -305,10 +330,10 @@ pub fn Buffer.draw_text(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: 
         if col + width > max_width { break }
         if x + col >= clip.x + clip.w { break }
         if width == 2 && (x + col + 1 >= clip.x + clip.w || x + col < clip.x) {
-            b.set_cell(x + col, y, Cell { ch: ' ', fg, bg, attrs })
-            b.set_cell(x + col + 1, y, Cell { ch: ' ', fg, bg, attrs })
+            b.set_cell(x + col, y, Cell { ch: ' ', fg, bg, attrs, link })
+            b.set_cell(x + col + 1, y, Cell { ch: ' ', fg, bg, attrs, link })
         } else {
-            b.set_cell(x + col, y, Cell { ch: code, fg, bg, attrs })
+            b.set_cell(x + col, y, Cell { ch: code, fg, bg, attrs, link })
         }
         col += width
     }

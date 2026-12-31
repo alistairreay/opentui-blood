@@ -31,6 +31,7 @@ From `packages/blood`:
 blood run hello.main
 blood run form.main       # inputs, a select, Tab and Enter
 blood run showcase.main   # ASCII font, tabs, highlighted code, scrolling log, slider
+blood run reader.main     # a Markdown document that streams in
 blood run shell.main      # two shells side by side, in embedded terminals
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood test
@@ -56,16 +57,18 @@ Package {
 ## What is here
 
 - `Ui`: a tree of renderables: `box`, `text`, `input`, `textarea`, `select`, `tab_select`, `slider`, `scroll_box`,
-  `ascii_font` and `code` (highlighting by Blood's `syntax` package, Blood source included).
+  `ascii_font`, `text_table` and `code` (highlighting by Blood's `syntax` package, Blood source included).
 - Flexbox layout, borders and titles, colours with transparency, z-order, word and character wrapping.
 - Keyboard, mouse, paste, focus and resize, with events returned to one handler.
+- `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; `bench/` times both.
+  `markdown_parity/` does the same for tables and Markdown.
 
 ## Not ported yet
 
-- Markdown, diff, text table and line number views (`code` has line numbers).
+- Diff and line number views (`code` has line numbers).
 - Images, video, audio and 3D.
 - Text selection and clipboard, the keymap package, timelines and animation, the console overlay.
 - React and Solid style bindings.

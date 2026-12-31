@@ -1,0 +1,75 @@
+namespace opentui
+
+priv fn cell(text: str) -> Vec<Span> { [Span { text: text.clone() }].to_vec() }
+
+priv fn row(texts: [str]) -> Vec<Vec<Span>> {
+    let out: Vec<Vec<Span>> = []
+    for t in texts { out.push(cell(t)) }
+    out
+}
+
+priv fn table_frame(width: u32, height: u32, move options: TextTableOptions) -> str {
+    let ui = Ui.new(width, height)
+    let _ = ui.text_table(ui.root(), options)
+    ui.capture_char_frame()
+}
+
+test "a table fits its columns to the text" {
+    let content = [row(["Name", "Count"]), row(["apples", "3"])].to_vec()
+    let frame = table_frame(20, 5, .{ content, column_width_mode: .Content, column_alignments: [TextAlign.Left, TextAlign.Right].to_vec() })
+    assert frame.contains("┌──────┬─────┐")
+    assert frame.contains("│Name  │Count│")
+    assert frame.contains("├──────┼─────┤")
+    assert frame.contains("│apples│    3│")
+    assert frame.contains("└──────┴─────┘")
+}
+
+test "a full table shares out the width and wraps" {
+    let content = [row(["a", "one two three"])].to_vec()
+    let frame = table_frame(12, 6, .{ content, cell_padding_x: 1, border_style: .Double })
+    assert frame.contains("║ a ║ one  ║")
+    assert frame.contains("║   ║ two  ║")
+    assert frame.contains("║   ║ thre ║")
+}
+
+test "columns without borders keep a gap" {
+    let content = [row(["ab", "c"]), row(["d", "ef"])].to_vec()
+    let frame = table_frame(10, 3, .{ content, border: false, column_gap: 2, column_width_mode: .Content })
+    assert frame.starts_with("ab  c")
+    assert frame.contains("\nd   ef")
+}
+
+test "columns shrink by what they want" {
+    assert sum_of(proportional_widths([10, 40], 30, 1)) == 30
+    assert sum_of(balanced_widths([10, 40, 7], 30, 3)) == 30
+    assert balanced_widths([5, 40], 30, 1) == [5i32, 25].to_vec()
+    assert proportional_widths([4, 4], 20, 1) == [4i32, 4].to_vec()
+}
+
+test "new content keeps the cells that did not change" {
+    let ui = Ui.new(12, 4)
+    let root = ui.root()
+    let table = ui.text_table(root, .{ content: [row(["a"])].to_vec(), column_width_mode: .Content })
+    assert ui.capture_char_frame().contains("│a│")
+    ui.set_table_content(table, [row(["a"]), row(["longer"])].to_vec())
+    let frame = ui.capture_char_frame()
+    assert frame.contains("│a     │")
+}
+
+priv fn wrapped(text: str, width: i32) -> str {
+    let out = ""
+    for line in wrap_runs([Run { text: text.clone(), fg: WHITE, bg: TRANSPARENT }], width, .Word) {
+        for p in line.pieces { out.push(p.text) }
+        out.push("|")
+    }
+    out
+}
+
+test "words wrap by the original's rules" {
+    // Closing punctuation stays with the word; an opening bracket may end a line.
+    assert wrapped("one (two), three", 5) == "one (|two),|three|"
+    // Spaces that would start a wrapped line go; indentation stays.
+    assert wrapped("abcd   ef", 4) == "abcd|ef|"
+    assert wrapped("  ab", 4) == "  ab|"
+    assert wrapped("漢字かな", 4) == "漢字|かな|"
+}

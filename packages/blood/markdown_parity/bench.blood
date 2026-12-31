@@ -1,0 +1,113 @@
+namespace markdown_parity
+
+fn section(i: u64) -> str {
+    let head = "## Section $i\n\nSome **bold** and *italic* text with `code`, a [link](https://example.com/$i) and ~~struck~~ words that go on for a while to wrap.\n\n"
+    let body = "- first item\n- second item with **bold**\n  - nested\n\n> A quote.\n\n| Name | Value | Note |\n|---|--:|---|\n| a$i | $i | some longer note about it |\n| b | 22 | short |\n\n"
+    "$head$body```\nlet x = $i\nlet y = x\n```\n\n"
+}
+
+fn bench_table(changed: Option<u64>) -> Vec<Vec<Vec<opentui.Span>>> {
+    let rows: Vec<Vec<Vec<opentui.Span>>> = []
+    for r in 0..50u64 {
+        let row: Vec<Vec<opentui.Span>> = []
+        for c in 0..5u64 {
+            let text = "row $r column $c with some words"
+            if r == 3 && c == 2 && changed is .Some(i) { text = "changed $i" }
+            row.push([opentui.Span { text }].to_vec())
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+fn print_median(mut out: std.bytes.Bytes, name: str, mut times: Vec<u64>) {
+    times.sort()
+    out.push_str("$name: ${times[times.len() / 2] / 1000} us\n")
+}
+
+fn bench_view(mut ui: opentui.Ui, streaming: bool) -> markdown.Markdown {
+    let style = markdown.SyntaxStyle.new()
+    style.set("markup.strong", .{ attributes: opentui.BOLD })
+    style.set("markup.raw", .{ fg: "#f0c674" })
+    style.set("conceal", .{ fg: "#808080" })
+    let root = ui.root()
+    markdown.Markdown.new(mut ui, root, .{ syntax_style: style, streaming })
+}
+
+/// A terminal grid to write frames to, as the original's test renderer has.
+fn bench_screen() -> terminal.Screen needs { std.sys.Env } {
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, 100, 60)
+    screen.fit(100, 60)
+    screen
+}
+
+/// Times the work `bench.ts` times with the original.
+fn time_markdown(mut out: std.bytes.Bytes) needs { std.sys.Env } {
+    let text = ""
+    for i in 0..20u64 { text.push(section(i)) }
+    let whole: Vec<u64> = []
+    for i in 0..60u64 {
+        let app = opentui.Ui.new(100, 60)
+        let grid = bench_screen()
+        let view = bench_view(mut app, false)
+        let start = std.perf.now_ns()
+        view.set_content(mut app, text)
+        let _ = app.frame(mut grid, 1)
+        if i >= 10 { whole.push(std.perf.now_ns() - start) }
+    }
+    print_median(mut out, "markdown: parse and draw 20 sections", mut whole)
+
+    let app = opentui.Ui.new(100, 60)
+    let grid = bench_screen()
+    let view = bench_view(mut app, true)
+    let appends: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 8, text.len())
+        let start = std.perf.now_ns()
+        view.append(mut app, text[at..end])
+        let _ = app.frame(mut grid, at + 1)
+        appends.push(std.perf.now_ns() - start)
+        at = end
+    }
+    print_median(mut out, "markdown: append 8 characters and draw", mut appends)
+
+    let long = opentui.Ui.new(100, 60)
+    let paper = bench_screen()
+    let fence = bench_view(mut long, true)
+    let lines: Vec<u64> = []
+    fence.append(mut long, "```\n")
+    for i in 0..1000u64 {
+        let start = std.perf.now_ns()
+        fence.append(mut long, "let value_$i = $i\n")
+        let _ = long.frame(mut paper, i + 1)
+        if i >= 900 { lines.push(std.perf.now_ns() - start) }
+    }
+    print_median(mut out, "markdown: append line 900 to 1000 of one fence and draw", mut lines)
+
+    let screen = opentui.Ui.new(100, 60)
+    let shown = bench_screen()
+    let root = screen.root()
+    let made: Vec<u64> = []
+    let table: Option<opentui.NodeId> = .None
+    for i in 0..60u64 {
+        if table is .Some(old) { screen.remove(old) }
+        let content = bench_table(.None)
+        let start = std.perf.now_ns()
+        table = .Some(screen.text_table(root, .{ content }))
+        let _ = screen.frame(mut shown, i + 1)
+        if i >= 10 { made.push(std.perf.now_ns() - start) }
+    }
+    print_median(mut out, "table: make and draw 50 rows of 5", mut made)
+    let changes: Vec<u64> = []
+    if table is .Some(id) {
+        for i in 0..200u64 {
+            let content = bench_table(.Some(i))
+            let start = std.perf.now_ns()
+            screen.set_table_content(id, content)
+            let _ = screen.frame(mut shown, i + 100)
+            changes.push(std.perf.now_ns() - start)
+        }
+    }
+    print_median(mut out, "table: change one cell and draw", mut changes)
+}

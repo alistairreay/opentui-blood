@@ -481,7 +481,8 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState) {
         let x = r.x + align_offset(s.align, r.w, s.cache.lines[row].width)
         for piece in s.cache.lines[row].pieces {
             let k = piece.run
-            x += b.draw_text(x, y, piece.text, s.runs[k].fg, s.runs[k].bg, s.runs[k].attrs)
+            let link = b.link_slot(s.runs[k].link)
+            x += b.draw_text(x, y, piece.text, s.runs[k].fg, s.runs[k].bg, s.runs[k].attrs, 1_000_000, link)
         }
     }
     b.pop_scissor()

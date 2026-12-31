@@ -1,0 +1,133 @@
+namespace markdown
+
+priv fn frame_of(source: str, options: MarkdownOptions = MarkdownOptions {}) -> str {
+    let ui = opentui.Ui.new(40, 24)
+    let root = ui.root()
+    let m = Markdown.new(mut ui, root, options)
+    m.set_content(mut ui, source)
+    trim_frame(ui.capture_char_frame())
+}
+
+priv fn trim_frame(frame: str) -> str {
+    let out = ""
+    for line in frame.split("\n") { out.push("${line.trim_end()}\n") }
+    out.trim_end()
+}
+
+/// What each chunk leaves on screen while more is to come.
+priv fn streamed(chunks: [str]) -> Vec<str> {
+    let ui = opentui.Ui.new(40, 24)
+    let root = ui.root()
+    let m = Markdown.new(mut ui, root, .{ streaming: true })
+    let out: Vec<str> = []
+    for c in chunks {
+        m.append(mut ui, c)
+        out.push(trim_frame(ui.capture_char_frame()))
+    }
+    out
+}
+
+test "blocks have a blank line between them" {
+    let frame = frame_of("# Title\n\nSome *soft* and **strong** `code`.\n\n---\n\n> quoted\n> text\n\n```\nlet x\n```\n")
+    let rule = "\u{2500}".repeat(40)
+    assert frame == "Title\n\nSome soft and strong code.\n\n$rule\n\n│ quoted\n│ text\n\nlet x"
+}
+
+test "without conceal the markers show" {
+    let frame = frame_of("## Two\n\n**b** [l](/u) <https://a.b>\n\n- [x] done", .{ conceal: false })
+    assert frame == "## Two\n\n**b** [l](/u) <https://a.b>\n\n- [x] done"
+}
+
+test "links show their URL unless the terminal links them" {
+    assert frame_of("[docs](https://e.x/a) and https://e.x") == "docs (https://e.x/a) and https://e.x"
+    assert frame_of("[docs](https://e.x/a)", .{ hyperlinks: .Some(true) }) == "docs"
+    assert frame_of("[a][b]\n\n[b]: /url") == "a (/url)"
+    assert frame_of("![picture](a.png)") == "picture"
+}
+
+test "linked cells reach the terminal's grid" {
+    let ui = opentui.Ui.new(20, 2)
+    let root = ui.root()
+    let _ = Markdown.new(mut ui, root, .{ content: "a [b](https://e.x)", hyperlinks: .Some(true) })
+    ui.render()
+    assert ui.buffer.link_of(ui.buffer.get(2, 0)) == "https://e.x"
+    assert ui.buffer.link_of(ui.buffer.get(0, 0)) == ""
+}
+
+test "lists number, nest and mark tasks" {
+    assert frame_of("9. a\n10. b\n    - c\n11. d") == " 9. a\n10. b\n    - c\n11. d"
+    assert frame_of("- [ ] todo\n- [x] done") == "- \u{2610} todo\n- \u{2611} done"
+    assert frame_of("- a\n\n- b") == "- a\n\n- b"
+    assert frame_of("- [ ] a", .{ unchecked: "( )" }) == "- ( ) a"
+}
+
+test "tables draw as a grid or as columns" {
+    let source = "| a | b |\n|---|--:|\n| x\\|y | 1 |"
+    let grid = frame_of(source, .{ table_options: .{ width_mode: .Some(opentui.ColumnWidthMode.Content) } })
+    assert grid == "┌───┬─┐\n│a  │b│\n├───┼─┤\n│x|y│1│\n└───┴─┘"
+    assert frame_of(source, .{ table_options: .{ style: .Columns } }) == "a    b\nx|y  1"
+}
+
+test "text still arriving shows what is decided" {
+    let frames = streamed(["Some **bo", "ld** `co", "de`\n", "==", "\n\n| a |", "\n|--", "-|\n"])
+    assert frames[0] == "Some bo"
+    assert frames[1] == "Some bold co"
+    assert frames[2] == "Some bold code"
+    // It may be a heading's underline.
+    assert frames[3] == "Some bold code"
+    assert frames[4] == "Some bold code\n=="
+    assert frames[5] == "Some bold code\n=="
+    assert frames[6].contains("│a")
+}
+
+test "a late definition links an earlier label" {
+    let frames = streamed(["[a]\n\n", "[a]: /u", "\n\n"])
+    assert frames[0] == "[a]"
+    assert frames[1] == "[a]"
+    assert frames[2] == "a (/u)"
+}
+
+test "blocks that did not change keep their renderables" {
+    let ui = opentui.Ui.new(40, 10)
+    let root = ui.root()
+    let m = Markdown.new(mut ui, root, .{ streaming: true, content: "# A\n\nfirst\n\nsec" })
+    let before = m.blocks()
+    m.append(mut ui, "ond\n\n```blood\nlet x = 1")
+    let after = m.blocks()
+    assert after.len() == 4
+    for i in 0..3u64 { assert before[i].node == after[i].node }
+    assert after[3].kind == BlockKind.Code && after[3].info == "blood"
+    assert after[2].source == "second"
+    assert m.committed_block_count() == 3
+    m.set_streaming(mut ui, false)
+    assert m.committed_block_count() == 4
+}
+
+priv fn shout(move spans: Vec<InlineSpan>, cell: bool) -> Vec<InlineSpan> {
+    let out: Vec<InlineSpan> = []
+    for i in 0..spans.len() {
+        if spans[i].code || cell { out.push(spans[i].clone()) } else { out.push(InlineSpan { text: std.text.ascii_upper_str(spans[i].text) }) }
+    }
+    out
+}
+
+test "an inline hook rewrites prose" {
+    assert frame_of("say `this` now", .{ inline_hook: .Some(shout) }) == "SAY this NOW"
+}
+
+test "math is read when asked for" {
+    assert frame_of("a $$x*y*z$$ b", .{ math: true }) == "a x*y*z b"
+    assert frame_of("$$$$\nx\n$$$$\n\nafter", .{ math: true }) == "x\n\nafter"
+    assert frame_of("a $$x$$ b") == "a $$x$$ b"
+}
+
+test "styles layer by scope" {
+    let style = SyntaxStyle.new()
+    style.set("markup.strong", .{ fg: "#ff0000", attributes: opentui.BOLD })
+    style.set("markup.italic", .{ attributes: opentui.ITALIC })
+    let both = style.resolve(STRONG | EMPHASIS)
+    assert both.fg == "#ff0000" && both.attributes == opentui.BOLD | opentui.ITALIC
+    assert style.resolve(STRUCK).attributes == opentui.STRIKETHROUGH
+    style.set("markup", .{ fg: "#00ff00" })
+    assert style.resolve(RAW).fg == "#00ff00"
+}

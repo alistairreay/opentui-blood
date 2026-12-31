@@ -223,6 +223,7 @@ priv fn text_runs(content: str, spans: [Span], fg: Rgba, bg: Rgba, attrs: u16) -
             fg: color_or(s.fg, fg),
             bg: color_or(s.bg, bg),
             attrs: attrs | s.attrs,
+            link: s.link.clone(),
         })
     }
     runs

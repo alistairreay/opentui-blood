@@ -4,7 +4,7 @@ namespace markdown_parity
 struct ScopeScript { name: str, fg: str, bg: str, attributes: u64 }
 
 @derive(std.Json)
-struct DocScript { name: str, chunks: Vec<str>, streaming: bool, conceal: bool, math: bool, width: u64, columns: bool }
+struct DocScript { name: str, chunks: Vec<str>, streaming: bool, conceal: bool, math: bool, width: u64, columns: bool, links: bool }
 
 @derive(std.Json)
 struct DocsScript { scopes: Vec<ScopeScript>, text: str, cases: Vec<DocScript> }
@@ -19,7 +19,7 @@ fn replay_docs(script: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
         let ui = opentui.Ui.new(c.width.to_u32(), 60)
         let root = ui.root()
         let doc = markdown.Markdown.new(mut ui, root, .{
-            syntax_style: style.clone(), fg: s.text.clone(), conceal: c.conceal, streaming: c.streaming, math: c.math,
+            syntax_style: style.clone(), fg: s.text.clone(), conceal: c.conceal, streaming: c.streaming, math: c.math, hyperlinks: .Some(c.links),
             table_options: if c.columns { .{ style: .Columns } } else { .{ width_mode: .Some(opentui.ColumnWidthMode.Content) } },
         })
         for i in 0..c.chunks.len() {

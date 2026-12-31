@@ -107,7 +107,7 @@ priv fn table_style(o: TextTableOptions) -> TableStyle {
 priv fn same_runs(a: [Run], b: [Run]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].fg != b[i].fg || a[i].bg != b[i].bg || a[i].attrs != b[i].attrs || a[i].text != b[i].text { return false }
+        if a[i].fg != b[i].fg || a[i].bg != b[i].bg || a[i].attrs != b[i].attrs || a[i].text != b[i].text || a[i].link != b[i].link { return false }
     }
     true
 }
@@ -436,7 +436,8 @@ priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
                     let at = x + align_offset(align, width, s.cells[i].cache.lines[n].width)
                     for piece in s.cells[i].cache.lines[n].pieces {
                         let p = piece.run
-                        at += b.draw_text(at, y + n.to_i32(), piece.text, s.cells[i].runs[p].fg, s.cells[i].runs[p].bg, s.cells[i].runs[p].attrs)
+                        let link = b.link_slot(s.cells[i].runs[p].link)
+                        at += b.draw_text(at, y + n.to_i32(), piece.text, s.cells[i].runs[p].fg, s.cells[i].runs[p].bg, s.cells[i].runs[p].attrs, 1_000_000, link)
                     }
                 }
                 b.pop_scissor()

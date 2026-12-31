@@ -53,6 +53,9 @@ pub struct MarkdownOptions {
     /// Whether more text is to come. Until it is false, what later text can change waits or shows as if
     /// it had closed.
     pub streaming: bool = false
+    /// Whether the terminal draws hyperlinks. Without them a link's URL shows after its label. `None`
+    /// goes by `Ui.caps`; see `Markdown.follow_caps`.
+    pub hyperlinks: Option<bool> = Option<bool>.None
     pub table_options: TableOptions = TableOptions {}
     /// Reads `$x$` and `\(x\)` as inline math.
     pub math: bool = false
@@ -101,12 +104,21 @@ pub fn Markdown.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: Markdow
     let node = ui.box(parent, .{ id: options.id.clone(), layout })
     let kept = options.clone()
     kept.content = ""
-    let m = Markdown { node, options: move kept, doc: Document { show: shape_of(options) }, shown: [], theme: options.syntax_style.code_theme() }
+    let m = Markdown { node, options: move kept, doc: Document { show: shape_of(options, ui) }, shown: [], theme: options.syntax_style.code_theme() }
     m.write(mut ui, options.content)
     m
 }
 
-priv fn shape_of(o: MarkdownOptions) -> Shape { Shape { conceal: o.conceal, math: o.math } }
+priv fn shape_of(o: MarkdownOptions, ui: opentui.Ui) -> Shape {
+    let linked = if ui.caps is .Some(caps) { caps.osc8 } else { false }
+    if o.hyperlinks is .Some(set) { linked = set }
+    Shape { conceal: o.conceal, hyperlinks: linked, math: o.math }
+}
+
+/// Shows or hides links' URLs by what the terminal can do. Call it on `Event.Capabilities`.
+pub fn Markdown.follow_caps(mut m: Markdown, mut ui: opentui.Ui) {
+    if shape_of(m.options, ui) != m.doc.show { m.rebuild(mut ui) }
+}
 
 /// The Markdown source.
 pub fn Markdown.content(m: Markdown) -> str { m.doc.source.clone() }
@@ -191,7 +203,7 @@ pub fn Markdown.remove(move m: Markdown, mut ui: opentui.Ui) { ui.remove(m.node)
 
 /// Styles and options changed: parses and draws every block again.
 priv fn Markdown.rebuild(mut m: Markdown, mut ui: opentui.Ui) {
-    m.doc.show = shape_of(m.options)
+    m.doc.show = shape_of(m.options, ui)
     for i in 0..m.shown.len() { if m.doc.blocks[i].parent is .None { ui.remove(m.shown[i].node) } }
     m.shown.clear()
     reparse(mut m.doc)
@@ -199,8 +211,7 @@ priv fn Markdown.rebuild(mut m: Markdown, mut ui: opentui.Ui) {
 }
 
 priv fn Markdown.write(mut m: Markdown, mut ui: opentui.Ui, content: str) {
-    let before = m.doc.blocks.clone()
-    let first = write_source(mut m.doc, content, m.options.streaming)
+    let (first, before) = write_source(mut m.doc, content, m.options.streaming)
     m.show_from(mut ui, first, before)
 }
 
@@ -210,12 +221,13 @@ priv fn same_place(old: Block, new: Block) -> bool {
     (old.kind == new.kind || prose) && old.parent == new.parent && (old.kind != BlockKind.Code || old.info == new.info)
 }
 
-/// Shows the blocks from `first` on, given the blocks there were.
+/// Shows the blocks from `first` on, given the ones there were from there on.
 priv fn Markdown.show_from(mut m: Markdown, mut ui: opentui.Ui, first: u64, before: [Block]) {
     let kept = first
-    while kept < m.shown.len() && kept < m.doc.blocks.len() && same_place(before[kept], m.doc.blocks[kept]) {
-        let same = before[kept].chunks == m.doc.blocks[kept].chunks && before[kept].rows == m.doc.blocks[kept].rows
-            && before[kept].align == m.doc.blocks[kept].align
+    while kept < m.shown.len() && kept < m.doc.blocks.len() && same_place(before[kept - first], m.doc.blocks[kept]) {
+        let old = kept - first
+        let same = before[old].chunks == m.doc.blocks[kept].chunks && before[old].rows == m.doc.blocks[kept].rows
+            && before[old].align == m.doc.blocks[kept].align
         if !same { m.fill(mut ui, kept) }
         kept += 1
     }
@@ -343,7 +355,7 @@ priv fn Markdown.spans(m: Markdown, chunks: [Chunk], header: bool, cell: bool, h
     }
     let out: Vec<opentui.Span> = []
     for i in 0..spans.len() {
-        out.push(opentui.Span { text: spans[i].text.clone(), fg: spans[i].fg.clone(), bg: spans[i].bg.clone(), attrs: spans[i].attributes })
+        out.push(opentui.Span { text: spans[i].text.clone(), fg: spans[i].fg.clone(), bg: spans[i].bg.clone(), attrs: spans[i].attributes, link: spans[i].url.clone() })
     }
     out
 }

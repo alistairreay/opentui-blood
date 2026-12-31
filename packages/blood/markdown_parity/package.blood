@@ -8,5 +8,7 @@ Package {
     deps: [
         Dep { name: "markdown", caps: [.Env], allow_ffi: true },
         Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
     ]
 }
