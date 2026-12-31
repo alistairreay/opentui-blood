@@ -13,7 +13,7 @@
 OpenTUI is a library to build terminal user interfaces.
 
 - It is written in Zig, with a C API.
-- You write Rust, TypeScript, React, or Solid.
+- You write Rust, TypeScript, React, or Solid. A native port lets you write [Blood](packages/blood).
 - You arrange boxes and text with flexbox.
 - You add selects, inputs, and scroll boxes with keyboard and mouse controls.
 - You can play videos and sounds, show images, and render 3D graphics.
@@ -34,6 +34,8 @@ OpenCode uses OpenTUI in production for millions of users.
 - [`packages/rust`](packages/rust) - Rust crates: a terminal UI framework on the native renderer, its C ABI bindings,
   and SSH serving. Depend on them through Git at a release tag and link that release's native archive; see the
   [Rust guide](https://opentui.com/docs/bindings/rust).
+- [`packages/blood`](packages/blood) - OpenTUI written in [Blood](https://github.com/anomalyco/blood): layout, drawing,
+  widgets and the terminal loop, with no native core to link.
 
 **Private packages**
 

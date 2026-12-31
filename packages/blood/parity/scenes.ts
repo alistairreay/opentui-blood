@@ -16,6 +16,16 @@ const choices = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta"].ma
   name, description: `${name} description`,
 }))
 
+// A scroll box between two lines of text; `wrap` also puts it inside a growing box.
+const squeeze = (c: any, r: any, count: number, wrap: boolean) => {
+  text(c, r, { content: "top" })
+  const parent = wrap ? box(c, r, { flexGrow: 1 }) : r
+  const s = new ScrollBoxRenderable(c, { border: true, stickyScroll: true, stickyStart: "bottom" })
+  parent.add(s)
+  for (let i = 0; i < count; i++) s.add(new TextRenderable(c, { content: `item ${i}` }))
+  text(c, r, { content: "bottom" })
+}
+
 export const scenes: Scene[] = [
   { name: "box-title", width: 30, height: 7, build: (c, r) => {
     const b = box(c, r, { border: true, title: "Settings", padding: 1, width: 24, height: 6 })
@@ -113,6 +123,10 @@ export const scenes: Scene[] = [
   { name: "font-huge", width: 60, height: 12, build: (c, r) => { r.add(new ASCIIFontRenderable(c, { text: "Hi", font: "huge" })) } },
   { name: "font-grid", width: 60, height: 8, build: (c, r) => { r.add(new ASCIIFontRenderable(c, { text: "ab", font: "grid" })) } },
   { name: "font-pallet", width: 60, height: 8, build: (c, r) => { r.add(new ASCIIFontRenderable(c, { text: "ab", font: "pallet" })) } },
+  { name: "scrollbox-squeeze", width: 20, height: 10, build: (c, r) => squeeze(c, r, 30, false) },
+  { name: "scrollbox-fit", width: 20, height: 10, build: (c, r) => squeeze(c, r, 6, false) },
+  { name: "scrollbox-short", width: 20, height: 10, build: (c, r) => squeeze(c, r, 2, false) },
+  { name: "scrollbox-nested", width: 20, height: 10, build: (c, r) => squeeze(c, r, 30, true) },
 ]
 
 const hex = (c: any) => {

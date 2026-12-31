@@ -147,6 +147,8 @@ pub struct LayoutNode {
     pub children: Vec<u32>
     /// Leaves take their content size from the measure callback.
     pub leaf: bool
+    /// An unsized scroll box asks for all of its parent's room, however little it holds.
+    pub fill: bool = false
     pub x: f64 = 0.0
     pub y: f64 = 0.0
     pub w: f64 = 0.0
@@ -309,7 +311,8 @@ priv fn layout_children(mut nodes: Vec<LayoutNode>, id: u32, width: f64, height:
                     if row { UNDEFINED } else { cross_set },
                     if row { cross_set } else { UNDEFINED },
                     avail_w, inner_h, false, measure)
-                if row { w } else { h }
+                let own = if row { w } else { h }
+                if nodes[child.to_u64()].fill && defined(inner_main) { std.num.max(own, inner_main) } else { own }
             }
         }
         let min = if row { resolve(c.min_width, inner_main) } else { resolve(c.min_height, inner_main) }

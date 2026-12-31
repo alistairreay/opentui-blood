@@ -26,6 +26,7 @@ priv struct TextState {
     wrap: WrapMode = WrapMode.Word
     align: TextAlign = TextAlign.Left
     truncate: bool = false
+    cache: WrapCache = WrapCache {}
 }
 
 priv struct EditorState {
@@ -116,6 +117,7 @@ priv struct CodeState {
     bg: Rgba = TRANSPARENT
     /// The highlighted content, one run per token.
     runs: Vec<Run> = []
+    cache: WrapCache = WrapCache {}
 }
 
 priv enum Widget {

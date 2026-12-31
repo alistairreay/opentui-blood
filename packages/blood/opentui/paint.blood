@@ -24,7 +24,9 @@ priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
         _ => false,
     }
     let index = frame.boxes.len().to_u32()
-    frame.boxes.push(LayoutNode.new(n, border, leaf))
+    let item = LayoutNode.new(n, border, leaf)
+    item.fill = ui.nodes[i].widget is .ScrollBox(_)
+    frame.boxes.push(move item)
     frame.owners.push(i)
     for c in ui.nodes[i].children {
         let child = c.to_u64()
@@ -54,38 +56,50 @@ priv fn line_count(runs: [Run]) -> u64 {
 }
 
 /// The content size of a leaf at most `limit` columns wide.
-priv fn Ui.measure_leaf(ui: Ui, i: u64, limit: f64) -> (f64, f64) {
+priv fn Ui.measure_leaf(mut ui: Ui, i: u64, limit: f64) -> (f64, f64) {
     let most: i32 = if limit > UNDEFINED / 2.0 { std.num.max(limit.to_i32(), 0) } else { -1 }
-    match ui.nodes[i].widget {
-        .Text(s) => {
-            let (w, h) = measure_runs(s.runs, most, s.wrap)
-            (w.to_f64(), h.to_f64())
+    let widget = take_widget(mut ui, i)
+    let size: (f64, f64) = (0.0, 0.0)
+    ui.nodes[i].widget = match move widget {
+        .Text(state) => {
+            let s = move state
+            let (w, h) = s.cache.size(s.runs, most, s.wrap)
+            size = (w.to_f64(), h.to_f64())
+            Widget.Text(move s)
         },
-        .Code(s) => {
+        .Code(state) => {
+            let s = move state
             let gutter = if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }
-            let (w, h) = measure_runs(s.runs, if most < 0 { -1 } else { std.num.max(most - gutter, 1) }, s.wrap)
-            ((w + gutter).to_f64(), h.to_f64())
+            let (w, h) = s.cache.size(s.runs, if most < 0 { -1 } else { std.num.max(most - gutter, 1) }, s.wrap)
+            size = ((w + gutter).to_f64(), h.to_f64())
+            Widget.Code(move s)
         },
-        .Editor(s) => {
-            if !s.editor.multiline {
-                let w: i32 = 0
-                for c in s.editor.text { w += cluster_width(c) }
-                let p: i32 = 0
-                for c in split_clusters(s.placeholder) { p += cluster_width(c) }
-                (std.num.max(w + 1, p).to_f64(), 1.0)
-            } else {
-                let rows = s.editor.rows(most, s.wrap)
-                let widest: i32 = 0
-                for row in rows {
-                    let w: i32 = 0
-                    for k in row.0..row.1 { w += cluster_width(s.editor.text[k]) }
-                    widest = std.num.max(widest, w)
-                }
-                ((widest + 1).to_f64(), rows.len().to_f64())
-            }
+        .Editor(state) => {
+            let s = move state
+            size = measure_editor(s, most)
+            Widget.Editor(move s)
         },
-        _ => (0.0, 0.0),
+        other => move other,
     }
+    size
+}
+
+priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
+    if !s.editor.multiline {
+        let w: i32 = 0
+        for c in s.editor.text { w += cluster_width(c) }
+        let p: i32 = 0
+        for c in split_clusters(s.placeholder) { p += cluster_width(c) }
+        return (std.num.max(w + 1, p).to_f64(), 1.0)
+    }
+    let rows = s.editor.rows(most, s.wrap)
+    let widest: i32 = 0
+    for row in rows {
+        let w: i32 = 0
+        for k in row.0..row.1 { w += cluster_width(s.editor.text[k]) }
+        widest = std.num.max(widest, w)
+    }
+    ((widest + 1).to_f64(), rows.len().to_f64())
 }
 
 /// Runs flexbox and gives every visible node its screen rectangle.
@@ -137,7 +151,7 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
                 let bar = most > 0
                 if bar != s.bar {
                     s.bar = bar
-                    ui.nodes[c].layout.right = cells(if bar { 1 } else { 0 })
+                    ui.nodes[c].layout.margin_right = if bar { 1 } else { 0 }
                     relayout = true
                 }
                 Widget.ScrollBox(move s)
@@ -263,11 +277,29 @@ priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
 
 priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
     let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            paint_text(mut ui.buffer, r, mut s)
+            Widget.Text(move s)
+        },
+        .Code(state) => {
+            let s = move state
+            paint_code(mut ui.buffer, r, mut s)
+            Widget.Code(move s)
+        },
+        other => {
+            ui.paint_other(r, other, focused)
+            move other
+        },
+    }
+}
+
+priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
-        .Group => {},
+        .Group | .Text(_) | .Code(_) => {},
         .Box(s) => paint_box(mut ui.buffer, r, s, focused),
         .ScrollBox(s) => paint_box(mut ui.buffer, r, s.frame, focused),
-        .Text(s) => paint_text(mut ui.buffer, r, s),
         .Editor(s) => {
             let cursor = paint_editor(mut ui.buffer, r, s, focused)
             if focused { ui.cursor = cursor }
@@ -276,9 +308,7 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
         .Tabs(s) => paint_tabs(mut ui.buffer, r, s, focused),
         .Slider(s) => paint_slider(mut ui.buffer, r, s.orientation, s.value, s.min, s.max, s.viewport, s.bg, s.fg),
         .Font(s) => paint_font(mut ui.buffer, r, s),
-        .Code(s) => paint_code(mut ui.buffer, r, s),
     }
-    ui.nodes[i].widget = w
 }
 
 priv struct BorderChars { tl: u32, tr: u32, bl: u32, br: u32, horizontal: u32, vertical: u32 }
@@ -400,17 +430,22 @@ priv fn take_columns(text: str, budget: i32, from_end: bool) -> str {
     out
 }
 
-priv fn paint_text(mut b: Buffer, r: Rect, s: TextState) {
-    if r.w <= 0 || r.h <= 0 { return }
-    let lines = wrap_runs(s.runs, r.w, s.wrap)
+/// Whether nothing of `r` can reach the screen, as for the rows of a scroll box out of view.
+priv fn culled(b: Buffer, r: Rect) -> bool {
+    r.w <= 0 || r.h <= 0 || Rect.intersect(b.scissor(), r).is_empty()
+}
+
+priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState) {
+    if culled(b, r) { return }
+    s.cache.wrap(s.runs, r.w, s.wrap)
     b.push_scissor(r)
-    for row in 0..lines.len() {
+    for row in 0..s.cache.lines.len() {
         let y = r.y + row.to_i32()
         if y >= r.y + r.h { break }
         if y < 0 { continue }
-        if s.truncate && lines[row].width > r.w {
+        if s.truncate && s.cache.lines[row].width > r.w {
             let whole = ""
-            for piece in lines[row].pieces { whole.push(piece.text) }
+            for piece in s.cache.lines[row].pieces { whole.push(piece.text) }
             if r.w > 3 {
                 let budget = r.w - 3
                 let head = take_columns(whole, budget / 2, false)
@@ -420,8 +455,8 @@ priv fn paint_text(mut b: Buffer, r: Rect, s: TextState) {
             }
             continue
         }
-        let x = r.x + align_offset(s.align, r.w, lines[row].width)
-        for piece in lines[row].pieces {
+        let x = r.x + align_offset(s.align, r.w, s.cache.lines[row].width)
+        for piece in s.cache.lines[row].pieces {
             let k = piece.run
             x += b.draw_text(x, y, piece.text, s.runs[k].fg, s.runs[k].bg, s.runs[k].attrs)
         }
@@ -429,22 +464,22 @@ priv fn paint_text(mut b: Buffer, r: Rect, s: TextState) {
     b.pop_scissor()
 }
 
-priv fn paint_code(mut b: Buffer, r: Rect, s: CodeState) {
-    if r.w <= 0 || r.h <= 0 { return }
+priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState) {
+    if culled(b, r) { return }
     b.push_scissor(r)
     b.fill_rect(r, s.bg)
     let gutter = if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }
-    let lines = wrap_runs(s.runs, std.num.max(r.w - gutter, 1), s.wrap)
+    s.cache.wrap(s.runs, std.num.max(r.w - gutter, 1), s.wrap)
     let number: u64 = 1
     let line_start = true
     let run_at: u64 = 0
-    for row in 0..lines.len() {
+    for row in 0..s.cache.lines.len() {
         let y = r.y + row.to_i32()
         if y >= r.y + r.h { break }
         if s.line_numbers {
             // A new source line starts when the previous row ended at a newline run.
-            if lines[row].pieces.len() > 0 {
-                let first = lines[row].pieces[0].run
+            if s.cache.lines[row].pieces.len() > 0 {
+                let first = s.cache.lines[row].pieces[0].run
                 while run_at < first {
                     if s.runs[run_at].text == "\n" {
                         number += 1
@@ -465,7 +500,7 @@ priv fn paint_code(mut b: Buffer, r: Rect, s: CodeState) {
             }
         }
         let x = r.x + gutter
-        for piece in lines[row].pieces {
+        for piece in s.cache.lines[row].pieces {
             let k = piece.run
             x += b.draw_text(x, y, piece.text, s.runs[k].fg, s.bg, s.runs[k].attrs)
         }

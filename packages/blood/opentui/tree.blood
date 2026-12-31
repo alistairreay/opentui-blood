@@ -341,7 +341,7 @@ pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> N
         justify_content: outer.justify_content, gap: outer.gap, row_gap: outer.row_gap, column_gap: outer.column_gap,
         padding: outer.padding, padding_x: outer.padding_x, padding_y: outer.padding_y, padding_top: outer.padding_top,
         padding_right: outer.padding_right, padding_bottom: outer.padding_bottom, padding_left: outer.padding_left,
-        position: Position.Absolute, left: cells(0), top: cells(0), right: cells(0), min_height: percent(100.0),
+        flex_shrink: 0.0, min_height: percent(100.0),
     }
     outer.flex_direction = Direction.Column
     outer.align_items = Align.Stretch
@@ -447,12 +447,14 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
         .Text(state) => {
             let s = move state
             s.runs = text_runs(value, [], s.fg, s.bg, s.attrs)
+            s.cache = WrapCache {}
             Widget.Text(move s)
         },
         .Code(state) => {
             let s = move state
             s.content = value.clone()
             s.runs = highlight(value, s.filetype)
+            s.cache = WrapCache {}
             Widget.Code(move s)
         },
         .Editor(state) => {
@@ -480,6 +482,7 @@ pub fn Ui.set_spans(mut ui: Ui, id: NodeId, spans: [Span]) {
         .Text(state) => {
             let s = move state
             s.runs = text_runs("", spans, s.fg, s.bg, s.attrs)
+            s.cache = WrapCache {}
             Widget.Text(move s)
         },
         other => move other,

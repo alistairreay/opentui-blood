@@ -130,3 +130,24 @@ test "clicking focuses and the wheel scrolls" {
     ui.click(1, 0)
     assert ui.is_focused(field)
 }
+
+test "new text and spans replace what was wrapped before" {
+    let ui = opentui.Ui.new(20, 4)
+    let t = ui.text(ui.root(), .{ content: "first version of the line that wraps" })
+    assert ui.capture_char_frame().contains("first version of")
+    ui.set_text(t, "second")
+    let after = ui.capture_char_frame()
+    assert after.contains("second")
+    assert !after.contains("first")
+    ui.set_spans(t, [opentui.Span { text: "third" }])
+    assert ui.capture_char_frame().contains("third")
+}
+
+test "a scroll box without a height takes its parent's room" {
+    let ui = opentui.Ui.new(20, 10)
+    let s = ui.scroll_box(ui.root(), .{ border: true })
+    let _ = ui.text(ui.content_of(s), .{ content: "only line" })
+    let frame = ui.capture_char_frame()
+    assert frame.contains("only line")
+    assert ui.rect_of(s).h == 10
+}

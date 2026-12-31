@@ -177,3 +177,29 @@ pub fn measure_runs(runs: [Run], limit: i32, mode: WrapMode) -> (i32, i32) {
     for line in lines { widest = std.num.max(widest, line.width) }
     (widest, lines.len().to_i32())
 }
+
+/// What wrapping one renderable's runs last produced. Wrapping is the costly part of a frame,
+/// so it is kept until the runs change.
+pub struct WrapCache {
+    /// `(limit, columns, rows)` for each width layout has asked about.
+    pub sizes: Vec<(i32, i32, i32)> = []
+    pub lines: Vec<Line> = []
+    /// The width `lines` were wrapped at.
+    pub width: i32 = -2
+}
+
+pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapMode) -> (i32, i32) {
+    for entry in cache.sizes {
+        if entry.0 == limit { return (entry.1, entry.2) }
+    }
+    let (w, h) = measure_runs(runs, limit, mode)
+    if cache.sizes.len() >= 4 { cache.sizes.clear() }
+    cache.sizes.push((limit, w, h))
+    (w, h)
+}
+
+pub fn WrapCache.wrap(mut cache: WrapCache, runs: [Run], width: i32, mode: WrapMode) {
+    if cache.width == width { return }
+    cache.lines = wrap_runs(runs, width, mode)
+    cache.width = width
+}

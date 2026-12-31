@@ -1,0 +1,93 @@
+/// The Blood side of the benchmark. `bench.ts` builds the same screen with the original OpenTUI.
+///
+/// `BENCH_MODE` is `first` (build, draw one frame, exit), `dump` (print the frame as text) or
+/// `frames` (time many frames). `BENCH_COLS` and `BENCH_ROWS` set the size.
+namespace bench
+
+const WARMUP: u64 = 200
+const FRAMES: u64 = 2000
+
+struct Scene {
+    status: opentui.NodeId
+}
+
+fn label(mut ui: opentui.Ui, parent: opentui.NodeId, content: str) -> opentui.NodeId {
+    ui.text(parent, .{ content: content.clone() })
+}
+
+fn build(mut ui: opentui.Ui) -> Scene {
+    let root = ui.root()
+    let header = ui.box(root, .{ border: true, border_style: .Rounded, title: "Dashboard", layout: .{ height: .Cells(3.0) } })
+    let _ = label(mut ui, header, "OpenTUI benchmark")
+    let body = ui.box(root, .{ layout: .{ flex_direction: .Row, flex_grow: 1.0 } })
+    let side = ui.box(body, .{ border: true, title: "Services", layout: .{ width: .Cells(24.0) } })
+    let options: Vec<opentui.Choice> = []
+    for i in 0..20u64 {
+        options.push(opentui.Choice { name: "service $i", description: "replica set $i" })
+    }
+    let _ = ui.select(side, .{ options: move options, layout: .{ flex_grow: 1.0 } })
+    let main = ui.box(body, .{ layout: .{ flex_grow: 1.0 } })
+    let logs = ui.scroll_box(main, .{ border: true, title: "Log", sticky_start: .Bottom, layout: .{ flex_grow: 1.0 } })
+    let content = ui.content_of(logs)
+    for i in 0..100u64 {
+        let _ = label(mut ui, content, "line $i: the quick brown fox jumps over the lazy dog")
+    }
+    let status = ui.text(root, .{ content: "tick 0", layout: .{ height: .Cells(1.0), flex_shrink: 0.0 } })
+    Scene { status }
+}
+
+priv fn env_number(name: str, fallback: u32) -> u32 needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(value) => (value.parse_u64() ?? fallback.to_u64()).to_u32(),
+        .None => fallback,
+    }
+}
+
+/// Draws `FRAMES` frames after a warm-up, changing the screen according to `change`.
+fn time_frames(change: str, cols: u32, rows: u32) -> str needs { std.sys.Env } {
+    let view = opentui.Ui.new(cols, rows)
+    let scene = build(mut view)
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cols.to_u16(), rows.to_u16())
+    screen.fit(cols.to_u16(), rows.to_u16())
+    let times: Vec<u64> = []
+    let bytes: u64 = 0
+    for i in 0..(WARMUP + FRAMES) {
+        let start = std.perf.now_ns()
+        if change == "line" {
+            view.set_text(scene.status, "tick $i")
+        }
+        if change == "all" {
+            view.background = opentui.parse_color(if i % 2 == 0 { "#101020" } else { "#201010" })
+        }
+        let n = view.frame(mut screen, i + 1)
+        let took = std.perf.now_ns() - start
+        if i >= WARMUP {
+            times.push(took)
+            bytes += n
+        }
+    }
+    times.sort()
+    let n = times.len()
+    let median = times[n / 2] / 1000
+    let p99 = times[n * 99 / 100] / 1000
+    "$change ${cols}x$rows median_us=$median p99_us=$p99 bytes_per_frame=${bytes / FRAMES}"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let mode = match std.sys.Env.var_non_empty("BENCH_MODE") { .Some(m) => m, .None => "frames" }
+    let cols = env_number("BENCH_COLS", 80)
+    let rows = env_number("BENCH_ROWS", 24)
+    if mode == "first" || mode == "dump" {
+        let view = opentui.Ui.new(cols, rows)
+        let _ = build(mut view)
+        let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cols.to_u16(), rows.to_u16())
+        screen.fit(cols.to_u16(), rows.to_u16())
+        let n = view.frame(mut screen, 1)
+        let out = if mode == "dump" { view.buffer.char_frame() } else { "bytes=$n\n" }
+        std.sys.Stdio.write_out(out)?
+        return
+    }
+    for change in ["none", "line", "all"] {
+        std.sys.Stdio.write_out("${time_frames(change.clone(), cols, rows)}\n")?
+    }
+}
