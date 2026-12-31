@@ -62,7 +62,7 @@ pub fn ScrollBar.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: Scroll
     let end: str = if options.end_arrow.len() > 0 { options.end_arrow.clone() } else if vertical { "▼" } else { "▶" }
     let start_arrow = ui.text(node, .{
         content: start, fg: fg.clone(), bg: options.arrow_background_color.clone(), attributes: options.arrow_attributes,
-        layout: .{ align_self: .Center, height: .Cells(1.0) },
+        layout: .{ align_self: .Center, height: .Cells(1.0) }, selectable: false,
     })
     let full = opentui.percent(100.0)
     let wide = match layout.width { .Cells(n) => std.num.clamp(n, 1.0, 2.0), _ => 1.0 }
@@ -77,7 +77,7 @@ pub fn ScrollBar.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: Scroll
     })
     let end_arrow = ui.text(node, .{
         content: end, fg, bg: options.arrow_background_color.clone(), attributes: options.arrow_attributes,
-        layout: .{ align_self: .Center, height: .Cells(1.0) },
+        layout: .{ align_self: .Center, height: .Cells(1.0) }, selectable: false,
     })
     let bar = ScrollBar { node, slider, start_arrow, end_arrow, orientation: options.orientation, scroll_step: options.scroll_step }
     bar.set_show_arrows(mut ui, options.show_arrows)
