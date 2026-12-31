@@ -36,5 +36,5 @@ Blood cannot store closures, so whatever the original takes as a callback is a v
 | `namespace` | `Command.scope`; `namespace` is a reserved word |
 
 Not here: custom parsers, transformers and command resolvers, async commands, the graph snapshot, raw input intercepts,
-the HTML, React and Solid adapters, and base-layout matching (`opentui.KeyEvent` does not carry the base key).
-`Release` bindings work through `handle_release`, but `opentui.run` does not report key releases.
+the HTML, React and Solid adapters, and base-layout matching (`opentui.KeyEvent.base_code` has the key for it).
+`Release` bindings work through `handle_release`: run with `RunOptions.key_releases` and pass it each `Event.KeyRelease`.

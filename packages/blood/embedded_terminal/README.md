@@ -26,7 +26,7 @@ Closures cannot be stored in Blood, so the original's callbacks are values to ta
 ## Differences from the original
 
 - `max_scrollback` counts lines, not bytes.
-- `opentui` events carry no modifier keys for the mouse and no key releases, so programs do not get those.
+- Programs get key releases only when the app runs with `RunOptions.key_releases`.
 - Dragging selects by character; double-click word selection is not here.
 - A paste with Windows line ends sends one return per line, not two.
 - The cursor's shape follows the program; its colour does not.

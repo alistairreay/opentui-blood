@@ -1,0 +1,42 @@
+namespace opentui.clipboard
+
+/// An environment with no display, so no clipboard on this machine.
+priv layer NoDisplay: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "a copy goes where the destination and the terminal allow" {
+    // Without a terminal's word on it, the person may be anywhere.
+    let far = opentui.Ui.new(4, 1)
+    assert plan(far, .TerminalOnly, false) == (false, true)
+    assert plan(far, .HostOnly, false) == (false, false)
+    assert plan(far, .HostOnly, true) == (true, false)
+    assert plan(far, .BestAvailable, true) == (false, true)
+    assert plan(far, .AllAvailable, false) == (false, true)
+    assert plan(far, .AllAvailable, true) == (true, true)
+}
+
+test "without a display the terminal takes the copy" {
+    provide { std.sys.SystemProcess, NoDisplay } {
+        let view = opentui.Ui.new(4, 1)
+        assert write_text("x") == .Unsupported
+        assert read(["text/plain"]) is .Unsupported
+        assert copy(mut view, "hi", .AllAvailable, .Clipboard, true) == WriteResult { host: .Unsupported, terminal: .Attempted }
+        assert view.take_raw() == "\x1b]52;c;aGk=\x07"
+        assert clear_all(mut view, .TerminalOnly) == WriteResult { terminal: .Attempted }
+    }
+}
+
+test "empty text and NUL characters are refused before anything is tried" {
+    provide { std.sys.SystemProcess, NoDisplay } {
+        let view = opentui.Ui.new(4, 1)
+        assert copy(mut view, "", .TerminalOnly) == WriteResult { host: .Failed("clipboard text must not be empty") }
+        assert copy(mut view, "a\0b", .TerminalOnly).host is .Failed { .. }
+        assert view.take_raw() == ""
+    }
+}

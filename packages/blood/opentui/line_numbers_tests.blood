@@ -29,6 +29,8 @@ test "the gutter follows a textarea as it is typed in and scrolls" {
     let view = ui.line_numbers(ui.root(), .{})
     let area = ui.textarea(view, .{ initial_value: "a\nb\nc", layout: .{ flex_grow: 1.0 } })
     ui.focus(area)
+    // A textarea starts with the cursor at the beginning, so go to the end first.
+    let _ = ui.press_key("end")
     let _ = ui.press_key("return")
     ui.type_text("d")
     assert ui.capture_char_frame() == " 2 b      \n 3 c      \n 4 d      \n"

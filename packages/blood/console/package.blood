@@ -1,0 +1,9 @@
+/// `opentui.console`: OpenTUI's console overlay, a panel of log lines over the app
+/// (`packages/core/src/console.ts`, `namespace opentui.console`).
+Package {
+    name: "opentui.console"
+    caps: [.Env, .Clock, .Fs]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+}

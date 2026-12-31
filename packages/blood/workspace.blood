@@ -14,6 +14,8 @@ Workspace {
         "video",
         "embedded_terminal",
         "ssh",
+        "clipboard",
+        "console",
         "parity",
         "bench",
         "bench3d",
@@ -23,6 +25,7 @@ Workspace {
         "media_parity",
         "diff_parity",
         "markdown_parity",
+        "selection_parity",
         "examples/*",
     ]
 }

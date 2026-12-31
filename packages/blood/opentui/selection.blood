@@ -1,0 +1,876 @@
+/// Selecting text with the mouse or the keyboard, across every text renderable it passes over
+/// (`lib/selection.ts`, `text-buffer-view.zig` and the selection half of `renderer.ts`).
+namespace opentui
+
+/// What each end of a selection grows to: a click selects cells, a double click words and a triple
+/// click lines.
+@derive(Copy, Eq, Show)
+pub enum SelectionBehavior { Cell, Word, Line }
+
+/// The part of one renderable's text that is selected. Offsets count columns from the start of the
+/// text, with one for each newline; an ASCII font counts characters.
+@derive(Copy)
+priv struct Pick {
+    node: NodeId
+    anchor: i32
+    focus: i32
+    start: i32
+    end: i32
+}
+
+priv struct Selection {
+    /// The renderable the selection began on, and where, from its top left corner.
+    origin: NodeId
+    rel_x: i32
+    rel_y: i32
+    /// Where that was on screen when last known.
+    anchor: (i32, i32)
+    focus: (i32, i32)
+    behavior: SelectionBehavior
+    dragging: bool = true
+    /// The nodes whose children it covers: the last one, reached by leaving those before it.
+    containers: Vec<NodeId> = []
+    picks: Vec<Pick> = []
+}
+
+@derive(Copy)
+priv struct Click {
+    node: NodeId
+    x: i32
+    y: i32
+    time: u64
+    count: u64
+}
+
+/// Everything a `Ui` keeps for selecting.
+priv struct Selecting {
+    current: Option<Selection> = Option<Selection>.None
+    bg: Option<Rgba> = Option<Rgba>.None
+    fg: Option<Rgba> = Option<Rgba>.None
+    last_click: Option<Click> = Option<Click>.None
+    pointer_x: i32 = 0
+    pointer_y: i32 = 0
+    /// The text column the keyboard moved a text field's cursor to, which may be out of view.
+    typed: Option<(NodeId, i32)> = Option<(NodeId, i32)>.None
+    /// The text field a held drag scrolls, how fast in lines a second, since when, and the part of a
+    /// line it has not scrolled yet.
+    scroll_node: Option<NodeId> = Option<NodeId>.None
+    scroll_speed: f64 = 0.0
+    scroll_time: u64 = 0
+    scroll_part: f64 = 0.0
+}
+
+/// The longest time between the clicks of a double click.
+priv const CLICK_REPEAT_MS: u64 = 500
+/// How fast a drag at the edge of a text field scrolls it.
+priv const DRAG_LINES_PER_SECOND: f64 = 16.0
+
+/// One visual line: where it starts in the text, how wide it is, and how far alignment moves it.
+priv struct TextRow {
+    offset: i32
+    width: i32
+    wrapped: bool
+    pad: i32 = 0
+    /// For a truncated line, the column of its ellipsis and the source column the rest resumes at.
+    cut: Option<(i32, i32)> = Option<(i32, i32)>.None
+}
+
+/// A renderable's text as a selection sees it.
+priv struct TextMap {
+    rows: Vec<TextRow> = []
+    /// Where each cluster starts, and the end of the text last.
+    starts: Vec<i32> = [0]
+    /// Each cluster's first character; `'\n'` for any newline.
+    heads: Vec<u32> = []
+    left: i32 = 0
+    top: i32 = 0
+}
+
+priv fn TextMap.push(mut m: TextMap, cluster: str, width: i32) {
+    let newline = break_kind(cluster) == BREAK
+    let d = std.text.decode_char(cluster, 0)
+    let head: u32 = d.c
+    m.heads.push(if newline { '\n' } else { head })
+    m.starts.push(m.total() + (if newline { 1 } else { width }))
+}
+
+priv fn TextMap.total(m: TextMap) -> i32 { m.starts[m.starts.len() - 1] }
+
+/// The cluster that covers column `offset`, or `None` at the end of the text.
+priv fn TextMap.at(m: TextMap, offset: i32) -> Option<u64> {
+    if offset < 0 || offset >= m.total() { return .None }
+    let low: u64 = 0
+    let high = m.heads.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if m.starts[mid] <= offset { low = mid } else { high = mid }
+    }
+    .Some(low)
+}
+
+/// How many clusters come before column `offset`.
+priv fn TextMap.index(m: TextMap, offset: i32) -> u64 { m.at(offset) ?? m.heads.len() }
+
+/// The text column at the cell `(x, y)` from the renderable's corner.
+priv fn TextMap.offset_at(m: TextMap, x: i32, y: i32) -> i32 {
+    let n = m.rows.len()
+    if n == 0 { return 0 }
+    if y > n.to_i32() - 1 { return m.total() }
+    if y < 0 || x < 0 { return 0 }
+    let k = std.num.clamp(y + m.top, 0, n.to_i32() - 1).to_u64()
+    let row = m.rows[k]
+    // The end of a wrapped line is the start of the next one, so stay on its last cell.
+    let most = if row.width == 0 { 0 } else if row.wrapped { row.width - 1 } else { row.width }
+    let col = std.num.clamp(x + m.left - row.pad, 0, most)
+    if row.cut is .Some((ellipsis, resume)) {
+        if col >= ellipsis + 3 { return row.offset + resume + col - ellipsis - 3 }
+        return row.offset + std.num.min(col, ellipsis)
+    }
+    row.offset + col
+}
+
+/// From one cell to another, both included. Nothing when they are the same.
+priv fn TextMap.cells(m: TextMap, a: i32, b: i32) -> (i32, i32) {
+    let low = std.num.min(a, b)
+    let high = std.num.max(a, b)
+    if a == b { return (low, low) }
+    if m.at(low) is .Some(k) { low = m.starts[k] }
+    if m.at(high) is .Some(k) && m.heads[k] != '\n' { high = m.starts[k + 1] }
+    (low, high)
+}
+
+/// Characters a double click stops at. A run of these is selected like a word.
+priv fn word_boundary(c: u32) -> bool {
+    match c {
+        ' ' | '\t' | '\'' | '"' | '`' | '|' | ':' | ';' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '$' | 0x2502 => true,
+        _ => false,
+    }
+}
+
+priv fn TextMap.word(m: TextMap, offset: i32) -> Option<(i32, i32)> {
+    let .Some(k) = m.at(offset) else { return .None }
+    if m.heads[k] == '\n' { return .None }
+    let kind = word_boundary(m.heads[k])
+    let from = k
+    let to = k + 1
+    while from > 0 && m.heads[from - 1] != '\n' && word_boundary(m.heads[from - 1]) == kind { from -= 1 }
+    while to < m.heads.len() && m.heads[to] != '\n' && word_boundary(m.heads[to]) == kind { to += 1 }
+    .Some((m.starts[from], m.starts[to]))
+}
+
+/// The first word found going from one column towards another.
+priv fn TextMap.word_towards(m: TextMap, from: i32, to: i32) -> Option<(i32, i32)> {
+    let at = from
+    loop {
+        if m.word(at) is .Some(found) { return .Some(found) }
+        if from <= to {
+            let .Some(k) = m.at(at) else { break }
+            at = m.starts[k + 1]
+            if at > to { break }
+        } else {
+            if at <= to { break }
+            let .Some(k) = m.at(at - 1) else { break }
+            at = m.starts[k]
+        }
+    }
+    .None
+}
+
+/// The line around a column without the spaces at its ends, unless it has nothing else.
+priv fn TextMap.line(m: TextMap, offset: i32) -> (i32, i32) {
+    let k = m.index(offset)
+    let from = k
+    let to = k
+    while from > 0 && m.heads[from - 1] != '\n' { from -= 1 }
+    while to < m.heads.len() && m.heads[to] != '\n' { to += 1 }
+    let first = from
+    let last = to
+    while first < last && (m.heads[first] == ' ' || m.heads[first] == '\t') { first += 1 }
+    if first == last { return (m.starts[from], m.starts[to]) }
+    while m.heads[last - 1] == ' ' || m.heads[last - 1] == '\t' { last -= 1 }
+    (m.starts[first], m.starts[last])
+}
+
+/// What the two ends select together; `None` when there is no word between them.
+priv fn TextMap.range(m: TextMap, a: i32, b: i32, behavior: SelectionBehavior) -> Option<(i32, i32)> {
+    match behavior {
+        .Cell => .Some(m.cells(a, b)),
+        .Word => {
+            let first = m.word_towards(a, b)
+            let second = m.word_towards(b, a)
+            let .Some(p) = first else { return second }
+            let q = second ?? p
+            .Some((std.num.min(p.0, q.0), std.num.max(p.1, q.1)))
+        },
+        .Line => {
+            let p = m.line(a)
+            let q = m.line(b)
+            .Some((std.num.min(p.0, q.0), std.num.max(p.1, q.1)))
+        },
+    }
+}
+
+/// The columns before and after the ellipsis of a line cut to `width`.
+priv fn truncated(line: Line, width: i32) -> (str, str) {
+    let whole = ""
+    for piece in line.pieces { whole.push(piece.text) }
+    let budget = std.num.max(width - 3, 0)
+    (take_columns(whole, budget / 2, false), take_columns(whole, budget - budget / 2, true))
+}
+
+priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, truncate: bool) -> TextMap {
+    let m = TextMap {}
+    for line in lines {
+        let row = TextRow { offset: line.offset, width: line.width, wrapped: line.wrapped, pad: align_offset(align, width, line.width) }
+        if truncate && line.width > width {
+            let (head, tail) = truncated(line, width)
+            let kept = text_width(head)
+            let rest = text_width(tail)
+            row.cut = .Some((kept, line.width - rest))
+            row.width = kept + 3 + rest
+        }
+        m.rows.push(row)
+    }
+    for run in runs {
+        let text: str = run.text.clone()
+        let at: u64 = 0
+        while at < text.len() {
+            let end = text.cluster_at(at).end
+            let c: str = text[at..end].clone()
+            m.push(c, if c == "\t" { 2 } else { cluster_width(c) })
+            at = end
+        }
+    }
+    m
+}
+
+priv fn map_editor(e: Editor, width: i32, wrap: WrapMode) -> TextMap {
+    let m = TextMap { left: e.scroll_x, top: e.scroll_y }
+    for c in e.text { m.push(c, cluster_width(c)) }
+    for row in e.rows(width, wrap) {
+        m.rows.push(TextRow {
+            offset: m.starts[row.0], width: m.starts[row.1] - m.starts[row.0],
+            wrapped: row.1 < m.heads.len() && m.heads[row.1] != '\n',
+        })
+    }
+    m
+}
+
+/// The columns of line numbers beside a `Code`'s text.
+priv fn code_gutter(s: CodeState) -> i32 { if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 } }
+
+/// Where a node's text sits: inside a `Text`'s padding, and moved by a `Code`'s scrolling.
+priv fn Ui.text_area(ui: Ui, i: u64) -> Rect {
+    let r = ui.nodes[i].rect
+    match ui.nodes[i].widget {
+        .Text(_) => content_rect(ui.nodes[i].layout, r),
+        .Code(s) => {
+            let aside = if s.wrap == WrapMode.None { s.scroll_x } else { 0 }
+            Rect { x: r.x - aside, y: r.y - s.scroll_y, w: r.w, h: r.h + s.scroll_y }
+        },
+        _ => r,
+    }
+}
+
+/// Where the selectable text of a node starts, right of any line numbers.
+priv fn Ui.text_left(ui: Ui, i: u64) -> i32 {
+    ui.text_area(i).x + (match ui.nodes[i].widget { .Code(s) => code_gutter(s), _ => 0 })
+}
+
+priv fn Ui.text_map(mut ui: Ui, i: u64) -> Option<TextMap> {
+    let width = ui.text_area(i).w
+    let found: Option<TextMap> = .None
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.cache.wrap(s.runs, width, s.wrap)
+            found = .Some(map_runs(s.runs, s.cache.lines, width, s.align, s.truncate))
+            Widget.Text(move s)
+        },
+        .Code(state) => {
+            let s = move state
+            let room = text_columns(s, width)
+            s.cache.wrap(s.runs, room, s.wrap)
+            found = .Some(map_runs(s.runs, s.cache.lines, room, .Left, false))
+            Widget.Code(move s)
+        },
+        .Editor(state) => {
+            let s = move state
+            found = .Some(map_editor(s.editor, width, s.wrap))
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+    found
+}
+
+/// The character of an ASCII font at the cell `(x, y)` from its corner.
+priv fn font_index(starts: [i32], x: i32, y: i32, width: i32, height: i32) -> i32 {
+    let n = starts.len() - 1
+    if y < 0 { return 0 }
+    if y > height - 1 { return n.to_i32() }
+    if x < 0 { return 0 }
+    if x >= width { return n.to_i32() }
+    for k in 1..n + 1 {
+        if x < starts[k] { return k.to_i32() - 1 }
+    }
+    n.to_i32()
+}
+
+priv fn font_pick(s: FontState, rect: Rect, anchor: (i32, i32), focus: (i32, i32)) -> (i32, i32) {
+    if std.num.max(anchor.1, focus.1) < 0 || std.num.min(anchor.1, focus.1) > rect.h - 1 || anchor == focus { return (0, 0) }
+    let starts = font_starts(s.text, s.font)
+    let a = font_index(starts, anchor.0, anchor.1, rect.w, rect.h)
+    let b = font_index(starts, focus.0, focus.1, rect.w, rect.h)
+    let end = std.num.min(std.num.max(a, b) + 1, starts.len().to_i32() - 1)
+    (std.num.min(a, b), end)
+}
+
+/// Works out what `s` selects in node `i`. `fresh` places the anchor again. `None` when it misses.
+priv fn Ui.pick(mut ui: Ui, i: u64, s: Selection, fresh: bool) -> Option<Pick> {
+    let id = id_of(ui, i)
+    let rect = ui.nodes[i].rect
+    let left = ui.text_left(i)
+    let top = ui.text_area(i).y
+    let anchor = (s.anchor.0 - left, s.anchor.1 - top)
+    let focus = (s.focus.0 - left, s.focus.1 - top)
+    if ui.nodes[i].widget is .Font(state) {
+        let (start, end) = font_pick(state, rect, anchor, focus)
+        return .Some(Pick { node: id, anchor: 0, focus: 0, start, end })
+    }
+    let .Some(m) = ui.text_map(i) else { return .None }
+    let before: Option<Pick> = .None
+    if !fresh {
+        for p in s.picks {
+            if p.node == id { before = .Some(p) }
+        }
+    }
+    let most = m.rows.len().to_i32() - 1
+    if before is .None && ((anchor.1 < 0 && focus.1 < 0) || (anchor.1 > most && focus.1 > most)) { return .None }
+    let a = if before is .Some(p) { p.anchor } else { m.offset_at(anchor.0, anchor.1) }
+    let f = if ui.selecting.typed is .Some((node, at)) && node == id { at } else { m.offset_at(focus.0, focus.1) }
+    let (start, end) = m.range(a, f, s.behavior) ?? (if before is .Some(p) { (p.start, p.end) } else { m.cells(a, f) })
+    ui.mark_editor(i, m, a, f, (start, end), s.behavior)
+    .Some(Pick { node: id, anchor: a, focus: f, start, end })
+}
+
+/// Gives a text field the selection made on it, and puts its cursor at the end that moves.
+priv fn Ui.mark_editor(mut ui: Ui, i: u64, m: TextMap, a: i32, f: i32, range: (i32, i32), behavior: SelectionBehavior) {
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            s.editor.anchor = .Some(m.index(a))
+            s.editor.cursor = m.index(f)
+            s.editor.range = if behavior == SelectionBehavior.Cell && a != f && m.index(a) != m.index(f) {
+                .None
+            } else {
+                .Some((m.index(range.0), m.index(range.1)))
+            }
+            s.editor.follow = false
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+priv fn Ui.unmark_editor(mut ui: Ui, id: NodeId) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            s.editor.unselect()
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+/// The selectable nodes under `container` that a selection's rectangle touches, in screen order.
+priv fn Ui.reach(ui: Ui, container: u64, area: Rect, mut out: Vec<u64>) {
+    let dir = ui.nodes[container].layout.flex_direction
+    let across = dir == Direction.Row || dir == Direction.RowReverse
+    let children: Vec<(i32, u64)> = []
+    for c in ui.nodes[container].children {
+        let k = c.to_u64()
+        if !ui.nodes[k].visible { continue }
+        let r = ui.nodes[k].rect
+        let near = if across {
+            r.x + r.w > area.x && r.x < area.x + area.w && r.y + r.h >= area.y && r.y <= area.y + area.h
+        } else {
+            r.y + r.h > area.y && r.y < area.y + area.h && r.x + r.w >= area.x && r.x <= area.x + area.w
+        }
+        if near { children.push((if across { r.x } else { r.y }, k)) }
+    }
+    children.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in children {
+        if ui.nodes[entry.1].selectable { out.push(entry.1) }
+        if ui.nodes[entry.1].children.len() > 0 { ui.reach(entry.1, area, mut out) }
+    }
+}
+
+/// Applies `s` to what it touches and keeps it as the current selection.
+priv fn Ui.spread(mut ui: Ui, move s: Selection, fresh: bool) {
+    if ui.slot(s.origin) is .Some(i) {
+        let r = ui.nodes[i].rect
+        s.anchor = (r.x + s.rel_x, r.y + s.rel_y)
+    }
+    let x = std.num.min(s.anchor.0, s.focus.0)
+    let y = std.num.min(s.anchor.1, s.focus.1)
+    let area = Rect { x, y, w: std.num.max(s.anchor.0, s.focus.0) - x + 1, h: std.num.max(s.anchor.1, s.focus.1) - y + 1 }
+    let within: u64 = 0
+    if s.containers.len() > 0 { within = ui.slot(s.containers[s.containers.len() - 1]) ?? 0 }
+    let touched: Vec<u64> = []
+    ui.reach(within, area, mut touched)
+    // The field being typed in counts even before layout gave it a place.
+    if ui.selecting.typed is .Some((id, _)) && !touched.contains(id.index.to_u64()) { touched.push(id.index.to_u64()) }
+    let picks: Vec<Pick> = []
+    for i in touched {
+        if ui.pick(i, s, fresh) is .Some(p) { picks.push(p) }
+    }
+    for old in s.picks {
+        let kept = false
+        for p in picks { if p.node == old.node { kept = true } }
+        if !kept { ui.unmark_editor(old.node) }
+    }
+    s.picks = picks
+    ui.scroll_under_drag(s)
+    ui.selecting.current = .Some(s)
+}
+
+/// Starts or stops scrolling the text field a drag is held at the edge of.
+priv fn Ui.scroll_under_drag(mut ui: Ui, s: Selection) {
+    let speed = 0.0
+    if s.dragging {
+        for p in s.picks {
+            let .Some(i) = ui.slot(p.node) else { continue }
+            if !(ui.nodes[i].widget is .Editor(_)) { continue }
+            let r = ui.nodes[i].rect
+            let margin = std.num.max(r.h / 5, 1)
+            let y = s.focus.1 - r.y
+            speed = if y < margin { 0.0 - DRAG_LINES_PER_SECOND } else if y >= r.h - margin { DRAG_LINES_PER_SECOND } else { 0.0 }
+            if speed != 0.0 {
+                if ui.selecting.scroll_speed == 0.0 {
+                    ui.selecting.scroll_time = ui.now_ms()
+                    ui.selecting.scroll_part = 0.0
+                }
+                ui.selecting.scroll_node = .Some(p.node)
+                break
+            }
+        }
+    }
+    ui.selecting.scroll_speed = speed
+}
+
+/// Whether a held drag is scrolling a text field, so frames should keep coming.
+pub fn Ui.drag_scrolling(ui: Ui) -> bool { ui.selecting.scroll_speed != 0.0 }
+
+/// Scrolls the text field under a held drag for the time that passed. `render` calls it.
+fn Ui.scroll_drag(mut ui: Ui) {
+    let speed = ui.selecting.scroll_speed
+    if speed == 0.0 { return }
+    let now = ui.now_ms()
+    let part = ui.selecting.scroll_part + speed * (now.saturating_sub(ui.selecting.scroll_time)).to_f64() / 1000.0
+    ui.selecting.scroll_time = now
+    let lines = part.to_i32()
+    ui.selecting.scroll_part = part - lines.to_f64()
+    if lines == 0 { return }
+    let .Some(id) = ui.selecting.scroll_node else { return }
+    let .Some(i) = ui.slot(id) else { return }
+    let r = ui.nodes[i].rect
+    let moved = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            let most = std.num.max(s.editor.rows(r.w, s.wrap).len().to_i32() - r.h, 0)
+            let next = std.num.clamp(s.editor.scroll_y + lines, 0, most)
+            moved = next != s.editor.scroll_y
+            s.editor.scroll_y = next
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+    if moved { ui.request_selection_update() }
+}
+
+/// The time in milliseconds that clicks and scrolling go by: `Ui.clock`, or the system's.
+pub fn Ui.now_ms(ui: Ui) -> u64 { ui.clock ?? std.perf.now_ns() / 1_000_000 }
+
+/// Starts a selection at a screen cell of a selectable renderable, dropping the one before.
+pub fn Ui.start_selection(mut ui: Ui, id: NodeId, x: i32, y: i32, behavior: SelectionBehavior = .Cell) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !ui.nodes[i].selectable { return }
+    ui.drop_selection()
+    let r = ui.nodes[i].rect
+    let parent = ui.nodes[i].parent
+    let home = if parent == NO_NODE { ui.root() } else { id_of(ui, parent.to_u64()) }
+    ui.spread(Selection {
+        origin: id, rel_x: x - r.x, rel_y: y - r.y, anchor: (x, y), focus: (x, y), behavior, containers: [home],
+    }, true)
+}
+
+priv fn Ui.within(ui: Ui, id: NodeId, container: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    loop {
+        if id_of(ui, i) == container { return true }
+        if ui.nodes[i].parent == NO_NODE { break }
+        i = ui.nodes[i].parent.to_u64()
+    }
+    false
+}
+
+priv fn Ui.parent_of(ui: Ui, id: NodeId) -> NodeId {
+    let .Some(i) = ui.slot(id) else { return ui.root() }
+    if ui.nodes[i].parent == NO_NODE { ui.root() } else { id_of(ui, ui.nodes[i].parent.to_u64()) }
+}
+
+/// Moves the free end of the selection to a screen cell. `under` is the renderable there: leaving
+/// the parent of the first one lets the selection spread to the next parent up that holds it.
+pub fn Ui.update_selection(mut ui: Ui, under: Option<NodeId>, x: i32, y: i32, finish_dragging: bool = false) {
+    let .Some(taken) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+    let s = move taken
+    s.focus = (x, y)
+    if finish_dragging { s.dragging = false }
+    let last = s.containers.len()
+    if last > 0 {
+        let held = s.containers[last - 1]
+        let inside = if under is .Some(u) { ui.within(u, held) } else { false }
+        if !inside {
+            loop {
+                held = ui.parent_of(held)
+                s.containers.push(held)
+                if held == ui.root() || (under is .Some(u) && ui.within(u, held)) { break }
+            }
+        } else if under is .Some(u) && last > 1 {
+            // Back inside an earlier parent: narrow to it.
+            let home = ui.parent_of(u)
+            let found: Option<u64> = .None
+            for k in 0..last {
+                if found is .None && s.containers[k] == u { found = .Some(k) }
+            }
+            for k in 0..last {
+                if found is .None && s.containers[k] == home { found = .Some(k) }
+            }
+            if found is .Some(k) && k + 1 < last { s.containers.truncate(k + 1) }
+        }
+    }
+    ui.spread(s, false)
+}
+
+/// Selects again from where the mouse is, after something moved under a held drag.
+pub fn Ui.request_selection_update(mut ui: Ui) {
+    if !ui.is_selecting() { return }
+    let x = ui.selecting.pointer_x
+    let y = ui.selecting.pointer_y
+    ui.update_selection(ui.hit(x, y), x, y)
+}
+
+/// Whether the mouse button that started the selection is still down.
+pub fn Ui.is_selecting(ui: Ui) -> bool {
+    if ui.selecting.current is .Some(s) { s.dragging } else { false }
+}
+
+/// Whether there is a selection, which a click alone starts with no text in it.
+pub fn Ui.has_selection(ui: Ui) -> bool { ui.selecting.current is .Some(_) }
+
+/// The node whose children the selection covers.
+pub fn Ui.selection_container(ui: Ui) -> Option<NodeId> {
+    let .Some(s) = ui.selecting.current else { return .None }
+    let n = s.containers.len()
+    if n == 0 { .None } else { .Some(s.containers[n - 1]) }
+}
+
+priv fn Ui.drop_selection(mut ui: Ui) {
+    ui.selecting.scroll_speed = 0.0
+    let .Some(s) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+    for p in s.picks { ui.unmark_editor(p.node) }
+}
+
+pub fn Ui.clear_selection(mut ui: Ui) {
+    ui.drop_selection()
+    ui.selecting.last_click = .None
+}
+
+/// Takes a node out of the selection, when its text was replaced.
+fn Ui.drop_pick(mut ui: Ui, id: NodeId) {
+    let .Some(taken) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+    let s = move taken
+    s.picks.retain { p => p.node != id }
+    ui.selecting.current = .Some(s)
+}
+
+/// Sets the colours of selected text in renderables with none of their own. Empty strings swap the
+/// text's colours, as at first.
+pub fn Ui.set_selection_colors(mut ui: Ui, bg: str, fg: str) {
+    ui.selecting.bg = color_opt(bg)
+    ui.selecting.fg = color_opt(fg)
+}
+
+/// Lets the mouse select a renderable's text, or not.
+pub fn Ui.set_selectable(mut ui: Ui, id: NodeId, selectable: bool) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].selectable = selectable
+}
+
+/// The columns selected in one renderable's text, start and end, counting one for each newline.
+pub fn Ui.selection_of(ui: Ui, id: NodeId) -> Option<(i32, i32)> {
+    let .Some(s) = ui.selecting.current else { return .None }
+    for p in s.picks {
+        if p.node == id && p.start < p.end { return .Some((p.start, p.end)) }
+    }
+    .None
+}
+
+/// The text column of a text field's cursor, counting one for each newline.
+pub fn Ui.cursor_offset(ui: Ui, id: NodeId) -> Option<i32> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    let out: i32 = 0
+    for k in 0..s.editor.cursor { out += if s.editor.text[k] == "\n" { 1 } else { cluster_width(s.editor.text[k]) } }
+    .Some(out)
+}
+
+/// The part of `runs` between two columns, as written: a tab stays a tab.
+priv fn text_between(runs: [Run], start: i32, end: i32) -> str {
+    let out = ""
+    let col: i32 = 0
+    for run in runs {
+        let text: str = run.text.clone()
+        let at: u64 = 0
+        while at < text.len() {
+            if col >= end { return out }
+            let next = text.cluster_at(at).end
+            let c: str = text[at..next].clone()
+            let newline = break_kind(c) == BREAK
+            if col >= start { out.push(if newline { "\n" } else { c.clone() }) }
+            col += if newline { 1 } else if c == "\t" { 2 } else { cluster_width(c) }
+            at = next
+        }
+    }
+    out
+}
+
+/// The selected text of one renderable.
+pub fn Ui.selected_text_of(ui: Ui, id: NodeId) -> str {
+    let .Some(i) = ui.slot(id) else { return "" }
+    if ui.nodes[i].widget is .Editor(s) { return s.editor.selected_text() }
+    let .Some((start, end)) = ui.selection_of(id) else { return "" }
+    match ui.nodes[i].widget {
+        .Text(s) => text_between(s.runs, start, end),
+        .Code(s) => text_between(s.runs, start, end),
+        .Font(s) => {
+            let out = ""
+            let k: i32 = 0
+            for c in s.text.chars() {
+                if k >= start && k < end { push_scalar(mut out, c) }
+                k += 1
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// All the selected text in reading order. Renderables side by side join into one line.
+pub fn Ui.selected_text(ui: Ui) -> str {
+    let .Some(s) = ui.selecting.current else { return "" }
+    // One entry for each line of each renderable: its row, its column, its text.
+    let parts: Vec<(i32, i32, str)> = []
+    let order = s.picks.clone()
+    order.sort_by { a, b =>
+        let p = ui.nodes[a.node.index.to_u64()].rect
+        let q = ui.nodes[b.node.index.to_u64()].rect
+        if p.y == q.y { p.x.cmp(q.x) } else { p.y.cmp(q.y) }
+    }
+    for p in order {
+        let text = ui.selected_text_of(p.node)
+        if text.len() == 0 { continue }
+        let r = ui.text_area(p.node.index.to_u64())
+        let lines = text.split("\n")
+        for k in 0..lines.len() { parts.push((r.y + k.to_i32(), ui.text_left(p.node.index.to_u64()), lines[k].clone())) }
+    }
+    parts.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out = ""
+    for k in 0..parts.len() {
+        if k > 0 && parts[k].0 != parts[k - 1].0 { out.push("\n") }
+        out.push(parts[k].2)
+    }
+    out
+}
+
+/// What a key in a text field does to the selection.
+@derive(Copy, Eq)
+enum KeySelection { Keeps, Clears, Starts, Extends }
+
+/// Follows a key in a text field: a selection made with the keyboard is the `Ui`'s selection too.
+fn Ui.follow_editor(mut ui: Ui, id: NodeId, moved: KeySelection) {
+    if moved == KeySelection.Keeps { return }
+    if moved == KeySelection.Clears {
+        if ui.has_selection() { ui.clear_selection() }
+        return
+    }
+    let i = id.index.to_u64()
+    let .Editor(state) = ui.nodes[i].widget else { return }
+    let r = ui.nodes[i].rect
+    let m = map_editor(state.editor, r.w, state.wrap)
+    let from = state.editor.anchor ?? state.editor.cursor
+    let cursor = state.editor.cursor
+    let rows = state.editor.rows(r.w, state.wrap)
+    let (row, col) = state.editor.position(rows)
+    let (from_row, from_col) = state.editor.clone_at(from).position(rows)
+    // Clamped to what shows of the field, so that its neighbours stay out of the selection.
+    let x = r.x + std.num.clamp(col - state.editor.scroll_x, 0, std.num.max(r.w - 1, 0))
+    let y = r.y + std.num.clamp(row - state.editor.scroll_y, 0, std.num.max(r.h - 1, 0))
+    let rel_x = std.num.clamp(from_col - state.editor.scroll_x, 0, std.num.max(r.w - 1, 0))
+    let rel_y = std.num.clamp(from_row - state.editor.scroll_y, 0, std.num.max(r.h - 1, 0))
+    let pick = Pick { node: id, anchor: m.starts[from], focus: m.starts[cursor], start: 0, end: 0 }
+    ui.selecting.typed = .Some((id, pick.focus))
+    if moved == KeySelection.Extends && ui.has_selection() {
+        // Extending goes on from the anchor, wherever the selection started.
+        let .Some(taken) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+        let s = move taken
+        s.behavior = .Cell
+        s.picks.retain { p => p.node != id }
+        s.picks.push(pick)
+        ui.selecting.current = .Some(s)
+        ui.update_selection(.Some(id), x, y, true)
+    } else {
+        ui.drop_others(id)
+        ui.spread(Selection {
+            origin: id, rel_x, rel_y, anchor: (r.x + rel_x, r.y + rel_y), focus: (x, y),
+            behavior: .Cell, dragging: false, containers: [ui.parent_of(id)], picks: [pick],
+        }, false)
+    }
+    ui.selecting.typed = .None
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(taken) => {
+            let s = move taken
+            s.editor.follow = true
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Drops the selection everywhere but in `id`.
+priv fn Ui.drop_others(mut ui: Ui, id: NodeId) {
+    let .Some(s) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+    for p in s.picks { if p.node != id { ui.unmark_editor(p.node) } }
+}
+
+/// How the clicks so far make this press select.
+priv fn Ui.next_click(mut ui: Ui, id: NodeId, x: i32, y: i32) -> SelectionBehavior {
+    let now = ui.now_ms()
+    let count: u64 = 1
+    if ui.selecting.last_click is .Some(c) && c.node == id && now.saturating_sub(c.time) <= CLICK_REPEAT_MS
+        && std.num.max(std.num.max(x - c.x, c.x - x), std.num.max(y - c.y, c.y - y)) <= 1 {
+        count = std.num.min(c.count + 1, 3)
+    }
+    ui.selecting.last_click = .Some(Click { node: id, x, y, time: now, count })
+    if count == 1 { .Cell } else if count == 2 { .Word } else { .Line }
+}
+
+/// The selection's share of a mouse event, before the app and the focus see it. Returns whether the
+/// event belongs to the selection alone.
+fn Ui.select_with_mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32, ctrl: bool, under: Option<NodeId>) -> bool {
+    let press = kind == MouseKind.Press && button == 0
+    if press && !ctrl {
+        let .Some(id) = under else { return false }
+        let i = id.index.to_u64()
+        // A press on line numbers selects nothing.
+        let gutter = match ui.nodes[i].widget { .Code(s) => code_gutter(s), _ => 0 }
+        if !ui.nodes[i].selectable || x < ui.nodes[i].rect.x + gutter { return false }
+        let behavior = ui.next_click(id, x, y)
+        ui.start_selection(id, x, y, behavior)
+        return true
+    }
+    if press && ui.has_selection() {
+        // Ctrl moves the end of the selection there is.
+        ui.hold_selection()
+        ui.update_selection(under, x, y)
+        return true
+    }
+    if kind == MouseKind.Drag && ui.is_selecting() {
+        ui.update_selection(under, x, y)
+        return true
+    }
+    kind == MouseKind.Release && button == 0 && ui.is_selecting()
+}
+
+priv fn Ui.hold_selection(mut ui: Ui) {
+    let .Some(taken) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+    let s = move taken
+    s.dragging = true
+    ui.selecting.current = .Some(s)
+}
+
+/// Ends the drag, tells the app what it selected and keeps the selection.
+fn Ui.finish_selection(mut ui: Ui) {
+    let .Some(taken) = std.mem.replace(mut ui.selecting.current, .None) else { return }
+    let s = move taken
+    s.dragging = false
+    ui.spread(s, false)
+    let text = ui.selected_text()
+    ui.events.push(Event.Selection { text })
+}
+
+/// What to paint as selected in one text: columns `start` to `end`, and in which colours.
+@derive(Copy)
+struct Highlight {
+    start: i32
+    end: i32
+    bg: Option<Rgba> = Option<Rgba>.None
+    fg: Option<Rgba> = Option<Rgba>.None
+}
+
+fn Ui.highlight_of(ui: Ui, i: u64) -> Option<Highlight> {
+    if !ui.has_selection() { return .None }
+    let .Some((start, end)) = ui.selection_of(id_of(ui, i)) else { return .None }
+    .Some(ui.highlight_colors(i, start, end))
+}
+
+fn Ui.highlight_colors(ui: Ui, i: u64, start: i32, end: i32) -> Highlight {
+    let n = ui.nodes[i].selection_bg
+    let f = ui.nodes[i].selection_fg
+    Highlight {
+        start, end,
+        bg: if n is .Some(_) { n } else { ui.selecting.bg },
+        fg: if f is .Some(_) { f } else { ui.selecting.fg },
+    }
+}
+
+/// The colours of a selected cell: the selection's, or the text's own swapped.
+fn Highlight.colors(h: Highlight, fg: Rgba, bg: Rgba) -> (Rgba, Rgba) {
+    if h.bg is .Some(b) { return (h.fg ?? fg, b) }
+    (if bg.a > 0 { bg } else { BLACK }, fg)
+}
+
+/// Draws a piece of a line that starts at text column `offset`, with the selected part highlighted.
+priv fn draw_selected(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, offset: i32, h: Highlight, link: u16 = 0) -> i32 {
+    let at: u64 = 0
+    let done: u64 = 0
+    let from = x
+    let col = offset
+    let lit = false
+    while at < text.len() {
+        let next = text.cluster_at(at).end
+        let c: str = text[at..next].clone()
+        let w = cluster_width(c)
+        let chosen = col + w > h.start && col < h.end
+        if chosen != lit && w > 0 {
+            let (f, g) = if lit { h.colors(fg, bg) } else { (fg, bg) }
+            from += b.draw_text(from, y, text[done..at].clone(), f, g, attrs, 1_000_000, link)
+            done = at
+            lit = chosen
+        }
+        col += w
+        at = next
+    }
+    let (f, g) = if lit { h.colors(fg, bg) } else { (fg, bg) }
+    from += b.draw_text(from, y, text[done..].clone(), f, g, attrs, 1_000_000, link)
+    from - x
+}

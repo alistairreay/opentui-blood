@@ -1,0 +1,123 @@
+/// What a console looks like and which keys it takes.
+namespace opentui.console
+
+@derive(Copy, Eq, Show)
+pub enum Level { Log, Info, Warn, Error, Debug }
+
+/// The edge of the screen the console sits at.
+@derive(Copy, Eq, Show)
+pub enum Position { Top, Bottom, Left, Right }
+
+@derive(Copy, Eq, Show)
+pub enum ConsoleAction {
+    ScrollUp, ScrollDown, ScrollToTop, ScrollToBottom, PositionPrevious, PositionNext, SizeIncrease, SizeDecrease, SaveLogs, CopySelection,
+}
+
+/// A key and what it does in a focused console.
+pub struct ConsoleBinding {
+    pub name: str
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+    pub super_key: bool = false
+    pub action: ConsoleAction
+}
+
+pub struct ConsoleOptions {
+    pub position: Position = Position.Bottom
+    /// Its share of the screen's height, or of the width at the left and right.
+    pub size_percent: i32 = 30
+    pub z_index: i32 = 1_000_000
+    pub title: str = "Console"
+    pub color_info: str = "#00ffff"
+    pub color_warn: str = "#ffff00"
+    pub color_error: str = "#ff0000"
+    pub color_debug: str = "#808080"
+    pub color_default: str = "#ffffff"
+    pub background_color: str = "#1a1a1ab3"
+    pub title_bar_color: str = "#0d0d0db3"
+    pub title_bar_text_color: str = "#ffffff"
+    pub cursor_color: str = "#00a0ff"
+    pub selection_color: str = "#4d80cc80"
+    pub copy_button_color: str = "#00a0ff"
+    /// Shows where each line was logged, as far as `add` was told.
+    pub start_in_debug_mode: bool = false
+    pub max_stored_logs: u64 = 2000
+    pub max_display_lines: u64 = 3000
+    /// Added to the default bindings, or in place of one for the same key.
+    pub key_bindings: Vec<ConsoleBinding> = []
+    /// Other names for keys, such as `("enter", "return")`.
+    pub key_aliases: Vec<(str, str)> = []
+}
+
+/// Up and Down move, with Shift to the ends; Ctrl+P and Ctrl+O change the side, + and - the size;
+/// Ctrl+S saves and Ctrl+Shift+C copies.
+priv fn default_bindings() -> Vec<ConsoleBinding> {
+    [
+        ConsoleBinding { name: "up", action: .ScrollUp },
+        ConsoleBinding { name: "down", action: .ScrollDown },
+        ConsoleBinding { name: "up", shift: true, action: .ScrollToTop },
+        ConsoleBinding { name: "down", shift: true, action: .ScrollToBottom },
+        ConsoleBinding { name: "p", ctrl: true, action: .PositionPrevious },
+        ConsoleBinding { name: "o", ctrl: true, action: .PositionNext },
+        ConsoleBinding { name: "+", action: .SizeIncrease },
+        ConsoleBinding { name: "+", shift: true, action: .SizeIncrease },
+        ConsoleBinding { name: "=", shift: true, action: .SizeIncrease },
+        ConsoleBinding { name: "-", action: .SizeDecrease },
+        ConsoleBinding { name: "s", ctrl: true, action: .SaveLogs },
+        ConsoleBinding { name: "c", ctrl: true, shift: true, action: .CopySelection },
+    ]
+}
+
+priv fn same_key(a: ConsoleBinding, b: ConsoleBinding) -> bool {
+    a.name == b.name && a.ctrl == b.ctrl && a.shift == b.shift && a.meta == b.meta && a.super_key == b.super_key
+}
+
+/// The defaults with `custom` over them.
+fn merge_bindings(custom: [ConsoleBinding]) -> Vec<ConsoleBinding> {
+    let out = default_bindings()
+    for c in custom {
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if same_key(out[i], c) { at = .Some(i) } }
+        if at is .Some(i) { out[i] = c.clone() } else { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The key as people write it: `ctrl+shift+c`.
+fn binding_text(b: ConsoleBinding) -> str {
+    let out = ""
+    if b.ctrl { out.push("ctrl+") }
+    if b.shift { out.push("shift+") }
+    if b.meta { out.push("meta+") }
+    if b.super_key { out.push("super+") }
+    out.push(b.name)
+    out
+}
+
+/// The name of the key at this place on the base layout, for a key that types no ASCII or sits on
+/// a digit, so that shortcuts work on any layout.
+priv fn base_name(key: opentui.KeyEvent) -> Option<str> {
+    let .Some(code) = key.base_code else { return .None }
+    if code <= 32 || code == 127 { return .None }
+    let d = std.text.decode_char(key.name, 0)
+    let one = d.len == key.name.len() && d.c >= 0x80
+    if !one && (code < '0' || code > '9') { return .None }
+    let name = ""
+    opentui.push_scalar(mut name, code)
+    .Some(std.text.ascii_lower_str(name))
+}
+
+/// What `key` does. An exact binding comes before one through an alias.
+fn action_of(bindings: [ConsoleBinding], aliases: [(str, str)], key: opentui.KeyEvent) -> Option<ConsoleAction> {
+    let names: Vec<str> = [key.name.clone()]
+    if base_name(key) is .Some(name) { names.push(name) }
+    for name in names {
+        for b in bindings {
+            if b.ctrl != key.ctrl || b.shift != key.shift || b.meta != key.meta || b.super_key != key.super_key { continue }
+            if b.name == name { return .Some(b.action) }
+            for pair in aliases { if pair.0 == b.name && pair.1 == name { return .Some(b.action) } }
+        }
+    }
+    .None
+}

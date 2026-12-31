@@ -49,8 +49,10 @@ priv fn legacy_modified(key: opentui.KeyEvent, code: vt.Key) -> Option<str> {
     }
 }
 
-/// The bytes a key sends under the modes the program set.
-pub fn EmbeddedTerminal.encode_key(t: EmbeddedTerminal, key: opentui.KeyEvent) -> std.bytes.Bytes {
+/// The bytes a key sends under the modes the program set. A key coming up sends some only to a
+/// program that asked for the Kitty keyboard's event types.
+pub fn EmbeddedTerminal.encode_key(t: EmbeddedTerminal, key: opentui.KeyEvent, released: bool = false) -> std.bytes.Bytes {
+    if released && !t.term.kitty_flags().event_types() { return std.bytes.Bytes.new() }
     if key.name.len() == 0 { return std.bytes.Bytes.new() }
     let shifted: Option<u32> = .None
     let code = named_key(key.name) ?? {
@@ -75,8 +77,10 @@ pub fn EmbeddedTerminal.encode_key(t: EmbeddedTerminal, key: opentui.KeyEvent) -
     t.term.encode_key(vt.KeyEvent {
         key: code,
         mods: vt.KeyMods { shift: key.shift, alt: key.meta, ctrl: key.ctrl, super_key: key.super_key },
+        action: if released { .Release } else if key.repeated { .Repeat } else { .Press },
         text: key.text.clone(),
         shifted_key: shifted,
+        base_layout_key: key.base_code,
     }, .Both)
 }
 
@@ -109,10 +113,19 @@ pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev
         .Key(key) => {
             if view.is_focused(t.node) && t.press(key) { return .Handled }
         },
+        .KeyRelease(key) => {
+            if view.is_focused(t.node) {
+                let bytes = t.encode_key(key, true)
+                t.send(move bytes, .Input)
+            }
+        },
         .Paste { node, text } => {
             if node == t.node { t.paste(text) }
         },
-        .Mouse { node, kind, button, x, y } => t.mouse(view, node, kind, button, x, y),
+        .Mouse { node, kind, button, x, y, modifiers } => {
+            let mods = vt.KeyMods { shift: modifiers.shift, alt: modifiers.alt, ctrl: modifiers.ctrl }
+            t.mouse(view, node, kind, button, x, y, mods)
+        },
         .Resize { .. } => view.render(),
         .Tick(now) => t.scroll_under_drag(now),
         _ => {},
@@ -120,7 +133,7 @@ pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev
     .Continue
 }
 
-priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: opentui.NodeId, kind: opentui.MouseKind, button: u8, x: i32, y: i32) {
+priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: opentui.NodeId, kind: opentui.MouseKind, button: u8, x: i32, y: i32, mods: vt.KeyMods) {
     let over = node == t.node
     if !over && t.held is .None && t.anchor is .None { return }
     let rect = view.rect_of(t.node)
@@ -149,7 +162,7 @@ priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: 
     if wheel is .Some(b) {
         if !over { return }
         if tracked {
-            let bytes = t.term.encode_mouse(vt.MouseEvent { button: b, col, row })
+            let bytes = t.term.encode_mouse(vt.MouseEvent { button: b, mods, col, row })
             if bytes.len() > 0 {
                 t.send(move bytes, .Input)
                 return
@@ -180,7 +193,7 @@ priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: 
         if kind == opentui.MouseKind.Move { pressed = .None }
     }
     t.last_motion = .Some((col, row))
-    let bytes = t.term.encode_mouse(vt.MouseEvent { button: pressed, action, col, row })
+    let bytes = t.term.encode_mouse(vt.MouseEvent { button: pressed, action, mods, col, row })
     t.send(move bytes, .Input)
 }
 

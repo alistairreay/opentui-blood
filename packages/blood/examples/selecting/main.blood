@@ -1,0 +1,89 @@
+/// Select text with the mouse to copy it; double-click for a word, triple-click for a line. The
+/// backquote key opens the console.
+namespace selecting
+
+struct App {
+    log: opentui.console.Console
+    status: opentui.NodeId
+}
+
+const SAMPLE: str = "fn greet(name: str) -> str {\n\t\"Hello, $$name\"\n}\n"
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let _ = ui.text(root, .{ content: "Drag over the text to copy it. ` opens the console, q quits.", fg: "#7aa2f7", selectable: false })
+    let row = ui.group(root, .{ flex_direction: .Row, gap: 2, margin_top: 1 })
+    let left = ui.box(row, .{ border: true, border_style: .Rounded, title: "Text", layout: .{ flex_grow: 1.0, flex_basis: .Cells(0.0) } })
+    let _ = ui.text(left, .{ content: "Selections cross from one renderable into the next, wrap with the text and keep to it as it scrolls." })
+    let right = ui.box(row, .{ border: true, border_style: .Rounded, title: "Code", layout: .{ flex_grow: 1.0, flex_basis: .Cells(0.0) } })
+    let _ = ui.code(right, .{ content: SAMPLE.clone(), filetype: "blood", line_numbers: true })
+    let _ = ui.textarea(root, .{ initial_value: "A text field: shift and the arrows select here too.", layout: .{ height: .Cells(3.0) } })
+    let status = ui.text(root, .{ content: "", selectable: false })
+    ui.set_selection_colors("#3d59a1", "#ffffff")
+    App { log: opentui.console.Console.new(mut ui, .{ size_percent: 40 }), status }
+}
+
+fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if text.len() == 0 { return }
+    let result = opentui.clipboard.copy(mut ui, text, .AllAvailable)
+    ui.set_text(app.status, "Copied ${text.len()} bytes")
+    app.log.info("copied $text")
+    if result.host is .Failed { message } { app.log.error("this machine's clipboard: $message") }
+}
+
+fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let action: opentui.Action = match app.log.handle(mut ui, ev) {
+        .Handled => .Handled,
+        .Copied { text } => {
+            app.copy_out(mut ui, text)
+            .Handled
+        },
+        .SaveLogs => {
+            let _ = try app.log.save_logs()
+            .Handled
+        },
+        .Ignored => match ev {
+            .Selection { text } => {
+                app.copy_out(mut ui, text)
+                .Handled
+            },
+            .Key(key) => {
+                if key.name == "`" {
+                    app.log.toggle()
+                    .Handled
+                } else if key.name == "q" && ui.focused() is .None { .Quit } else { .Continue }
+            },
+            .Resize { width, height } => {
+                app.log.debug("the screen is $width by $height")
+                .Continue
+            },
+            _ => .Continue,
+        },
+    }
+    app.log.sync(mut ui)
+    action
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { mut ui, ev => app.handle(mut ui, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "a double click copies a word and the console says so" {
+    provide { std.sys.Host } {
+        let ui = opentui.Ui.new(70, 20)
+        let app = build(mut ui)
+        ui.clock = .Some(1000)
+        ui.click(2, 3)
+        ui.click(2, 3)
+        for ev in ui.take_events() { let _ = app.handle(mut ui, ev) }
+        assert ui.take_raw().contains("\x1b]52;c;")
+        let _ = app.handle(mut ui, .Key(opentui.KeyEvent.named("`")))
+        let frame = ui.capture_char_frame()
+        assert frame.contains("Console (Focused)") && frame.contains("[INFO] copied Selections")
+    }
+}

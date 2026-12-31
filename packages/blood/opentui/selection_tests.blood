@@ -1,0 +1,184 @@
+namespace opentui
+
+priv fn drag(mut ui: Ui, x: i32, y: i32, to_x: i32, to_y: i32) {
+    ui.render()
+    ui.mouse(.Press, 0, x, y)
+    ui.mouse(.Drag, 0, to_x, to_y)
+    ui.mouse(.Release, 0, to_x, to_y)
+}
+
+/// Clicks apart by `ms`, on one clock.
+priv fn click_after(mut ui: Ui, ms: u64, x: i32, y: i32) {
+    ui.clock = .Some((ui.clock ?? 1000) + ms)
+    ui.click(x, y)
+}
+
+test "dragging selects across renderables and reports the text" {
+    let ui = Ui.new(20, 4)
+    let row = ui.group(ui.root(), Layout { flex_direction: .Row })
+    let left = ui.text(row, TextOptions { content: "Hello " })
+    let _ = ui.text(row, TextOptions { content: "World" })
+    let _ = ui.text(ui.root(), TextOptions { content: "second line" })
+    let _ = ui.text(ui.root(), TextOptions { content: "not this", selectable: false })
+    drag(mut ui, 2, 0, 7, 3)
+    assert ui.selected_text() == "llo World\nsecond line"
+    assert ui.selection_of(left) == .Some((2, 6))
+    let told = ""
+    for ev in ui.take_events() { if ev is .Selection { text } { told = text.clone() } }
+    assert told == "llo World\nsecond line"
+    ui.clear_selection()
+    assert !ui.has_selection() && ui.selected_text() == ""
+}
+
+test "a double click selects a word and a triple click the line" {
+    let ui = Ui.new(20, 1)
+    let _ = ui.text(ui.root(), TextOptions { content: "alpha beta gamma" })
+    click_after(mut ui, 0, 6, 0)
+    assert ui.selected_text() == ""
+    click_after(mut ui, 100, 6, 0)
+    assert ui.selected_text() == "beta"
+    click_after(mut ui, 100, 7, 0)
+    assert ui.selected_text() == "alpha beta gamma"
+    click_after(mut ui, 600, 7, 0)
+    assert ui.selected_text() == ""
+    // A word drag takes whole words.
+    ui.clock = .Some(ui.now_ms() + 100)
+    drag(mut ui, 7, 0, 12, 0)
+    assert ui.selected_text() == "beta gamma"
+}
+
+test "selected cells swap their colours, or take the renderable's, or the Ui's" {
+    let ui = Ui.new(12, 2)
+    let _ = ui.text(ui.root(), TextOptions { content: "plain", fg: "#101010" })
+    let _ = ui.text(ui.root(), TextOptions { content: "own", selection_bg: "#ff0000", selection_fg: "#00ff00" })
+    drag(mut ui, 0, 0, 4, 1)
+    ui.render()
+    assert ui.buffer.get(1, 0).bg == rgb(16, 16, 16) && ui.buffer.get(1, 0).fg == BLACK
+    assert ui.buffer.get(1, 1).bg == rgb(255, 0, 0) && ui.buffer.get(1, 1).fg == rgb(0, 255, 0)
+    ui.set_selection_colors("#3366ff", "")
+    ui.render()
+    assert ui.buffer.get(1, 0).bg == rgb(0x33, 0x66, 0xff) && ui.buffer.get(1, 0).fg == rgb(16, 16, 16)
+    assert ui.buffer.get(1, 1).bg == rgb(255, 0, 0)
+    ui.click(11, 1)
+    ui.render()
+    assert !ui.has_selection() || ui.selected_text() == ""
+}
+
+test "a selection keeps to its text while it scrolls, and ctrl extends it" {
+    let ui = Ui.new(12, 3)
+    let list = ui.scroll_box(ui.root(), ScrollBoxOptions { layout: Layout { height: cells(3) } })
+    for n in 0..9u64 { let _ = ui.text(ui.content_of(list), TextOptions { content: "line$n" }) }
+    drag(mut ui, 0, 1, 4, 1)
+    assert ui.selected_text() == "line1"
+    ui.scroll_to(list, 2)
+    ui.render()
+    assert ui.selected_text() == "line1"
+    ui.mouse(.Press, 0, 4, 0, MouseModifiers { ctrl: true })
+    ui.mouse(.Release, 0, 4, 0)
+    assert ui.selected_text() == "line1\nline2"
+}
+
+test "code selects without its line numbers, with tabs and wide characters whole" {
+    let ui = Ui.new(20, 3)
+    let _ = ui.code(ui.root(), CodeOptions { content: "let x\n\ta 漢 b", filetype: "rust", line_numbers: true })
+    drag(mut ui, 4, 0, 9, 1)
+    assert ui.selected_text() == "let x\n\ta 漢"
+    ui.clear_selection()
+    drag(mut ui, 1, 0, 10, 1)
+    assert !ui.has_selection()
+}
+
+test "the mouse and shift select in a text field, and typing replaces that" {
+    let ui = Ui.new(20, 2)
+    let field = ui.textarea(ui.root(), TextareaOptions { initial_value: "one two three", layout: Layout { height: cells(1) } })
+    drag(mut ui, 4, 0, 6, 0)
+    assert ui.is_focused(field) && ui.selected_text() == "two"
+    let _ = ui.press_key("shift+right")
+    assert ui.selected_text() == "two "
+    ui.type_text("2")
+    assert ui.value(field) == "one 2three" && !ui.has_selection()
+    let _ = ui.press_key("super+a")
+    assert ui.selected_text() == "one 2three"
+    let _ = ui.press_key("left")
+    assert !ui.has_selection() && ui.cursor_offset(field) == .Some(0)
+}
+
+test "holding a drag at the edge scrolls a text field" {
+    let ui = Ui.new(12, 5)
+    let field = ui.textarea(ui.root(), TextareaOptions { initial_value: "a0\na1\na2\na3\na4\na5\na6\na7", layout: Layout { height: cells(3) } })
+    ui.clock = .Some(1000)
+    ui.render()
+    ui.mouse(.Press, 0, 0, 0)
+    ui.mouse(.Drag, 0, 1, 2)
+    assert ui.drag_scrolling()
+    ui.clock = .Some(1250)
+    ui.render()
+    assert ui.selected_text() == "a0\na1\na2\na3\na4\na5\na6"
+    ui.mouse(.Release, 0, 1, 1)
+    assert !ui.drag_scrolling() && ui.exists(field)
+}
+
+test "removing or replacing selected text leaves a sound selection" {
+    let ui = Ui.new(12, 2)
+    let a = ui.text(ui.root(), TextOptions { content: "first" })
+    let b = ui.input(ui.root(), InputOptions { value: "field" })
+    drag(mut ui, 0, 0, 2, 1)
+    assert ui.selected_text() == "first\nfie"
+    ui.remove(a)
+    ui.set_text(b, "other")
+    assert ui.selected_text() == ""
+    ui.update_selection(.Some(b), 1, 0)
+    ui.clear_selection()
+}
+
+test "copying queues OSC 52" {
+    let ui = Ui.new(4, 1)
+    assert ui.copy_to_clipboard("hi")
+    assert ui.take_raw() == "\x1b]52;c;aGk=\x07"
+    assert ui.copy_to_clipboard("hi", .Primary) && ui.take_raw() == "\x1b]52;p;aGk=\x07"
+    assert ui.clear_clipboard() && ui.take_raw() == "\x1b]52;c;\x07"
+    assert !ui.copy_to_clipboard("") && ui.take_raw() == ""
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    caps.osc52_support = .Unsupported
+    ui.caps = .Some(caps)
+    assert !ui.copy_to_clipboard("hi")
+    caps = terminal.caps_for("tmux-256color", "truecolor", .None, .None)
+    caps.mux = .Tmux
+    ui.caps = .Some(caps)
+    assert ui.copy_to_clipboard("hi") && ui.take_raw() == "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
+}
+
+/// Feeds terminal bytes to a `Ui` and lists the events as text.
+priv fn fed(mut view: Ui, bytes: [u8]) -> Vec<str> {
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), ui.tokens.Theme.Dark, 20, 3)
+    screen.fit(20, 3)
+    let out: Vec<str> = []
+    // The terminal says that it reports alternate keys, as `run` asks it to.
+    screen.keys_from_start()
+    let _ = view.feed(mut screen, b"\x1b[?31u") { _, _ => .Continue }
+    screen.keys_from_start()
+    let _ = view.feed(mut screen, bytes) { _, ev =>
+        match ev {
+            .Key(key) => {
+                let base = if key.base_code is .Some(c) { "$c" } else { "-" }
+                out.push("press ${key.name} ${key.ctrl} base=$base repeated=${key.repeated}")
+            },
+            .KeyRelease(key) => out.push("release ${key.name} text=${key.text}"),
+            .Mouse { modifiers, x, .. } => out.push("mouse $x ${modifiers.shift} ${modifiers.alt} ${modifiers.ctrl}"),
+            _ => {},
+        }
+        .Continue
+    }
+    out
+}
+
+test "releases, repeats, base keys and mouse modifiers come through" {
+    let ui = Ui.new(20, 3)
+    let _ = ui.text(ui.root(), TextOptions { content: "text" })
+    ui.render()
+    // Ctrl with the key that types a Cyrillic es, where C is; then its repeat and release.
+    let bytes = b"\x1b[1089::99;5u\x1b[1089::99;5:2u\x1b[1089::99;5:3u\x1b[<20;3;1M"
+    assert fed(mut ui, bytes) == ["press с true base=99 repeated=false", "press с true base=99 repeated=true", "mouse 2 true false true"]
+    ui.key_releases = true
+    assert fed(mut ui, b"\x1b[97;;97u\x1b[97;1:3u\x1b[13;1:3u") == ["press a false base=97 repeated=false", "release a text=", "release return text="]
+}

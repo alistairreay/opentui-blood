@@ -194,6 +194,10 @@ pub struct Line {
     pub width: i32 = 0
     /// Which line of the text this is a part of, from 0.
     pub source: i32 = 0
+    /// Columns of text before this line, counting one for each newline.
+    pub offset: i32 = 0
+    /// The text ran on into the next line, with no newline between.
+    pub wrapped: bool = false
 }
 
 /// The runs broken into visual lines `width` columns wide.
@@ -219,9 +223,15 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode) -> Vec<Line> {
     let rows = wrap_rows(widths, kinds, width, mode)
     let lines: Vec<Line> = []
     let source: i32 = 0
+    let offset: i32 = 0
+    let counted: u64 = 0
     for row in rows {
         if row.0 > 0 && kinds[row.0 - 1] == BREAK { source += 1 }
-        let line = Line { source }
+        while counted < row.0 {
+            offset += if kinds[counted] == BREAK { 1 } else { widths[counted] }
+            counted += 1
+        }
+        let line = Line { source, offset, wrapped: row.1 < kinds.len() && kinds[row.1] != BREAK }
         let piece = ""
         let piece_width: i32 = 0
         let owner: u64 = 0

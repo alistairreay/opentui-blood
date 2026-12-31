@@ -5,11 +5,14 @@ namespace opentui
 pub struct FrameBufferOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    pub z_index: i32 = 0
     /// The size to ask layout for when `layout` sets none.
     pub width: u32 = 0
     pub height: u32 = 0
     /// Whether it can take focus, as an embedded terminal or a game does.
     pub focusable: bool = false
+    /// Mouse events on it only reach the app: they neither move the focus nor touch the selection.
+    pub overlay: bool = false
 }
 
 pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) -> NodeId {
@@ -18,7 +21,7 @@ pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) 
     if options.height > 0 && layout.height == Size.Auto { layout.height = cells(options.height.to_i32()) }
     let pixels = Buffer.new(options.width, options.height)
     ui.attach(parent, Node {
-        name: options.id.clone(), layout, parent: 0, focusable: options.focusable,
+        name: options.id.clone(), layout, parent: 0, focusable: options.focusable, overlay: options.overlay, z_index: options.z_index,
         widget: Widget.Canvas(CanvasState { pixels: move pixels }),
     })
 }

@@ -1,0 +1,9 @@
+/// `opentui.clipboard`: this machine's clipboard, and copying to it, to the terminal's or to both
+/// (`packages/core/src/lib/clipboard.ts`).
+Package {
+    name: "opentui.clipboard"
+    caps: [.Env, .Process]
+    test_caps: [.Clock, .Scheduler, .Fs]
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+}

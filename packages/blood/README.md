@@ -34,6 +34,7 @@ blood run showcase.main   # ASCII font, tabs, highlighted code, scrolling log, s
 blood run reader.main     # a Markdown document that streams in
 blood run shell.main      # two shells side by side, in embedded terminals
 blood run review.main     # a text field with line numbers, and a diff that follows it
+blood run selecting.main  # select and copy text, with a console overlay
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood test
 ```
@@ -60,10 +61,13 @@ Package {
 - `Ui`: a tree of renderables: `box`, `text`, `input`, `textarea`, `select`, `tab_select`, `slider`, `scroll_box`,
   `ascii_font`, `text_table` and `code` (highlighting by Blood's `syntax` package, Blood source included).
 - Flexbox layout, borders and titles, colours with transparency, z-order, word and character wrapping.
-- Keyboard, mouse, paste, focus and resize, with events returned to one handler.
+- Keyboard, mouse, paste, focus and resize, with events returned to one handler. `RunOptions.key_releases` adds keys coming up.
+- Text selection with the mouse or Shift and the arrows, across renderables: `Event.Selection`, `Ui.selected_text`,
+  `Ui.set_selection_colors`, and `Ui.copy_to_clipboard` (OSC 52).
 - `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
 - `Ui.line_numbers`: a gutter of numbers and signs, with a colour behind any line, beside code, text or a textarea.
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
+- `clipboard/`: this machine's clipboard too. `console/`: the log overlay.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; `bench/` times both.
@@ -72,7 +76,6 @@ Package {
 ## Not ported yet
 
 - Images, video, audio and 3D.
-- Text selection and clipboard, the keymap package, timelines and animation, the console overlay.
 - React and Solid style bindings.
 
 The Blood API is new code that follows OpenTUI's names; it does not call the Zig core's C API.
