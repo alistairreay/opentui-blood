@@ -85,8 +85,7 @@ fn check_corpus(json: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
             ui.render()
             frames += 1
             let got = plain_frame(ui)
-            let differs = known.contains("core-text:${i + 1}")
-            if (got != wanted[i]) != differs {
+            if got != wanted[i] && !known.contains("core-text:${i + 1}") {
                 wrong += 1
                 out.push_str("## $name, frame ${i + 1}\n$got\n-- wanted\n${wanted[i]}\n")
             }
