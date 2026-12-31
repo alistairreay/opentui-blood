@@ -1,0 +1,342 @@
+/// OpenTUI's `DiffRenderable`: a patch as one column or as two panes, with line numbers, signs,
+/// coloured rows and highlighted code.
+namespace diff_view
+
+@derive(Copy, Eq, Show)
+pub enum ViewMode { Unified, Split }
+
+/// A diff's gutter. Give several diffs the same `min_digits` to line up their code columns.
+@derive(Copy, Eq, Show)
+pub struct DiffGutterOptions {
+    pub padding_left: i32 = 1
+    pub padding_right: i32 = 1
+    /// Reserve room for this many digits, and always for the signs; 0 takes what the diff needs.
+    pub min_digits: i32 = 0
+}
+
+/// Colours are CSS names or hex strings; an empty string takes OpenTUI's default.
+pub struct DiffOptions {
+    pub id: str = ""
+    pub layout: opentui.Layout = opentui.Layout {}
+    /// A unified diff. The first file in it is shown.
+    pub diff: str = ""
+    pub view: ViewMode = ViewMode.Unified
+    /// Whether the wheel moves both panes of a split view.
+    pub sync_scroll: bool = false
+    /// A language name such as `"blood"` or `"ts"`; empty draws plain text.
+    pub filetype: str = ""
+    pub wrap_mode: opentui.WrapMode = opentui.WrapMode.None
+    pub show_line_numbers: bool = true
+    pub gutter: DiffGutterOptions = DiffGutterOptions {}
+    pub fg: str = ""
+    pub line_number_fg: str = ""
+    pub line_number_bg: str = ""
+    pub added_bg: str = ""
+    pub removed_bg: str = ""
+    pub context_bg: str = ""
+    /// The colours behind the text alone, when they differ from the ones above.
+    pub added_content_bg: str = ""
+    pub removed_content_bg: str = ""
+    pub context_content_bg: str = ""
+    pub added_sign_color: str = ""
+    pub removed_sign_color: str = ""
+    pub added_line_number_bg: str = ""
+    pub removed_line_number_bg: str = ""
+}
+
+/// One pane: a gutter with code beside it.
+@derive(Copy)
+pub struct Pane {
+    /// The `line_numbers` renderable.
+    pub side: opentui.NodeId
+    pub code: opentui.NodeId
+}
+
+/// A diff in a `Ui`.
+pub struct DiffView {
+    pub node: opentui.NodeId
+    /// The unified view, or the old side of a split one.
+    pub left: Option<Pane> = Option<Pane>.None
+    /// The new side of a split view.
+    pub right: Option<Pane> = Option<Pane>.None
+    options: DiffOptions
+    hunks: Vec<Hunk> = []
+    error: Option<str> = Option<str>.None
+    /// The message and the raw patch, shown when it does not parse.
+    error_nodes: Option<(opentui.NodeId, opentui.NodeId)> = Option<(opentui.NodeId, opentui.NodeId)>.None
+    /// The left pane's line where each hunk starts.
+    hunk_lines: Vec<i64> = []
+}
+
+/// The text and line styles of a pane while it is put together.
+priv struct Side {
+    text: Vec<str> = []
+    styles: opentui.LineStyles = opentui.LineStyles {}
+}
+
+/// Colours and sign of each kind of line.
+priv struct Palette {
+    gutter: opentui.Rgba
+    content: opentui.Rgba
+    sign: str = ""
+    sign_color: opentui.Rgba = opentui.WHITE
+}
+
+priv fn palette(o: DiffOptions, kind: LineKind) -> Palette {
+    match kind {
+        .Add => Palette {
+            gutter: opentui.color_or(o.added_line_number_bg, opentui.TRANSPARENT),
+            content: opentui.color_or(o.added_content_bg, opentui.color_or(o.added_bg, opentui.rgb(0x1a, 0x4d, 0x1a))),
+            sign: " +", sign_color: opentui.color_or(o.added_sign_color, opentui.rgb(0x22, 0xc5, 0x5e)),
+        },
+        .Remove => Palette {
+            gutter: opentui.color_or(o.removed_line_number_bg, opentui.TRANSPARENT),
+            content: opentui.color_or(o.removed_content_bg, opentui.color_or(o.removed_bg, opentui.rgb(0x4d, 0x1a, 0x1a))),
+            sign: " -", sign_color: opentui.color_or(o.removed_sign_color, opentui.rgb(0xef, 0x44, 0x44)),
+        },
+        .Context => Palette {
+            gutter: opentui.color_or(o.line_number_bg, opentui.TRANSPARENT),
+            content: opentui.color_or(o.context_content_bg, opentui.color_or(o.context_bg, opentui.TRANSPARENT)),
+        },
+    }
+}
+
+priv fn Side.push(mut s: Side, text: str, number: i64, p: Palette) {
+    let line = s.text.len().to_i64()
+    s.text.push(text.clone())
+    s.styles.gutter.insert(line, p.gutter)
+    s.styles.content.insert(line, p.content)
+    s.styles.numbers.insert(line, number)
+    if p.sign.len() > 0 { s.styles.signs.insert(line, opentui.Sign { after: p.sign.clone(), after_color: .Some(p.sign_color) }) }
+}
+
+/// A line with no counterpart: empty and unnumbered.
+priv fn Side.push_blank(mut s: Side) {
+    let _ = s.styles.hidden.insert(s.text.len().to_i64())
+    s.text.push("")
+}
+
+pub fn DiffView.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: DiffOptions) -> DiffView {
+    let node = ui.box(parent, .{ id: options.id.clone(), layout: options.layout })
+    let view = DiffView { node, options: options.clone() }
+    view.parse()
+    view.rebuild(mut ui)
+    view
+}
+
+priv fn DiffView.parse(mut view: DiffView) {
+    view.hunks = []
+    view.error = .None
+    let files = parse_patch(view.options.diff) catch { ParseError { message } => {
+        view.error = .Some(message.clone())
+        []
+    } }
+    for file in move files {
+        view.hunks = move file
+        break
+    }
+}
+
+/// Shows another diff.
+pub fn DiffView.set_diff(mut view: DiffView, mut ui: opentui.Ui, diff: str) {
+    view.change(mut ui) { o => { o.diff = diff.clone() } }
+}
+
+pub fn DiffView.options(view: DiffView) -> DiffOptions { view.options.clone() }
+
+/// Why the diff does not parse, if it does not.
+pub fn DiffView.parse_error(view: DiffView) -> Option<str> { view.error.clone() }
+
+/// Changes any option but `id` and `layout`, which `Ui.set_layout` changes.
+pub fn DiffView.change(mut view: DiffView, mut ui: opentui.Ui, edit: (mut DiffOptions) -> ()) {
+    let before: str = view.options.diff.clone()
+    edit(mut view.options)
+    if view.options.diff != before { view.parse() }
+    view.rebuild(mut ui)
+}
+
+priv fn DiffView.text_color(view: DiffView) -> str {
+    if view.options.fg.len() == 0 && view.options.filetype.len() == 0 { "#ffffff" } else { view.options.fg.clone() }
+}
+
+priv fn DiffView.new_pane(view: DiffView, mut ui: opentui.Ui) -> Pane {
+    let side = ui.line_numbers(view.node, .{})
+    let full = opentui.percent(100.0)
+    let code = ui.code(side, .{
+        filetype: view.options.filetype.clone(), fg: view.text_color(), wrap_mode: view.options.wrap_mode,
+        layout: .{ width: full, height: full },
+    })
+    Pane { side, code }
+}
+
+/// Gives a pane its lines and the current options.
+priv fn DiffView.fill(view: DiffView, mut ui: opentui.Ui, pane: Pane, move side: Side, width: f64) {
+    let o = view.options.clone()
+    let layout = ui.layout_of(pane.side)
+    layout.width = opentui.percent(width)
+    ui.set_layout(pane.side, layout)
+    ui.set_visible(pane.side, true)
+    ui.set_show_line_numbers(pane.side, o.show_line_numbers)
+    ui.set_gutter_colors(pane.side, .Some(o.line_number_fg), .Some(o.line_number_bg))
+    ui.set_gutter_layout(pane.side, .{
+        min_width: 0, padding_left: o.gutter.padding_left, padding_right: o.gutter.padding_right,
+        min_digits: o.gutter.min_digits, min_after_width: if o.gutter.min_digits > 0 { 2 } else { 0 },
+    })
+    ui.set_text(pane.code, std.text.join(side.text, "\n"))
+    ui.set_code(pane.code, .Some(o.filetype), .Some(o.wrap_mode), .Some(view.text_color()))
+    let done = move side
+    ui.set_line_styles(pane.side, move done.styles)
+}
+
+priv fn DiffView.rebuild(mut view: DiffView, mut ui: opentui.Ui) {
+    view.hunk_lines = []
+    if view.left is .Some(p) {
+        ui.unpair_code(p.code)
+        ui.set_visible(p.side, false)
+    }
+    if view.right is .Some(p) { ui.set_visible(p.side, false) }
+    if view.error_nodes is .Some((message, raw)) {
+        ui.set_visible(message, false)
+        ui.set_visible(raw, false)
+    }
+    let split = view.options.view == ViewMode.Split && view.error is .None
+    let layout = ui.layout_of(view.node)
+    layout.flex_direction = if split { .Row } else { .Column }
+    ui.set_layout(view.node, layout)
+    if view.error is .Some(why) {
+        view.show_error(mut ui, why)
+        return
+    }
+    if view.hunks.len() == 0 { return }
+    if view.left is .None { view.left = .Some(view.new_pane(mut ui)) }
+    let .Some(left) = view.left else { return }
+    if !split {
+        view.fill(mut ui, left, view.unified(), 100.0)
+        return
+    }
+    if view.right is .None { view.right = .Some(view.new_pane(mut ui)) }
+    let .Some(right) = view.right else { return }
+    let old = Side {}
+    let new = Side {}
+    view.split(mut old, mut new)
+    view.fill(mut ui, left, move old, 50.0)
+    view.fill(mut ui, right, move new, 50.0)
+    ui.pair_code(left.code, right.code, view.options.sync_scroll)
+}
+
+priv fn DiffView.show_error(mut view: DiffView, mut ui: opentui.Ui, why: str) {
+    let text = "Error parsing diff: $why\n"
+    let raw: str = view.options.diff.clone()
+    if view.error_nodes is .Some((message, code)) {
+        ui.set_text(message, text)
+        ui.set_text(code, raw)
+        ui.set_code(code, .None, .Some(view.options.wrap_mode))
+        ui.set_visible(message, true)
+        ui.set_visible(code, true)
+        return
+    }
+    let full = opentui.percent(100.0)
+    let message = ui.text(view.node, .{ content: text, fg: "#ef4444", layout: .{ width: full, flex_shrink: 0.0 } })
+    let code = ui.code(view.node, .{
+        content: raw, filetype: "diff", wrap_mode: view.options.wrap_mode, layout: .{ width: full, flex_grow: 1.0, flex_shrink: 1.0 },
+    })
+    view.error_nodes = .Some((message, code))
+}
+
+/// Every line of every hunk in one column.
+priv fn DiffView.unified(mut view: DiffView) -> Side {
+    let context = palette(view.options, .Context)
+    let add = palette(view.options, .Add)
+    let remove = palette(view.options, .Remove)
+    let out = Side {}
+    let starts: Vec<i64> = []
+    for hunk in view.hunks {
+        starts.push(out.text.len().to_i64())
+        let old = hunk.old_start
+        let new = hunk.new_start
+        for line in hunk.lines {
+            match line.kind {
+                .Context => {
+                    out.push(line.text, new, context)
+                    old += 1
+                    new += 1
+                },
+                .Add => {
+                    out.push(line.text, new, add)
+                    new += 1
+                },
+                .Remove => {
+                    out.push(line.text, old, remove)
+                    old += 1
+                },
+            }
+        }
+    }
+    view.hunk_lines = starts
+    out
+}
+
+/// The old lines on the left and the new ones on the right, changed blocks side by side.
+priv fn DiffView.split(mut view: DiffView, mut left: Side, mut right: Side) {
+    let context = palette(view.options, .Context)
+    let add = palette(view.options, .Add)
+    let remove = palette(view.options, .Remove)
+    let starts: Vec<i64> = []
+    for hunk in view.hunks {
+        starts.push(left.text.len().to_i64())
+        let old = hunk.old_start
+        let new = hunk.new_start
+        for line in hunk.lines {
+            match line.kind {
+                .Context => {
+                    level(mut left, mut right)
+                    left.push(line.text, old, context)
+                    right.push(line.text, new, context)
+                    old += 1
+                    new += 1
+                },
+                .Add => {
+                    right.push(line.text, new, add)
+                    new += 1
+                },
+                .Remove => {
+                    left.push(line.text, old, remove)
+                    old += 1
+                },
+            }
+        }
+        level(mut left, mut right)
+    }
+    view.hunk_lines = starts
+}
+
+/// Ends a changed block: blank lines make up for the side with fewer.
+priv fn level(mut a: Side, mut b: Side) {
+    while a.text.len() < b.text.len() { a.push_blank() }
+    while b.text.len() < a.text.len() { b.push_blank() }
+}
+
+/// The visual row each hunk starts at, for jumping between hunks. Rows count wrapped lines once the
+/// diff has been rendered.
+pub fn DiffView.hunk_row_offsets(view: DiffView, ui: opentui.Ui) -> Vec<i64> {
+    let .Some(left) = view.left else { return [] }
+    let sources = ui.line_sources(left.code)
+    let out: Vec<i64> = []
+    let row: u64 = 0
+    for line in view.hunk_lines {
+        while row < sources.len() && sources[row].to_i64() != line { row += 1 }
+        out.push(if row < sources.len() { row.to_i64() } else { line })
+    }
+    out
+}
+
+/// Colours lines `first` to `last` of both panes, counted from 0, until the diff changes.
+pub fn DiffView.highlight_lines(view: DiffView, mut ui: opentui.Ui, first: i64, last: i64, color: opentui.LineColor) {
+    if view.left is .Some(p) { ui.highlight_lines(p.side, first, last, color) }
+    if view.right is .Some(p) { ui.highlight_lines(p.side, first, last, color) }
+}
+
+pub fn DiffView.clear_highlight_lines(view: DiffView, mut ui: opentui.Ui, first: i64, last: i64) {
+    if view.left is .Some(p) { ui.clear_highlight_lines(p.side, first, last) }
+    if view.right is .Some(p) { ui.clear_highlight_lines(p.side, first, last) }
+}

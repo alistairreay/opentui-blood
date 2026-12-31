@@ -1,0 +1,176 @@
+/// Reading unified diffs, with the rules and messages of the `diff` npm package that OpenTUI uses,
+/// except where OpenTUI's `diff.conformance.json` calls its result a defect: lines after a hunk's
+/// counts are ignored, as `git apply` ignores them.
+namespace diff_view
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Context, Add, Remove }
+
+pub struct HunkLine {
+    pub kind: LineKind
+    /// The line without its sign.
+    pub text: str
+}
+
+pub struct Hunk {
+    pub old_start: i64
+    pub new_start: i64
+    pub lines: Vec<HunkLine> = []
+}
+
+/// Why a patch does not parse.
+pub struct ParseError { pub message: str }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv fn is_word(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+/// Whether `line` starts with `mark` and a space.
+priv fn marked(line: str, mark: str) -> bool {
+    line.starts_with(mark) && line.len() > mark.len() && is_space(line.byte(mark.len()))
+}
+
+/// `Index: ...`, `diff --git ...` or `diff -r <revision> ...`.
+priv fn is_diff_header(line: str) -> bool {
+    if line.starts_with("diff --git ") || marked(line, "Index:") { return true }
+    if !line.starts_with("diff -r ") { return false }
+    let at: u64 = 8
+    while at < line.len() && is_word(line.byte(at)) { at += 1 }
+    at > 8 && at < line.len() && is_space(line.byte(at))
+}
+
+priv fn is_file_header(line: str) -> bool { marked(line, "---") || marked(line, "+++") }
+
+/// Whether `diff --git` names both files, as it does unless they are oddly quoted.
+priv fn names_files(line: str) -> bool {
+    let rest: str = line[11..].clone()
+    rest.contains("\"") || (rest.starts_with("a/") && rest.contains(" b/"))
+}
+
+/// Digits at `at`, moving past them.
+priv fn digits(line: str, mut at: u64) -> Option<i64> {
+    let from = at
+    while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' { at += 1 }
+    if at == from { return .None }
+    (try std.num.parse_i64(line[from..at])).ok()
+}
+
+/// `N` or `N,M`, where a missing `M` is 1.
+priv fn range(line: str, mut at: u64) -> Option<(i64, i64)> {
+    let .Some(start) = digits(line, mut at) else { return .None }
+    if at >= line.len() || line.byte(at) != ',' { return .Some((start, 1)) }
+    at += 1
+    let .Some(count) = digits(line, mut at) else { return .None }
+    .Some((start, count))
+}
+
+/// The two ranges of `@@ -1,2 +3,4 @@`.
+priv fn hunk_ranges(line: str) -> Option<((i64, i64), (i64, i64))> {
+    if !line.starts_with("@@ -") { return .None }
+    let at: u64 = 4
+    let .Some(old) = range(line, mut at) else { return .None }
+    if !line[at..].starts_with(" +") { return .None }
+    at += 2
+    let .Some(new) = range(line, mut at) else { return .None }
+    if !line[at..].starts_with(" @@") { return .None }
+    .Some((old, new))
+}
+
+priv fn parse_hunk(lines: [str], mut i: u64) -> Hunk fails { ParseError } {
+    let header = i + 1
+    // The npm package reads ranges it does not understand as one line each.
+    let (old, new) = hunk_ranges(lines[i]) ?? ((0i64, 1i64), (0i64, 1i64))
+    i += 1
+    // With a count of 0 the start is the line before.
+    let hunk = Hunk { old_start: old.0 + (if old.1 == 0 { 1 } else { 0 }), new_start: new.0 + (if new.1 == 0 { 1 } else { 0 }) }
+    let added: i64 = 0
+    let removed: i64 = 0
+    while i < lines.len() && (removed < old.1 || added < new.1 || lines[i].starts_with("\\")) {
+        let line: str = lines[i].clone()
+        let blank = line.len() == 0 && i + 1 < lines.len()
+        let sign: u8 = if blank { ' ' } else if line.len() == 0 { 0 } else { line.byte(0) }
+        let kind: LineKind = match sign {
+            ' ' => .Context,
+            '+' => .Add,
+            '-' => .Remove,
+            '\\' => {
+                i += 1
+                continue
+            },
+            _ => fail ParseError { message: "Hunk at line $header contained invalid line $line" },
+        }
+        if kind != .Remove { added += 1 }
+        if kind != .Add { removed += 1 }
+        hunk.lines.push(HunkLine { kind, text: if blank { "" } else { line[1..].clone() } })
+        i += 1
+    }
+    if added != new.1 && !(added == 0 && new.1 == 1) {
+        fail ParseError { message: "Added line count did not match for hunk at line $header" }
+    }
+    if removed != old.1 && !(removed == 0 && old.1 == 1) {
+        fail ParseError { message: "Removed line count did not match for hunk at line $header" }
+    }
+    hunk
+}
+
+/// The name in a `---` or `+++` line.
+priv fn file_name(line: str) -> str {
+    let rest: str = line[3..].trim().clone()
+    let parts = rest.split("\t")
+    parts[0].clone()
+}
+
+/// The hunks of each file in a patch, in order. Every file has to parse, even if only one is shown.
+pub fn parse_patch(patch: str) -> Vec<Vec<Hunk>> fails { ParseError } {
+    let lines = patch.split("\n")
+    let files: Vec<Vec<Hunk>> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let seen = false
+        let old = Option<str>.None
+        let new = Option<str>.None
+        let next_file = false
+        while i < lines.len() && !is_file_header(lines[i]) && !marked(lines[i], "@@") {
+            if is_diff_header(lines[i]) {
+                if seen {
+                    next_file = true
+                    break
+                }
+                seen = true
+                if lines[i].starts_with("diff --git ") && names_files(lines[i]) {
+                    old = .Some("a")
+                    new = .Some("b")
+                }
+            }
+            i += 1
+        }
+        let hunks: Vec<Hunk> = []
+        if next_file {
+            files.push(move hunks)
+            continue
+        }
+        for _ in 0..2u64 {
+            if i < lines.len() && is_file_header(lines[i]) {
+                let name = file_name(lines[i])
+                if lines[i].starts_with("-") { old = .Some(name) } else { new = .Some(name) }
+                i += 1
+            }
+        }
+        if old is .Some(name) && new is .None { fail ParseError { message: "Missing \"+++ ...\" file header for $name" } }
+        if new is .Some(name) && old is .None { fail ParseError { message: "Missing \"--- ...\" file header for $name" } }
+        while i < lines.len() {
+            // A stray line like `--- comment` only starts a file when a `+++` line follows.
+            let headers = marked(lines[i], "---") && i + 1 < lines.len() && marked(lines[i + 1], "+++")
+            if headers || is_diff_header(lines[i]) { break }
+            if marked(lines[i], "@@") {
+                hunks.push(parse_hunk(lines, mut i)?)
+            } else {
+                i += 1
+            }
+        }
+        files.push(move hunks)
+    }
+    files
+}

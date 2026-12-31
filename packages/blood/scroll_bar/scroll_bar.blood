@@ -1,0 +1,199 @@
+/// OpenTUI's `ScrollBarRenderable`: a track with a thumb and optional arrows, moved with the mouse,
+/// with keys while it has focus, or by the app.
+namespace scroll_bar
+
+@derive(Copy, Eq, Show)
+pub enum ScrollUnit { Absolute, Viewport, Content, Step }
+
+pub struct ScrollBarOptions {
+    pub id: str = ""
+    pub layout: opentui.Layout = opentui.Layout {}
+    pub orientation: opentui.Orientation = opentui.Orientation.Vertical
+    pub scroll_size: f64 = 0.0
+    pub viewport_size: f64 = 0.0
+    pub scroll_position: i32 = 0
+    /// What `.Step` scrolls by.
+    pub scroll_step: f64 = 1.0
+    pub show_arrows: bool = false
+    pub track_color: str = ""
+    pub thumb_color: str = ""
+    /// Defaults to `arrow_background_color`, or white without one.
+    pub arrow_color: str = ""
+    pub arrow_background_color: str = ""
+    pub arrow_attributes: u16 = 0
+    /// The arrow towards the start and the one towards the end; empty draws triangles.
+    pub start_arrow: str = ""
+    pub end_arrow: str = ""
+}
+
+/// An arrow held down.
+@derive(Copy)
+priv struct Repeat {
+    direction: f64
+    /// When to scroll next, or `None` until the first tick.
+    due_ms: Option<u64>
+    started: bool = false
+}
+
+/// A scrollbar in a `Ui`. Pass every event to `handle`.
+pub struct ScrollBar {
+    pub node: opentui.NodeId
+    pub slider: opentui.NodeId
+    pub start_arrow: opentui.NodeId
+    pub end_arrow: opentui.NodeId
+    pub orientation: opentui.Orientation
+    pub scroll_step: f64
+    scroll_size: f64 = 0.0
+    viewport_size: f64 = 0.0
+    position: i32 = 0
+    /// Set when the app decides whether the bar shows, instead of the sizes.
+    visible: Option<bool> = Option<bool>.None
+    held: Option<Repeat> = Option<Repeat>.None
+}
+
+pub fn ScrollBar.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: ScrollBarOptions) -> ScrollBar {
+    let vertical = options.orientation == opentui.Orientation.Vertical
+    let layout = options.layout
+    layout.flex_direction = if vertical { .Column } else { .Row }
+    if layout.align_self == opentui.Align.Auto { layout.align_self = .Stretch }
+    let node = ui.box(parent, .{ id: options.id.clone(), layout, focusable: true })
+    let fg = if options.arrow_color.len() > 0 { options.arrow_color.clone() } else { options.arrow_background_color.clone() }
+    let start: str = if options.start_arrow.len() > 0 { options.start_arrow.clone() } else if vertical { "▲" } else { "◀" }
+    let end: str = if options.end_arrow.len() > 0 { options.end_arrow.clone() } else if vertical { "▼" } else { "▶" }
+    let start_arrow = ui.text(node, .{
+        content: start, fg: fg.clone(), bg: options.arrow_background_color.clone(), attributes: options.arrow_attributes,
+        layout: .{ align_self: .Center, height: .Cells(1.0) },
+    })
+    let full = opentui.percent(100.0)
+    let wide = match layout.width { .Cells(n) => std.num.clamp(n, 1.0, 2.0), _ => 1.0 }
+    let track: opentui.Layout = if vertical {
+        opentui.Layout { width: .Cells(wide), height: full, margin_left: opentui.AUTO, flex_grow: 1.0, flex_shrink: 1.0 }
+    } else {
+        opentui.Layout { width: full, height: .Cells(1.0), margin_top: opentui.AUTO, flex_grow: 1.0, flex_shrink: 1.0 }
+    }
+    let slider = ui.slider(node, .{
+        orientation: options.orientation, max: 0.0, viewport_size: 1.0, layout: track,
+        background_color: options.track_color.clone(), foreground_color: options.thumb_color.clone(),
+    })
+    let end_arrow = ui.text(node, .{
+        content: end, fg, bg: options.arrow_background_color.clone(), attributes: options.arrow_attributes,
+        layout: .{ align_self: .Center, height: .Cells(1.0) },
+    })
+    let bar = ScrollBar { node, slider, start_arrow, end_arrow, orientation: options.orientation, scroll_step: options.scroll_step }
+    bar.set_show_arrows(mut ui, options.show_arrows)
+    bar.set_sizes(mut ui, options.scroll_size, options.viewport_size)
+    bar.set_position(mut ui, options.scroll_position)
+    bar
+}
+
+pub fn ScrollBar.position(bar: ScrollBar) -> i32 { bar.position }
+
+pub fn ScrollBar.scroll_size(bar: ScrollBar) -> f64 { bar.scroll_size }
+
+pub fn ScrollBar.viewport_size(bar: ScrollBar) -> f64 { bar.viewport_size }
+
+/// How much there is to scroll and how much of it shows at once. The bar hides while all of it shows.
+pub fn ScrollBar.set_sizes(mut bar: ScrollBar, mut ui: opentui.Ui, scroll_size: f64, viewport_size: f64) {
+    if scroll_size == bar.scroll_size && viewport_size == bar.viewport_size { return }
+    bar.scroll_size = scroll_size
+    bar.viewport_size = viewport_size
+    ui.set_slider_range(bar.slider, 0.0, bar.range(), std.num.max(viewport_size, 1.0))
+    let _ = bar.place(mut ui, bar.position.to_f64())
+    ui.set_slider(bar.slider, bar.position.to_f64())
+}
+
+priv fn ScrollBar.range(bar: ScrollBar) -> f64 { std.num.max(bar.scroll_size - bar.viewport_size, 0.0) }
+
+/// Halves round up, as in JavaScript.
+priv fn round(v: f64) -> i32 { (v + 0.5).to_i32() }
+
+/// Clamps and rounds a position and moves the thumb there. Returns whether it is a new one.
+priv fn ScrollBar.place(mut bar: ScrollBar, mut ui: opentui.Ui, position: f64) -> bool {
+    let show = bar.visible ?? (bar.scroll_size > bar.viewport_size)
+    ui.set_visible(bar.node, show)
+    let next = round(std.num.clamp(position, 0.0, bar.range()))
+    if next == bar.position { return false }
+    bar.position = next
+    ui.set_slider(bar.slider, next.to_f64())
+    true
+}
+
+pub fn ScrollBar.set_position(mut bar: ScrollBar, mut ui: opentui.Ui, position: i32) {
+    let _ = bar.place(mut ui, position.to_f64())
+}
+
+/// Scrolls by `delta` cells, viewports, contents or steps. Returns whether it moved.
+pub fn ScrollBar.scroll_by(mut bar: ScrollBar, mut ui: opentui.Ui, delta: f64, unit: ScrollUnit = ScrollUnit.Absolute) -> bool {
+    let size = match unit {
+        .Absolute => 1.0,
+        .Viewport => bar.viewport_size,
+        .Content => bar.scroll_size,
+        .Step => bar.scroll_step,
+    }
+    bar.place(mut ui, bar.position.to_f64() + delta * size)
+}
+
+pub fn ScrollBar.set_show_arrows(mut bar: ScrollBar, mut ui: opentui.Ui, show: bool) {
+    ui.set_visible(bar.start_arrow, show)
+    ui.set_visible(bar.end_arrow, show)
+    if !show { bar.held = .None }
+}
+
+/// Shows or hides the bar whatever its sizes; `None` lets the sizes decide again.
+pub fn ScrollBar.set_visible(mut bar: ScrollBar, mut ui: opentui.Ui, visible: Option<bool>) {
+    bar.visible = visible
+    let _ = bar.place(mut ui, bar.position.to_f64())
+}
+
+/// Moves the bar for a mouse, key or tick event and returns the new position if it changed. Keys work
+/// while `node` has focus. A held arrow repeats only if `RunOptions.tick_ms` is set.
+pub fn ScrollBar.handle(mut bar: ScrollBar, mut ui: opentui.Ui, ev: opentui.Event) -> Option<i32> {
+    let moved = match ev {
+        .SliderChange { node, value } => {
+            if node != bar.slider { return .None }
+            // The slider keeps the exact value, so that a drag stays under the pointer.
+            let next = round(value)
+            let changed = next != bar.position
+            bar.position = next
+            changed
+        },
+        .Key(key) => ui.is_focused(bar.node) && bar.press(mut ui, key.name),
+        .Mouse { node, kind, .. } => {
+            if kind == opentui.MouseKind.Release { bar.held = .None }
+            if kind != opentui.MouseKind.Press || (node != bar.start_arrow && node != bar.end_arrow) { return .None }
+            let direction = if node == bar.start_arrow { -1.0 } else { 1.0 }
+            bar.held = .Some(Repeat { direction, due_ms: .None })
+            bar.scroll_by(mut ui, direction * 0.5, .Viewport)
+        },
+        .Tick(now) => bar.tick(mut ui, now),
+        _ => false,
+    }
+    if moved { .Some(bar.position) } else { .None }
+}
+
+/// Repeats a held arrow: after half a second, then five times a second.
+priv fn ScrollBar.tick(mut bar: ScrollBar, mut ui: opentui.Ui, now: u64) -> bool {
+    let .Some(held) = bar.held else { return false }
+    let .Some(due) = held.due_ms else {
+        bar.held = .Some(Repeat { direction: held.direction, due_ms: .Some(now + 500) })
+        return false
+    }
+    if now < due { return false }
+    bar.held = .Some(Repeat { direction: held.direction, due_ms: .Some(now + 200), started: true })
+    bar.scroll_by(mut ui, held.direction * (if held.started { 0.2 } else { 0.5 }), .Viewport)
+}
+
+priv fn ScrollBar.press(mut bar: ScrollBar, mut ui: opentui.Ui, name: str) -> bool {
+    let vertical = bar.orientation == opentui.Orientation.Vertical
+    match name {
+        "up" | "k" => vertical && bar.scroll_by(mut ui, -0.2, .Viewport),
+        "down" | "j" => vertical && bar.scroll_by(mut ui, 0.2, .Viewport),
+        "left" | "h" => !vertical && bar.scroll_by(mut ui, -0.2, .Viewport),
+        "right" | "l" => !vertical && bar.scroll_by(mut ui, 0.2, .Viewport),
+        "pageup" => bar.scroll_by(mut ui, -0.5, .Viewport),
+        "pagedown" => bar.scroll_by(mut ui, 0.5, .Viewport),
+        "home" => bar.scroll_by(mut ui, -1.0, .Content),
+        "end" => bar.scroll_by(mut ui, 1.0, .Content),
+        _ => false,
+    }
+}

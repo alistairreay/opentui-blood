@@ -247,7 +247,7 @@ pub fn Editor.rows(e: Editor, width: i32, wrap: WrapMode) -> Vec<(u64, u64)> {
         widths.push(cluster_width(c))
         kinds.push(break_kind(c))
     }
-    wrap_rows(widths, kinds, width, if e.multiline { wrap } else { WrapMode.None })
+    wrap_rows(widths, kinds, width, if e.multiline { wrap } else { WrapMode.None }, true)
 }
 
 /// The row and column of the cursor among `rows`.

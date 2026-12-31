@@ -1,0 +1,272 @@
+/// `replay` reads the script `scenes.ts` wrote and prints what the Blood port draws, in the same form;
+/// `bench` times a patch.
+namespace diff_parity
+
+/// The `key=value` words of one script line.
+priv struct Words { values: Map<str, str> }
+
+priv fn unescape(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '\\' {
+            at += 1
+            continue
+        }
+        out.push(text[from..at])
+        out.push(match text.byte(at + 1) { 'n' => "\n", 't' => "\t", 'r' => "\r", _ => "\\" })
+        at += 2
+        from = at
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn Words.read(line: str) -> Words {
+    let out = Words { values: Map.new() }
+    for word in line.split("\t") {
+        let at: u64 = 0
+        while at < word.len() && word.byte(at) != '=' { at += 1 }
+        if at < word.len() { out.values.insert(word[0..at].clone(), unescape(word[at + 1..])) }
+    }
+    out
+}
+
+priv fn Words.has(w: Words, key: str) -> bool { w.values.contains(key) }
+
+priv fn Words.text(w: Words, key: str) -> str { w.values.lookup(key) ?? "" }
+
+priv fn Words.number(w: Words, key: str, fallback: f64 = 0.0) -> f64 {
+    let .Some(v) = w.values.lookup(key) else { return fallback }
+    std.num.parse_f64(v) ?? fallback
+}
+
+priv fn Words.int(w: Words, key: str, fallback: i32 = 0) -> i32 { w.number(key, fallback.to_f64()).to_i32() }
+
+priv fn Words.flag(w: Words, key: str) -> bool { w.text(key) == "true" }
+
+priv fn wrap_mode(name: str) -> opentui.WrapMode {
+    match name { "word" => .Word, "char" => .Char, _ => .None }
+}
+
+/// Changes the options a script line names.
+priv fn set_options(mut o: diff_view.DiffOptions, w: Words) {
+    if w.has("diff") { o.diff = w.text("diff") }
+    if w.has("view") { o.view = if w.text("view") == "split" { .Split } else { .Unified } }
+    if w.has("wrapMode") { o.wrap_mode = wrap_mode(w.text("wrapMode")) }
+    if w.has("syncScroll") { o.sync_scroll = w.flag("syncScroll") }
+    if w.has("showLineNumbers") { o.show_line_numbers = w.flag("showLineNumbers") }
+    o.gutter.padding_left = w.int("paddingLeft", o.gutter.padding_left)
+    o.gutter.padding_right = w.int("paddingRight", o.gutter.padding_right)
+    o.gutter.min_digits = w.int("minDigits", o.gutter.min_digits)
+    if w.has("fg") { o.fg = w.text("fg") }
+    if w.has("lineNumberFg") { o.line_number_fg = w.text("lineNumberFg") }
+    if w.has("lineNumberBg") { o.line_number_bg = w.text("lineNumberBg") }
+    if w.has("addedBg") { o.added_bg = w.text("addedBg") }
+    if w.has("removedBg") { o.removed_bg = w.text("removedBg") }
+    if w.has("contextBg") { o.context_bg = w.text("contextBg") }
+    if w.has("addedContentBg") { o.added_content_bg = w.text("addedContentBg") }
+    if w.has("removedContentBg") { o.removed_content_bg = w.text("removedContentBg") }
+    if w.has("contextContentBg") { o.context_content_bg = w.text("contextContentBg") }
+    if w.has("addedSignColor") { o.added_sign_color = w.text("addedSignColor") }
+    if w.has("removedSignColor") { o.removed_sign_color = w.text("removedSignColor") }
+    if w.has("addedLineNumberBg") { o.added_line_number_bg = w.text("addedLineNumberBg") }
+    if w.has("removedLineNumberBg") { o.removed_line_number_bg = w.text("removedLineNumberBg") }
+}
+
+priv fn hex_color(c: opentui.Rgba) -> str {
+    if c.a == 0 { return "none" }
+    std.enc.hex_str([c.r, c.g, c.b, c.a])
+}
+
+priv fn dump(ui: opentui.Ui, plain: bool, mut out: std.bytes.Bytes) {
+    for y in 0..ui.height() {
+        let first = true
+        for x in 0..ui.width() {
+            let cell = ui.buffer.get(x, y)
+            if cell.ch == opentui.CH_CONT { continue }
+            if !first { out.push_byte('\t') }
+            first = false
+            if cell.ch == ' ' {
+                out.push_str(" |${hex_color(cell.bg)}")
+            } else {
+                out.push_str("${ui.buffer.cell_text(cell)}|${if plain { "*" } else { hex_color(cell.fg) }}|${hex_color(cell.bg)}")
+            }
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// The renderable under test in the current scene.
+priv struct Scene {
+    diff: Option<diff_view.DiffView> = Option<diff_view.DiffView>.None
+    scroll: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    lines: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    bar: Option<scroll_bar.ScrollBar> = Option<scroll_bar.ScrollBar>.None
+}
+
+priv fn add_lines(mut ui: opentui.Ui, w: Words) -> opentui.NodeId {
+    let view = ui.line_numbers(ui.root(), .{
+        fg: w.text("fg"), bg: w.text("bg"), min_width: w.int("minWidth", opentui.UNSET),
+        padding_right: w.int("paddingRight", opentui.UNSET), line_number_offset: w.int("lineNumberOffset").to_i64(),
+        show_line_numbers: w.text("showLineNumbers") != "false",
+    })
+    let layout = opentui.Layout { flex_grow: 1.0, flex_shrink: 1.0, padding: w.int("padding") }
+    let content = w.text("content")
+    let mode = wrap_mode(w.text("wrapMode"))
+    let _ = match w.text("target") {
+        "code" => ui.code(view, .{ content, wrap_mode: mode, fg: "#ffffff", layout }),
+        "text" => ui.text(view, .{ content, wrap_mode: mode, layout }),
+        _ => {
+            let area = ui.textarea(view, .{ initial_value: content, wrap_mode: mode, layout })
+            ui.focus(area)
+            let _ = ui.press_key(if mode == .None { "home" } else { "end" })
+            ui.blur()
+            area
+        },
+    }
+    view
+}
+
+priv fn add_bar(mut ui: opentui.Ui, w: Words) -> scroll_bar.ScrollBar {
+    let vertical = w.flag("vertical")
+    let row = ui.box(ui.root(), .{ layout: .{ flex_direction: if vertical { .Row } else { .Column }, flex_grow: 1.0 } })
+    let _ = ui.box(row, .{ layout: .{ flex_grow: 1.0 } })
+    scroll_bar.ScrollBar.new(mut ui, row, .{
+        orientation: if vertical { .Vertical } else { .Horizontal }, show_arrows: w.flag("showArrows"),
+        scroll_size: w.number("scrollSize"), viewport_size: w.number("viewportSize"),
+        layout: .{ width: if vertical && w.has("width") { .Cells(w.number("width")) } else { .Auto } },
+        track_color: w.text("trackColor"), thumb_color: w.text("thumbColor"),
+        arrow_color: w.text("arrowColor"), arrow_background_color: w.text("arrowBackground"),
+    })
+}
+
+priv fn change_lines(mut ui: opentui.Ui, id: opentui.NodeId, op: str, w: Words) {
+    let line = w.int("line").to_i64()
+    match op {
+        "color" => ui.set_line_color(id, line, .{ gutter: w.text("gutter"), content: w.text("content") }),
+        "sign" => ui.set_line_sign(id, line, .{
+            before: w.text("before"), before_color: w.text("beforeColor"), after: w.text("after"), after_color: w.text("afterColor"),
+        }),
+        "hide" => ui.set_hide_line_numbers(id, [line]),
+        "number" => ui.set_line_numbers(id, [(line, w.int("number").to_i64())]),
+        "offset" => ui.set_line_number_offset(id, w.int("offset").to_i64()),
+        "range" => ui.highlight_lines(id, line, w.int("last").to_i64(), .{ gutter: w.text("color") }),
+        "uncolor" => ui.clear_highlight_lines(id, line, w.int("last").to_i64()),
+        "unsign" => ui.clear_line_sign(id, line),
+        "show" => ui.set_show_line_numbers(id, w.flag("show")),
+        _ => {},
+    }
+}
+
+priv fn change_bar(mut ui: opentui.Ui, mut bar: scroll_bar.ScrollBar, op: str, w: Words) {
+    match op {
+        "mouse" => {
+            let kind: opentui.MouseKind = match w.text("kind") { "press" => .Press, "drag" => .Drag, _ => .Release }
+            ui.mouse(kind, 0, w.int("x"), w.int("y"))
+            for ev in ui.take_events() { let _ = bar.handle(mut ui, ev) }
+        },
+        "key" => {
+            ui.focus(bar.node)
+            let _ = bar.handle(mut ui, .Key(opentui.KeyEvent { name: w.text("key") }))
+        },
+        "by" => {
+            let unit: scroll_bar.ScrollUnit = match w.text("unit") { "viewport" => .Viewport, "content" => .Content, "step" => .Step, _ => .Absolute }
+            let _ = bar.scroll_by(mut ui, w.number("delta"), unit)
+        },
+        "position" => bar.set_position(mut ui, w.int("position")),
+        "size" => bar.set_sizes(mut ui, w.number("scrollSize"), w.number("viewportSize")),
+        _ => {},
+    }
+}
+
+fn replay(script: str, mut out: std.bytes.Bytes) {
+    let ui = opentui.Ui.new(1, 1)
+    let scene = Scene {}
+    for text in script.lines() {
+        let op: str = text.split("\t")[0].clone()
+        let w = Words.read(text)
+        match op {
+            "scene" => {
+                ui = opentui.Ui.new(w.int("width").to_u32(), w.int("height").to_u32())
+                scene = Scene {}
+                out.push_str("## ${w.text("name")}\n")
+            },
+            "diff" => {
+                let parent = ui.root()
+                if w.flag("inScroll") {
+                    let s = ui.scroll_box(parent, .{ layout: .{ height: opentui.cells(ui.height().to_i32()) } })
+                    scene.scroll = .Some(s)
+                    parent = ui.content_of(s)
+                }
+                if w.flag("above") { let _ = ui.text(parent, .{ content: "above" }) }
+                let o = diff_view.DiffOptions { layout: opentui.Layout { flex_grow: w.number("flexGrow"), width: if w.has("width") { .Cells(w.number("width")) } else { .Auto } } }
+                set_options(mut o, w)
+                scene.diff = .Some(diff_view.DiffView.new(mut ui, parent, o))
+            },
+            "lines" => { scene.lines = .Some(add_lines(mut ui, w)) },
+            "bar" => { scene.bar = .Some(add_bar(mut ui, w)) },
+            "wheel" => {
+                let kind: opentui.MouseKind = match w.text("direction") {
+                    "up" => .ScrollUp, "down" => .ScrollDown, "left" => .ScrollLeft, _ => .ScrollRight,
+                }
+                for _ in 0..w.int("times") { ui.mouse(kind, 0, w.int("x"), w.int("y")) }
+            },
+            "resize" => {
+                ui.resize(w.int("width").to_u32(), w.int("height").to_u32())
+                if scene.scroll is .Some(s) {
+                    let layout = ui.layout_of(s)
+                    layout.height = opentui.cells(w.int("height"))
+                    ui.set_layout(s, layout)
+                }
+            },
+            "dump" => {
+                ui.render()
+                let extra = ""
+                let plain = false
+                if scene.diff is .Some(v) {
+                    plain = v.parse_error() is .Some(_)
+                    for row in v.hunk_row_offsets(ui) { extra.push(if extra.len() > 0 { ",$row" } else { "$row" }) }
+                    extra.push(" ${ui.rect_of(v.node).h}")
+                }
+                if scene.bar is .Some(b) { extra = "${b.position()} ${b.scroll_size() > b.viewport_size()}" }
+                out.push_str("== $extra\n")
+                dump(ui, plain, mut out)
+            },
+            "set" => {
+                let held = std.mem.replace(mut scene.diff, .None)
+                if move held is .Some(v) {
+                    let view = move v
+                    view.change(mut ui) { o => set_options(mut o, w) }
+                    scene.diff = .Some(move view)
+                }
+            },
+            _ => {
+                if scene.lines is .Some(id) { change_lines(mut ui, id, op, w) }
+                let held = std.mem.replace(mut scene.bar, .None)
+                if move held is .Some(b) {
+                    let bar = move b
+                    change_bar(mut ui, mut bar, op, w)
+                    scene.bar = .Some(move bar)
+                }
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let out = std.bytes.Bytes.new()
+        let input = std.sys.Fs.read_text(args[1]) catch { _ => return 3 }
+        match args[0] {
+            "replay" => replay(input, mut out),
+            "bench" => bench(input, mut out),
+            _ => return 2,
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 4 }
+        0
+    }
+}

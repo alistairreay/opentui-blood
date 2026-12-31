@@ -1,0 +1,19 @@
+Package {
+    name: "review"
+    caps: [.Env]
+    entry: "review.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "diff_view", caps: [.Env], allow_ffi: true },
+        Dep { name: "scroll_bar", caps: [.Env], allow_ffi: true },
+        // `diff` also exports a C interface, which its users have to allow by name.
+        Dep {
+            name: "diff", source: .Blood, allow_ffi: true,
+            allow_callbacks: [
+                "blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free",
+                "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace",
+            ],
+        },
+    ]
+}

@@ -23,28 +23,28 @@ pub fn tone_color(tone: syntax.Tone) -> Rgba {
 }
 
 /// `content` as coloured runs.
-priv fn highlight(content: str, filetype: str) -> Vec<Run> {
+fn highlight(content: str, filetype: str, plain: Rgba) -> Vec<Run> {
     let runs: Vec<Run> = []
     let lexer = syntax.start(filetype)
     let spans: Vec<syntax.Span> = []
     let lines = content.split("\n")
     for n in 0..lines.len() {
-        let line: str = lines[n].clone()
+        let line: str = (if lines[n].ends_with("\r") { lines[n][..lines[n].len() - 1] } else { lines[n][..] }).clone()
         spans.clear()
         syntax.lex_line(mut lexer, line, mut spans)
         let done: u64 = 0
         for span in spans {
-            if span.start > done { runs.push(Run { text: line[done..span.start].clone(), fg: tone_color(.Plain), bg: TRANSPARENT }) }
+            if span.start > done { runs.push(Run { text: line[done..span.start].clone(), fg: plain, bg: TRANSPARENT }) }
             if span.end > span.start {
                 runs.push(Run {
-                    text: line[span.start..span.end].clone(), fg: tone_color(span.tone), bg: TRANSPARENT,
+                    text: line[span.start..span.end].clone(), fg: if span.tone == syntax.Tone.Plain || span.tone == syntax.Tone.Space { plain } else { tone_color(span.tone) }, bg: TRANSPARENT,
                     attrs: if span.tone == syntax.Tone.Comment { ITALIC } else { 0u16 },
                 })
             }
             done = std.num.max(done, span.end)
         }
-        if done < line.len() { runs.push(Run { text: line[done..].clone(), fg: tone_color(.Plain), bg: TRANSPARENT }) }
-        if n + 1 < lines.len() { runs.push(Run { text: "\n", fg: tone_color(.Plain), bg: TRANSPARENT }) }
+        if done < line.len() { runs.push(Run { text: line[done..].clone(), fg: plain, bg: TRANSPARENT }) }
+        if n + 1 < lines.len() { runs.push(Run { text: "\n", fg: plain, bg: TRANSPARENT }) }
     }
     runs
 }

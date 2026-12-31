@@ -429,10 +429,11 @@ pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> N
 }
 
 pub fn Ui.code(mut ui: Ui, parent: NodeId, options: CodeOptions) -> NodeId {
+    let plain = color_or(options.fg, tone_color(.Plain))
     let state = CodeState {
         content: options.content.clone(), filetype: options.filetype.clone(), wrap: options.wrap_mode,
-        line_numbers: options.line_numbers, bg: color_or(options.background_color, TRANSPARENT),
-        runs: highlight(options.content, options.filetype),
+        line_numbers: options.line_numbers, plain, bg: color_or(options.background_color, TRANSPARENT),
+        runs: highlight(options.content, options.filetype, plain),
     }
     ui.attach(parent, Node { name: options.id.clone(), layout: options.layout, parent: 0, widget: Widget.Code(move state) })
 }
@@ -492,7 +493,7 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
         .Code(state) => {
             let s = move state
             s.content = value.clone()
-            s.runs = highlight(value, s.filetype)
+            s.runs = highlight(value, s.filetype, s.plain)
             s.cache = WrapCache {}
             Widget.Code(move s)
         },
@@ -600,6 +601,24 @@ pub fn Ui.set_slider(mut ui: Ui, id: NodeId, value: f64) {
         .Slider(state) => {
             let s = move state
             s.value = std.num.clamp(value, s.min, s.max)
+            Widget.Slider(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Changes what a slider spans, keeping its value inside. A `viewport_size` at least as big as the
+/// range makes the thumb that big too.
+pub fn Ui.set_slider_range(mut ui: Ui, id: NodeId, min: f64, max: f64, viewport_size: f64) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Slider(state) => {
+            let s = move state
+            s.min = min
+            s.max = std.num.max(max, min)
+            s.viewport = std.num.max(viewport_size, 0.01)
+            s.value = std.num.clamp(s.value, s.min, s.max)
             Widget.Slider(move s)
         },
         other => move other,

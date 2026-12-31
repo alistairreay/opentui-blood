@@ -1,0 +1,69 @@
+namespace diff_view
+
+priv const PATCH: str = "--- a/x\n+++ b/x\n@@ -9,3 +9,4 @@\n one\n-two words\n+deux mots\n+trois\n four\n@@ -20 +21 @@\n-old\n+new\n"
+
+/// The rows of a frame without the spaces at their ends.
+priv fn rows(mut ui: opentui.Ui) -> str {
+    let out = ""
+    for line in ui.capture_char_frame().split("\n") {
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == ' ' { end -= 1 }
+        if end > 0 { out.push("${line[..end]}\n") }
+    }
+    out
+}
+
+test "a unified view numbers context and added lines as new, removed ones as old" {
+    let ui = opentui.Ui.new(24, 10)
+    let view = DiffView.new(mut ui, ui.root(), .{ diff: PATCH })
+    assert rows(mut ui) == "  9   one\n 10 - two words\n 10 + deux mots\n 11 + trois\n 12   four\n 20 - old\n 21 + new\n"
+    assert view.hunk_row_offsets(ui) == [0, 5]
+    assert ui.buffer.get(8, 1).bg == opentui.rgb(0x4d, 0x1a, 0x1a)
+    assert ui.buffer.get(23, 2).bg == opentui.rgb(0x1a, 0x4d, 0x1a)
+}
+
+test "a split view lines up both sides, wrapped lines too" {
+    let ui = opentui.Ui.new(28, 10)
+    let view = DiffView.new(mut ui, ui.root(), .{ diff: PATCH, view: .Split, wrap_mode: .Word })
+    assert rows(mut ui) == "  9   one       9   one\n 10 - two      10 + deux\n      words         mots\n               11 + trois\n 11   four     12   four\n 20 - old      21 + new\n"
+    assert view.hunk_row_offsets(ui) == [0, 5]
+    view.change(mut ui) { o =>
+        o.view = .Unified
+        o.show_line_numbers = false
+    }
+    assert rows(mut ui) == "one\ntwo words\ndeux mots\ntrois\nfour\nold\nnew\n"
+}
+
+test "a patch that does not parse shows why, until it is replaced" {
+    let ui = opentui.Ui.new(60, 8)
+    let view = DiffView.new(mut ui, ui.root(), .{ diff: "@@ -1 +1 @@\n*x" })
+    assert rows(mut ui) == "Error parsing diff: Hunk at line 1 contained invalid line *x\n@@ -1 +1 @@\n*x\n"
+    view.set_diff(mut ui, "@@ -1 +1 @@\n-a\n+b\n")
+    assert view.parse_error() is .None
+    assert rows(mut ui) == " 1 - a\n 1 + b\n"
+    view.set_diff(mut ui, "")
+    assert rows(mut ui) == ""
+}
+
+test "the wheel moves one pane, or both with sync_scroll" {
+    for sync in [false, true] {
+        let ui = opentui.Ui.new(40, 3)
+        let view = DiffView.new(mut ui, ui.root(), .{ diff: PATCH, view: .Split, sync_scroll: sync })
+        ui.render()
+        ui.mouse(.ScrollDown, 0, 10, 1)
+        ui.mouse(.ScrollDown, 0, 10, 1)
+        let .Some(left) = view.left else { return }
+        let .Some(right) = view.right else { return }
+        assert ui.code_scroll(left.code) == (0, 2)
+        assert ui.code_scroll(right.code) == (0, if sync { 2 } else { 0 })
+    }
+}
+
+test "highlighting lines colours both the gutter and the text" {
+    let ui = opentui.Ui.new(24, 10)
+    let view = DiffView.new(mut ui, ui.root(), .{ diff: PATCH })
+    view.highlight_lines(mut ui, 0, 1, .{ gutter: "#646464" })
+    ui.render()
+    assert ui.buffer.get(0, 1).bg == opentui.rgb(100, 100, 100)
+    assert ui.buffer.get(20, 1).bg == opentui.rgb(80, 80, 80)
+}

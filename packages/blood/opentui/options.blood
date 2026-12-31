@@ -168,5 +168,7 @@ pub struct CodeOptions {
     pub filetype: str = ""
     pub wrap_mode: WrapMode = WrapMode.None
     pub line_numbers: bool = false
+    /// The colour of text that is no particular token.
+    pub fg: str = ""
     pub background_color: str = ""
 }

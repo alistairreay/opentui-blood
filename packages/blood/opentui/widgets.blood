@@ -86,6 +86,10 @@ priv struct SliderState {
     min: f64 = 0.0
     max: f64 = 100.0
     viewport: f64 = 10.0
+    /// Where the pointer holds the thumb, in half cells from its start, and the cell it was last at.
+    grab: f64 = 0.0
+    applied: i32 = 0
+    dragged: bool = false
     bg: Rgba = TRANSPARENT
     fg: Rgba = WHITE
 }
@@ -114,7 +118,13 @@ priv struct CodeState {
     filetype: str = ""
     wrap: WrapMode = WrapMode.None
     line_numbers: bool = false
+    plain: Rgba = WHITE
     bg: Rgba = TRANSPARENT
+    scroll_x: i32 = 0
+    scroll_y: i32 = 0
+    /// The pane beside this one, whose rows line up with these.
+    pair: Option<NodeId> = Option<NodeId>.None
+    sync_scroll: bool = false
     /// The highlighted content, one run per token.
     runs: Vec<Run> = []
     cache: WrapCache = WrapCache {}
@@ -138,4 +148,7 @@ priv enum Widget {
     ScrollBox { state: ScrollState }
     Font { state: FontState }
     Code { state: CodeState }
+    Lines { state: LinesState }
+    /// The gutter of the `Lines` node `owner`.
+    Gutter { owner: u64 }
 }

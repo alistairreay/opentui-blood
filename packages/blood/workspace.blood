@@ -5,6 +5,8 @@ Workspace {
         "qrcode",
         "keymap",
         "post",
+        "diff_view",
+        "scroll_bar",
         "three",
         "images",
         "audio",
@@ -18,6 +20,7 @@ Workspace {
         "parity3d",
         "terminal_parity",
         "media_parity",
+        "diff_parity",
         "examples/*",
     ]
 }
