@@ -1,8 +1,9 @@
 # OpenTUI for Blood
 
 Terminal user interfaces in [Blood](https://github.com/anomalyco/blood): OpenTUI's flexbox layout, drawing rules and
-widgets, written in Blood. No Zig core, JavaScript runtime or C library is involved; the terminal itself is driven by
-Blood's `terminal` package.
+widgets, written in Blood. No Zig core or JavaScript runtime is involved; the terminal itself is driven by Blood's
+`terminal` package. A few optional parts use C: audio (miniaudio), SSH (libssh), video (the `ffmpeg` program) and
+embedded terminals (Blood's `pty`).
 
 Built and tested with Blood 0.0.28 on Linux x64.
 
@@ -37,6 +38,12 @@ blood run review.main     # a text field with line numbers, and a diff that foll
 blood run selecting.main  # select and copy text, with a console overlay
 blood run footer.main     # a prompt at the bottom, with its answers in the terminal's scrollback
 blood run plugins_demo.main  # a status bar that plugins fill
+blood run todo.main       # a to-do list written as a view of its state
+blood run keys.main       # key sequences, a leader key, animation and a QR code
+blood run cube.main       # a 3D cube with post-processing effects
+blood run gallery.main -- picture.png
+blood run cinema.main -- film.mp4   # needs ffmpeg
+blood run jukebox.main -- song.mp3
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood test
 ```
@@ -70,6 +77,10 @@ Package {
 - `Ui.line_numbers`: a gutter of numbers and signs, with a colour behind any line, beside code, text or a textarea.
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
 - `clipboard/`: this machine's clipboard too. `console/`: the log overlay.
+- `view/`: describe the screen from your state and only what changed is applied, as with the React bindings.
+- `keymap/`, `animation/`, `qrcode/`: the keymap package, timelines and easing, and QR codes.
+- `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine.
+- `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
 - The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
@@ -85,9 +96,17 @@ Package {
 
 ## Not ported
 
-- Loading plugins at run time, and React and Solid themselves (`view/` is the Blood way to describe a view).
+- React and Solid themselves (`view/` is the Blood way to describe a view), and loading plugins at run time: Blood is
+  compiled ahead and cannot keep a capturing callback.
+- three.js itself, and so physics explosions, custom shaders, shadows, fog and PBR materials.
+- Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
+- Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
+- Audio stream reconnect and record-to-file, loading pictures from a URL, and animated GIFs (the first frame shows).
 - Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
 - Raw input handlers and `subscribeOsc`, scroll acceleration, `detectLinks`, setting the terminal's own background colour,
   the Kitty image transport settings, and images in scrollback.
 
-The Blood API is new code that follows OpenTUI's names; it does not call the Zig core's C API.
+Each package's README lists its own smaller gaps.
+
+The Blood API is new code that follows OpenTUI's names; it does not call the Zig core's C API. It has been built and
+tested on Linux x64 only.

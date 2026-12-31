@@ -24,15 +24,15 @@ text, and self-sized split diffs an odd number of columns wide (the original add
 
 ## Speed
 
-A patch of 200 hunks and 3,202 lines at 120x40 with word wrapping, middle of three runs on a shared 4-core Intel Xeon
+A patch of 200 hunks and 3,202 lines at 120x40 with word wrapping, one run after the merge on a 4-core Intel Xeon
 2.10 GHz cloud VM, Blood 0.0.28 `--release`, Bun 1.4.5. Neither side highlights.
 
 | Median time | Blood | Original |
 | --- | --- | --- |
-| Open, unified | 25.4 ms | 19.5 ms |
-| Open, split | 35.0 ms | 35.0 ms |
-| Redraw, unified | 165 µs | 175 µs |
-| Redraw, split | 153 µs | 213 µs |
-| Scroll one row, unified | 184 µs | 342 µs |
-| Scroll one row, split | 179 µs | 542 µs |
-| Drag a scrollbar | 83 µs | 59 µs |
+| Open, unified | 24.9 ms | 15.9 ms |
+| Open, split | 33.8 ms | 30.7 ms |
+| Redraw, unified | 148 µs | 172 µs |
+| Redraw, split | 137 µs | 201 µs |
+| Scroll one row, unified | 170 µs | 338 µs |
+| Scroll one row, split | 166 µs | 537 µs |
+| Drag a scrollbar | 62 µs | 58 µs |

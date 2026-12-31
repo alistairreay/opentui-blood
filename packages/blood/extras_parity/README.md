@@ -27,7 +27,7 @@ Blood 0.0.28 `--release`, Bun 1.4.5:
 
 | Work | Blood | Original |
 | --- | --- | --- |
-| Encode a 31-character URL | 176 µs | 813 µs |
-| Run a two-key command among 244 | 57 µs | 128 µs |
-| List the active keys of those 244 | 64 µs | 63 µs |
-| Move 100 animations of two values | 3.3 µs | 17.8 µs |
+| Encode a 31-character URL | 176 µs | 730 µs |
+| Run a two-key command among 244 | 54 µs | 96 µs |
+| List the active keys of those 244 | 61 µs | 50 µs |
+| Move 100 animations of two values | 3.3 µs | 14.4 µs |
