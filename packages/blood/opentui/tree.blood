@@ -266,13 +266,41 @@ pub fn Ui.box(mut ui: Ui, parent: NodeId, options: BoxOptions) -> NodeId {
     })
 }
 
-pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
+priv fn text_state(options: TextOptions) -> TextState {
     let fg = color_or(options.fg, WHITE)
     let bg = color_or(options.bg, TRANSPARENT)
-    let state = TextState {
+    TextState {
         runs: text_runs(options.content, options.spans, fg, bg, options.attributes),
         fg, bg, attrs: options.attributes, wrap: options.wrap_mode, align: options.text_align, truncate: options.truncate,
     }
+}
+
+/// Gives a box new options and keeps its children, for views redrawn from state.
+pub fn Ui.update_box(mut ui: Ui, id: NodeId, options: BoxOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Box(_)) { return }
+    ui.nodes[i].layout = options.layout
+    ui.nodes[i].z_index = options.z_index
+    ui.nodes[i].opacity = options.opacity
+    ui.nodes[i].focusable = options.focusable
+    ui.nodes[i].widget = Widget.Box(box_state(options))
+}
+
+/// Gives a `Text` new options.
+pub fn Ui.update_text(mut ui: Ui, id: NodeId, options: TextOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Text(_)) { return }
+    ui.nodes[i].layout = options.layout
+    ui.nodes[i].z_index = options.z_index
+    ui.nodes[i].opacity = options.opacity
+    ui.nodes[i].selectable = options.selectable
+    ui.nodes[i].selection_bg = color_opt(options.selection_bg)
+    ui.nodes[i].selection_fg = color_opt(options.selection_fg)
+    ui.nodes[i].widget = Widget.Text(text_state(options))
+}
+
+pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
+    let state = text_state(options)
     ui.attach(parent, Node {
         name: options.id.clone(), layout: options.layout, parent: 0, z_index: options.z_index,
         selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),

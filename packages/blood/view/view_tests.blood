@@ -1,0 +1,49 @@
+namespace opentui.view
+
+fn list(names: [str]) -> Element {
+    let rows: Vec<Element> = []
+    for name in names {
+        let inside: Vec<Element> = []
+        inside.push(input(.{ placeholder: name.clone() }, "$name-field"))
+        rows.push(box(.{ border: true, title: name.clone() }, move inside, name.clone()))
+    }
+    group(.{}, move rows, "root")
+}
+
+test "reordering keyed rows keeps what was typed and focused" {
+    let ui = opentui.Ui.new(20, 8)
+    let tree = Tree.new()
+    tree.render(mut ui, list(["a", "b"]))
+    let .Some(field) = tree.node_of("b-field") else {
+        assert false
+        return
+    }
+    ui.focus(field)
+    ui.type_text("hi")
+    tree.render(mut ui, list(["b", "a"]))
+    assert tree.node_of("b-field") == .Some(field)
+    assert ui.value(field) == "hi"
+    assert ui.is_focused(field)
+    assert ui.capture_char_frame().starts_with("┌─b")
+    assert tree.key_of(field) == "b-field"
+}
+
+test "rows that go are removed and new ones appear" {
+    let ui = opentui.Ui.new(20, 8)
+    let tree = Tree.new()
+    tree.render(mut ui, list(["a", "b"]))
+    tree.render(mut ui, list(["c"]))
+    let frame = ui.capture_char_frame()
+    assert frame.contains("─c") && !frame.contains("─a") && !frame.contains("─b")
+    assert tree.node_of("a") == .None
+}
+
+test "text and titles change in place" {
+    let ui = opentui.Ui.new(20, 4)
+    let tree = Tree.new()
+    tree.render(mut ui, box(.{ border: true, title: "one" }, []))
+    let first = ui.children_of(ui.root())[0]
+    tree.render(mut ui, box(.{ border: true, title: "two" }, []))
+    assert ui.children_of(ui.root())[0] == first
+    assert ui.capture_char_frame().contains("two")
+}

@@ -1,0 +1,284 @@
+/// A view is a tree of `Element`s built fresh from your state. `Tree.render` compares it with the
+/// last one and changes only what differs, so focus, typed text, cursors and scrolling stay.
+///
+/// Elements with a `key` are matched by it, so a list keeps its rows' state when it is reordered;
+/// the rest are matched by position. Events are reported with the key of the element they came from.
+namespace opentui.view
+
+pub enum Kind {
+    Group { layout: opentui.Layout }
+    Box { options: opentui.BoxOptions }
+    Text { options: opentui.TextOptions }
+    Input { options: opentui.InputOptions }
+    Textarea { options: opentui.TextareaOptions }
+    Select { options: opentui.SelectOptions }
+    TabSelect { options: opentui.TabSelectOptions }
+    Slider { options: opentui.SliderOptions }
+    ScrollBox { options: opentui.ScrollBoxOptions }
+    Code { options: opentui.CodeOptions }
+    AsciiFont { options: opentui.AsciiFontOptions }
+}
+
+pub struct Element {
+    pub key: str
+    pub kind: Kind
+    pub children: Vec<Element> = []
+}
+
+pub fn group(layout: opentui.Layout, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Group(layout), children: move children }
+}
+
+pub fn box(move options: opentui.BoxOptions, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Box(move options), children: move children }
+}
+
+pub fn text(move options: opentui.TextOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Text(move options) } }
+
+/// Plain text with no options.
+pub fn label(content: str, key: str = "") -> Element { text(.{ content: content.clone() }, key) }
+
+/// A controlled input: give `value` your state, and change the state on `Input`.
+pub fn input(move options: opentui.InputOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Input(move options) } }
+
+/// `initial_value` is read once, when the textarea appears.
+pub fn textarea(move options: opentui.TextareaOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Textarea(move options) }
+}
+
+pub fn select(move options: opentui.SelectOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Select(move options) } }
+
+pub fn tab_select(move options: opentui.TabSelectOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.TabSelect(move options) }
+}
+
+pub fn slider(move options: opentui.SliderOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Slider(move options) } }
+
+pub fn scroll_box(move options: opentui.ScrollBoxOptions, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.ScrollBox(move options), children: move children }
+}
+
+pub fn code(move options: opentui.CodeOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Code(move options) } }
+
+pub fn ascii_font(move options: opentui.AsciiFontOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.AsciiFont(move options) }
+}
+
+/// An element as it stands in the `Ui`.
+struct Mounted {
+    key: str
+    id: opentui.NodeId
+    tag: u8
+    /// The options that can only be applied by building the renderable again.
+    shape: str
+    /// The last value given: text, field value or selected index.
+    value: str
+    /// The last options of a select or slider that can change in place.
+    detail: str
+    children: Vec<Mounted> = []
+}
+
+pub struct Tree {
+    priv mounted: Vec<Mounted> = []
+}
+
+pub fn Tree.new() -> Tree { Tree {} }
+
+/// Makes the `Ui` show `element` under its root.
+pub fn Tree.render(mut tree: Tree, mut ui: opentui.Ui, move element: Element) {
+    let next: Vec<Element> = []
+    next.push(move element)
+    let old = std.mem.replace(mut tree.mounted, [])
+    tree.mounted = reconcile(mut ui, ui.root(), move old, move next)
+}
+
+/// The key of the element that shows node `id`, or of its nearest keyed ancestor.
+pub fn Tree.key_of(tree: Tree, id: opentui.NodeId) -> str { find_key(tree.mounted, id) ?? "" }
+
+/// The node showing the element with this key, to focus it or read it.
+pub fn Tree.node_of(tree: Tree, key: str) -> Option<opentui.NodeId> { find_node(tree.mounted, key) }
+
+priv fn find_key(nodes: [Mounted], id: opentui.NodeId) -> Option<str> {
+    for k in 0..nodes.len() {
+        if nodes[k].id == id { return .Some(nodes[k].key.clone()) }
+        if find_key(nodes[k].children, id) is .Some(found) {
+            return .Some(if found.len() > 0 { found.clone() } else { nodes[k].key.clone() })
+        }
+    }
+    .None
+}
+
+priv fn find_node(nodes: [Mounted], key: str) -> Option<opentui.NodeId> {
+    for k in 0..nodes.len() {
+        if nodes[k].key == key { return .Some(nodes[k].id) }
+        if find_node(nodes[k].children, key) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn tag_of(kind: Kind) -> u8 {
+    match kind {
+        .Group(_) => 0, .Box(_) => 1, .Text(_) => 2, .Input(_) => 3, .Textarea(_) => 4, .Select(_) => 5,
+        .TabSelect(_) => 6, .Slider(_) => 7, .ScrollBox(_) => 8, .Code(_) => 9, .AsciiFont(_) => 10,
+    }
+}
+
+priv fn choices_of(choices: [opentui.Choice]) -> str {
+    let out = ""
+    for c in choices { out.push("${c.name}\u{1}${c.description}\u{2}") }
+    out
+}
+
+priv fn shape_of(kind: Kind) -> str {
+    match kind {
+        .Group(_) | .Box(_) | .Text(_) => "",
+        .Input(o) => "${o.placeholder}|${o.max_length}|${o.background_color}|${o.text_color}|${o.focused_background_color}|${o.focused_text_color}|${o.placeholder_color}",
+        .Textarea(o) => "${o.placeholder}|${o.wrap_mode}|${o.background_color}",
+        .Select(o) => "${o.background_color}|${o.text_color}|${o.selected_background_color}|${o.selected_text_color}|${o.show_description}|${o.show_scroll_indicator}|${o.wrap_selection}|${o.item_spacing}",
+        .TabSelect(o) => "${o.tab_width}|${choices_of(o.options)}",
+        .Slider(o) => "${o.orientation}|${o.min}|${o.max}|${o.viewport_size}|${o.background_color}|${o.foreground_color}",
+        .ScrollBox(o) => "${o.layout}|${o.border}|${o.border_style}|${o.border_color}|${o.title}|${o.background_color}|${o.sticky_start}",
+        .Code(o) => "${o.filetype}|${o.wrap_mode}|${o.line_numbers}|${o.background_color}|${o.fg}",
+        .AsciiFont(o) => "${o.layout}|${o.text}|${o.font}|${o.color}|${o.background_color}",
+    }
+}
+
+priv fn value_of(kind: Kind) -> str {
+    match kind {
+        .Input(o) => o.value.clone(),
+        .Select(o) => "${o.selected_index}",
+        .Slider(o) => "${o.value}",
+        .Code(o) => o.content.clone(),
+        _ => "",
+    }
+}
+
+priv fn detail_of(kind: Kind) -> str {
+    match kind {
+        .Select(o) => choices_of(o.options),
+        _ => "",
+    }
+}
+
+priv fn mount(mut ui: opentui.Ui, parent: opentui.NodeId, move element: Element) -> Mounted {
+    let tag = tag_of(element.kind)
+    let shape = shape_of(element.kind)
+    let value = value_of(element.kind)
+    let detail = detail_of(element.kind)
+    let Element { key, kind, children } = move element
+    let id = match move kind {
+        .Group(layout) => ui.group(parent, layout),
+        .Box(options) => ui.box(parent, options),
+        .Text(options) => ui.text(parent, options),
+        .Input(options) => ui.input(parent, options),
+        .Textarea(options) => ui.textarea(parent, options),
+        .Select(options) => {
+            let at = options.selected_index
+            let id = ui.select(parent, options)
+            ui.set_selected(id, at)
+            id
+        },
+        .TabSelect(options) => ui.tab_select(parent, options),
+        .Slider(options) => ui.slider(parent, options),
+        .ScrollBox(options) => ui.scroll_box(parent, options),
+        .Code(options) => ui.code(parent, options),
+        .AsciiFont(options) => ui.ascii_font(parent, options),
+    }
+    let inside: Vec<Mounted> = []
+    let host = ui.content_of(id)
+    for child in move children { inside.push(mount(mut ui, host, move child)) }
+    Mounted { key, id, tag, shape, value, detail, children: move inside }
+}
+
+/// Applies to a mounted renderable what changed in its element.
+priv fn update(mut ui: opentui.Ui, mut node: Mounted, move element: Element) {
+    let value = value_of(element.kind)
+    let detail = detail_of(element.kind)
+    let Element { key, kind, children } = move element
+    let id = node.id
+    match move kind {
+        .Group(layout) => ui.set_layout(id, layout),
+        .Box(options) => ui.update_box(id, options),
+        .Text(options) => ui.update_text(id, options),
+        .Input(options) => {
+            ui.set_layout(id, options.layout)
+            // Only a value the state changed is written, so the cursor stays while typing.
+            if value != node.value && value != ui.value(id) { ui.set_text(id, value) }
+        },
+        .Textarea(options) => ui.set_layout(id, options.layout),
+        .Select(options) => {
+            ui.set_layout(id, options.layout)
+            if detail != node.detail { ui.set_options(id, options.options) }
+            if value != node.value { ui.set_selected(id, options.selected_index) }
+        },
+        .TabSelect(options) => ui.set_layout(id, options.layout),
+        .Slider(options) => {
+            ui.set_layout(id, options.layout)
+            if value != node.value { ui.set_slider(id, options.value) }
+        },
+        .ScrollBox(_) => {},
+        .Code(options) => {
+            ui.set_layout(id, options.layout)
+            if value != node.value { ui.set_text(id, value) }
+        },
+        .AsciiFont(_) => {},
+    }
+    node.value = value
+    node.detail = detail
+    let old = std.mem.replace(mut node.children, [])
+    node.children = reconcile(mut ui, ui.content_of(id), move old, move children)
+}
+
+priv fn reconcile(mut ui: opentui.Ui, parent: opentui.NodeId, move old: Vec<Mounted>, move next: Vec<Element>) -> Vec<Mounted> {
+    let left: Vec<Option<Mounted>> = []
+    for node in move old { left.push(.Some(move node)) }
+    let out: Vec<Mounted> = []
+    let at: u64 = 0
+    for element in move next {
+        let tag = tag_of(element.kind)
+        let shape = shape_of(element.kind)
+        // The old renderable for this element: by key, or else the unkeyed one in the same place.
+        let found: Option<u64> = .None
+        for k in 0..left.len() {
+            if left[k] is .Some(node) {
+                let same = if element.key.len() > 0 { node.key == element.key } else { node.key.len() == 0 && k == at }
+                if same && node.tag == tag && node.shape == shape {
+                    found = .Some(k)
+                    break
+                }
+            }
+        }
+        match found {
+            .Some(k) => {
+                let taken = std.mem.replace(mut left[k], Option<Mounted>.None)
+                if (move taken) is .Some(node) {
+                    let kept = move node
+                    update(mut ui, mut kept, move element)
+                    out.push(move kept)
+                }
+            },
+            .None => out.push(mount(mut ui, parent, move element)),
+        }
+        at += 1
+    }
+    for slot in move left {
+        if (move slot) is .Some(node) { ui.remove(node.id) }
+    }
+    for k in 0..out.len() { ui.move_to(out[k].id, k) }
+    out
+}
+
+/// The renderable an event came from, if it names one.
+pub fn node_in(ev: opentui.Event) -> Option<opentui.NodeId> {
+    match ev {
+        .Input { node, .. } => .Some(node),
+        .Change { node, .. } => .Some(node),
+        .Submit { node, .. } => .Some(node),
+        .Paste { node, .. } => .Some(node),
+        .SelectionChanged { node, .. } => .Some(node),
+        .ItemSelected { node, .. } => .Some(node),
+        .SliderChange { node, .. } => .Some(node),
+        .Mouse { node, .. } => .Some(node),
+        _ => .None,
+    }
+}

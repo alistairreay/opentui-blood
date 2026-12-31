@@ -40,7 +40,7 @@ pub const UNSET: i32 = -1_000_000
 pub const AUTO: i32 = -1_000_001
 
 /// Where a renderable sits and how big it is: OpenTUI's layout options.
-@derive(Copy)
+@derive(Copy, Show)
 pub struct Layout {
     pub width: Size = Size.Auto
     pub height: Size = Size.Auto

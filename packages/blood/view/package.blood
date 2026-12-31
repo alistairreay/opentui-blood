@@ -1,0 +1,11 @@
+/// `opentui.view`: describe the screen as a tree built from your state, and only what changed is
+/// applied to the `Ui`, in the manner of OpenTUI's React bindings (`namespace opentui.view`).
+Package {
+    name: "opentui.view"
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

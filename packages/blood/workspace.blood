@@ -14,6 +14,7 @@ Workspace {
         "video",
         "embedded_terminal",
         "ssh",
+        "view",
         "clipboard",
         "console",
         "parity",

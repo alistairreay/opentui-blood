@@ -1,0 +1,84 @@
+/// A to-do list written as a view of its state: type, Enter adds; Enter on a row removes it.
+namespace todo
+
+struct State {
+    draft: str = ""
+    items: Vec<str> = []
+}
+
+fn draw(s: State) -> opentui.view.Element {
+    let rows: Vec<opentui.Choice> = []
+    for item in s.items { rows.push(opentui.Choice { name: item.clone(), description: "" }) }
+    let left = s.items.len()
+    let body: Vec<opentui.view.Element> = []
+    body.push(opentui.view.input(.{ value: s.draft.clone(), placeholder: "What needs doing?" }, "draft"))
+    body.push(opentui.view.select(.{ options: move rows, show_description: false, layout: .{ flex_grow: 1.0 } }, "list"))
+    body.push(opentui.view.label("$left left. Tab moves, Ctrl-C quits.", "count"))
+    opentui.view.box(.{ border: true, border_style: .Rounded, title: " To do ", layout: .{ flex_grow: 1.0, padding_x: 1 } }, move body)
+}
+
+/// The reducer: changes the state for an event from the element with this key.
+fn update(mut s: State, key: str, ev: opentui.Event) {
+    match ev {
+        .Input { value, .. } => { if key == "draft" { s.draft = value.clone() } },
+        .Submit { .. } => {
+            if key == "draft" && s.draft.len() > 0 {
+                s.items.push(s.draft.clone())
+                s.draft = ""
+            }
+        },
+        .ItemSelected { index, .. } => {
+            if key == "list" && index < s.items.len() {
+                let kept: Vec<str> = []
+                for k in 0..s.items.len() { if k != index { kept.push(s.items[k].clone()) } }
+                s.items = move kept
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Hands one event to the reducer, then redraws what changed.
+fn on(mut ui: opentui.Ui, mut tree: opentui.view.Tree, mut state: State, ev: opentui.Event) -> opentui.Action {
+    if ev is .Key(key) && key.name == "tab" {
+        ui.focus_next()
+        return .Handled
+    }
+    let key = match opentui.view.node_in(ev) { .Some(id) => tree.key_of(id), .None => "" }
+    update(mut state, key, ev)
+    tree.render(mut ui, draw(state))
+    .Continue
+}
+
+fn start(mut ui: opentui.Ui, mut tree: opentui.view.Tree, state: State) {
+    tree.render(mut ui, draw(state))
+    if tree.node_of("draft") is .Some(id) { ui.focus(id) }
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    start(mut ui, mut tree, state)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { mut ui, ev => on(mut ui, mut tree, mut state, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "typing, adding and removing go through the state" {
+    let ui = opentui.Ui.new(40, 10)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    start(mut ui, mut tree, state)
+    for c in ["m", "i", "l", "k"] {
+        let _ = ui.dispatch_key(opentui.KeyEvent { name: c.clone(), text: c.clone() }) { mut ui, ev => on(mut ui, mut tree, mut state, ev) }
+    }
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("return")) { mut ui, ev => on(mut ui, mut tree, mut state, ev) }
+    assert state.items.len() == 1
+    assert ui.capture_char_frame().contains("1 left")
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("tab")) { mut ui, ev => on(mut ui, mut tree, mut state, ev) }
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("return")) { mut ui, ev => on(mut ui, mut tree, mut state, ev) }
+    assert state.items.len() == 0
+    assert ui.capture_char_frame().contains("0 left")
+}
