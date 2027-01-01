@@ -1,16 +1,59 @@
-/// colorshift: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/colorshift.rs`)
+/// colorshift: a rainbow runs through the text in rings, three times, then fades into the final
+/// gradient. (`effects/colorshift.rs`)
 namespace saver.effects
 
-pub const ColorShift.PORTED: bool = false
+const COLORSHIFT_STOPS: [u32; 7] = [0x1e81416, 0x1ffa500, 0x1faeb36, 0x179c314, 0x1487de7, 0x14b369d, 0x170369d]
 
-@derive(Copy)
+const COLORSHIFT_CYCLES: i64 = 3
+
+const COLORSHIFT_CYCLE: u32 = 1000
+
+const COLORSHIFT_FINAL: u32 = 1001
+
+pub const ColorShift.PORTED: bool = true
+
 pub struct ColorShift {
-    placeholder: Placeholder = .{}
+    /// How often each character has been through the rainbow, by id.
+    cycles: Vec<i64>
 }
 
-pub fn ColorShift.new() -> ColorShift { ColorShift {} }
+pub fn ColorShift.new() -> ColorShift { ColorShift { cycles: [] } }
 
-pub fn ColorShift.build(mut x: ColorShift, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn ColorShift.build(mut c: ColorShift, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(COLORSHIFT_STOPS, [12]), .Vertical)
+    let rainbow = saver.engine.gradient(COLORSHIFT_STOPS, [12], true)
+    let count = rainbow.len()
+    c.cycles = Vec.filled(ctx.chars.len(), 0)
+    let canvas = ctx.canvas
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.set_visible(id, true)
+        let distance = saver.engine.distance_from_center(canvas.text_bottom, canvas.text_top, canvas.text_left, canvas.text_right, home)
+        // The further out, the further into the rainbow a character starts.
+        let shift = (count.to_f64() * distance).to_u64()
+        ctx.chars[id].new_scene(id: COLORSHIFT_CYCLE)
+        for i in 0..count { ctx.chars[id].add_frame(COLORSHIFT_CYCLE, symbol, 2, rainbow[(shift + i) % count]) }
+        let last = rainbow[(shift + count - 1) % count]
+        ctx.chars[id].new_scene(id: COLORSHIFT_FINAL)
+        ctx.chars[id].apply_gradient(COLORSHIFT_FINAL, [symbol], 2, saver.engine.gradient([last, finals.at(home)], [8]))
+        ctx.activate_scene(id, COLORSHIFT_CYCLE)
+        ctx.active.insert(id)
+        ctx.chars[id].on(.SceneComplete, COLORSHIFT_CYCLE, .Call(.{ id: 0 }))
+    }
+}
 
-pub fn ColorShift.next_frame(mut x: ColorShift, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+impl saver.engine.Hooks for ColorShift {
+    fn on_callback(mut c: ColorShift, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        c.cycles[character] += 1
+        let next = if c.cycles[character] < COLORSHIFT_CYCLES { COLORSHIFT_CYCLE } else { COLORSHIFT_FINAL }
+        ctx.activate_scene_with(mut c, character, next)
+    }
+}
+
+pub fn ColorShift.next_frame(mut c: ColorShift, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() { return false }
+    ctx.update_with(mut c)
+    ctx.frame()
+    true
+}

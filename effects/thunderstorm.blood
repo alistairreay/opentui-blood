@@ -1,16 +1,322 @@
-/// thunderstorm: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/thunderstorm.rs`)
+/// thunderstorm: the text dims, slanting rain falls for twelve seconds, and now and then lightning
+/// runs down the canvas, flashes over the text and throws sparks. (`effects/thunderstorm.rs`)
 namespace saver.effects
 
-pub const Thunderstorm.PORTED: bool = false
+const THUNDERSTORM_LIGHTNING: u32 = 0x168A3E8
 
-@derive(Copy)
-pub struct Thunderstorm {
-    placeholder: Placeholder = .{}
+const THUNDERSTORM_TEXT_GLOW: u32 = 0x1EF5411
+
+const THUNDERSTORM_RAIN: u32 = 0x1aaaaff
+
+/// Seconds of storm.
+const THUNDERSTORM_TIME: f64 = 12.0
+
+/// How likely a piece of lightning is to fork.
+const THUNDERSTORM_BRANCH_CHANCE: f64 = 0.05
+
+/// Scenes: text flares and cools; text or lightning fades; text recovers; text or lightning flashes.
+const THUNDERSTORM_GLOW: u32 = 1000
+
+const THUNDERSTORM_FADE: u32 = 1001
+
+const THUNDERSTORM_UNFADE: u32 = 1002
+
+const THUNDERSTORM_FLASH: u32 = 1003
+
+/// Callbacks: the text has dimmed; a piece of lightning has gone out; so has the last one of the
+/// strike; a raindrop landed; a spark went out.
+const THUNDERSTORM_DIMMED: u32 = 0
+
+const THUNDERSTORM_HIDE: u32 = 1
+
+const THUNDERSTORM_HEAT_TEXT: u32 = 2
+
+const THUNDERSTORM_REUSE: u32 = 3
+
+const THUNDERSTORM_STRIKE_OVER: u32 = 4
+
+const THUNDERSTORM_RECLAIM_RAIN: u32 = 5
+
+const THUNDERSTORM_RECLAIM_SPARK: u32 = 6
+
+pub const Thunderstorm.PORTED: bool = true
+
+@derive(Copy, Eq)
+enum ThunderstormPhase {
+    Before
+    Dimming
+    Storm
+    Clearing
 }
 
-pub fn Thunderstorm.new() -> Thunderstorm { Thunderstorm {} }
+pub struct Thunderstorm {
+    phase: ThunderstormPhase = .Before
+    started: f64 = 0.0
+    /// The text, top row first.
+    text: Vec<u64>
+    rain: saver.engine.ParticlePool
+    rain_delay: i64 = 0
+    sparks: saver.engine.ParticlePool
+    spark_colours: Vec<u32>
+    /// Free pieces of lightning; the last one in is the first one out.
+    spare: Vec<u64>
+    /// The pieces of the strike in the order they appear, and how many have.
+    strike: Vec<u64>
+    struck: u64 = 0
+    strike_delay: i64 = 0
+    striking: bool = false
+    branch_chance: f64 = THUNDERSTORM_BRANCH_CHANCE
+    /// Text characters that lightning has just set glowing.
+    heated: Vec<u64>
+}
 
-pub fn Thunderstorm.build(mut x: Thunderstorm, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Thunderstorm.new() -> Thunderstorm {
+    Thunderstorm {
+        text: [],
+        rain: saver.engine.ParticlePool.new(['\\', '.', ',']),
+        sparks: saver.engine.ParticlePool.new(['*', '.', '\''], .Some(2000)),
+        spark_colours: [],
+        spare: [],
+        strike: [],
+        heated: [],
+    }
+}
 
-pub fn Thunderstorm.next_frame(mut x: Thunderstorm, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Gives a new raindrop its layer and look.
+priv fn thunderstorm_prepare_drop(mut ctx: saver.engine.Ctx, id: u64) {
+    let symbol = ctx.chars[id].symbol
+    ctx.chars[id].layer = 1
+    ctx.chars[id].set_appearance(symbol, THUNDERSTORM_RAIN)
+}
+
+/// Gives a new spark its layer and scene.
+priv fn thunderstorm_prepare_spark(mut ctx: saver.engine.Ctx, id: u64, colours: [u32]) {
+    let symbol = ctx.chars[id].symbol
+    ctx.chars[id].layer = 2
+    ctx.chars[id].new_scene(id: THUNDERSTORM_GLOW, ease: .Some(.InCirc))
+    for colour in colours { ctx.chars[id].add_frame(THUNDERSTORM_GLOW, symbol, 18, colour) }
+}
+
+priv fn Thunderstorm.make_lightning(mut t: Thunderstorm, mut ctx: saver.engine.Ctx, count: u64) {
+    for _ in 0..count { t.spare.push(ctx.add_character('|', at(1, 1))) }
+}
+
+pub fn Thunderstorm.build(mut t: Thunderstorm, mut ctx: saver.engine.Ctx) {
+    for _ in 0..50 {
+        let id = t.rain.preallocate(mut ctx)
+        thunderstorm_prepare_drop(mut ctx, id)
+    }
+    t.spark_colours = saver.engine.gradient([0x1ff4d00, 0x1000000], [7])
+    for _ in 0..200 {
+        let id = t.sparks.preallocate(mut ctx)
+        thunderstorm_prepare_spark(mut ctx, id, t.spark_colours)
+    }
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    t.make_lightning(mut ctx, 200)
+    t.text = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in t.text {
+        let symbol: [u32; 1] = [ctx.chars[id].symbol]
+        let clear = finals.at(ctx.chars[id].home)
+        let dim = saver.engine.adjust_brightness(clear, 0.5)
+        let bright = saver.engine.adjust_brightness(clear, 1.7)
+        ctx.chars[id].new_scene(id: THUNDERSTORM_GLOW)
+        ctx.chars[id].apply_gradient(THUNDERSTORM_GLOW, symbol, 6, saver.engine.gradient([THUNDERSTORM_TEXT_GLOW, dim], [7]))
+        let dimming = saver.engine.gradient([clear, dim], [7])
+        ctx.chars[id].new_scene(id: THUNDERSTORM_FADE)
+        ctx.chars[id].apply_gradient(THUNDERSTORM_FADE, symbol, 12, dimming)
+        dimming.reverse()
+        ctx.chars[id].new_scene(id: THUNDERSTORM_UNFADE)
+        ctx.chars[id].apply_gradient(THUNDERSTORM_UNFADE, symbol, 12, dimming)
+        ctx.chars[id].new_scene(id: THUNDERSTORM_FLASH)
+        ctx.chars[id].apply_gradient(THUNDERSTORM_FLASH, symbol, 6, saver.engine.gradient([dim, bright], [7], true))
+        ctx.set_visible(id, true)
+    }
+    // All of the text dims alike, so one character speaks for it.
+    ctx.chars[t.text[0]].on(.SceneComplete, THUNDERSTORM_FADE, .Call(.{ id: THUNDERSTORM_DIMMED }))
+}
+
+/// Starts a scene on all of the text.
+priv fn Thunderstorm.play_on_text(mut t: Thunderstorm, mut ctx: saver.engine.Ctx, scene: u32) {
+    for i in 0..t.text.len() {
+        let id = t.text[i]
+        ctx.activate_scene_with(mut t, id, scene)
+        ctx.active.insert(id)
+    }
+}
+
+/// A few drops every few ticks. They fall at 45 degrees, so they start as far left of the canvas as
+/// it is high.
+priv fn Thunderstorm.drizzle(mut t: Thunderstorm, mut ctx: saver.engine.Ctx) {
+    if t.rain_delay != 0 {
+        t.rain_delay -= 1
+        return
+    }
+    let canvas = ctx.canvas
+    for _ in 0..ctx.rng.randint(1, 6) {
+        let column = ctx.rng.randint(1 - canvas.top, canvas.right) - 1
+        let .Some(drop) = t.rain.emit(mut ctx, at(column, canvas.top + 1), reset: .{ clear_events: true }) else { continue }
+        let id = drop.id
+        if drop.fresh { thunderstorm_prepare_drop(mut ctx, id) }
+        let speed = ctx.rng.uniform(0.5, 1.5)
+        let fall = ctx.chars[id].new_path(speed: speed)
+        ctx.chars[id].path_to(fall, at(column + canvas.top + 1, canvas.bottom - 1))
+        ctx.chars[id].on(.PathComplete, fall, .Call(.{ id: THUNDERSTORM_RECLAIM_RAIN }))
+        ctx.activate_path_with(mut t, id, fall)
+    }
+    t.rain_delay = ctx.rng.randint(1, 7)
+}
+
+/// Lays out one bolt from `column`, `row` down to the bottom. A branch starts beside the piece it
+/// forks from, and may fork again.
+priv fn Thunderstorm.lay_bolt(mut t: Thunderstorm, mut ctx: saver.engine.Ctx, from: saver.engine.Coord, branch: bool) {
+    let column = from.column
+    let beside_parent = branch
+    let row = from.row
+    while row >= ctx.canvas.bottom {
+        if t.spare.is_empty() { t.make_lightning(mut ctx, 20) }
+        let symbols: [u32; 3] = ['\\', '/', '|']
+        let symbol = if beside_parent {
+            let side: u64 = ctx.rng.choice_index(2)
+            column += if side == 0 { -1 } else { 1 }
+            symbols[1 - side]
+        } else {
+            ctx.rng.choice(symbols)
+        }
+        let id = t.spare[t.spare.len() - 1]
+        t.spare.truncate(t.spare.len() - 1)
+        ctx.chars[id].clear_scenes()
+        ctx.chars[id].clear_events()
+        ctx.chars[id].coord = at(column, row)
+        ctx.chars[id].set_appearance(symbol, THUNDERSTORM_LIGHTNING)
+        t.strike.push(id)
+        if ctx.rng.random() < t.branch_chance && !beside_parent {
+            t.branch_chance -= 0.01
+            t.lay_bolt(mut ctx, at(column, row), true)
+        }
+        if symbol == '\\' { column += 1 }
+        if symbol == '/' { column -= 1 }
+        beside_parent = false
+        row -= 1
+    }
+    t.branch_chance = THUNDERSTORM_BRANCH_CHANCE
+}
+
+/// Prepares a strike: its pieces, their scenes and the flicker it shares with the text.
+priv fn Thunderstorm.prepare_strike(mut t: Thunderstorm, mut ctx: saver.engine.Ctx) {
+    t.strike.clear()
+    t.struck = 0
+    let column = ctx.rng.randint(1, ctx.canvas.right)
+    t.lay_bolt(mut ctx, at(column, ctx.canvas.top), false)
+    let flash = saver.engine.gradient([THUNDERSTORM_LIGHTNING, saver.engine.adjust_brightness(THUNDERSTORM_LIGHTNING, 1.7)], [7], true)
+    let fade = saver.engine.gradient([THUNDERSTORM_LIGHTNING, 0x1000000], [6])
+    let flicker = saver.engine.Easing.Bezier(0.0, 1.6, 1.0, ctx.rng.uniform(-0.6, 0.4))
+    let done: [u32; 3] = [THUNDERSTORM_HIDE, THUNDERSTORM_HEAT_TEXT, THUNDERSTORM_REUSE]
+    for id in t.strike {
+        let symbol: [u32; 1] = [ctx.chars[id].visual.ch]
+        ctx.chars[id].new_scene(id: THUNDERSTORM_FLASH, ease: .Some(flicker))
+        ctx.chars[id].apply_gradient(THUNDERSTORM_FLASH, symbol, 6, flash)
+        ctx.chars[id].new_scene(id: THUNDERSTORM_FADE)
+        ctx.chars[id].apply_gradient(THUNDERSTORM_FADE, symbol, 2, fade)
+        ctx.chars[id].layer = 1
+        ctx.chars[id].on(.SceneComplete, THUNDERSTORM_FLASH, .ActivateScene(THUNDERSTORM_FADE))
+        for callback in done { ctx.chars[id].on(.SceneComplete, THUNDERSTORM_FADE, .Call(.{ id: callback })) }
+    }
+    for id in t.text {
+        let slot = ctx.chars[id].scene_slot(THUNDERSTORM_FLASH)
+        ctx.chars[id].scenes[slot].ease = .Some(flicker)
+    }
+}
+
+/// Throws one spark from where the lightning struck.
+priv fn Thunderstorm.throw_spark(mut t: Thunderstorm, mut ctx: saver.engine.Ctx, impact: saver.engine.Coord) {
+    let .Some(spark) = t.sparks.emit(mut ctx, impact, reset: .{ clear_events: true }) else { return }
+    let id = spark.id
+    if spark.fresh { thunderstorm_prepare_spark(mut ctx, id, t.spark_colours) }
+    let speed = ctx.rng.uniform(0.1, 0.25)
+    let path = ctx.chars[id].new_path(speed: speed, ease: .Some(.OutQuint), hold: 30)
+    let distance = ctx.rng.randint(4, 20)
+    let offset = if ctx.rng.choice_index(2) == 0 { distance } else { -distance }
+    let peak = at(impact.column - saver.engine.floor_div(-offset, 2), ctx.rng.randint(1, ctx.canvas.top))
+    ctx.chars[id].path_curve_to(path, at(impact.column + offset, ctx.canvas.bottom), peak)
+    ctx.chars[id].on(.SceneComplete, THUNDERSTORM_GLOW, .Call(.{ id: THUNDERSTORM_RECLAIM_SPARK }))
+    ctx.activate_scene_with(mut t, id, THUNDERSTORM_GLOW)
+    ctx.activate_path_with(mut t, id, path)
+}
+
+/// Shows the next pieces of the strike. With the last one everything flashes and sparks fly.
+priv fn Thunderstorm.step_strike(mut t: Thunderstorm, mut ctx: saver.engine.Ctx) {
+    if t.strike_delay != 0 {
+        t.strike_delay -= 1
+        return
+    }
+    if t.struck == t.strike.len() { return }
+    for _ in 0..ctx.rng.randint(1, 3) {
+        if t.struck == t.strike.len() { return }
+        let id = t.strike[t.struck]
+        t.struck += 1
+        ctx.set_visible(id, true)
+        t.strike_delay = 1
+        if t.struck < t.strike.len() { continue }
+        let impact = ctx.chars[id].coord
+        for _ in 0..ctx.rng.randint(12, 18) { t.throw_spark(mut ctx, impact) }
+        ctx.chars[id].on(.SceneComplete, THUNDERSTORM_FADE, .Call(.{ id: THUNDERSTORM_STRIKE_OVER }))
+        for i in 0..t.strike.len() {
+            let piece = t.strike[i]
+            ctx.activate_scene_with(mut t, piece, THUNDERSTORM_FLASH)
+            ctx.active.insert(piece)
+        }
+        t.play_on_text(mut ctx, THUNDERSTORM_FLASH)
+    }
+}
+
+impl saver.engine.Hooks for Thunderstorm {
+    fn on_callback(mut t: Thunderstorm, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        match callback.id {
+            THUNDERSTORM_DIMMED => {
+                t.phase = .Storm
+                t.started = ctx.now
+            },
+            THUNDERSTORM_HIDE => ctx.set_visible(character, false),
+            THUNDERSTORM_HEAT_TEXT => {
+                let .Some(below) = ctx.character_at(ctx.chars[character].coord) else { return }
+                if !ctx.chars[below].visible { return }
+                ctx.activate_scene_with(mut t, below, THUNDERSTORM_GLOW)
+                t.heated.push(below)
+            },
+            THUNDERSTORM_REUSE => t.spare.push(character),
+            THUNDERSTORM_STRIKE_OVER => { t.striking = false },
+            THUNDERSTORM_RECLAIM_RAIN => t.rain.reclaim(mut ctx, character),
+            _ => t.sparks.reclaim(mut ctx, character),
+        }
+    }
+}
+
+priv fn Thunderstorm.storm(mut t: Thunderstorm, mut ctx: saver.engine.Ctx) {
+    t.drizzle(mut ctx)
+    if !t.striking && ctx.rng.random() < 0.008 {
+        t.striking = true
+        t.prepare_strike(mut ctx)
+    }
+    if t.striking { t.step_strike(mut ctx) }
+    ctx.active.extend(t.heated)
+    t.heated.clear()
+    if ctx.now - t.started >= THUNDERSTORM_TIME && !t.striking {
+        t.play_on_text(mut ctx, THUNDERSTORM_UNFADE)
+        t.phase = .Clearing
+    }
+}
+
+pub fn Thunderstorm.next_frame(mut t: Thunderstorm, mut ctx: saver.engine.Ctx) -> bool {
+    match t.phase {
+        .Before => {
+            t.play_on_text(mut ctx, THUNDERSTORM_FADE)
+            t.phase = .Dimming
+        },
+        .Dimming => (),
+        .Storm => t.storm(mut ctx),
+        .Clearing => if ctx.active.is_empty() { return false },
+    }
+    ctx.update_with(mut t)
+    ctx.frame()
+    true
+}

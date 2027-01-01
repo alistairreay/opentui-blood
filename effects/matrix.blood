@@ -1,16 +1,257 @@
-/// matrix: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/matrix.rs`)
+/// matrix: green symbols rain down every column for fifteen seconds, then fill the canvas, and the
+/// text resolves out of them. (`effects/matrix.rs`)
 namespace saver.effects
 
-pub const Matrix.PORTED: bool = false
+const MATRIX_HIGHLIGHT: u32 = 0x1dbffdb
 
-@derive(Copy)
-pub struct Matrix {
-    placeholder: Placeholder = .{}
+const MATRIX_SYMBOLS: [u32; 50] = [
+    '2', '5', '9', '8', 'Z', '*', ')', ':', '.', '"', '=', '+', '-', '¦', '|', '_',
+    'ｦ', 'ｱ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾂ',
+    'ﾃ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾊ', 'ﾋ', 'ﾎ', 'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ', 'ﾓ', 'ﾔ', 'ﾕ', 'ﾗ',
+    'ﾘ', 'ﾜ',
+]
+
+/// Seconds of rain before the canvas fills up.
+const MATRIX_RAIN_TIME: f64 = 15.0
+
+const MATRIX_SYMBOL_CHANCE: f64 = 0.005
+
+const MATRIX_COLOUR_CHANCE: f64 = 0.001
+
+const MATRIX_RESOLVE_DELAY: i64 = 3
+
+const MATRIX_RESOLVE: u32 = 1000
+
+pub const Matrix.PORTED: bool = true
+
+/// One column of the canvas.
+struct MatrixColumn {
+    /// Its characters from the top down, and how many of them have appeared.
+    characters: Vec<u64>
+    shown: u64 = 0
+    /// Those on screen, topmost first.
+    visible: Vec<u64>
+    /// Filling the canvas for good, no longer raining.
+    filling: bool = false
+    drop_chance: f64 = 0.08
+    fall_delay: i64 = 0
+    wait: i64 = 0
+    /// The most characters it shows at a time while it grows.
+    length: u64 = 0
+    hold: i64 = 0
 }
 
-pub fn Matrix.new() -> Matrix { Matrix {} }
+@derive(Copy, Eq)
+enum MatrixPhase {
+    Rain
+    Fill
+    Resolve
+}
 
-pub fn Matrix.build(mut x: Matrix, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub struct Matrix {
+    columns: Vec<MatrixColumn>
+    /// Indices into `columns`: waiting, falling, and filled to the bottom.
+    pending: Vec<u64>
+    active: Vec<u64>
+    full: Vec<u64>
+    colours: Vec<u32>
+    column_delay: i64 = 0
+    resolve_delay: i64 = MATRIX_RESOLVE_DELAY
+    phase: MatrixPhase = .Rain
+    final_frame_shown: bool = false
+}
 
-pub fn Matrix.next_frame(mut x: Matrix, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Matrix.new() -> Matrix { Matrix { columns: [], pending: [], active: [], full: [], colours: [] } }
+
+/// Takes the column off the screen and gives it a new speed and length.
+priv fn MatrixColumn.set_up(mut c: MatrixColumn, mut ctx: saver.engine.Ctx, filling: bool) {
+    c.filling = filling
+    c.shown = 0
+    for id in c.characters {
+        ctx.set_visible(id, false)
+        ctx.chars[id].coord = ctx.chars[id].home
+    }
+    c.visible.clear()
+    c.fall_delay = if filling { ctx.rng.randint(1, 5) } else { ctx.rng.randint(2, 15) }
+    c.wait = 0
+    let count = c.characters.len()
+    c.length = count
+    if !filling {
+        let least = saver.engine.max_of(1, (count.to_f64() * 0.1).to_i64())
+        c.length = ctx.rng.randint(least, count.to_i64()).to_u64()
+    }
+    c.hold = if c.length == count { ctx.rng.randint(20, 45) } else { 0 }
+}
+
+/// Changes a character's colour but not its symbol.
+priv fn matrix_recolour(mut ctx: saver.engine.Ctx, id: u64, colour: u32) {
+    let symbol = ctx.chars[id].visual.ch
+    ctx.chars[id].set_appearance(symbol, colour)
+}
+
+/// Removes the topmost character and darkens the next one.
+priv fn MatrixColumn.trim(mut c: MatrixColumn, mut ctx: saver.engine.Ctx, colours: [u32]) {
+    if c.visible.is_empty() { return }
+    let top = c.visible[0]
+    let _ = c.visible.try_remove(0)
+    ctx.set_visible(top, false)
+    if c.visible.len() > 1 {
+        let dark = ctx.rng.choice(colours[colours.len() - 3..colours.len()])
+        matrix_recolour(mut ctx, c.visible[0], saver.engine.adjust_brightness(dark, 0.65))
+    }
+}
+
+/// Moves the whole column down a row; what leaves the canvas is gone.
+priv fn MatrixColumn.sink(mut c: MatrixColumn, mut ctx: saver.engine.Ctx) {
+    for id in c.visible {
+        ctx.chars[id].coord.row -= 1
+        if ctx.chars[id].coord.row < ctx.canvas.bottom { ctx.set_visible(id, false) }
+    }
+    c.visible.retain { id => ctx.chars[id].visible }
+}
+
+priv fn MatrixColumn.fall(mut c: MatrixColumn, mut ctx: saver.engine.Ctx, colours: [u32]) {
+    if c.shown < c.characters.len() {
+        let next = c.characters[c.shown]
+        c.shown += 1
+        ctx.chars[next].set_appearance(ctx.rng.choice(MATRIX_SYMBOLS), MATRIX_HIGHLIGHT)
+        // Only the lowest character is highlighted.
+        if !c.visible.is_empty() { matrix_recolour(mut ctx, c.visible[c.visible.len() - 1], ctx.rng.choice(colours)) }
+        ctx.set_visible(next, true)
+        c.visible.push(next)
+    } else if !c.visible.is_empty() {
+        let last = c.visible[c.visible.len() - 1]
+        if ctx.chars[last].visual.fg == MATRIX_HIGHLIGHT { matrix_recolour(mut ctx, last, ctx.rng.choice(colours)) }
+        if c.hold != 0 {
+            c.hold -= 1
+        } else if !c.filling {
+            if ctx.rng.random() < c.drop_chance { c.sink(mut ctx) }
+            c.trim(mut ctx, colours)
+        }
+    }
+    if c.visible.len() > c.length { c.trim(mut ctx, colours) }
+}
+
+/// One tick: the column falls when its delay is over, and a few symbols and colours change.
+priv fn MatrixColumn.tick(mut c: MatrixColumn, mut ctx: saver.engine.Ctx, colours: [u32]) {
+    if c.wait == 0 {
+        c.fall(mut ctx, colours)
+        c.wait = c.fall_delay
+    } else {
+        c.wait -= 1
+    }
+    for id in c.visible {
+        if ctx.rng.random() < MATRIX_SYMBOL_CHANCE { ctx.chars[id].visual.ch = ctx.rng.choice(MATRIX_SYMBOLS) }
+        if ctx.rng.random() < MATRIX_COLOUR_CHANCE { ctx.chars[id].visual.fg = ctx.rng.choice(colours) }
+    }
+}
+
+pub fn Matrix.build(mut m: Matrix, mut ctx: saver.engine.Ctx) {
+    m.colours = saver.engine.gradient([0x192be92, 0x1185318], [6])
+    let finals = over_text(ctx, saver.engine.gradient([0x192be92, 0x1336b33], [12]), .Radial)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].new_scene(id: MATRIX_RESOLVE)
+        ctx.chars[id].apply_gradient(MATRIX_RESOLVE, [symbol], 3, saver.engine.gradient([MATRIX_HIGHLIGHT, finals.at(ctx.chars[id].home)], [8]))
+    }
+    for group in ctx.get_characters_grouped(.ColumnLeftToRight, inner_fill: true, outer_fill: true) {
+        let characters = group.clone()
+        characters.reverse()
+        let column = MatrixColumn { visible: Vec.with_capacity(characters.len()), characters: move characters }
+        column.set_up(mut ctx, false)
+        m.pending.push(m.columns.len())
+        m.columns.push(move column)
+    }
+    ctx.rng.shuffle(mut m.pending)
+}
+
+/// Sends waiting columns down: up to three at a time, or all of them once the canvas fills.
+priv fn Matrix.release(mut m: Matrix, mut ctx: saver.engine.Ctx) {
+    if m.column_delay > 0 {
+        m.column_delay -= 1
+        return
+    }
+    if m.phase is .Rain {
+        for _ in 0..ctx.rng.randint(1, 3) {
+            if m.pending.is_empty() { continue }
+            m.active.push(m.pending[0])
+            let _ = m.pending.try_remove(0)
+        }
+        m.column_delay = ctx.rng.randint(3, 9)
+    } else {
+        m.active.append_copy(m.pending)
+        m.pending.clear()
+        m.column_delay = 1
+    }
+}
+
+/// Rain and fill: every active column falls, and those that have left the screen start over.
+priv fn Matrix.pour_down(mut m: Matrix, mut ctx: saver.engine.Ctx) {
+    m.release(mut ctx)
+    for i in 0..m.active.len() {
+        let index = m.active[i]
+        m.columns[index].tick(mut ctx, m.colours)
+        if m.columns[index].shown < m.columns[index].characters.len() { continue }
+        if m.columns[index].filling && !m.full.contains(index) {
+            m.full.push(index)
+        } else if m.columns[index].visible.is_empty() {
+            m.columns[index].set_up(mut ctx, m.phase is .Fill)
+            m.pending.push(index)
+        }
+    }
+    m.active.retain { index => !m.columns[index].visible.is_empty() }
+    if m.phase is .Fill {
+        let filled = m.pending.is_empty() && m.active.all({ index =>
+            m.columns[index].filling && m.columns[index].shown == m.columns[index].characters.len()
+        })
+        if filled {
+            m.phase = .Resolve
+            m.active.clear()
+        }
+    } else if ctx.now > MATRIX_RAIN_TIME {
+        m.phase = .Fill
+        for index in m.active {
+            m.columns[index].hold = 0
+            m.columns[index].drop_chance = 1.0
+        }
+        for index in m.pending { m.columns[index].set_up(mut ctx, true) }
+    }
+}
+
+/// The full canvas turns into the text a few characters at a time.
+priv fn Matrix.resolve(mut m: Matrix, mut ctx: saver.engine.Ctx) {
+    for index in m.full {
+        m.columns[index].tick(mut ctx, m.colours)
+        if m.columns[index].visible.is_empty() { continue }
+        if m.resolve_delay != 0 {
+            m.resolve_delay -= 1
+            continue
+        }
+        for _ in 0..ctx.rng.randint(1, 4) {
+            if m.columns[index].visible.is_empty() { continue }
+            let pick = ctx.rng.choice_index(m.columns[index].visible.len())
+            let id = m.columns[index].visible[pick]
+            let _ = m.columns[index].visible.try_remove(pick)
+            if ctx.chars[id].symbol == ' ' {
+                ctx.set_visible(id, false)
+            } else {
+                ctx.activate_scene(id, MATRIX_RESOLVE)
+                ctx.active.insert(id)
+            }
+        }
+        m.resolve_delay = MATRIX_RESOLVE_DELAY
+    }
+    m.full.retain { index => !m.columns[index].visible.is_empty() }
+}
+
+pub fn Matrix.next_frame(mut m: Matrix, mut ctx: saver.engine.Ctx) -> bool {
+    if m.phase is .Resolve { m.resolve(mut ctx) } else { m.pour_down(mut ctx) }
+    if m.phase is .Resolve && m.full.is_empty() && ctx.active.is_empty() {
+        // The finished text is shown for one more tick.
+        if m.final_frame_shown { return false }
+        m.final_frame_shown = true
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

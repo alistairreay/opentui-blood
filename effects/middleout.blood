@@ -1,16 +1,53 @@
-/// middleout: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/middleout.rs`)
+/// middleout: the text grows from the canvas centre into one white line across the middle row, then
+/// unfolds up and down into place while it takes its colours. (`effects/middleout.rs`)
 namespace saver.effects
 
-pub const Middleout.PORTED: bool = false
+const MIDDLEOUT_START: u32 = 0x1FFFFFF
 
-@derive(Copy)
+/// The second path and the scene played along it.
+const MIDDLEOUT_FULL: u32 = 1000
+
+pub const Middleout.PORTED: bool = true
+
 pub struct Middleout {
-    placeholder: Placeholder = .{}
+    text: Vec<u64>
+    /// Whether the second half, from the middle row to the final places, has begun.
+    unfolding: bool = false
 }
 
-pub fn Middleout.new() -> Middleout { Middleout {} }
+pub fn Middleout.new() -> Middleout { Middleout { text: [] } }
 
-pub fn Middleout.build(mut x: Middleout, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Middleout.build(mut m: Middleout, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].coord = ctx.canvas.center
+        let spread = ctx.chars[id].new_path(speed: 0.6, ease: .Some(.InOutSine))
+        ctx.chars[id].path_to(spread, at(home.column, ctx.canvas.center.row))
+        ctx.chars[id].new_path(id: MIDDLEOUT_FULL, speed: 0.6, ease: .Some(.InOutSine))
+        ctx.chars[id].path_to(MIDDLEOUT_FULL, home)
+        ctx.chars[id].new_scene(id: MIDDLEOUT_FULL)
+        ctx.chars[id].apply_gradient(MIDDLEOUT_FULL, [symbol], 6, saver.engine.gradient([MIDDLEOUT_START, finals.at(home)], [10]))
+        ctx.activate_path(id, spread)
+        ctx.chars[id].set_appearance(symbol, MIDDLEOUT_START)
+        ctx.set_visible(id, true)
+        ctx.active.insert(id)
+    }
+    m.text = ctx.active.ids()
+}
 
-pub fn Middleout.next_frame(mut x: Middleout, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Middleout.next_frame(mut m: Middleout, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() {
+        if m.unfolding { return false }
+        m.unfolding = true
+        for id in m.text {
+            ctx.active.insert(id)
+            ctx.activate_path(id, MIDDLEOUT_FULL)
+            ctx.activate_scene(id, MIDDLEOUT_FULL)
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

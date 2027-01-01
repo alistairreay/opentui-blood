@@ -1,0 +1,91 @@
+/// thunderstorm, matrix, colorshift, middleout and rain where the golden test cannot look: text
+/// centred on a larger canvas, at the display's 120 ticks a second, on odd sizes and many seeds.
+namespace saver.effects
+
+const WEATHER_ART: str = "▄▀█ one\n  two  █\nthree"
+
+const WEATHER: [str; 5] = ["thunderstorm", "matrix", "colorshift", "middleout", "rain"]
+
+priv fn weather_ctx(art: str, width: i64, height: i64, seed: u64) -> saver.engine.Ctx fails { saver.engine.Error } {
+    saver.engine.Ctx.new(art, width, height, .C, saver.engine.Rng.seeded(seed), FRAME_RATE)?
+}
+
+/// Runs an effect to its end and checks that it leaves the text, in place and in colour, and
+/// nothing else. Returns the seconds it took.
+priv fn weather_run(name: str, art: str, width: i64, height: i64, seed: u64) -> f64 fails { saver.engine.Error } {
+    let ctx = weather_ctx(art, width, height, seed)?
+    let index = index_of(name) ?? EFFECT_COUNT
+    let stage = Stage.empty()
+    stage.build(index, mut ctx)
+    while stage.next_frame(mut ctx) { assert ctx.now < 120.0 }
+    for c in ctx.chars {
+        if !c.visible { continue }
+        assert ctx.input.contains(c.id)
+        assert c.coord == c.home && c.visual.ch == c.symbol && c.visual.fg != 0
+    }
+    for id in ctx.input { assert ctx.chars[id].visible }
+    ctx.now
+}
+
+test "the storm effects leave exactly the text on any canvas" {
+    for name in WEATHER {
+        for seed in 1u64..6 {
+            weather_run(name, WEATHER_ART, 41, 16, seed)?
+            weather_run(name, WEATHER_ART, 4, 2, seed)?
+            weather_run(name, "x", 1, 1, seed)?
+            weather_run(name, "x", 1, 9, seed)?
+            weather_run(name, "x", 9, 1, seed)?
+        }
+    }
+}
+
+test "matrix rains over the whole canvas for fifteen seconds of the clock" {
+    let ctx = weather_ctx(WEATHER_ART, 41, 16, 3)?
+    let m = Matrix.new()
+    m.build(mut ctx)
+    assert m.columns.len() == 41
+    for column in m.columns { assert column.characters.len() == 16 }
+    while m.phase is .Rain { assert m.next_frame(mut ctx) }
+    // The tick that sees the clock past the limit has already advanced it once more.
+    assert ctx.now > 15.0 && ctx.now < 15.0 + 2.5 / 120.0
+    while m.phase is .Fill { assert m.next_frame(mut ctx) }
+    // Filled: one symbol in every cell.
+    assert m.full.len() == 41
+    let grid = saver.frame.Grid { cols: 41, rows: 16, cells: Vec.filled(41 * 16, .{ ch: 32, fg: 0, bg: 0 }) }
+    ctx.draw(mut grid)
+    for cell in grid.cells { assert MATRIX_SYMBOLS.any({ s => s == cell.ch }) }
+}
+
+test "the storm lasts twelve seconds of the clock, longer only to finish a strike" {
+    let longer = false
+    for seed in 1u64..9 {
+        let ctx = weather_ctx(WEATHER_ART, 41, 16, seed)?
+        let t = Thunderstorm.new()
+        t.build(mut ctx)
+        while t.phase is .Before | .Dimming { assert t.next_frame(mut ctx) }
+        let started = ctx.now
+        let last_strike: f64 = 0.0
+        while t.phase is .Storm {
+            if t.striking { last_strike = ctx.now }
+            assert t.next_frame(mut ctx)
+        }
+        let lasted = ctx.now - started
+        assert lasted > 12.0 - 0.001
+        if lasted > 12.02 {
+            // A strike goes out within a tick, and the next one ends the storm.
+            assert ctx.now - last_strike < 2.5 / 120.0
+            longer = true
+        }
+    }
+    assert longer
+}
+
+test "middleout gathers on the canvas's middle row before it unfolds" {
+    let ctx = weather_ctx(WEATHER_ART, 41, 16, 1)?
+    let m = Middleout.new()
+    m.build(mut ctx)
+    for id in ctx.input { assert ctx.chars[id].coord == ctx.canvas.center }
+    while !ctx.active.is_empty() { assert m.next_frame(mut ctx) }
+    for id in ctx.input { assert ctx.chars[id].coord == at(ctx.chars[id].home.column, ctx.canvas.center.row) }
+    assert m.next_frame(mut ctx) && m.unfolding
+}

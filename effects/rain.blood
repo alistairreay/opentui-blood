@@ -1,16 +1,59 @@
-/// rain: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/rain.rs`)
+/// rain: characters fall from the top row as blue drops, bottom text row first and at random within
+/// a row, and turn into the text where they land. (`effects/rain.rs`)
 namespace saver.effects
 
-pub const Rain.PORTED: bool = false
+const RAIN_COLOURS: [u32; 8] = [0x100315C, 0x1004C8F, 0x10075DB, 0x13F91D9, 0x178B9F2, 0x19AC8F5, 0x1B8D8F8, 0x1E3EFFC]
 
-@derive(Copy)
+const RAIN_SYMBOLS: [u32; 5] = ['o', '.', ',', '*', '|']
+
+const RAIN_STOPS: [u32; 3] = [0x1488bff, 0x1b2e7de, 0x157eaf7]
+
+pub const Rain.PORTED: bool = true
+
 pub struct Rain {
-    placeholder: Placeholder = .{}
+    /// What is left to fall of each row, and the row that is falling.
+    rows: Vec<Vec<u64>>
+    row: u64 = 0
 }
 
-pub fn Rain.new() -> Rain { Rain {} }
+pub fn Rain.new() -> Rain { Rain { rows: [] } }
 
-pub fn Rain.build(mut x: Rain, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Rain.build(mut r: Rain, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(RAIN_STOPS, [12]), .Diagonal)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        let colour = ctx.rng.choice(RAIN_COLOURS)
+        let drop = ctx.chars[id].new_scene()
+        ctx.chars[id].add_frame(drop, ctx.rng.choice(RAIN_SYMBOLS), 1, colour)
+        let fade = ctx.chars[id].new_scene()
+        ctx.chars[id].apply_gradient(fade, [symbol], 3, saver.engine.gradient([colour, finals.at(home)], [7]))
+        ctx.activate_scene(id, drop)
+        let speed = ctx.rng.uniform(0.33, 0.57)
+        ctx.chars[id].coord = at(home.column, ctx.canvas.top)
+        let fall = ctx.chars[id].new_path(speed: speed, ease: .Some(.InQuart))
+        ctx.chars[id].path_to(fall, home)
+        ctx.chars[id].on(.PathComplete, fall, .ActivateScene(fade))
+        ctx.activate_path(id, fall)
+    }
+    r.rows = ctx.get_characters_grouped(.RowBottomToTop)
+}
 
-pub fn Rain.next_frame(mut x: Rain, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Rain.next_frame(mut r: Rain, mut ctx: saver.engine.Ctx) -> bool {
+    if r.row < r.rows.len() && r.rows[r.row].is_empty() { r.row += 1 }
+    let falling = r.row < r.rows.len()
+    if !falling && ctx.active.is_empty() { return false }
+    if falling {
+        for _ in 0..ctx.rng.randint(1, 2) {
+            if r.rows[r.row].is_empty() { break }
+            let pick = ctx.rng.choice_index(r.rows[r.row].len())
+            let id = r.rows[r.row][pick]
+            let _ = r.rows[r.row].try_remove(pick)
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}
