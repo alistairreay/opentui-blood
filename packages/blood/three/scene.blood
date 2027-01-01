@@ -406,6 +406,26 @@ pub fn Scene.find(s: Scene, name: str) -> Option<ObjectId> {
     .None
 }
 
+/// An object, to read.
+pub fn Scene.object(s: Scene, id: ObjectId) -> Option<view Object> from { s } {
+    let .Some(i) = s.slot(id) else { return .None }
+    s.objects.get_view(i)
+}
+
+/// A shared shape or texture, to read.
+pub fn Scene.geometry(s: Scene, id: GeometryId) -> Option<view Geometry> from { s } { s.geometries.get_view(id.index.to_u64()) }
+pub fn Scene.texture(s: Scene, id: TextureId) -> Option<view Texture> from { s } { s.textures.get_view(id.index.to_u64()) }
+
+/// The objects directly under another, in the order of their places in the scene.
+pub fn Scene.children(s: Scene, id: ObjectId) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    if !s.exists(id) { return out }
+    for i in 0..s.objects.len() {
+        if s.objects[i].alive && s.objects[i].parent == Option.Some(id.index) { out.push(ObjectId { index: i.to_u32(), generation: s.objects[i].generation }) }
+    }
+    out
+}
+
 pub fn Scene.exists(s: Scene, id: ObjectId) -> bool { s.slot(id).is_some() }
 
 /// Removes an object and everything under it.

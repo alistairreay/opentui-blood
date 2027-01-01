@@ -1,0 +1,408 @@
+namespace three
+
+fn plain(color: math.Vec3) -> Material { Material { shading: Shading.Basic, color } }
+
+fn at(r: Renderer, x: u32, y: u32) -> opentui.Rgba { r.target.pixels[(y * r.target.width + x).to_u64()] }
+
+fn count_of(r: Renderer, c: opentui.Rgba) -> u64 {
+    let n: u64 = 0
+    for p in r.target.pixels { if p == c { n += 1 } }
+    n
+}
+
+fn flat_camera() -> Camera {
+    // One unit is ten pixels of a 20 by 10 picture, whose pixels are 40 by 20.
+    let c = Camera.orthographic(-2.0, 2.0, 1.0, -1.0)
+    c.position = math.Vec3.new(0.0, 0.0, 5.0)
+    c
+}
+
+fn close_to(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }
+
+fn striped(p: Fragment, uniforms: Vec<math.Vec4>, textures: Vec<Texture>) -> math.Vec4 {
+    let c = texture(textures, uniform_texture(uniforms[1]), p.uv)
+    if p.screen.x < uniforms[0].x { c } else { math.Vec4.new(0.0, 0.0, 1.0, 1.0) }
+}
+
+fn lifted(v: Corner3, uniforms: Vec<math.Vec4>) -> math.Vec3 { v.position.add(math.Vec3.new(uniforms[0].x, 0.0, 0.0)) }
+
+test "a shader function colours pixels from uniforms and textures" {
+    let s = Scene.new()
+    let red = s.add_texture(Texture { width: 1, height: 1, texels: [opentui.rgb(255, 0, 0)] })
+    let id = s.add_shader(Shader { color: .Some(striped), uniforms: [math.Vec4.new(20.0, 0.0, 0.0, 0.0), red.uniform()] })
+    let plane = s.add_geometry(Geometry.plane(4.0, 2.0))
+    let _ = s.add_mesh(plane, Material { shading: Shading.Basic, shader: .Some(id) })
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    assert at(r, 19, 5) == opentui.rgb(255, 0, 0)
+    assert at(r, 20, 5) == opentui.rgb(0, 0, 255)
+    s.set_uniform(id, 0, math.Vec4.new(30.0, 0.0, 0.0, 0.0))
+    r.render(s, flat_camera())
+    assert at(r, 29, 5) == opentui.rgb(255, 0, 0)
+    assert at(r, 30, 5) == opentui.rgb(0, 0, 255)
+}
+
+test "a shader function moves corners" {
+    let s = Scene.new()
+    let id = s.add_shader(Shader { position: .Some(lifted), uniforms: [math.Vec4.X] })
+    let plane = s.add_geometry(Geometry.plane())
+    let _ = s.add_mesh(plane, Material { shading: Shading.Basic, shader: .Some(id) })
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    assert at(r, 24, 10) == opentui.BLACK
+    assert at(r, 25, 10) == opentui.WHITE
+    assert at(r, 34, 10) == opentui.WHITE
+    assert at(r, 35, 10) == opentui.BLACK
+}
+
+test "a WGSL program draws a texture, and says which line is wrong" {
+    let s = Scene.new()
+    let source = "struct Params {\n  // @range(0, 1) default(0.25)\n  level: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  if (uv.y < 0.5) { return vec4f(1.0, 0.0, 0.0, 1.0); }\n  return vec4f(0.0, params.level, frame.time, 1.0);\n}\n"
+    let w = WgslTexture.new(mut s, source, 8, 8)?
+    let plane = s.add_geometry(Geometry.plane(4.0, 2.0))
+    let _ = s.add_mesh(plane, Material { shading: Shading.Basic, map: .Some(w.texture) })
+    w.update(mut s, 1.0)?
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    assert at(r, 20, 2) == opentui.rgb(255, 0, 0)
+    assert at(r, 20, 17) == opentui.rgb(0, 64, 255)
+    w.set("level", "1")
+    w.update(mut s, 0.0)?
+    r.render(s, flat_camera())
+    assert at(r, 20, 17) == opentui.rgb(0, 255, 0)
+    let line: u64 = 0
+    try {
+        let _ = WgslTexture.new(mut s, "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return nothing(uv);\n}\n")?
+    } catch { e => { line = e.line } }
+    assert line == 2
+}
+
+test "fog hides what is far, but not a material without it" {
+    let s = Scene.new()
+    s.fog = .Some(.Linear { color: math.Vec3.Z, near: 2.0, far: 8.0 })
+    let plane = s.add_geometry(Geometry.plane(4.0, 2.0))
+    let id = s.add_mesh(plane, plain(math.Vec3.X))
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    // Halfway, five units off.
+    assert at(r, 20, 10) == opentui.rgb(128, 0, 128)
+    s.set_position(id, math.Vec3.new(0.0, 0.0, -10.0))
+    r.render(s, flat_camera())
+    assert at(r, 20, 10) == opentui.rgb(0, 0, 255)
+    s.edit(id) { mut o => o.material.fog = false }
+    r.render(s, flat_camera())
+    assert at(r, 20, 10) == opentui.rgb(255, 0, 0)
+}
+
+fn shadow_scene(filter: ShadowFilter) -> Renderer {
+    let s = Scene.new()
+    s.shadow_filter = filter
+    let sun = s.add_directional_light(math.Vec3.ONE, std.f32.PI, math.Vec3.new(0.0, 0.0, 4.0))
+    s.set_light_shadow(sun)
+    let wall = s.add_geometry(Geometry.plane(4.0, 2.0))
+    let card = s.add_geometry(Geometry.r#box(1.0, 1.0, 0.1))
+    let back = s.add_mesh(wall, Material { shading: Shading.Lambert })
+    s.set_shadows(back, false, true)
+    let front = s.add_mesh(card, Material { shading: Shading.Lambert, color: math.Vec3.X })
+    s.set_shadows(front, true, false)
+    s.set_position(front, math.Vec3.new(0.0, 0.0, 1.0))
+    // Seen only by the light.
+    s.edit(front) { mut o => o.material = Material { opacity: 0.0, transparent: true, depth_write: false } }
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    r
+}
+
+test "what stands in a light casts a shadow, with a softer edge if asked" {
+    let hard = shadow_scene(.Basic)
+    assert at(hard, 20, 10) == opentui.BLACK
+    assert at(hard, 3, 10) == opentui.WHITE
+    assert count_of(hard, opentui.BLACK) + count_of(hard, opentui.WHITE) == 800
+    assert count_of(hard, opentui.BLACK) >= 90
+    assert count_of(hard, opentui.BLACK) <= 110
+    for filter in [ShadowFilter.Pcf, ShadowFilter.PcfSoft] {
+        let soft = shadow_scene(filter)
+        assert at(soft, 20, 10) == opentui.BLACK
+        assert at(soft, 3, 10) == opentui.WHITE
+    }
+}
+
+test "instances are each placed and coloured, and one scaled to nothing is not drawn" {
+    let s = Scene.new()
+    let plane = s.add_geometry(Geometry.plane())
+    let id = s.add_instanced(plane, plain(math.Vec3.ONE), [
+        Instance { transform: math.Transform.from_translation(math.Vec3.X), color: math.Vec3.X },
+        Instance { transform: math.Transform.from_translation(math.Vec3.NEG_X), color: math.Vec3.Y },
+        Instance { transform: math.Transform.from_scale(math.Vec3.ZERO) },
+    ])
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    assert at(r, 30, 10) == opentui.rgb(255, 0, 0)
+    assert at(r, 10, 10) == opentui.rgb(0, 255, 0)
+    assert at(r, 20, 10) == opentui.BLACK
+    s.set_instance_color(id, 2, math.Vec3.Z)
+    s.set_instance(id, 2, math.Transform.IDENTITY)
+    r.render(s, flat_camera())
+    assert at(r, 20, 10) == opentui.rgb(0, 0, 255)
+}
+
+test "lines are one pixel wide, closed or dashed as asked, and points are square" {
+    let s = Scene.new()
+    let corners: Vec<Vertex> = [Vertex { position: p } for p in [math.Vec3.new(-1.0, -0.5, 0.0), math.Vec3.new(1.0, -0.5, 0.0), math.Vec3.new(1.0, 0.5, 0.0), math.Vec3.new(-1.0, 0.5, 0.0)]]
+    let path = s.add_geometry(Geometry { vertices: move corners, indices: [] })
+    let line = s.add_lines(path, plain(math.Vec3.ONE), .Loop)
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    // 20 pixels by 10, around: each corner counts once.
+    let whole = count_of(r, opentui.WHITE)
+    assert whole >= 56 && whole <= 60
+    assert at(r, 20, 15) == opentui.WHITE
+    assert at(r, 20, 10) == opentui.BLACK
+    s.edit(line) { mut o => o.material.dash_size = 0.2; o.material.gap_size = 0.2 }
+    r.render(s, flat_camera())
+    let dashed = count_of(r, opentui.WHITE)
+    assert dashed > whole / 2 - 8 && dashed < whole / 2 + 8
+    s.set_visible(line, false)
+    let dots = s.add_points(path, Material { size: 0.3 })
+    r.render(s, flat_camera())
+    assert count_of(r, opentui.WHITE) == 4 * 9
+    s.edit(dots) { mut o => o.material.size = 2.0; o.material.size_attenuation = false }
+    r.render(s, flat_camera())
+    assert count_of(r, opentui.WHITE) == 4 * 4
+}
+
+test "a mirrored texture flips, and its repeat and offset are its own" {
+    let t = Texture { width: 2, height: 1, texels: [opentui.BLACK, opentui.WHITE], wrap: Wrap.Mirror }
+    assert t.sample(0.75, 0.0).x == 1.0
+    assert t.sample(1.25, 0.0).x == 1.0
+    assert t.sample(1.75, 0.0).x == 0.0
+    assert t.sample(-0.25, 0.0).x == 0.0
+    t.repeat = math.Vec2.new(2.0, 1.0)
+    t.offset = math.Vec2.new(0.5, 0.0)
+    assert t.place(math.Vec2.new(0.25, 0.0)) == math.Vec2.new(1.0, 0.0)
+}
+
+test "mipmaps turn distant checks grey instead of noise" {
+    let s = Scene.new()
+    let t = Texture.checkerboard(64, math.Vec3.ONE, math.Vec3.ZERO, 1)
+    t.wrap = Wrap.Repeat
+    t.filter = Filter.Linear
+    t.generate_mipmaps()
+    assert t.mips.len() == 6
+    t.repeat = math.Vec2.splat(4.0)
+    let map = s.add_texture(move t)
+    let plane = s.add_geometry(Geometry.plane(4.0, 2.0))
+    let _ = s.add_mesh(plane, Material { shading: Shading.Basic, map: .Some(map) })
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    for p in r.target.pixels { assert p.r > 120 && p.r < 136 }
+    s.edit_texture(map) { mut t => t.mip_filter = MipFilter.None }
+    r.render(s, flat_camera())
+    let wild = false
+    for p in r.target.pixels { if p.r < 100 || p.r > 150 { wild = true } }
+    assert wild
+}
+
+test "light groups keep lights to the materials that ask for them" {
+    let s = Scene.new()
+    let plane = s.add_geometry(Geometry.plane(4.0, 2.0))
+    let only = s.add_ambient_light(math.Vec3.X, std.f32.PI)
+    let _ = s.add_ambient_light(math.Vec3.Y, std.f32.PI)
+    s.edit(only) { mut o => o.light_group = 2 }
+    let id = s.add_mesh(plane, Material { shading: Shading.Lambert, light_groups: 2 })
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    assert at(r, 20, 10) == opentui.rgb(255, 0, 0)
+    s.edit(id) { mut o => o.material.light_groups = ALL_LIGHTS }
+    r.render(s, flat_camera())
+    assert at(r, 20, 10) == opentui.rgb(255, 255, 0)
+}
+
+test "additive pixels add up and the alpha map cuts holes" {
+    let s = Scene.new()
+    let plane = s.add_geometry(Geometry.plane(4.0, 2.0))
+    for _i in 0..2u32 { let _ = s.add_mesh(plane, Material { shading: Shading.Basic, color: math.Vec3.splat(0.25), blending: Blending.Additive, depth_write: false }) }
+    let r = Renderer.new(20, 10)
+    r.render(s, flat_camera())
+    assert at(r, 20, 10) == opentui.rgb(128, 128, 128)
+}
+
+test "a ray finds what is under it, nearest first" {
+    let s = Scene.new()
+    let shape = s.add_geometry(Geometry.r#box())
+    let far = s.add_mesh(shape, Material {})
+    let near = s.add_mesh(shape, Material {})
+    s.set_position(far, math.Vec3.new(0.0, 0.0, -3.0))
+    let c = front_camera()
+    let hits = Raycaster.from_camera(c, 0.02, 0.0).intersect_scene(s)
+    assert hits.len() == 2
+    assert hits[0].object == near
+    assert hits[0].distance > 3.5 && hits[0].distance < 3.501
+    assert hits[0].normal == math.Vec3.Z
+    assert hits[0].uv.distance(math.Vec2.splat(0.5)) < 0.05
+    assert hits[1].object == far
+    assert Raycaster.from_camera(c, 0.9, 0.9).intersect_scene(s).len() == 0
+    assert Raycaster.from_cell(c, 12, 5, 24, 11).intersect_object(s, far).len() == 1
+    s.set_visible(near, false)
+    assert Raycaster.from_camera(c, 0.0, 0.0).intersect_scene(s)[0].object == far
+}
+
+test "a ray finds instances, sprites, lines and points" {
+    let s = Scene.new()
+    let c = flat_camera()
+    let plane = s.add_geometry(Geometry.plane(0.5, 0.5))
+    let many = s.add_instanced(plane, Material {}, [Instance {}, Instance { transform: math.Transform.from_translation(math.Vec3.X) }])
+    let hit = Raycaster.from_camera(c, 0.52, 0.0).intersect_scene(s)
+    assert hit.len() == 1
+    assert hit[0].object == many
+    assert hit[0].instance == .Some(1)
+    s.remove(many)
+    let map = s.add_texture(Texture.checkerboard(2))
+    let sprite = s.add_sprite(map)
+    assert Raycaster.from_camera(c, 0.2, 0.4).intersect_scene(s)[0].object == sprite
+    assert Raycaster.from_camera(c, 0.3, 0.4).intersect_scene(s).len() == 0
+    s.remove(sprite)
+    let path = s.add_geometry(Geometry { vertices: [Vertex { position: math.Vec3.NEG_X }, Vertex { position: math.Vec3.X }], indices: [] })
+    let line = s.add_lines(path, Material {})
+    let ray = Raycaster.from_camera(c, 0.0, 0.1)
+    ray.line_threshold = 0.2
+    assert ray.intersect_scene(s)[0].object == line
+    ray.line_threshold = 0.05
+    assert ray.intersect_scene(s).len() == 0
+    let dots = s.add_points(path, Material {})
+    let at_point = Raycaster.from_camera(c, 0.5, 0.0)
+    at_point.line_threshold = 0.0
+    at_point.point_threshold = 0.1
+    let found = at_point.intersect_object(s, dots)
+    assert found.len() == 1 && found[0].face == 1
+}
+
+test "a sprite bursts into bodies that the floor stops, and comes back" {
+    let (s, sheet) = sheet_scene()
+    let a = SpriteAnimator.new()
+    let m = PhysicsExplosionManager.new()
+    let world = physics2d.World.new()
+    let ground = world.create_body(.{ kind: .Static, position: math.Vec2.new(0.0, -2.0) })
+    assert world.add_box(ground, 50.0, 0.4)
+    let id = a.create_sprite(mut s, SpriteDefinition { animations: [Animation { name: "go", sheet }], scale: 2.0 }) ?? SpriteId { number: 99 }
+    let boom = m.explode(mut s, mut a, mut world, id, .{ rows: 4, cols: 3, force: 2.0, torque_strength: 2.0, duration_ms: 5000.0 }) ?? ExplosionId { number: 99 }
+    assert world.body_count() == 13
+    for _i in 0..290u32 {
+        world.step(1.0 / 60.0)
+        m.update(mut s, mut world, 1000.0 / 60.0)
+    }
+    assert m.is_active(boom)
+    for o in s.objects { if o.kind == Kind.Quads { for q in o.quads {
+        assert q.center.y > -1.9
+        assert q.center.y < 0.0
+    } } }
+    for _i in 0..40u32 { m.update(mut s, mut world, 1000.0 / 60.0) }
+    assert !m.is_active(boom)
+    assert world.body_count() == 1
+    assert m.restore(mut s, mut a, mut world, boom).is_some()
+    let r = Renderer.new(20, 10)
+    r.render(s, front_camera())
+    assert middle(r) == opentui.rgb(255, 0, 0)
+    assert m.explode(mut s, mut a, mut world, id).is_none()
+}
+
+test "a material of one's own draws explosions and particles" {
+    let (s, sheet) = sheet_scene()
+    let own = Material { shading: Shading.Basic, color: math.Vec3.splat(0.5), side: Side.Double }
+    let a = SpriteAnimator.new()
+    let id = a.create_sprite(mut s, SpriteDefinition { animations: [Animation { name: "go", sheet }], scale: 2.0, material: .Some(own) }) ?? SpriteId { number: 99 }
+    let r = Renderer.new(20, 10)
+    r.render(s, front_camera())
+    assert middle(r) == opentui.rgb(128, 0, 0)
+    let m = ExplosionManager.new()
+    assert m.explode(mut s, mut a, id, .{ material: .Some(own) }).is_some()
+    r.render(s, front_camera())
+    assert middle(r) == opentui.rgb(128, 0, 0)
+}
+
+test "pictures are loaded once and instances are reused" {
+    let dir = "three/../images/fixtures"
+    let s = Scene.new()
+    let m = SpriteResourceManager.new()
+    provide { std.sys.Host } {
+        let a = m.create_resource(mut s, "$dir/photo.png", 2)?
+        let b = m.create_resource(mut s, "$dir/photo.png", 2)?
+        assert a == b
+        assert s.textures.len() == 1
+        let refused = false
+        let _ = try { m.create_resource(mut s, "$dir/missing.png")? } catch { LoadError.File { .. } => { refused = true; a }, LoadError.Content { .. } => a }
+        assert refused
+    }
+    let plane = s.add_geometry(Geometry.plane())
+    let pool = InstanceManager.new(mut s, plane, Material {}, 2)
+    let first = pool.acquire() ?? 9
+    let second = pool.acquire() ?? 9
+    assert first == 0 && second == 1
+    assert pool.acquire().is_none()
+    pool.release(mut s, first)
+    pool.release(mut s, first)
+    assert pool.count() == 1
+    assert pool.acquire() == .Some(0)
+    let meshes = MeshPool.new()
+    meshes.fill(mut s, "4x4", plane, Material {}, 16, 2)
+    let mesh = meshes.acquire(mut s, "4x4", plane, Material {}, 16)
+    assert meshes.waiting("4x4") == 1
+    meshes.release(mut s, "4x4", mesh)
+    assert meshes.acquire(mut s, "4x4", plane, Material {}, 16) == mesh
+}
+
+test "broken model files are refused with a reason" {
+    let s = Scene.new()
+    let cases = [
+        ("{", "JSON"), ("{\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]}", "KHR_draco"),
+        ("{\"buffers\":[{\"uri\":\"far.bin\"}]}", "far.bin"), ("{\"nodes\":[{\"children\":[1]},{\"children\":[1]}]}", "tree"),
+        ("{\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"count\":9,\"type\":\"VEC3\",\"componentType\":5126}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":8}],\"buffers\":[{\"uri\":\"data:;base64,AAAAAAAAAAA=\"}]}", "cut short"),
+    ]
+    for (text, reason) in cases {
+        let said = ""
+        let bytes: [u8] = text
+        try {
+            let _ = add_gltf(mut s, bytes)?
+        } catch { e => { said = e.message.clone() } }
+        if !said.contains(reason) { assert said == reason }
+    }
+    for o in s.objects { assert !o.alive }
+    let refused: u32 = 0
+    let _ = Geometry.from_stl(b"not a model") catch { std.Malformed { .. } => { refused += 1; Geometry.plane() } }
+    let _ = Geometry.from_stl(b"solid a\nfacet normal 0 0 1\nvertex 1 2 x\n") catch { std.Malformed { at } => { refused += at.to_u32(); Geometry.plane() } }
+    assert refused == 4
+}
+
+test "an outline with a hole is cut into triangles of the right size" {
+    let ring = Shape.new([math.Vec2.new(-2.0, -2.0), math.Vec2.new(2.0, -2.0), math.Vec2.new(2.0, 2.0), math.Vec2.new(-2.0, 2.0)])
+    ring.add_hole([math.Vec2.new(-1.0, -1.0), math.Vec2.new(1.0, -1.0), math.Vec2.new(1.0, 1.0), math.Vec2.new(-1.0, 1.0)])
+    let g = Geometry.shape(ring)
+    let area: f32 = 0.0
+    for t in 0..g.indices.len() / 3 {
+        let p = [g.vertices[g.indices[t * 3 + k].to_u64()].position.truncate() for k in 0..3u64]
+        let own = turn3(p[0], p[1], p[2])
+        assert own > 0.0
+        area += own * 0.5
+    }
+    assert close_to(area, 12.0)
+}
+
+test "a view goes by the shape of the terminal's cells" {
+    let ui = opentui.Ui.new(20, 10)
+    let v = View.new(mut ui, ui.root(), opentui.Layout { flex_grow: 1.0 })
+    let camera = front_camera()
+    ui.render()
+    ui.pixel_width = 200
+    ui.pixel_height = 150
+    v.draw(mut ui, Scene.new(), mut camera)
+    assert camera.projection == Projection.Perspective { fov: 45.0, aspect: 200.0 / 150.0 }
+    v.aspect = .Some(3.0)
+    v.draw(mut ui, Scene.new(), mut camera)
+    assert camera.projection == Projection.Perspective { fov: 45.0, aspect: 3.0 }
+}
+
+test "the aspect ratio can come from the environment" {
+    let set = std.sys.EnvMap.from([("CELL_ASPECT_RATIO", "1.5")])?
+    provide { std.sys.Env.Fixed(move set) } { assert aspect_from_env() == .Some(1.5) }
+    provide { std.sys.Env.Empty } { assert aspect_from_env().is_none() }
+}

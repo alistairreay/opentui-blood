@@ -1,0 +1,141 @@
+/// The scenes of `pixels`.
+namespace parity3d_more
+
+const SCENES: [str; 10] = ["standard", "maps", "bump", "textures", "spots", "toon", "fog", "shadow", "instances", "groups"]
+
+fn wave(size: u32, f: (f32, f32) -> math.Vec3) -> three.Texture {
+    let texels: Vec<opentui.Rgba> = []
+    for y in 0..size {
+        for x in 0..size {
+            let c = f(x.to_f32() / size.to_f32(), y.to_f32() / size.to_f32())
+            texels.push(opentui.rgb((c.x * 255.0).to_u8(), (c.y * 255.0).to_u8(), (c.z * 255.0).to_u8()))
+        }
+    }
+    three.Texture { width: size, height: size, texels: move texels, filter: .Linear, wrap: .Repeat }
+}
+
+/// A scene and its camera. `cases.ts` builds the same ones with three.js.
+fn build(name: str) -> (three.Scene, three.Camera) {
+    let s = three.Scene.new()
+    let camera = three.Camera.perspective(45.0, 1.5, 0.1, 100.0)
+    camera.position = math.Vec3.new(0.0, 0.0, 4.0)
+    let ball = s.add_geometry(three.Geometry.sphere(1.0, 24, 16))
+    let cube = s.add_geometry(three.Geometry.r#box(1.5, 1.5, 1.5))
+    let checks = three.Texture.checkerboard(64, math.Vec3.new(1.0, 0.8, 0.2), math.Vec3.new(0.1, 0.2, 0.6), 8)
+    match name {
+        "standard" => {
+            let _ = s.add_ambient_light(math.Vec3.splat(0.5))
+            let _ = s.add_directional_light(math.Vec3.ONE, 3.0, math.Vec3.new(2.0, 3.0, 4.0))
+            let _ = s.add_point_light(math.Vec3.new(0.3, 0.5, 1.0), 20.0, math.Vec3.new(-2.0, 1.0, 2.0))
+            for i in 0..2u32 {
+                let m = three.Material { shading: .Standard, color: math.Vec3.new(0.9, 0.5, 0.3), roughness: if i == 0 { 0.35 } else { 0.7 }, metalness: if i == 0 { 0.9 } else { 0.1 } }
+                let id = s.add_mesh(ball, m)
+                s.set_position(id, math.Vec3.new(i.to_f32() * 2.2 - 1.1, 0.0, 0.0))
+            }
+        },
+        "maps" | "bump" => {
+            let bumpy = s.add_texture(wave(32, { (x: f32, y: f32) -> math.Vec3 =>
+                math.Vec3.new(0.5 + 0.3 * std.f32.sin(x * 12.566371), 0.5 + 0.3 * std.f32.cos(y * 12.566371), 0.9)
+            }))
+            let ramp = s.add_texture(wave(32, { (x: f32, y: f32) -> math.Vec3 => math.Vec3.new(x, y, 1.0 - x) }))
+            let _ = s.add_ambient_light(math.Vec3.ONE, 1.0)
+            let _ = s.add_directional_light(math.Vec3.ONE, 2.5, math.Vec3.new(1.0, 2.0, 3.0))
+            let m = if name == "maps" {
+                three.Material {
+                    color: math.Vec3.new(0.7, 0.7, 0.8), specular: math.Vec3.splat(0.8), shininess: 20.0, normal_map: .Some(bumpy), specular_map: .Some(ramp),
+                    ao_map: .Some(ramp), ao_intensity: 0.8, emissive: math.Vec3.new(0.2, 0.1, 0.0), emissive_map: .Some(ramp), emissive_intensity: 1.5,
+                }
+            } else {
+                three.Material {
+                    shading: .Standard, color: math.Vec3.new(0.7, 0.7, 0.8), bump_map: .Some(bumpy), bump_scale: 20.0, roughness_map: .Some(ramp), metalness_map: .Some(ramp),
+                    metalness: 0.8, flat_shading: true,
+                }
+            }
+            let id = s.add_mesh(cube, m)
+            s.set_rotation(id, 0.5, 0.7, 0.2)
+        },
+        "textures" => {
+            let t = move checks
+            t.filter = .Linear
+            t.wrap = .Mirror
+            t.wrap_t = .Some(.Repeat)
+            t.repeat = math.Vec2.new(2.5, 1.5)
+            t.offset = math.Vec2.new(0.2, 0.1)
+            t.rotation = 0.4
+            t.center = math.Vec2.splat(0.5)
+            let map = s.add_texture(move t)
+            let holes = s.add_texture(wave(16, { (x: f32, y: f32) -> math.Vec3 => math.Vec3.new(0.0, 0.5 + 0.5 * std.f32.sin((x + y) * 6.2831855), 0.0) }))
+            let id = s.add_mesh(cube, three.Material { shading: .Basic, map: .Some(map), alpha_map: .Some(holes), alpha_test: 0.3, side: .Double })
+            s.set_rotation(id, 0.4, 0.6, 0.0)
+        },
+        "spots" => {
+            let _ = s.add_hemisphere_light(math.Vec3.new(0.5, 0.7, 1.0), math.Vec3.new(0.4, 0.2, 0.1), 1.0)
+            let _ = s.add_spot_light(math.Vec3.ONE, 60.0, math.Vec3.new(1.0, 1.0, 3.0), math.Vec3.new(0.3, 0.0, 0.0), 0.35, 0.5, 8.0)
+            let back = s.add_geometry(three.Geometry.plane(8.0, 6.0))
+            let wall = s.add_mesh(back, three.Material { shading: .Lambert })
+            s.set_position(wall, math.Vec3.new(0.0, 0.0, -1.0))
+            let _ = s.add_mesh(ball, three.Material { color: math.Vec3.new(0.9, 0.4, 0.4), specular: math.Vec3.splat(0.4) })
+        },
+        "toon" => {
+            let steps = three.Texture { width: 3, height: 1, texels: [opentui.rgb(60, 60, 60), opentui.rgb(140, 140, 140), opentui.rgb(255, 255, 255)] }
+            let ramp = s.add_texture(move steps)
+            let _ = s.add_directional_light(math.Vec3.ONE, 3.0, math.Vec3.new(2.0, 2.0, 3.0))
+            let a = s.add_mesh(ball, three.Material { shading: .Toon, color: math.Vec3.new(0.3, 0.8, 0.4), gradient_map: .Some(ramp) })
+            s.set_position(a, math.Vec3.new(-1.1, 0.0, 0.0))
+            let b = s.add_mesh(ball, three.Material { shading: .Normal })
+            s.set_position(b, math.Vec3.new(1.1, 0.0, 0.0))
+            camera.position = math.Vec3.new(0.5, 0.5, 4.0)
+            camera.look_at(math.Vec3.ZERO)
+        },
+        "fog" => {
+            s.fog = .Some(.Exp2 { color: math.Vec3.new(0.5, 0.6, 0.7), density: 0.15 })
+            let map = s.add_texture(move checks)
+            let plane = s.add_geometry(three.Geometry.plane(30.0, 30.0))
+            let ground = s.add_mesh(plane, three.Material { shading: .Basic, map: .Some(map) })
+            s.set_rotation(ground, -1.5707964, 0.0, 0.0)
+            s.set_position(ground, math.Vec3.new(0.0, -1.0, 0.0))
+            let _ = s.add_mesh(cube, three.Material { shading: .Basic, color: math.Vec3.X, fog: false })
+        },
+        "shadow" => {
+            s.shadow_filter = .Basic
+            let sun = s.add_directional_light(math.Vec3.ONE, 2.0, math.Vec3.new(2.0, 4.0, 2.0))
+            s.set_light_shadow(sun, .Some(.{ map_size: 2048 }))
+            let lamp = s.add_point_light(math.Vec3.new(1.0, 0.4, 0.2), 20.0, math.Vec3.new(-2.0, 1.5, 1.0))
+            s.set_light_shadow(lamp, .Some(.{ map_size: 1024, near: 0.1, far: 20.0 }))
+            let spot = s.add_spot_light(math.Vec3.new(0.2, 0.4, 1.0), 40.0, math.Vec3.new(0.0, 3.0, 3.0), math.Vec3.ZERO, 0.6)
+            s.set_light_shadow(spot, .Some(.{ map_size: 1024, near: 0.5, far: 20.0 }))
+            let plane = s.add_geometry(three.Geometry.plane(12.0, 12.0))
+            let ground = s.add_mesh(plane, three.Material { shading: .Lambert })
+            s.set_rotation(ground, -1.5707964, 0.0, 0.0)
+            s.set_position(ground, math.Vec3.new(0.0, -1.0, 0.0))
+            s.set_shadows(ground, false, true)
+            let box = s.add_mesh(cube, three.Material { shading: .Lambert })
+            s.set_rotation(box, 0.4, 0.6, 0.0)
+            s.set_scale(box, math.Vec3.splat(0.7))
+            s.set_shadows(box, true, false)
+            camera.position = math.Vec3.new(0.0, 2.0, 5.0)
+            camera.look_at(math.Vec3.new(0.0, -0.5, 0.0))
+        },
+        "instances" => {
+            let _ = s.add_ambient_light(math.Vec3.ONE, 1.0)
+            let _ = s.add_directional_light(math.Vec3.ONE, 2.0, math.Vec3.new(1.0, 2.0, 3.0))
+            let many: Vec<three.Instance> = []
+            for i in 0..12u32 {
+                let a = i.to_f32() * 0.5235988
+                many.push(three.Instance {
+                    transform: math.Transform.from_scale_rotation_translation(math.Vec3.splat(0.2 + i.to_f32() * 0.02), math.Quat.from_euler(.Xyz, a, a * 2.0, 0.0), math.Vec3.new(std.f32.cos(a) * 1.3, std.f32.sin(a) * 1.1, 0.0)),
+                    color: math.Vec3.new(1.0, i.to_f32() / 12.0, 0.3),
+                })
+            }
+            let id = s.add_instanced(cube, three.Material { shading: .Lambert }, move many)
+            s.set_rotation(id, 0.0, 0.3, 0.0)
+        },
+        _ => {
+            let cone = s.add_geometry(three.Geometry.cylinder(0.4, 1.0, 1.6, 12))
+            let m: Vec<three.Material> = [three.Material { shading: .Basic, color: c } for c in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]]
+            let id = s.add(three.Object { kind: .Mesh { geometry: cone }, materials: move m })
+            s.set_rotation(id, 0.9, 0.0, 0.3)
+        },
+    }
+    (move s, camera)
+}

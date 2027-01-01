@@ -357,7 +357,8 @@ pub fn Geometry.extrude(shape: Shape, options: ExtrudeOptions = ExtrudeOptions {
     first = 0
     for size in sizes {
         let m = size.to_u64()
-        for i in 0..m {
+        for back in 0..m {
+            let i = m - 1 - back
             let j = first + i
             let k = first + (i + m - 1) % m
             for r in 0..rings.len() - 1 {
@@ -394,20 +395,29 @@ fn Geometry.add_flat(mut g: Geometry, corners: Vec<math.Vec3>, side: bool) {
 /// `WireframeGeometry`: the sides of every triangle once each, for `LineMode.Segments`.
 pub fn Geometry.wireframe(g: Geometry) -> Geometry {
     let seen: Set<u64> = Set.new()
+    let places: Map<(i64, i64, i64), u32> = Map.new()
     let out = Geometry { vertices: g.vertices.clone(), indices: [], colors: g.colors.clone() }
     for t in 0..g.indices.len() / 3 {
         for k in 0..3u64 {
             let a = g.indices[t * 3 + k]
             let b = g.indices[t * 3 + (k + 1) % 3]
-            let low = std.num.min(a, b)
-            let high = std.num.max(a, b)
-            if seen.insert((low.to_u64() << 32) | high.to_u64()) {
-                out.indices.push(low)
-                out.indices.push(high)
+            let x = place_number(mut places, g.vertices[a.to_u64()].position).to_u64()
+            let y = place_number(mut places, g.vertices[b.to_u64()].position).to_u64()
+            if seen.insert((std.num.min(x, y) << 32) | std.num.max(x, y)) {
+                out.indices.push(a)
+                out.indices.push(b)
             }
         }
     }
     out
+}
+
+/// A number for a place in space, the same for all points there, which may have different normals.
+fn place_number(mut places: Map<(i64, i64, i64), u32>, p: math.Vec3) -> u32 {
+    let key = ((p.x * 10000.0).round().to_i32_sat().to_i64(), (p.y * 10000.0).round().to_i32_sat().to_i64(), (p.z * 10000.0).round().to_i32_sat().to_i64())
+    let id = places.lookup(key) ?? places.len().to_u32()
+    places.insert(key, id)
+    id
 }
 
 /// `EdgesGeometry`: only the sides where the surface bends by more than `degrees`, or ends.
@@ -422,9 +432,7 @@ pub fn Geometry.edges(g: Geometry, degrees: f32 = 1.0) -> Geometry {
         let p = [g.vertices[g.indices[t * 3].to_u64()].position, g.vertices[g.indices[t * 3 + 1].to_u64()].position, g.vertices[g.indices[t * 3 + 2].to_u64()].position]
         let id = [0u32, 0u32, 0u32]
         for k in 0..3u64 {
-            let key = ((p[k].x * 10000.0).round().to_i32_sat().to_i64(), (p[k].y * 10000.0).round().to_i32_sat().to_i64(), (p[k].z * 10000.0).round().to_i32_sat().to_i64())
-            id[k] = places.lookup(key) ?? places.len().to_u32()
-            places.insert(key, id[k])
+            id[k] = place_number(mut places, p[k])
         }
         if id[0] == id[1] || id[1] == id[2] || id[0] == id[2] { continue }
         let normal = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize_or_zero()
