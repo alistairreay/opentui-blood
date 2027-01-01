@@ -1,16 +1,128 @@
-/// print: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/print_effect.rs`)
+/// print: a print head types the text line by line on the bottom row; after each line the paper
+/// moves up and the head runs back. (`effects/print_effect.rs`)
 namespace saver.effects
 
-pub const Print.PORTED: bool = false
+const PRINT_SPEED: u64 = 2
 
-@derive(Copy)
+const PRINT_RETURN_SPEED: f64 = 1.5
+
+const PRINT_HEAD: u32 = 0x1FFFFFF
+
+const PRINT_SYMBOLS: [u32; 4] = ['█', '▓', '▒', '░']
+
+/// The head's path back to the start of the next line.
+const PRINT_RETURN: u32 = 1000
+
+pub const Print.PORTED: bool = true
+
 pub struct Print {
-    placeholder: Placeholder = .{}
+    /// The lines from the top, each cut to what gets typed.
+    rows: Vec<Vec<u64>>
+    /// The line being typed and how much of it is done.
+    row: u64 = 0
+    typed: u64 = 0
+    typing: bool = true
+    head: u64 = 0
+    /// Whether the head knows to vanish at the end of its path.
+    head_ready: bool = false
+    last_column: i64 = 0
 }
 
-pub fn Print.new() -> Print { Print {} }
+pub fn Print.new() -> Print { Print { rows: [] } }
 
-pub fn Print.build(mut x: Print, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// What gets typed of a row: up to its last character that is not fill. A blank row is one blank.
+priv fn print_line(ctx: saver.engine.Ctx, row: [u64]) -> Vec<u64> {
+    if row.all({ id => ctx.chars[id].symbol == ' ' }) { return [row[0]] }
+    let end: u64 = 0
+    for i in 0..row.len() {
+        if !ctx.chars[row[i]].is_fill { end = i + 1 }
+    }
+    row[0..end].to_vec()
+}
 
-pub fn Print.next_frame(mut x: Print, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// The home column of the first character of `row` that is not fill, or `0` if all are.
+priv fn print_left_extent(ctx: saver.engine.Ctx, row: [u64]) -> i64 {
+    for id in row {
+        if !ctx.chars[id].is_fill { return ctx.chars[id].home.column }
+    }
+    0
+}
+
+pub fn Print.build(mut p: Print, mut ctx: saver.engine.Ctx) {
+    p.head = ctx.add_character('█', at(1, 1))
+    let finals = over_text(ctx, saver.engine.gradient([0x102B8BD, 0x1C1F0E3, 0x100FFA0], [12]), .Diagonal)
+    for whole in ctx.get_characters_grouped(.RowTopToBottom, inner_fill: true, outer_fill: true) {
+        let row = print_line(ctx, whole)
+        for id in row {
+            let home = ctx.chars[id].home
+            let symbol = ctx.chars[id].symbol
+            let mapped = finals.at(home)
+            let final = if mapped == 0 { 0x1FFFFFF } else { mapped }
+            ctx.chars[id].coord = at(home.column, 1)
+            let scene = ctx.chars[id].new_scene()
+            ctx.chars[id].apply_gradient(scene,
+                [PRINT_SYMBOLS[0], PRINT_SYMBOLS[1], PRINT_SYMBOLS[2], PRINT_SYMBOLS[3], symbol], 3,
+                saver.engine.gradient([PRINT_HEAD, final], [5]))
+            ctx.activate_scene(id, scene)
+        }
+        p.rows.push(row)
+    }
+}
+
+impl saver.engine.Hooks for Print {
+    fn on_callback(mut p: Print, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        ctx.set_visible(character, false)
+    }
+}
+
+/// Moves the paper up a line and sends the head to where the next one starts.
+priv fn Print.feed(mut p: Print, mut ctx: saver.engine.Ctx) {
+    for i in 0..=p.row {
+        for id in p.rows[i] { ctx.chars[id].coord.row += 1 }
+    }
+    let last_left = print_left_extent(ctx, p.rows[p.row])
+    p.row += 1
+    p.typed = 0
+    let left = print_left_extent(ctx, p.rows[p.row])
+    if last_left != 0 && left != 0 {
+        let right = ctx.canvas.text_right
+        p.rows[p.row].retain { id => left <= ctx.chars[id].home.column && ctx.chars[id].home.column <= right }
+    }
+    let head = p.head
+    let target = at(ctx.chars[p.rows[p.row][0]].home.column, 1)
+    ctx.chars[head].coord = at(p.last_column, 1)
+    ctx.set_visible(head, true)
+    ctx.chars[head].clear_paths()
+    ctx.chars[head].new_path(id: PRINT_RETURN, speed: PRINT_RETURN_SPEED, ease: .Some(.InOutQuad))
+    ctx.chars[head].path_to(PRINT_RETURN, target)
+    ctx.activate_path_with(mut p, head, PRINT_RETURN)
+    if !p.head_ready {
+        ctx.chars[head].on(.PathComplete, PRINT_RETURN, .Call(.{ id: 0 }))
+        p.head_ready = true
+    }
+    let _ = ctx.active.insert(head)
+}
+
+pub fn Print.next_frame(mut p: Print, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() && !p.typing { return false }
+    // Nothing is typed while the head runs back.
+    if ctx.chars[p.head].active_path == saver.engine.AUTO {
+        if p.typed < p.rows[p.row].len() {
+            for _ in 0..PRINT_SPEED {
+                if p.typed == p.rows[p.row].len() { break }
+                let id = p.rows[p.row][p.typed]
+                p.typed += 1
+                ctx.set_visible(id, true)
+                ctx.active.insert(id)
+                p.last_column = ctx.chars[id].home.column
+            }
+        } else if p.row + 1 < p.rows.len() {
+            p.feed(mut ctx)
+        } else {
+            p.typing = false
+        }
+    }
+    ctx.update_with(mut p)
+    ctx.frame()
+    true
+}

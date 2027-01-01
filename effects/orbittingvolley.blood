@@ -1,16 +1,126 @@
-/// orbittingvolley: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/orbittingvolley.rs`)
+/// orbittingvolley: four launchers circle the canvas edge and fire the text into place, middle
+/// first. (`effects/orbittingvolley.rs`)
 namespace saver.effects
 
-pub const OrbittingVolley.PORTED: bool = false
+const ORBITTING_SYMBOL: u32 = '█'
 
-@derive(Copy)
+const ORBITTING_LAUNCHERS: u64 = 4
+
+const ORBITTING_DELAY: i64 = 30
+
+/// The main launcher's way along the top edge.
+const ORBITTING_PERIMETER: u32 = 1000
+
+/// A fired character's way home.
+const ORBITTING_HOMING: u32 = 1001
+
+pub const OrbittingVolley.PORTED: bool = true
+
 pub struct OrbittingVolley {
-    placeholder: Placeholder = .{}
+    /// Top, right, bottom, left. The first one leads, the others follow its progress.
+    launchers: Vec<u64>
+    /// The text from the middle outwards, dealt to the launchers in turn, and how many characters
+    /// each launcher has fired (or would have, had it not run out).
+    ammunition: Vec<u64>
+    fired: u64 = 0
+    /// The final gradient over the whole canvas, for the launchers.
+    colours: saver.engine.ColourMap
+    delay: i64 = 0
+    complete: bool = false
 }
 
-pub fn OrbittingVolley.new() -> OrbittingVolley { OrbittingVolley {} }
+pub fn OrbittingVolley.new() -> OrbittingVolley {
+    OrbittingVolley { launchers: [], ammunition: [], colours: saver.engine.ColourMap.new([0], 1, 1, 1, 1, .Vertical) }
+}
 
-pub fn OrbittingVolley.build(mut x: OrbittingVolley, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn OrbittingVolley.build(mut o: OrbittingVolley, mut ctx: saver.engine.Ctx) {
+    let canvas = ctx.canvas
+    let spectrum = saver.engine.gradient([0x1FFA15C, 0x144D492], [12])
+    let finals = over_text(ctx, spectrum, .Radial)
+    o.colours = saver.engine.ColourMap.new(spectrum, canvas.bottom, canvas.top, canvas.left, canvas.right, .Radial)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].new_path(id: ORBITTING_HOMING, speed: 1.5, ease: .Some(.OutSine), layer: .Some(1))
+        ctx.chars[id].path_to(ORBITTING_HOMING, home)
+        ctx.chars[id].on(.PathComplete, ORBITTING_HOMING, .SetLayer(0))
+        ctx.chars[id].set_appearance(symbol, finals.at(home))
+    }
+    let corners: [saver.engine.Coord; 4] = [at(canvas.left, canvas.top), at(canvas.right, canvas.top),
+        at(canvas.right, canvas.bottom), at(canvas.left, canvas.bottom)]
+    for corner in corners {
+        let id = ctx.add_character(ORBITTING_SYMBOL, corner)
+        ctx.chars[id].layer = 2
+        ctx.set_visible(id, true)
+        ctx.active.insert(id)
+        o.launchers.push(id)
+    }
+    let lead = o.launchers[0]
+    ctx.chars[lead].new_path(id: ORBITTING_PERIMETER, speed: 0.8, layer: .Some(2))
+    ctx.chars[lead].path_to(ORBITTING_PERIMETER, corners[0])
+    ctx.chars[lead].path_to(ORBITTING_PERIMETER, corners[1])
+    ctx.activate_path(lead, ORBITTING_PERIMETER)
+    for ring in ctx.get_characters_grouped(.CenterToOutside) { o.ammunition.append_copy(ring) }
+}
 
-pub fn OrbittingVolley.next_frame(mut x: OrbittingVolley, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Where the launcher that started at `corner` is when the lead is at `column` of the top edge.
+priv fn orbitting_follow(canvas: saver.engine.Canvas, corner: saver.engine.Coord, column: i64) -> saver.engine.Coord {
+    let progress = column.to_f64() / canvas.right.to_f64()
+    let down = (canvas.top.to_f64() * progress).to_i64()
+    if corner == at(canvas.right, canvas.top) { return at(canvas.right, saver.engine.max_of(1, canvas.top - down)) }
+    if corner == at(canvas.right, canvas.bottom) {
+        let across = (canvas.right.to_f64() * progress).to_i64()
+        return at(saver.engine.max_of(1, canvas.right - across), canvas.bottom)
+    }
+    at(canvas.left, saver.engine.min_of(canvas.top, canvas.bottom + down))
+}
+
+/// Every launcher fires its share of a volley.
+priv fn OrbittingVolley.fire(mut o: OrbittingVolley, mut ctx: saver.engine.Ctx) {
+    let share = saver.engine.max_of(((0.03 * ctx.input.len().to_f64()) / 4.0).to_i64(), 1).to_u64()
+    for launcher in 0..ORBITTING_LAUNCHERS {
+        for shot in o.fired..o.fired + share {
+            let index = shot * ORBITTING_LAUNCHERS + launcher
+            if index >= o.ammunition.len() { break }
+            let id = o.ammunition[index]
+            ctx.chars[id].coord = ctx.chars[o.launchers[launcher]].coord
+            ctx.activate_path(id, ORBITTING_HOMING)
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        }
+    }
+    o.fired += share
+}
+
+pub fn OrbittingVolley.next_frame(mut o: OrbittingVolley, mut ctx: saver.engine.Ctx) -> bool {
+    // As in the original, a character still in the air is given up when the lead happens to be
+    // at the end of its path.
+    if o.fired * ORBITTING_LAUNCHERS >= o.ammunition.len() && ctx.active.len() <= 1 {
+        if o.complete { return false }
+        o.complete = true
+        for id in o.launchers { ctx.set_visible(id, false) }
+        ctx.frame()
+        return true
+    }
+    let lead = o.launchers[0]
+    if ctx.chars[lead].active_path == saver.engine.AUTO {
+        ctx.chars[lead].coord = ctx.chars[lead].waypoint(ORBITTING_PERIMETER, 0)
+        ctx.activate_path(lead, ORBITTING_PERIMETER)
+        ctx.active.insert(lead)
+    }
+    for i in 0..ORBITTING_LAUNCHERS {
+        let id = o.launchers[i]
+        if i > 0 { ctx.chars[id].coord = orbitting_follow(ctx.canvas, ctx.chars[id].home, ctx.chars[lead].coord.column) }
+        let colour = o.colours.at(ctx.chars[id].coord)
+        ctx.chars[id].set_appearance(ORBITTING_SYMBOL, colour)
+    }
+    if o.delay == 0 {
+        o.fire(mut ctx)
+        o.delay = ORBITTING_DELAY
+    } else {
+        o.delay -= 1
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

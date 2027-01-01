@@ -1,0 +1,75 @@
+/// Print, orbittingvolley, decrypt, spotlights and overflow with small text in the middle of a
+/// larger canvas, which the goldens do not cover.
+namespace saver.effects
+
+const CENTRED_ART: str = "▄▀█ one\n\n  two  █\nthree"
+
+priv fn centred_ctx(art: str, width: i64, height: i64, seed: u64) -> saver.engine.Ctx fails { saver.engine.Error } {
+    saver.engine.Ctx.new(art, width, height, .C, saver.engine.Rng.seeded(seed), FRAME_RATE)?
+}
+
+/// Whether the canvas shows the text in place and nothing else.
+priv fn centred_in_place(ctx: saver.engine.Ctx) -> bool {
+    for id in ctx.input {
+        let c = ctx.chars[id]
+        if !c.visible || c.coord != c.home || c.visual.ch != c.symbol { return false }
+    }
+    for c in ctx.chars {
+        if c.visible && c.visual.ch != ' ' && ctx.canvas.contains(c.coord) && !ctx.input.contains(c.id) { return false }
+    }
+    true
+}
+
+test "effects that use the whole canvas end on the centred text" {
+    let sizes: [(i64, i64); 5] = [(60, 20), (274, 67), (30, 80), (9, 5), (8, 4)]
+    for name in ["print", "orbittingvolley", "decrypt", "spotlights", "overflow"] {
+        let index = index_of(name) ?? EFFECT_COUNT
+        for size in sizes {
+            for seed in 1u64..4 {
+                let ctx = centred_ctx(CENTRED_ART, size.0, size.1, seed)?
+                let stage = Stage.empty()
+                stage.build(index, mut ctx)
+                while stage.next_frame(mut ctx) {}
+                assert centred_in_place(ctx)
+            }
+        }
+    }
+}
+
+test "spotlights ends with the centred text in full light" {
+    for size in [(60i64, 20i64), (274, 67)] {
+        let ctx = centred_ctx(CENTRED_ART, size.0, size.1, 1)?
+        let s = Spotlights.new()
+        s.build(mut ctx)
+        while s.next_frame(mut ctx) {}
+        for id in ctx.input { assert ctx.chars[id].visual.fg == s.bright[id] && s.bright[id] != 0 }
+    }
+}
+
+test "print types a centred line from its first letter, but the margin of the first line too" {
+    let ctx = centred_ctx("ab\ncd", 20, 6, 1)?
+    let p = Print.new()
+    p.build(mut ctx)
+    while p.next_frame(mut ctx) {}
+    // Two blank rows, two lines, two blank rows; the text starts in column 10.
+    assert ctx.canvas.text_left == 10
+    let lengths: Vec<u64> = []
+    for row in p.rows { lengths.push(row.len()) }
+    assert lengths == [1, 1, 11, 2, 1, 1]
+}
+
+test "overflow's copies take the gradient over the whole canvas" {
+    let ctx = centred_ctx("ab", 10, 9, 1)?
+    let o = Overflow.new()
+    o.build(mut ctx)
+    assert o.colours.len() == 9 && o.rows.len() == o.finals + 9
+    while o.entered < o.finals {
+        assert o.next_frame(mut ctx)
+        for i in 0..saver.engine.min_of(o.entered.to_i64(), o.finals.to_i64()).to_u64() {
+            let c = ctx.chars[o.rows[i][0]]
+            let height = (o.entered - i).to_i64()
+            assert c.visible == (height <= 9)
+            if c.visible { assert c.coord.row == height && c.visual.fg == o.colours[if height == 1 { 0 } else { saver.engine.min_of(height, 8).to_u64() }] }
+        }
+    }
+}
