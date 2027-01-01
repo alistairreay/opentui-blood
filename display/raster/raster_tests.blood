@@ -1,0 +1,186 @@
+namespace saver.raster
+
+priv struct Picture {
+    layout: Layout
+    pixels: Vec<u32>
+}
+
+priv fn Picture.at(p: Picture, x: i32, y: i32) -> u32 { p.pixels[(y * p.layout.width + x).to_u64()] }
+
+priv fn paint(mut r: Rasterizer, mut pixels: Vec<u32>, grid: saver.frame.Grid, layout: Layout, span: CellSpan) {
+    r.draw(grid, layout, span) { x, y, line =>
+        for i in 0..line.len() { pixels[(y * layout.width + x).to_u64() + i] = line[i] }
+    }
+}
+
+priv fn picture(grid: saver.frame.Grid, width: i32, height: i32, scale: i32) -> Picture fails { std.Malformed } {
+    let r = Rasterizer.new()?
+    let layout = r.layout(grid, width, height, scale)
+    let pixels: Vec<u32> = Vec.filled((width * height).to_u64(), 0)
+    paint(mut r, mut pixels, grid, layout, whole(grid))
+    Picture { layout, pixels }
+}
+
+priv fn grid_of(cols: u32, rows: u32, chars: [u32], fg: u32, bg: u32) -> saver.frame.Grid {
+    let grid = saver.frame.Grid.blank(cols, rows)
+    for i in 0..chars.len() { grid.cells[i] = saver.frame.Cell { ch: chars[i], fg, bg } }
+    grid
+}
+
+test "cells are 14 by 32 with the baseline at 25, and 1080p holds 137 by 33 from (1, 12)" {
+    let r = Rasterizer.new()?
+    assert r.cell_width == 14
+    assert r.cell_height == 32
+    assert r.baseline == 25
+    let (cols, rows) = r.grid_size(1920, 1080, 1)
+    assert cols == 137 && rows == 33
+    let layout = r.layout(saver.frame.Grid.blank(cols, rows), 1920, 1080, 1)
+    assert layout.x == 1 && layout.y == 12
+    let (small_cols, small_rows) = r.grid_size(5, 5, 2)
+    assert small_cols == 1 && small_rows == 1
+}
+
+test "the embedded font is assets/fonts/screensaver.ttf" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        let file = std.sys.Fs.read("assets/fonts/screensaver.ttf")?
+        let font = Font.embedded()?
+        assert font.data == file
+    }
+}
+
+test "the font has what the effects and branding draw, on the grid and not blank" {
+    let font = Font.embedded()?
+    let chars: Vec<u32> = []
+    for c in 0x21..=0x7e { chars.push(c.to_u32()) }
+    for c in 0xae..=0x1c3 { chars.push(c.to_u32()) }
+    for c in 0x2801..=0x28ff { chars.push(c.to_u32()) }
+    for c in 0xff61..=0xff9f { chars.push(c.to_u32()) }
+    for c in "ΩλЖя•€→●╔╬".chars() {
+        let code: u32 = c
+        chars.push(code)
+    }
+    for ch in chars {
+        let glyph = font.glyph_index(ch)
+        assert glyph != 0
+        assert font.advance(glyph) == 600
+        let inked = false
+        for c in font.rasterize(ch, 24.0, 24.0).coverage {
+            if c > 0 { inked = true }
+        }
+        assert inked
+    }
+    assert font.glyph_index(0x4e00) == 0
+    assert font.glyph_index(0x1f600) == 0
+}
+
+test "every block element is ours and nothing else is" {
+    for ch in 0x2580..=0x259f { assert block_element(ch.to_u32()).is_some() }
+    assert block_element(0x257f).is_none()
+    assert block_element(0x25a0).is_none()
+    assert block_element('▁') is .Some(.Bar(Eighths { left: 0, top: 7, right: 8, bottom: 8 }))
+    assert block_element('█') is .Some(.Bar(Eighths { left: 0, top: 0, right: 8, bottom: 8 }))
+    assert block_element('▉') is .Some(.Bar(Eighths { left: 0, top: 0, right: 7, bottom: 8 }))
+    assert block_element('▏') is .Some(.Bar(Eighths { left: 0, top: 0, right: 1, bottom: 8 }))
+}
+
+test "stacked full blocks leave no seam" {
+    let p = picture(grid_of(1, 2, ['█', '█'], 0x1c86432, 0), 14, 64, 1)?
+    for pixel in p.pixels { assert pixel == 0xffc86432 }
+}
+
+test "a lower half meets the upper half below it" {
+    let p = picture(grid_of(1, 2, ['▄', '▀'], 0x1c86432, 0), 14, 64, 1)?
+    for y in 0..64 {
+        let want: u32 = if y >= 16 && y < 48 { 0xffc86432 } else { 0xff000000 }
+        for x in 0..14 { assert p.at(x.to_i32(), y.to_i32()) == want }
+    }
+}
+
+test "shades mix flat quarters, rounded down, over the cell's background" {
+    let p = picture(grid_of(3, 1, ['░', '▒', '▓'], 0x1ffffff, 0x1000003), 42, 32, 1)?
+    assert p.at(0, 0) == 0xff3f3f42
+    assert p.at(14, 31) == 0xff7f7f81
+    assert p.at(41, 31) == 0xffbfbfc0
+}
+
+test "no colour means light grey on black, and a given black stays black" {
+    let p = picture(grid_of(1, 1, ['█'], 0, 0), 14, 32, 1)?
+    assert p.at(0, 0) == 0xffdcdcdc
+    let black = picture(grid_of(1, 1, ['█'], 0x1000000, 0), 14, 32, 1)?
+    assert black.at(0, 0) == 0xff000000
+}
+
+test "a glyph sits on the baseline inside its cell and blends with the background" {
+    let p = picture(grid_of(1, 1, ['_'], 0x1ffffff, 0x10000ff), 14, 32, 1)?
+    for y in 0..25 {
+        for x in 0..14 { assert p.at(x.to_i32(), y.to_i32()) == 0xff0000ff }
+    }
+    let inked = false
+    for y in 25..32 {
+        for x in 0..14 {
+            if p.at(x.to_i32(), y.to_i32()) != 0xff0000ff { inked = true }
+        }
+    }
+    assert inked
+}
+
+test "a grid larger than the surface is cropped around its centre" {
+    let grid = grid_of(3, 1, ['▒', '█', '▒'], 0x1ffffff, 0)
+    let p = picture(grid, 20, 10, 1)?
+    assert p.layout.x == -11 && p.layout.y == -11
+    assert p.at(2, 0) == 0xff7f7f7f
+    assert p.at(3, 0) == 0xffffffff
+    assert p.at(16, 9) == 0xffffffff
+    assert p.at(17, 9) == 0xff7f7f7f
+}
+
+test "redrawing only what changed gives the full picture" {
+    let r = Rasterizer.new()?
+    let source = saver.frame.Still.new("omarchy\n▄▀█░▒▓▚\nj|@Wg")
+    source.resize(9, 4)?
+    let first = source.grid().to_owned()
+    let layout = r.layout(first, 131, 120, 1)
+    let pixels: Vec<u32> = Vec.filled(131 * 120, OPAQUE)
+    paint(mut r, mut pixels, first, layout, whole(first))
+    assert changed(first, first.cells).is_none()
+    for _ in 0..4 { source.step()? }
+    let second = source.grid().to_owned()
+    let .Some(span) = changed(second, first.cells) else {
+        assert false
+        return
+    }
+    paint(mut r, mut pixels, second, layout, span)
+    let full: Vec<u32> = Vec.filled(131 * 120, OPAQUE)
+    paint(mut r, mut full, second, layout, whole(second))
+    assert pixels == full
+}
+
+test "the changed span is the bounding box of the differences" {
+    let before = saver.frame.Grid.blank(6, 5)
+    let after = before.clone()
+    after.cells[1 * 6 + 4].ch = 'a'
+    after.cells[3 * 6 + 2].fg = 1
+    assert changed(after, before.cells) is .Some(CellSpan { left: 2, top: 1, right: 5, bottom: 4 })
+}
+
+test "scale doubles the cell, not the curve splitting" {
+    let r = Rasterizer.new()?
+    let (cols, rows) = r.grid_size(3840, 2160, 2)
+    assert cols == 137 && rows == 33
+    let glyph = r.font.rasterize('M', 48.0, 24.0)
+    assert glyph.height == 35 || glyph.height == 36
+}
+
+test "blending is exact for every coverage and pair of channel values" {
+    let wrong: u64 = 0
+    for coverage in 0..256 {
+        for a in 0..256 {
+            for b in 0..32 {
+                let fg = (a << 16 | (255 - a) << 8 | a).to_u32()
+                let bg = (b * 8 << 16 | (b * 8 + 7) << 8 | (255 - b)).to_u32()
+                if blend(spread(fg), spread(bg), coverage) != mix(fg, bg, coverage.to_u32(), 255) { wrong += 1 }
+            }
+        }
+    }
+    assert wrong == 0
+}

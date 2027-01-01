@@ -1,0 +1,124 @@
+/// Everything around the picture: whether to start at all, and the desktop's cursor.
+namespace saver.launch
+
+/// The older, terminal-based screensaver carries this on its command line.
+priv const APP_ID: str = "org.omarchy.screensaver"
+
+/// Whether any other process has the application id on its command line.
+pub fn already_running() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let own = "${std.sys.Process.pid()}"
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return false }
+    for entry in entries {
+        if entry.name == own || !is_number(entry.name) { continue }
+        let line = std.sys.Fs.read("/proc/${entry.name}/cmdline") ?? []
+        if std.bytes.find(line, 0, line.len(), APP_ID) < line.len() { return true }
+    }
+    false
+}
+
+priv fn is_number(name: str) -> bool {
+    for i in 0..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// The single-instance lock.
+pub linear enum Claim {
+    /// Ours for as long as the descriptor stays open.
+    Held(std.os.Fd)
+    /// The lock file cannot be opened, so there is nothing to hold.
+    NoFile
+    /// Another screensaver is up.
+    Taken
+}
+
+/// Locks `omarchy-screensaver.lock` in `$XDG_RUNTIME_DIR` (or `/tmp`) and writes our pid there.
+pub fn claim() -> Claim needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let directory = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let file = std.sys.Fs.open("$directory/omarchy-screensaver.lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => return Claim.NoFile }
+    let locked = try {
+        std.sys.Fs.lock(file, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        std.sys.Fs.close(move file) ?? ()
+        return Claim.Taken
+    }
+    // The pid is for people; the lock itself is what counts, so failing to write it is fine.
+    std.sys.Fs.truncate(file, 0) ?? ()
+    std.sys.Fs.write_all(file, "${std.sys.Process.pid()}\n") ?? ()
+    Claim.Held(move file)
+}
+
+pub fn Claim.is_taken(claim: Claim) -> bool { claim is .Taken }
+
+pub fn Claim.release(move claim: Claim) needs { std.sys.Fs } {
+    match move claim {
+        .Held(file) => std.sys.Fs.close(move file) ?? ()
+        .NoFile => {}
+        .Taken => {}
+    }
+}
+
+/// Whether the user switched the screensaver off.
+pub fn toggled_off() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if command_exists("omarchy-toggle-enabled") { return succeeds("omarchy-toggle-enabled", ["screensaver-off"]) }
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    std.sys.Fs.exists("$home/.local/state/omarchy/toggles/screensaver-off") ?? false
+}
+
+/// Whether Omarchy's lock screen is up. A shell that does not answer within 2 s counts as no.
+pub fn session_locked() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !command_exists("omarchy-shell") { return false }
+    let query = if command_exists("timeout") {
+        quiet("timeout", ["--kill-after=1s", "2s", "omarchy-shell", "lock", "isLocked"])
+    } else {
+        quiet("omarchy-shell", ["lock", "isLocked"])
+    }
+    query.stdout = .Capture
+    let output = std.sys.Process.run_status(query) catch { std.sys.IoError { .. } => return false }
+    match output.stdout.trim() {
+        "true" | "True" | "1" => true
+        _ => false
+    }
+}
+
+/// Closes the walker launcher, which would stay above the overlay.
+pub fn quiet_walker() needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if command_exists("walker") { let _ = succeeds("walker", ["-q"]) }
+}
+
+/// Hides or shows Hyprland's cursor; does nothing on other compositors.
+pub fn set_cursor_hidden(hidden: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !command_exists("hyprctl") { return }
+    if !succeeds("hyprctl", ["eval", "hl.config({ cursor = { invisible = $hidden } })"]) {
+        let _ = succeeds("hyprctl", ["keyword", "cursor:invisible", "$hidden"])
+    }
+}
+
+priv fn quiet(program: str, args: [str]) -> std.sys.Command {
+    let command = std.sys.command(program)
+    for arg in args { command.args.push(arg.clone()) }
+    command.stdout = .Null
+    command.stderr = .Null
+    command
+}
+
+priv fn succeeds(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let output = std.sys.Process.run_status(quiet(program, args)) catch { std.sys.IoError { .. } => return false }
+    output.status == std.sys.Exit.Code { code: 0 }
+}
+
+/// Whether `name` is a file in a directory of `$PATH`.
+priv fn command_exists(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return false }
+    for directory in path.split(":") {
+        let file = if directory.is_empty() { "./$name" } else { "$directory/$name" }
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) catch { std.sys.IoError { .. } => continue }
+        if stat.kind == std.sys.FileKind.File { return true }
+    }
+    false
+}

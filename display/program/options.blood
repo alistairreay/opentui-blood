@@ -1,0 +1,187 @@
+/// The command line, and the art it leads to.
+namespace saver.options
+
+pub struct Options {
+    /// Start even if the screensaver is switched off or the session is locked.
+    pub force: bool = false
+    /// Run without a display and print a summary; for tests.
+    pub headless: bool = false
+    pub input: Option<str> = .None
+    /// One effect to repeat; `.None`, "" and "random" pick at random.
+    pub effect: Option<str> = .None
+    /// Grid size; 0 or less follows the display (80 by 24 when headless).
+    pub cols: i32 = 0
+    pub rows: i32 = 0
+    /// How many frames a headless run advances.
+    pub frames: u64 = 30
+    /// Effect canvas size; 0 or less follows the grid.
+    pub canvas_width: i32 = 0
+    pub canvas_height: i32 = 0
+    pub anchor_canvas: str = "c"
+    pub anchor_text: str = "c"
+    pub seed: Option<u64> = .None
+    pub include_effects: Vec<str> = []
+    pub exclude_effects: Vec<str> = []
+}
+
+/// A mistake on the command line, or art that cannot be read.
+@derive(Eq, Show)
+pub struct Problem {
+    pub message: str
+}
+
+/// Reads the arguments after the program's name. `.None` means help was asked for.
+pub fn parse(args: [str]) -> Option<Options> fails { Problem } {
+    let out = Options {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let key = raw.clone()
+        let inline: Option<str> = .None
+        if raw.starts_with("--") {
+            if (try raw.find("=")).ok() is .Some(eq) {
+                key = raw[0..eq].clone()
+                inline = .Some(raw[eq + 1..raw.len()].clone())
+            }
+        }
+        match key {
+            "force" | "--force" => out.force = true
+            "-h" | "--help" => return .None
+            "-i" | "--input" | "--input-file" => out.input = .Some(value("--input", inline, args, mut at)?)
+            "--effect" => out.effect = .Some(value(key, inline, args, mut at)?)
+            "-R" | "--random-effect" | "--random" => out.effect = .None
+            "--include-effects" => out.include_effects = split_list(value(key, inline, args, mut at)?)
+            "--exclude-effects" => out.exclude_effects = split_list(value(key, inline, args, mut at)?)
+            "--canvas-width" => out.canvas_width = int(key, value(key, inline, args, mut at)?)?
+            "--canvas-height" => out.canvas_height = int(key, value(key, inline, args, mut at)?)?
+            "--anchor-canvas" => out.anchor_canvas = value(key, inline, args, mut at)?
+            "--anchor-text" => out.anchor_text = value(key, inline, args, mut at)?
+            // Always so here; accepted because the terminal version needed them.
+            "--reuse-canvas" | "--no-eol" | "--no-restore-cursor" => {}
+            "--seed" => out.seed = .Some(seed(value(key, inline, args, mut at)?)?)
+            "--headless" => out.headless = true
+            "--frames" => out.frames = std.num.max(int(key, value(key, inline, args, mut at)?)?, 0).to_u64()
+            "--cols" => out.cols = int(key, value(key, inline, args, mut at)?)?
+            "--rows" => out.rows = int(key, value(key, inline, args, mut at)?)?
+            _ => fail Problem { message: "unknown arg $raw" }
+        }
+    }
+    .Some(out)
+}
+
+/// What follows `=`, or else the next argument.
+priv fn value(name: str, inline: Option<str>, args: [str], mut at: u64) -> str fails { Problem } {
+    if inline is .Some(text) { return text.clone() }
+    if at >= args.len() { fail Problem { message: "$name needs a value" } }
+    at += 1
+    args[at - 1].clone()
+}
+
+priv fn int(name: str, text: str) -> i32 fails { Problem } {
+    let n = std.num.parse_i64(unsigned(text)) catch { _ => fail not_an_integer(name, text) }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail not_an_integer(name, text) }
+    n.to_i32()
+}
+
+priv fn seed(text: str) -> u64 fails { Problem } {
+    std.num.parse_u64(unsigned(text)) catch { _ => fail not_an_integer("--seed", text) }
+}
+
+/// `text` without one leading plus sign.
+priv fn unsigned(text: str) -> str {
+    if text.starts_with("+") && !text.starts_with("+-") && !text.starts_with("++") { text[1..text.len()].clone() } else { text.clone() }
+}
+
+priv fn not_an_integer(name: str, text: str) -> Problem {
+    Problem { message: "$name expects an integer, got '$text'" }
+}
+
+/// Names between commas or white space.
+priv fn split_list(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let name: str = ""
+    for c in text.chars() {
+        let code: u32 = c
+        if code == ',' || std.text.is_whitespace(c) {
+            if !name.is_empty() { names.push(std.mem.take(mut name)) }
+        } else {
+            std.text.push_char(mut name, c)
+        }
+    }
+    if !name.is_empty() { names.push(name) }
+    names
+}
+
+/// The text to animate: the file asked for, else the user's branding, else our own.
+pub fn load_art(options: Options) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if options.input is .Some(path) {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail unreadable(path, ": ${io_text(kind)}")
+            std.Malformed { .. } => fail unreadable(path, ": stream did not contain valid UTF-8")
+        }
+        if text.is_empty() { fail unreadable(path, "") }
+        return text
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let text = std.sys.Fs.read_text("$home/.config/omarchy/branding/screensaver.txt") ?? ""
+        if !text.is_empty() { return text }
+    }
+    DEFAULT_ART.clone()
+}
+
+priv fn unreadable(path: str, why: str) -> Problem { Problem { message: "cannot read --input $path$why" } }
+
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        .IsDir => "Is a directory (os error 21)"
+        .NotDir => "Not a directory (os error 20)"
+        .Other { code } => "${std.os.Errno { code }.name()} (os error $code)"
+        _ => "input error"
+    }
+}
+
+/// The same as `assets/screensaver.txt`.
+pub const DEFAULT_ART: str = """
+          ╭──────────────────────╮
+          │                      │
+          │       omarchy        │
+          │                      │
+          ╰──────────────────────╯
+
+    """
+
+pub const HELP: str = """
+    omarchy-launch-screensaver — Omarchy screensaver (Blood + Wayland)
+
+    Usage:
+      omarchy-launch-screensaver [force] [options]
+
+    Native layer-shell overlay per output. No terminal, Qt, C++, or ttfx child.
+    Frames are committed only after content invalidation and compositor readiness.
+
+      force, --force          launch even if screensaver toggle is off
+      -h, --help              show this help
+      -i, --input PATH        input text (also --input-file)
+      --effect NAME           pin one effect (still loops it)
+      -R, --random-effect     pick a random effect (default)
+      --include-effects LIST  limit random pick (comma-separated)
+      --exclude-effects LIST  skip these when random
+      --canvas-width N        0 = output width
+      --canvas-height N       0 = output height
+      --reuse-canvas          keep canvas between frames (default on)
+      --anchor-canvas c|...   canvas anchor (default c)
+      --anchor-text c|...     text anchor (default c)
+      --no-eol                omit trailing newline (default on)
+      --no-restore-cursor     leave cursor hidden (default on)
+      --seed N                deterministic RNG
+      --headless              no Wayland; for tests
+      --frames N              headless only (default 30)
+      --cols N --rows N       headless canvas (default 80x24)
+
+    Input file default: ~/.config/omarchy/branding/screensaver.txt
+    then the bundled assets/screensaver.txt.
+
+    """

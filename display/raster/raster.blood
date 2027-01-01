@@ -1,0 +1,282 @@
+/// Draws a cell grid as pixels.
+///
+/// Pixels are `0xAARRGGBB` words, which is `wl_shm`'s ARGB8888 on a little-endian machine.
+/// Everything is drawn one row of cells at a time into a small band and handed on line by
+/// line, so the caller decides where pixels live and no second copy of the screen exists.
+namespace saver.raster
+
+/// 18 pt at 96 dots per inch.
+pub const FONT_PIXELS: f32 = 24.0
+
+pub const DEFAULT_FG: u32 = 0xdcdcdc
+pub const DEFAULT_BG: u32 = 0x000000
+pub const OPAQUE: u32 = 0xff000000
+
+/// A rectangle of pixels.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// The cells from (`left`, `top`) up to, not including, (`right`, `bottom`).
+@derive(Copy, Eq, Show)
+pub struct CellSpan {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+/// Where a grid lies on a surface: centred, in cells of a whole number of pixels. A grid
+/// larger than the surface is cropped on all sides.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub width: i32
+    pub height: i32
+    pub cell_width: i32
+    pub cell_height: i32
+    pub x: i32
+    pub y: i32
+    pub scale: i32
+}
+
+pub struct Rasterizer {
+    pub cell_width: i32
+    pub cell_height: i32
+    pub baseline: i32
+    priv font: Font
+    priv glyphs: Vec<Glyph>
+    /// Where a character at a scale is in `glyphs`.
+    priv found: Map<u64, u64>
+    priv band: Vec<u32>
+}
+
+pub fn Rasterizer.new() -> Rasterizer fails { std.Malformed } {
+    let font = Font.embedded()?
+    let unit = FONT_PIXELS / font.units_per_em.to_f32()
+    let advance = font.advance(font.glyph_index('M')).to_f32() * unit
+    let line = (font.ascent - font.descent + font.line_gap).to_f32() * unit
+    Rasterizer {
+        cell_width: std.f32.max(std.f32.round(advance), 1.0).to_i32()
+        cell_height: std.f32.max(std.f32.ceil(line), 1.0).to_i32()
+        baseline: std.f32.ceil(font.ascent.to_f32() * unit).to_i32()
+        font
+        glyphs: []
+        found: Map.new()
+        band: []
+    }
+}
+
+/// The columns and rows that fit a surface of `width` by `height` pixels; at least one each.
+pub fn Rasterizer.grid_size(r: Rasterizer, width: i32, height: i32, scale: i32) -> (u32, u32) {
+    let cols = width / (r.cell_width * scale)
+    let rows = height / (r.cell_height * scale)
+    (std.num.max(cols, 1).to_u32(), std.num.max(rows, 1).to_u32())
+}
+
+pub fn Rasterizer.layout(r: Rasterizer, grid: saver.frame.Grid, width: i32, height: i32, scale: i32) -> Layout {
+    let cell_width = r.cell_width * scale
+    let cell_height = r.cell_height * scale
+    Layout {
+        width
+        height
+        cell_width
+        cell_height
+        x: (width - grid.cols.to_i32() * cell_width) / 2
+        y: (height - grid.rows.to_i32() * cell_height) / 2
+        scale
+    }
+}
+
+/// The pixels of `span` that are on the surface, or `.None` if none are.
+pub fn Layout.area(l: Layout, span: CellSpan) -> Option<Area> {
+    let x0 = clamp(l.x + span.left * l.cell_width, l.width)
+    let y0 = clamp(l.y + span.top * l.cell_height, l.height)
+    let x1 = clamp(l.x + span.right * l.cell_width, l.width)
+    let y1 = clamp(l.y + span.bottom * l.cell_height, l.height)
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Area { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+}
+
+/// Every cell of the grid.
+pub fn whole(grid: saver.frame.Grid) -> CellSpan {
+    CellSpan { left: 0, top: 0, right: grid.cols.to_i32(), bottom: grid.rows.to_i32() }
+}
+
+/// The smallest span that holds every cell that differs from `drawn`, a frame of the same
+/// size. Glyphs never leave their cell, so redrawing just this gives the full picture.
+pub fn changed(grid: saver.frame.Grid, drawn: [saver.frame.Cell]) -> Option<CellSpan> {
+    let cells: [saver.frame.Cell] = grid.cells
+    let cols = grid.cols.to_u64()
+    let left = cols
+    let right: u64 = 0
+    let top: Option<u64> = .None
+    let bottom: u64 = 0
+    for row in 0..grid.rows.to_u64() {
+        let now = cells[row * cols..(row + 1) * cols]
+        let before = drawn[row * cols..(row + 1) * cols]
+        let first: u64 = 0
+        while first < cols && same(now[first], before[first]) { first += 1 }
+        if first == cols { continue }
+        let last = cols
+        while same(now[last - 1], before[last - 1]) { last -= 1 }
+        left = std.num.min(left, first)
+        right = std.num.max(right, last)
+        if top.is_none() { top = .Some(row) }
+        bottom = row + 1
+    }
+    let .Some(start) = top else { return .None }
+    .Some(CellSpan { left: left.to_i32(), top: start.to_i32(), right: right.to_i32(), bottom: bottom.to_i32() })
+}
+
+@inline
+priv fn same(a: saver.frame.Cell, b: saver.frame.Cell) -> bool {
+    a.ch == b.ch && a.fg == b.fg && a.bg == b.bg
+}
+
+/// Draws the cells of `span`, passing each finished line to `put` as its left end, its row
+/// and its pixels.
+pub fn Rasterizer.draw(
+    mut r: Rasterizer,
+    grid: saver.frame.Grid,
+    layout: Layout,
+    span: CellSpan,
+    put: (i32, i32, [u32]) -> (),
+) {
+    let .Some(area) = layout.area(span) else { return }
+    let stride = area.width.to_u64()
+    let size = stride * layout.cell_height.to_u64()
+    if r.band.len() < size { r.band = Vec.filled(size, 0) }
+    let cells: [saver.frame.Cell] = grid.cells
+    let cols = grid.cols.to_u64()
+    for row in span.top..span.bottom {
+        let y = layout.y + row * layout.cell_height
+        if y >= layout.height || y + layout.cell_height <= 0 { continue }
+        let canvas = Canvas { width: area.width, height: layout.cell_height }
+        canvas.fill(mut r.band, Area { x: 0, y: 0, width: area.width, height: layout.cell_height }, DEFAULT_BG)
+        for col in span.left..span.right {
+            let x = layout.x + col * layout.cell_width - area.x
+            if x >= area.width || x + layout.cell_width <= 0 { continue }
+            let box = Area { x, y: 0, width: layout.cell_width, height: layout.cell_height }
+            r.draw_cell(canvas, box, cells[row.to_u64() * cols + col.to_u64()], layout.scale)
+        }
+        for line in 0..layout.cell_height {
+            let target = y + line
+            if target < 0 || target >= layout.height { continue }
+            let at = line.to_u64() * stride
+            put(area.x, target, r.band.view_of()[at..at + stride])
+        }
+    }
+}
+
+priv fn Rasterizer.draw_cell(mut r: Rasterizer, canvas: Canvas, box: Area, cell: saver.frame.Cell, scale: i32) {
+    let fg = if cell.fg == 0 { DEFAULT_FG } else { cell.fg & 0xffffff }
+    let bg = if cell.bg == 0 { DEFAULT_BG } else { cell.bg & 0xffffff }
+    if bg != DEFAULT_BG { canvas.fill(mut r.band, box, bg) }
+    if cell.ch == ' ' || cell.ch == 0 { return }
+    match block_element(cell.ch) {
+        .Some(.Bar(bar)) => canvas.fill(mut r.band, bar.within(box), fg)
+        .Some(.Quadrants(bits)) => {
+            for i in 0..4 {
+                if bits & (1 << i) != 0 { canvas.fill(mut r.band, QUADRANTS[i].within(box), fg) }
+            }
+        }
+        .Some(.Shade(quarters)) => canvas.fill(mut r.band, box, mix(fg, bg, quarters, 4))
+        .None => {
+            let glyph = r.glyph(cell.ch, scale)
+            canvas.stamp(mut r.band, box, r.baseline * scale, r.glyphs[glyph], fg, bg)
+        }
+    }
+}
+
+/// Where `ch` at `scale` is in `glyphs`, drawn now if this is its first use.
+priv fn Rasterizer.glyph(mut r: Rasterizer, ch: u32, scale: i32) -> u64 {
+    let key = (scale.to_u64() << 32) | ch.to_u64()
+    if r.found.get_view(key) is .Some(at) { return at }
+    let at = r.glyphs.len()
+    r.glyphs.push(r.font.rasterize(ch, FONT_PIXELS * scale.to_f32(), FONT_PIXELS))
+    r.found.insert(key, at)
+    at
+}
+
+/// Edges snap to the same pixels in neighbouring cells, so blocks meet without a seam.
+priv fn Eighths.within(e: Eighths, box: Area) -> Area {
+    let x0 = box.width * e.left.to_i32() / 8
+    let y0 = box.height * e.top.to_i32() / 8
+    let x1 = box.width * e.right.to_i32() / 8
+    let y1 = box.height * e.bottom.to_i32() / 8
+    Area { x: box.x + x0, y: box.y + y0, width: x1 - x0, height: y1 - y0 }
+}
+
+/// The size of the pixels being drawn on; they are passed beside it.
+@derive(Copy)
+priv struct Canvas {
+    width: i32
+    height: i32
+}
+
+priv fn Canvas.fill(c: Canvas, mut pixels: [u32], area: Area, rgb: u32) {
+    let x0 = clamp(area.x, c.width).to_u64()
+    let x1 = clamp(area.x + area.width, c.width).to_u64()
+    let y0 = clamp(area.y, c.height).to_u64()
+    let y1 = clamp(area.y + area.height, c.height).to_u64()
+    for y in y0..y1 {
+        let line = y * c.width.to_u64()
+        for x in line + x0..line + x1 { pixels[x] = OPAQUE | rgb }
+    }
+}
+
+/// Blends a glyph between `fg` and `bg`, leaving out what falls outside its cell.
+priv fn Canvas.stamp(c: Canvas, mut pixels: [u32], box: Area, baseline: i32, glyph: Glyph, fg: u32, bg: u32) {
+    let left = box.x + glyph.left
+    let top = box.y + baseline - glyph.bottom - glyph.height.to_i32()
+    let x0 = std.num.max(std.num.max(left, box.x), 0)
+    let x1 = std.num.min(std.num.min(left + glyph.width.to_i32(), box.x + box.width), c.width)
+    let y0 = std.num.max(std.num.max(top, box.y), 0)
+    let y1 = std.num.min(std.num.min(top + glyph.height.to_i32(), box.y + box.height), c.height)
+    if x0 >= x1 { return }
+    let above = spread(fg)
+    let below = spread(bg)
+    for y in y0..y1 {
+        let line = (y * c.width).to_u64()
+        let source = (y - top).to_u64() * glyph.width.to_u64()
+        let covered = glyph.coverage.view_of()[source + (x0 - left).to_u64()..source + (x1 - left).to_u64()]
+        for i in 0..covered.len() {
+            let coverage = covered[i].to_u64()
+            if coverage != 0 { pixels[line + x0.to_u64() + i] = OPAQUE | blend(above, below, coverage) }
+        }
+    }
+}
+
+/// The three channels of a colour, 21 bits apart, to be worked on together.
+@inline
+priv fn spread(rgb: u32) -> u64 {
+    (rgb >> 16 & 0xff).to_u64() << 42 | (rgb >> 8 & 0xff).to_u64() << 21 | (rgb & 0xff).to_u64()
+}
+
+/// `mix(fg, bg, coverage, 255)` of two spread colours. With `n` a channel's sum plus one,
+/// `(n + n / 256) / 256` is exactly that sum divided by 255.
+@inline
+@overflow(wrap)
+priv fn blend(fg: u64, bg: u64, coverage: u64) -> u32 {
+    let ones: u64 = 1 << 42 | 1 << 21 | 1
+    let bytes = ones * 0xff
+    let sum = fg * coverage + bg * (255 - coverage) + ones
+    let out = (sum + (sum >> 8 & bytes)) >> 8 & bytes
+    (out >> 42 << 16 | out >> 21 << 8 & 0xff00 | out & 0xff).to_u32()
+}
+
+/// `part` parts of `fg` to `total - part` of `bg`, per channel, rounded down.
+@inline
+priv fn mix(fg: u32, bg: u32, part: u32, total: u32) -> u32 {
+    let rest = total - part
+    let red = ((fg >> 16) * part + (bg >> 16) * rest) / total
+    let green = ((fg >> 8 & 0xff) * part + (bg >> 8 & 0xff) * rest) / total
+    let blue = ((fg & 0xff) * part + (bg & 0xff) * rest) / total
+    red << 16 | green << 8 | blue
+}
+
+priv fn clamp(x: i32, high: i32) -> i32 { std.num.clamp(x, 0, high) }

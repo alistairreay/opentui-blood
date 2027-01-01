@@ -2,4 +2,22 @@ Package {
     name: "saver"
     entry: "saver.main"
     src: "."
+    ffi: Ffi {
+        symbols: [
+            "close",
+            "connect",
+            "fcntl",
+            "ftruncate",
+            "memcpy",
+            "memfd_create",
+            "mmap",
+            "munmap",
+            "ppoll",
+            "recv",
+            "send",
+            "sendmsg",
+            "socket",
+            "wmemset",
+        ]
+    }
 }

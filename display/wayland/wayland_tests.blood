@@ -1,0 +1,20 @@
+namespace saver.wayland
+
+test "steps keep to 120 a second and never more than 8 at once" {
+    assert due(0, 10) == (0, 10)
+    assert due(10, 10) == (1, 8_333_343)
+    assert due(16_666_676, 10) == (3, 25_000_009)
+    // A second behind: take 8 steps, then start counting from now.
+    assert due(1_000_000_000, 0) == (8, 1_008_333_333)
+}
+
+test "strings are their length, their bytes, a NUL and padding" {
+    let words: Vec<u32> = []
+    push_text(mut words, "abcd")
+    push_text(mut words, "xyz")
+    assert words == [5, 0x64636261, 0, 4, 0x007a7978]
+    let (first, next) = text_at(words, 0)
+    assert first == "abcd" && next == 3
+    let (second, end) = text_at(words, next)
+    assert second == "xyz" && end == 5
+}

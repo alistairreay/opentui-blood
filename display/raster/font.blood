@@ -1,0 +1,373 @@
+/// The embedded TrueType font: just the tables a fixed-width screen needs.
+///
+/// Offsets are trusted to the extent that a bad one traps on a bounds check; the font is a
+/// constant of this program, never a user's file.
+namespace saver.raster
+
+@derive(Copy)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+/// A straight edge of an outline, in font units with y upwards.
+@derive(Copy)
+pub struct Edge {
+    pub from: Point
+    pub to: Point
+}
+
+pub struct Font {
+    priv data: Vec<u8>
+    pub units_per_em: u32
+    pub ascent: i32
+    pub descent: i32
+    pub line_gap: i32
+    priv metrics_count: u32
+    priv cmap: u64
+    priv glyf: u64
+    priv loca: u64
+    priv hmtx: u64
+}
+
+/// An outline point as the file stores it.
+@derive(Copy)
+priv struct RawPoint {
+    at: Point
+    on_curve: bool
+}
+
+/// `x' = a*x + c*y + dx`, `y' = b*x + d*y + dy`: where a composite puts its part.
+@derive(Copy)
+priv struct Placement {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    dx: f32
+    dy: f32
+}
+
+priv const IDENTITY: Placement = Placement { a: 1.0, b: 0.0, c: 0.0, d: 1.0, dx: 0.0, dy: 0.0 }
+
+// Simple glyph flags.
+priv const ON_CURVE: u8 = 0x01
+priv const X_SHORT: u8 = 0x02
+priv const Y_SHORT: u8 = 0x04
+priv const REPEAT: u8 = 0x08
+priv const X_SAME_OR_POSITIVE: u8 = 0x10
+priv const Y_SAME_OR_POSITIVE: u8 = 0x20
+
+// Composite glyph flags.
+priv const ARGS_ARE_WORDS: u32 = 0x0001
+priv const ARGS_ARE_OFFSETS: u32 = 0x0002
+priv const HAS_SCALE: u32 = 0x0008
+priv const MORE_PARTS: u32 = 0x0020
+priv const HAS_XY_SCALE: u32 = 0x0040
+priv const HAS_MATRIX: u32 = 0x0080
+
+/// How far a flattened curve may stray: fontdue's 3 pixel bound on twice the area between
+/// curve and chord, at the size the font is loaded for.
+priv const FLATNESS: f32 = 3.0 * 2.0
+
+/// The font built into this program.
+pub fn Font.embedded() -> Font fails { std.Malformed } {
+    let text: Vec<u8> = Vec.with_capacity(FONT_BASE64.len())
+    for byte in std.bytes.of_str(FONT_BASE64) {
+        if byte != '\n' { text.push(byte) }
+    }
+    let data = std.enc.base64_decode_vec(text, .Standard)?
+    Font.parse(move data)?
+}
+
+/// Reads the tables of a TrueType file with a Unicode format 4 `cmap` and short `loca`.
+pub fn Font.parse(move data: Vec<u8>) -> Font fails { std.Malformed } {
+    let head = table(data, "head")?
+    let hhea = table(data, "hhea")?
+    if u16_at(data, head + 50) != 0 { fail std.Malformed { at: head + 50 } }
+    let cmap = format4(data, table(data, "cmap")?)?
+    let glyf = table(data, "glyf")?
+    let loca = table(data, "loca")?
+    let hmtx = table(data, "hmtx")?
+    Font {
+        units_per_em: u16_at(data, head + 18)
+        ascent: i16_at(data, hhea + 4)
+        descent: i16_at(data, hhea + 6)
+        line_gap: i16_at(data, hhea + 8)
+        metrics_count: u16_at(data, hhea + 34)
+        cmap
+        glyf
+        loca
+        hmtx
+        data
+    }
+}
+
+/// The glyph drawn for `ch`, or 0, the missing-character box.
+pub fn Font.glyph_index(font: Font, ch: u32) -> u32 {
+    if ch > 0xffff { return 0 }
+    let d: [u8] = font.data
+    let segments: u64 = (u16_at(d, font.cmap + 6) / 2).to_u64()
+    let ends = font.cmap + 14
+    let starts = ends + segments * 2 + 2
+    let deltas = starts + segments * 2
+    let offsets = deltas + segments * 2
+    for i in 0..segments {
+        if ch > u16_at(d, ends + i * 2) { continue }
+        let start = u16_at(d, starts + i * 2)
+        if ch < start { return 0 }
+        let delta = u16_at(d, deltas + i * 2)
+        let offset = u16_at(d, offsets + i * 2)
+        if offset == 0 { return (ch + delta) & 0xffff }
+        let slot = offsets + i * 2 + offset.to_u64() + (ch - start).to_u64() * 2
+        let glyph = u16_at(d, slot)
+        return if glyph == 0 { 0 } else { (glyph + delta) & 0xffff }
+    }
+    0
+}
+
+/// How far the glyph moves the pen, in font units.
+pub fn Font.advance(font: Font, glyph: u32) -> u32 {
+    let last = font.metrics_count - 1
+    let index = if glyph < last { glyph } else { last }
+    u16_at(font.data, font.hmtx + index.to_u64() * 4)
+}
+
+/// The glyph's outline as straight edges, curves split finely enough for `pixels` per em.
+/// Horizontal edges are left out: they enclose nothing on their own.
+pub fn Font.outline(font: Font, glyph: u32, pixels: f32) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    let flat = FLATNESS * (font.units_per_em.to_f32() / pixels)
+    add_glyph(font, glyph, IDENTITY, flat, 0, mut edges)
+    edges
+}
+
+priv fn add_glyph(font: Font, glyph: u32, place: Placement, flat: f32, depth: u32, mut edges: Vec<Edge>) {
+    let d: [u8] = font.data
+    let slot = font.loca + glyph.to_u64() * 2
+    let from = u16_at(d, slot).to_u64() * 2
+    let to = u16_at(d, slot + 2).to_u64() * 2
+    if from == to { return }
+    let at = font.glyf + from
+    let contours = i16_at(d, at)
+    if contours >= 0 {
+        add_simple(d, at + 10, contours.to_u64(), place, flat, mut edges)
+    } else if depth < 8 {
+        add_composite(font, at + 10, place, flat, depth, mut edges)
+    }
+}
+
+priv fn add_simple(d: [u8], at: u64, contours: u64, place: Placement, flat: f32, mut edges: Vec<Edge>) {
+    if contours == 0 { return }
+    let count: u64 = u16_at(d, at + (contours - 1) * 2).to_u64() + 1
+    let hints = at + contours * 2
+    let pos = hints + 2 + u16_at(d, hints).to_u64()
+    let flags: Vec<u8> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let flag = d[pos]
+        pos += 1
+        flags.push(flag)
+        if flag & REPEAT != 0 {
+            for _ in 0..d[pos].to_u64() { flags.push(flag) }
+            pos += 1
+        }
+    }
+    let xs = coordinates(d, flags, count, mut pos, X_SHORT, X_SAME_OR_POSITIVE)
+    let ys = coordinates(d, flags, count, mut pos, Y_SHORT, Y_SAME_OR_POSITIVE)
+    let points: Vec<RawPoint> = Vec.with_capacity(count)
+    for i in 0..count {
+        let x = xs[i].to_f32()
+        let y = ys[i].to_f32()
+        let moved = Point {
+            x: place.a * x + place.c * y + place.dx
+            y: place.b * x + place.d * y + place.dy
+        }
+        points.push(RawPoint { at: moved, on_curve: flags[i] & ON_CURVE != 0 })
+    }
+    let first: u64 = 0
+    for c in 0..contours {
+        let last = u16_at(d, at + c * 2).to_u64()
+        if last >= first { add_contour(points.view_of()[first..last + 1], flat, mut edges) }
+        first = last + 1
+    }
+}
+
+/// One axis of every point: each is a step from the one before, in zero, one or two bytes.
+priv fn coordinates(d: [u8], flags: [u8], count: u64, mut pos: u64, short: u8, same: u8) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(count)
+    let value: i32 = 0
+    for i in 0..count {
+        let flag = flags[i]
+        if flag & short != 0 {
+            let step = d[pos].to_i32()
+            pos += 1
+            value += if flag & same != 0 { step } else { -step }
+        } else if flag & same == 0 {
+            value += i16_at(d, pos)
+            pos += 2
+        }
+        out.push(value)
+    }
+    out
+}
+
+priv fn add_contour(points: [RawPoint], flat: f32, mut edges: Vec<Edge>) {
+    let count = points.len()
+    // A contour may open on a control point; the outline then starts at the last point if
+    // that is on the curve, or else halfway between the two.
+    let head = points[0]
+    let tail = points[count - 1]
+    let skip: u64 = if head.on_curve { 1 } else { 0 }
+    let start = if head.on_curve {
+        head.at
+    } else if tail.on_curve {
+        tail.at
+    } else {
+        middle(head.at, tail.at)
+    }
+    let pen = start
+    let control: Option<Point> = .None
+    for i in skip..count {
+        let point = points[i]
+        match control {
+            .None => if point.on_curve {
+                add_edge(pen, point.at, mut edges)
+                pen = point.at
+            } else {
+                control = .Some(point.at)
+            }
+            .Some(c) => if point.on_curve {
+                add_curve(pen, c, point.at, flat, mut edges)
+                pen = point.at
+                control = .None
+            } else {
+                let joint = middle(c, point.at)
+                add_curve(pen, c, joint, flat, mut edges)
+                pen = joint
+                control = .Some(point.at)
+            }
+        }
+    }
+    match control {
+        .None => add_edge(pen, start, mut edges)
+        .Some(c) => add_curve(pen, c, start, flat, mut edges)
+    }
+}
+
+/// A stretch of a curve, by its ends and their places along the curve.
+@derive(Copy)
+priv struct Stretch {
+    from: Point
+    from_t: f32
+    to: Point
+    to_t: f32
+}
+
+priv fn add_curve(a: Point, control: Point, b: Point, flat: f32, mut edges: Vec<Edge>) {
+    let stack: Vec<Stretch> = [Stretch { from: a, from_t: 0.0, to: b, to_t: 1.0 }]
+    while (try stack.pop()).ok() is .Some(s) {
+        let t = (s.from_t + s.to_t) * 0.5
+        let u = 1.0 - t
+        let mid = Point {
+            x: u * u * a.x + 2.0 * u * t * control.x + t * t * b.x
+            y: u * u * a.y + 2.0 * u * t * control.y + t * t * b.y
+        }
+        let area = (mid.x - s.from.x) * (s.to.y - s.from.y) - (s.to.x - s.from.x) * (mid.y - s.from.y)
+        if area.abs() > flat {
+            stack.push(Stretch { from: s.from, from_t: s.from_t, to: mid, to_t: t })
+            stack.push(Stretch { from: mid, from_t: t, to: s.to, to_t: s.to_t })
+        } else {
+            add_edge(s.from, s.to, mut edges)
+        }
+    }
+}
+
+priv fn add_edge(from: Point, to: Point, mut edges: Vec<Edge>) {
+    if from.y != to.y { edges.push(Edge { from, to }) }
+}
+
+priv fn middle(a: Point, b: Point) -> Point {
+    Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+}
+
+priv fn add_composite(font: Font, at: u64, outer: Placement, flat: f32, depth: u32, mut edges: Vec<Edge>) {
+    let d: [u8] = font.data
+    let pos = at
+    loop {
+        let flags = u16_at(d, pos)
+        let glyph = u16_at(d, pos + 2)
+        pos += 4
+        let dx: i32 = 0
+        let dy: i32 = 0
+        if flags & ARGS_ARE_WORDS != 0 {
+            dx = i16_at(d, pos)
+            dy = i16_at(d, pos + 2)
+            pos += 4
+        } else {
+            dx = d[pos].to_i8().to_i32()
+            dy = d[pos + 1].to_i8().to_i32()
+            pos += 2
+        }
+        // Otherwise the arguments are point numbers to line up, which this font never uses.
+        if flags & ARGS_ARE_OFFSETS == 0 {
+            dx = 0
+            dy = 0
+        }
+        let part = Placement { dx: dx.to_f32(), dy: dy.to_f32(), ..IDENTITY }
+        if flags & HAS_SCALE != 0 {
+            part.a = fixed_at(d, pos)
+            part.d = part.a
+            pos += 2
+        } else if flags & HAS_XY_SCALE != 0 {
+            part.a = fixed_at(d, pos)
+            part.d = fixed_at(d, pos + 2)
+            pos += 4
+        } else if flags & HAS_MATRIX != 0 {
+            part.a = fixed_at(d, pos)
+            part.b = fixed_at(d, pos + 2)
+            part.c = fixed_at(d, pos + 4)
+            part.d = fixed_at(d, pos + 6)
+            pos += 8
+        }
+        add_glyph(font, glyph, nested(outer, part), flat, depth + 1, mut edges)
+        if flags & MORE_PARTS == 0 { break }
+    }
+}
+
+/// `part` first, then `outer`.
+priv fn nested(outer: Placement, part: Placement) -> Placement {
+    Placement {
+        a: outer.a * part.a + outer.c * part.b
+        b: outer.b * part.a + outer.d * part.b
+        c: outer.a * part.c + outer.c * part.d
+        d: outer.b * part.c + outer.d * part.d
+        dx: outer.a * part.dx + outer.c * part.dy + outer.dx
+        dy: outer.b * part.dx + outer.d * part.dy + outer.dy
+    }
+}
+
+priv fn table(d: [u8], tag: str) -> u64 fails { std.Malformed } {
+    for i in 0..u16_at(d, 4).to_u64() {
+        let record = 12 + i * 16
+        if std.slice.eq(d[record..record + 4], tag) { return u32_at(d, record + 8).to_u64() }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Where the first format 4 (16-bit Unicode) character map of the `cmap` table at `at` is.
+priv fn format4(d: [u8], at: u64) -> u64 fails { std.Malformed } {
+    for i in 0..u16_at(d, at + 2).to_u64() {
+        let map = at + u32_at(d, at + 4 + i * 8 + 4).to_u64()
+        if u16_at(d, map) == 4 { return map }
+    }
+    fail std.Malformed { at }
+}
+
+priv fn u16_at(d: [u8], at: u64) -> u32 { (d[at].to_u32() << 8) | d[at + 1].to_u32() }
+
+priv fn i16_at(d: [u8], at: u64) -> i32 { u16_at(d, at).to_i16().to_i32() }
+
+priv fn u32_at(d: [u8], at: u64) -> u32 { (u16_at(d, at) << 16) | u16_at(d, at + 2) }
+
+/// A signed 2.14 fixed-point number.
+priv fn fixed_at(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() / 16384.0 }

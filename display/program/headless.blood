@@ -1,0 +1,55 @@
+/// Running without a display, for tests.
+namespace saver.headless
+
+/// Advances `source` and describes its last frame: one line of counts, and the characters
+/// themselves if `dump` is set.
+pub fn report<S: saver.frame.Source>(
+    mut source: S,
+    cols: u32,
+    rows: u32,
+    frames: u64,
+    dump: bool,
+) -> str fails { saver.frame.Fault } {
+    source.resize(cols, rows)?
+    for _ in 0..frames { source.step()? }
+    let effect = source.effect()
+    let blank = saver.frame.Grid.blank(cols, rows)
+    let grid: view saver.frame.Grid = if frames == 0 { blank } else { source.grid() }
+    let filled: u64 = 0
+    let empty_rows: u64 = 0
+    let text = std.bytes.Bytes.new()
+    for row in 0..grid.rows.to_u64() {
+        let occupied: u64 = 0
+        for col in 0..grid.cols.to_u64() {
+            let ch = grid.cells[row * grid.cols.to_u64() + col].ch
+            if ch != ' ' && ch != 0 { occupied += 1 }
+            let control = ch < 0x20 || ch >= 0x7f && ch < 0xa0
+            push_utf8(mut text, if control { ' ' } else { ch })
+        }
+        text.push_byte('\n')
+        filled += occupied
+        if occupied == 0 { empty_rows += 1 }
+    }
+    let summary = "frames=$frames cells=${cols}x$rows non_space=$filled empty_rows=$empty_rows effect=$effect backend=blood\n"
+    if dump { summary.push(std.text.from_utf8_lossy(text)) }
+    summary
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, ch: u32) {
+    if ch < 0x80 {
+        out.push_byte(ch.to_u8())
+        return
+    }
+    if ch < 0x800 {
+        out.push_byte((0xc0 | ch >> 6).to_u8())
+    } else {
+        if ch < 0x10000 {
+            out.push_byte((0xe0 | ch >> 12).to_u8())
+        } else {
+            out.push_byte((0xf0 | ch >> 18).to_u8())
+            out.push_byte((0x80 | (ch >> 12 & 0x3f)).to_u8())
+        }
+        out.push_byte((0x80 | (ch >> 6 & 0x3f)).to_u8())
+    }
+    out.push_byte((0x80 | (ch & 0x3f)).to_u8())
+}

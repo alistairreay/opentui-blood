@@ -1,0 +1,742 @@
+/// The overlay: one layer-shell surface per display, all showing the same animation.
+///
+/// Three things gate every redraw: the picture changed, 1/120 s has passed, and the
+/// compositor asked for the surface's next frame and gave its buffer back. The animation
+/// itself always runs at 120 steps a second, so its speed is the same on every display.
+namespace saver.wayland
+
+/// Omarchy's scripts and window rules look for this name.
+pub const NAMESPACE: str = "org.omarchy.screensaver"
+
+pub const FRAME_RATE: u32 = 120
+priv const FRAME_NS: u64 = 8_333_333
+priv const MAX_CATCH_UP: u32 = 8
+priv const MAX_WAIT_NS: u64 = 8_000_000
+
+// Highest interface versions this program understands.
+priv const COMPOSITOR_VERSION: u32 = 6
+priv const LAYER_SHELL_VERSION: u32 = 4
+priv const SEAT_VERSION: u32 = 8
+priv const OUTPUT_VERSION: u32 = 4
+
+// zwlr_layer_shell_v1 values.
+priv const LAYER_OVERLAY: u32 = 3
+priv const ANCHOR_ALL_EDGES: u32 = 1 | 2 | 4 | 8
+priv const KEYBOARD_EXCLUSIVE: u32 = 1
+
+priv const SEAT_POINTER: u32 = 1
+priv const SEAT_KEYBOARD: u32 = 2
+priv const PRESSED: u32 = 1
+
+/// In pixels.
+@derive(Copy, Eq)
+priv struct Size {
+    width: i32 = 0
+    height: i32 = 0
+}
+
+/// In cells.
+@derive(Copy, Eq)
+priv struct GridSize {
+    cols: u32 = 0
+    rows: u32 = 0
+}
+
+priv fn GridSize.is_empty(g: GridSize) -> bool { g.cols == 0 || g.rows == 0 }
+
+@derive(Copy)
+priv struct Global {
+    name: u32
+    version: u32
+}
+
+@derive(Copy)
+priv struct Output {
+    name: u32
+    id: u32
+    version: u32
+    scale: u32 = 1
+    /// Takes effect with the next `done`.
+    next_scale: u32 = 1
+}
+
+@derive(Copy)
+priv struct Seat {
+    name: u32
+    id: u32
+    version: u32
+}
+
+priv struct Buffer {
+    id: u32
+    pixels: Mapping
+    /// The compositor may still be reading it.
+    busy: bool = false
+    /// The frame it holds.
+    drawn: Vec<saver.frame.Cell> = []
+    drawn_size: GridSize = GridSize {}
+}
+
+/// How `grid` differs from what the buffer holds.
+priv fn Buffer.change(b: Buffer, grid: saver.frame.Grid) -> Change {
+    if b.drawn_size != (GridSize { cols: grid.cols, rows: grid.rows }) { return .Everything }
+    match saver.raster.changed(grid, b.drawn) {
+        .Some(span) => .Cells(span)
+        .None => .Nothing
+    }
+}
+
+/// How a frame differs from another.
+@derive(Copy)
+priv enum Change {
+    Nothing
+    Cells(saver.raster.CellSpan)
+    Everything
+}
+
+/// One display's surface.
+priv struct Panel {
+    /// The registry name of its output.
+    output: u32
+    surface: u32
+    layer: u32
+    width: i32 = 1
+    height: i32 = 1
+    scale: i32 = 1
+    configured: bool = false
+    dirty: bool = true
+    frame_ready: bool = true
+    /// One, as long as the compositor copies each frame and returns the buffer before it
+    /// asks for the next. One that reads straight from it returns it only for another.
+    buffers: Vec<Buffer> = []
+    buffer_size: Size = Size {}
+    /// Which of them is on screen.
+    shown: u64 = 0
+    opaque: Size = Size {}
+    /// Outputs it is on, for compositors that leave choosing a scale to us.
+    entered: Vec<u32> = []
+}
+
+priv struct Overlay {
+    wire: Connection
+    registry: u32
+    compositor: Global
+    compositor_id: u32 = 0
+    layer_shell: Global
+    layer_shell_id: u32 = 0
+    shm: Global
+    shm_id: u32 = 0
+    outputs: Vec<Output> = []
+    seats: Vec<Seat> = []
+    panels: Vec<Panel> = []
+    /// Replaced buffers the compositor has not given back yet.
+    retired: Vec<Buffer> = []
+    /// Each is 0 while there is none.
+    keyboard: u32 = 0
+    pointer: u32 = 0
+    keyboard_seat: u32 = 0
+    pointer_seat: u32 = 0
+    pointer_surface: u32 = 0
+    last_pointer: Option<(u32, u32)> = .None
+    raster: saver.raster.Rasterizer
+    /// The size the source was last given; zero before it started.
+    grid: GridSize = GridSize {}
+    /// Given on the command line; 0 follows the largest display.
+    fixed_grid: GridSize
+    stepped: bool = false
+    next_step: u64 = 0
+    next_present: u64 = 0
+    exit: bool = false
+}
+
+/// Shows `source` on every display until the user does something or a signal arrives.
+/// `cols` and `rows` fix the grid size where they are not 0.
+pub fn run<S: saver.frame.Source>(
+    mut source: S,
+    cols: u32,
+    rows: u32,
+    signals: std.sys.SignalWatcher,
+) needs { Sys, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { saver.frame.Fault } {
+    let wire = connect() catch { saver.frame.Fault { message } => fail fault("connecting to Wayland", message) }
+    let o = open_globals(move wire, GridSize { cols, rows }) catch {
+        std.os.Errno { code } => fail fault("reading Wayland globals", errno_text(code))
+        saver.frame.Fault { message } => fail saver.frame.Fault { message }
+    }
+    defer o.wire.close()
+    o.next_step = std.sys.Clock.now()
+    o.next_present = o.next_step
+    while !o.exit {
+        o.wait(signals) catch { std.os.Errno { code } => fail fault("dispatching Wayland events", errno_text(code)) }
+        o.dispatch(mut source)?
+        o.tick(mut source)?
+    }
+}
+
+priv fn fault(doing: str, why: str) -> saver.frame.Fault {
+    saver.frame.Fault { message: "$doing: $why" }
+}
+
+priv fn errno_text(code: i32) -> str { "${std.os.Errno { code }.name()} (os error $code)" }
+
+/// `$WAYLAND_SOCKET` is a descriptor already connected for us; otherwise `$WAYLAND_DISPLAY`
+/// names a socket, in `$XDG_RUNTIME_DIR` unless it is a whole path.
+priv fn connect() -> Connection needs { Sys, std.sys.Env } fails { saver.frame.Fault } {
+    if std.sys.Env.var("WAYLAND_SOCKET") is .Some(number) {
+        let fd = std.num.parse_u64(number) catch { _ => fail fault("WAYLAND_SOCKET", "invalid descriptor") }
+        return Connection.new(fd.to_i32()) catch { std.os.Errno { code } => fail fault("WAYLAND_SOCKET", errno_text(code)) }
+    }
+    let .Some(display) = std.sys.Env.var("WAYLAND_DISPLAY") else {
+        fail fault("no compositor", "WAYLAND_DISPLAY is not set")
+    }
+    let path = if display.starts_with("/") {
+        display.clone()
+    } else if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(directory) {
+        "$directory/$display"
+    } else {
+        fail fault("no compositor", "XDG_RUNTIME_DIR is not set")
+    }
+    Connection.open(path) catch { std.os.Errno { code } => fail fault(path, errno_text(code)) }
+}
+
+/// Lists the compositor's globals, waits for the list to be complete and binds what we need.
+priv fn open_globals(move wire: Connection, fixed_grid: GridSize) -> Overlay needs { Sys } fails { std.os.Errno, saver.frame.Fault } {
+    let registry = wire.create(.Registry)
+    wire.request(DISPLAY, 1, [registry])
+    let synced = wire.create(.Sync)
+    wire.request(DISPLAY, 0, [synced])
+    let raster = saver.raster.Rasterizer.new() catch { _ => fail fault("cannot parse the embedded font", "malformed") }
+    let none = Global { name: 0, version: 0 }
+    let o = Overlay { wire: move wire, registry, compositor: none, layer_shell: none, shm: none, raster: move raster, fixed_grid }
+    errdefer o.wire.close()
+    let done = false
+    while !done {
+        o.wire.flush()?
+        poll_socket(o.wire, -1, 1_000_000_000)?
+        let open = o.wire.receive()?
+        while o.wire.next_event() is .Some(event) {
+            match o.wire.kind(event.object) {
+                .Registry => if event.opcode == 0 { o.add_global(event.args) }
+                .Sync => {
+                    o.wire.forget(event.object)
+                    done = true
+                }
+                _ => o.display_event(event)?
+            }
+        }
+        if !open && !done { fail std.os.Errno { code: std.os.EPIPE } }
+    }
+    o.compositor_id = o.bind(o.compositor, "wl_compositor", COMPOSITOR_VERSION, .Silent)?
+    o.layer_shell_id = o.bind(o.layer_shell, "zwlr_layer_shell_v1", LAYER_SHELL_VERSION, .Silent)?
+    o.shm_id = o.bind(o.shm, "wl_shm", 1, .Silent)?
+    // Displays too old to say when they are fully described are ready at once.
+    for i in 0..o.outputs.len() {
+        if o.outputs[i].version < 2 { o.add_panel(i) }
+    }
+    o
+}
+
+priv fn Overlay.bind(mut o: Overlay, global: Global, interface: str, version: u32, kind: Kind) -> u32 fails { saver.frame.Fault } {
+    if global.name == 0 { fail fault("$interface unavailable", "the compositor does not offer it") }
+    o.bind_global(global, interface, version, kind)
+}
+
+priv fn Overlay.bind_global(mut o: Overlay, global: Global, interface: str, version: u32, kind: Kind) -> u32 {
+    let id = o.wire.create(kind)
+    let args: Vec<u32> = [global.name]
+    push_text(mut args, interface)
+    args.push(std.num.min(global.version, version))
+    args.push(id)
+    o.wire.request(o.registry, 0, args)
+    id
+}
+
+priv fn Overlay.add_global(mut o: Overlay, args: [u32]) {
+    let (interface, at) = text_at(args, 1)
+    let global = Global { name: args[0], version: args[at] }
+    match interface {
+        "wl_compositor" => o.compositor = global
+        "zwlr_layer_shell_v1" => o.layer_shell = global
+        "wl_shm" => o.shm = global
+        "wl_output" => {
+            let id = o.bind_global(global, interface, OUTPUT_VERSION, .Output)
+            o.outputs.push(Output { name: global.name, id, version: std.num.min(global.version, OUTPUT_VERSION) })
+        }
+        "wl_seat" => {
+            let id = o.bind_global(global, interface, SEAT_VERSION, .Seat)
+            o.seats.push(Seat { name: global.name, id, version: std.num.min(global.version, SEAT_VERSION) })
+        }
+        _ => {}
+    }
+}
+
+priv fn Overlay.remove_global(mut o: Overlay, name: u32) needs { Sys } {
+    for seat in o.seats.clone() {
+        if seat.name == name { o.drop_devices(seat.id, 0) }
+    }
+    o.seats.retain { seat => seat.name != name }
+    let was_output = false
+    for output in o.outputs {
+        if output.name != name { continue }
+        was_output = true
+        if output.version >= 3 {
+            o.wire.request(output.id, 0, [])
+            o.wire.forget(output.id)
+        }
+    }
+    o.outputs.retain { output => output.name != name }
+    if was_output { o.remove_panel(name) }
+}
+
+/// Opens the overlay on a display. Its first configure event says how large it is.
+priv fn Overlay.add_panel(mut o: Overlay, index: u64) {
+    let output = o.outputs[index].name
+    for panel in o.panels {
+        if panel.output == output { return }
+    }
+    let surface = o.wire.create(.Surface)
+    o.wire.request(o.compositor_id, 0, [surface])
+    let layer = o.wire.create(.LayerSurface)
+    let args: Vec<u32> = [layer, surface, o.outputs[index].id, LAYER_OVERLAY]
+    push_text(mut args, NAMESPACE)
+    o.wire.request(o.layer_shell_id, 0, args)
+    o.wire.request(layer, 1, [ANCHOR_ALL_EDGES])
+    o.wire.request(layer, 0, [0, 0])
+    // -1: cover bars and docks too.
+    o.wire.request(layer, 2, [0xffffffff])
+    o.wire.request(layer, 4, [KEYBOARD_EXCLUSIVE])
+    o.wire.request(surface, SURFACE_COMMIT, [])
+    o.panels.push(Panel { output, surface, layer })
+}
+
+priv fn Overlay.remove_panel(mut o: Overlay, output: u32) needs { Sys } {
+    for i in 0..o.panels.len() {
+        if o.panels[i].output != output { continue }
+        let layer = o.panels[i].layer
+        o.wire.request(layer, 7, [])
+        o.wire.forget(layer)
+        let surface = o.panels[i].surface
+        o.wire.request(surface, 0, [])
+        o.wire.forget(surface)
+        o.drop_buffers(i)
+    }
+    o.panels.retain { panel => panel.output != output }
+    if o.panels.is_empty() { o.exit = true }
+}
+
+// wl_surface requests.
+priv const SURFACE_ATTACH: u32 = 1
+priv const SURFACE_DAMAGE: u32 = 2
+priv const SURFACE_FRAME: u32 = 3
+priv const SURFACE_SET_OPAQUE_REGION: u32 = 4
+priv const SURFACE_COMMIT: u32 = 6
+priv const SURFACE_SET_BUFFER_SCALE: u32 = 8
+priv const SURFACE_DAMAGE_BUFFER: u32 = 9
+
+/// Sleeps until an event, a signal, the next step or 8 ms, whichever comes first.
+priv fn Overlay.wait(mut o: Overlay, signals: std.sys.SignalWatcher) needs { Sys, std.sys.Clock, std.sys.Signals } fails { std.os.Errno } {
+    o.wire.flush()?
+    let now = std.sys.Clock.now()
+    let left = if o.next_step > now { o.next_step - now } else { 0 }
+    let signal_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    if poll_socket(o.wire, signal_fd, std.num.min(left, MAX_WAIT_NS))? { o.exit = true }
+    if !o.wire.receive()? {
+        // The compositor says why it hung up before it does.
+        while o.wire.next_event() is .Some(event) {
+            if event.object == DISPLAY && event.opcode == 0 { break }
+        }
+        fail std.os.Errno { code: std.os.EPIPE }
+    }
+}
+
+/// Waits for the compositor or a signal; true if it was a signal.
+priv fn poll_socket(wire: Connection, signal_fd: i32, timeout_ns: u64) -> bool needs { Sys } fails { std.os.Errno } {
+    let wanted = if wire.is_blocked() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+    // poll ignores a negative descriptor.
+    let fds: [std.os.PollFd; 2] = [
+        std.os.PollFd { fd: wire.fd, events: wanted, revents: 0 },
+        std.os.PollFd { fd: signal_fd, events: std.os.POLLIN, revents: 0 },
+    ]
+    let timeout = std.os.Timespec { sec: (timeout_ns / 1_000_000_000).to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64() }
+    try { let _ = Sys.ppoll(mut fds, 2, timeout, 0)? } catch {
+        std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } }
+    }
+    fds[1].revents & std.os.POLLIN != 0
+}
+
+priv fn Overlay.dispatch<S: saver.frame.Source>(mut o: Overlay, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    while o.wire.next_event() is .Some(event) {
+        let args: [u32] = event.args
+        match o.wire.kind(event.object) {
+            .Registry => if event.opcode == 0 {
+                let outputs = o.outputs.len()
+                o.add_global(args)
+                if o.outputs.len() > outputs && o.outputs[outputs].version < 2 { o.add_panel(outputs) }
+            } else {
+                o.remove_global(args[0])
+            }
+            .Output => o.output_event(event, mut source)?
+            .Seat => if event.opcode == 0 { o.seat_capabilities(event.object, args[0]) }
+            .Keyboard => if event.opcode == 3 && args[3] == PRESSED { o.exit = true }
+            .Pointer => o.pointer_event(event)
+            .Surface => o.surface_event(event, mut source)?
+            .LayerSurface => if event.opcode == 0 {
+                o.configure(event.object, args[0], args[1], args[2], mut source)?
+            } else {
+                o.exit = true
+            }
+            .Buffer => o.release(event.object)
+            .Frame(surface) => {
+                o.wire.forget(event.object)
+                if o.panel_of(surface) is .Some(i) { o.panels[i].frame_ready = true }
+                o.present(false, mut source)?
+            }
+            _ => o.display_event(event)?
+        }
+    }
+}
+
+priv fn Overlay.display_event(mut o: Overlay, event: Event) fails { saver.frame.Fault } {
+    if event.object != DISPLAY { return }
+    if event.opcode == 1 {
+        o.wire.reclaim(event.args[0])
+    } else {
+        let (why, _) = text_at(event.args, 2)
+        fail fault("dispatching Wayland events", "protocol error ${event.args[1]} on object ${event.args[0]}: $why")
+    }
+}
+
+priv fn Overlay.panel_of(o: Overlay, surface: u32) -> Option<u64> {
+    for i in 0..o.panels.len() {
+        if o.panels[i].surface == surface { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Overlay.output_event<S: saver.frame.Source>(mut o: Overlay, event: Event, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    for i in 0..o.outputs.len() {
+        if o.outputs[i].id != event.object { continue }
+        if event.opcode == 3 { o.outputs[i].next_scale = event.args[0] }
+        if event.opcode == 2 {
+            o.outputs[i].scale = o.outputs[i].next_scale
+            o.add_panel(i)
+            o.rescale_all(mut source)?
+        }
+        return
+    }
+}
+
+priv fn Overlay.surface_event<S: saver.frame.Source>(mut o: Overlay, event: Event, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    let .Some(i) = o.panel_of(event.object) else { return }
+    match event.opcode {
+        0 => {
+            o.panels[i].entered.push(event.args[0])
+            o.rescale_all(mut source)?
+        }
+        1 => {
+            o.panels[i].entered.retain { id => id != event.args[0] }
+            o.rescale_all(mut source)?
+        }
+        2 => o.set_scale(i, event.args[0].to_i32(), mut source)?
+        _ => {}
+    }
+}
+
+/// Before `wl_surface` version 6 a surface takes the largest scale of the displays it is on.
+priv fn Overlay.rescale_all<S: saver.frame.Source>(mut o: Overlay, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    if o.compositor.version >= 6 || o.compositor.version < 3 { return }
+    for i in 0..o.panels.len() {
+        let scale: u32 = 0
+        for output in o.outputs {
+            if o.panels[i].entered.contains(output.id) { scale = std.num.max(scale, output.scale) }
+        }
+        if scale > 0 { o.set_scale(i, scale.to_i32(), mut source)? }
+    }
+}
+
+priv fn Overlay.set_scale<S: saver.frame.Source>(mut o: Overlay, index: u64, factor: i32, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    let scale = std.num.max(factor, 1)
+    if o.panels[index].scale == scale { return }
+    o.panels[index].scale = scale
+    o.wire.request(o.panels[index].surface, SURFACE_SET_BUFFER_SCALE, [scale.to_u32()])
+    o.drop_buffers(index)
+    o.panels[index].dirty = true
+    o.fit_source(mut source)?
+    o.present(true, mut source)?
+}
+
+priv fn Overlay.configure<S: saver.frame.Source>(
+    mut o: Overlay,
+    layer: u32,
+    serial: u32,
+    width: u32,
+    height: u32,
+    mut source: S,
+) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    for panel in mut o.panels {
+        if panel.layer != layer { continue }
+        // 0 leaves that side to us.
+        if width != 0 { panel.width = width.to_i32() }
+        if height != 0 { panel.height = height.to_i32() }
+        panel.configured = true
+        panel.dirty = true
+        panel.frame_ready = true
+    }
+    o.wire.request(layer, 6, [serial])
+    o.fit_source(mut source)?
+    o.present(true, mut source)?
+}
+
+priv fn Overlay.seat_capabilities(mut o: Overlay, seat: u32, capabilities: u32) {
+    o.drop_devices(seat, capabilities)
+    if capabilities & SEAT_KEYBOARD != 0 && o.keyboard == 0 {
+        o.keyboard = o.wire.create(.Keyboard)
+        o.keyboard_seat = seat
+        o.wire.request(seat, 1, [o.keyboard])
+    }
+    if capabilities & SEAT_POINTER != 0 && o.pointer == 0 {
+        o.pointer = o.wire.create(.Pointer)
+        o.pointer_seat = seat
+        o.wire.request(seat, 0, [o.pointer])
+    }
+}
+
+/// Gives up what `seat` no longer has, so another seat can take its place.
+priv fn Overlay.drop_devices(mut o: Overlay, seat: u32, capabilities: u32) {
+    let version: u32 = 0
+    for s in o.seats {
+        if s.id == seat { version = s.version }
+    }
+    if o.keyboard != 0 && o.keyboard_seat == seat && capabilities & SEAT_KEYBOARD == 0 {
+        if version >= 3 { o.wire.request(o.keyboard, 0, []) }
+        o.wire.forget(o.keyboard)
+        o.keyboard = 0
+    }
+    if o.pointer != 0 && o.pointer_seat == seat && capabilities & SEAT_POINTER == 0 {
+        if version >= 3 { o.wire.request(o.pointer, 1, []) }
+        o.wire.forget(o.pointer)
+        o.pointer = 0
+        o.pointer_surface = 0
+        o.last_pointer = .None
+    }
+}
+
+/// Any movement from where the pointer came in, any button and any scroll ends the show. A
+/// scroll's closing stop event carries no distance, so it does not.
+priv fn Overlay.pointer_event(mut o: Overlay, event: Event) {
+    let args: [u32] = event.args
+    match event.opcode {
+        0 => {
+            o.pointer_surface = args[1]
+            o.last_pointer = .Some((args[2], args[3]))
+        }
+        1 => {
+            o.pointer_surface = 0
+            o.last_pointer = .None
+        }
+        2 => {
+            if o.last_pointer is .Some(last) && (last.0 != args[1] || last.1 != args[2]) { o.exit = true }
+            o.last_pointer = .Some((args[1], args[2]))
+        }
+        3 => if args[3] == PRESSED { o.exit = true }
+        // axis, axis_discrete, axis_value120
+        4 => if args[2] != 0 { o.exit = true }
+        8 | 9 => if args[1] != 0 { o.exit = true }
+        _ => {}
+    }
+}
+
+priv fn Overlay.release(mut o: Overlay, id: u32) needs { Sys } {
+    for panel in mut o.panels {
+        for buffer in mut panel.buffers {
+            if buffer.id == id { buffer.busy = false }
+        }
+    }
+    for i in 0..o.retired.len() {
+        if o.retired[i].id == id { o.wire.destroy_buffer(o.retired[i]) }
+    }
+    o.retired.retain { old => old.id != id }
+}
+
+/// Buffers the compositor still reads go once they are given back.
+priv fn Overlay.drop_buffers(mut o: Overlay, index: u64) needs { Sys } {
+    for old in move std.mem.take(mut o.panels[index].buffers) {
+        if old.busy { o.retired.push(move old) } else { o.wire.destroy_buffer(old) }
+    }
+    o.panels[index].shown = 0
+}
+
+priv fn Connection.destroy_buffer(mut c: Connection, buffer: Buffer) needs { Sys } {
+    c.request(buffer.id, 0, [])
+    c.forget(buffer.id)
+    buffer.pixels.release()
+}
+
+/// Advances the animation to now and shows it where a display is ready for it.
+priv fn Overlay.tick<S: saver.frame.Source>(mut o: Overlay, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    if o.exit { return }
+    let now = std.sys.Clock.now()
+    o.fit_source(mut source)?
+    let (steps, next) = due(now, o.next_step)
+    o.next_step = next
+    if !o.grid.is_empty() {
+        for _ in 0..steps { source.step()? }
+        if steps > 0 { o.stepped = true }
+    }
+    let ready = false
+    for panel in o.panels {
+        if panel.configured && panel.frame_ready { ready = true }
+    }
+    if o.stepped && ready && now >= o.next_present {
+        o.stepped = false
+        for panel in mut o.panels { panel.dirty = true }
+    }
+    o.present(false, mut source)?
+}
+
+/// How many steps are due at `now` and when the next one is. Falling more than 8 behind
+/// slows the animation instead of skipping ahead.
+pub fn due(now: u64, next_step: u64) -> (u32, u64) {
+    let steps: u32 = 0
+    let next = next_step
+    while now >= next && steps < MAX_CATCH_UP {
+        next += FRAME_NS
+        steps += 1
+    }
+    if steps == MAX_CATCH_UP && now >= next { next = now + FRAME_NS }
+    (steps, next)
+}
+
+/// Sizes the animation for the display with the most cells. A new size restarts it, and its
+/// first frame is ready at once: the surface is opaque from its first commit.
+priv fn Overlay.fit_source<S: saver.frame.Source>(mut o: Overlay, mut source: S) fails { saver.frame.Fault } {
+    let size = GridSize {}
+    for panel in o.panels {
+        if !panel.configured { continue }
+        let (cols, rows) = o.raster.grid_size(panel.width * panel.scale, panel.height * panel.scale, panel.scale)
+        if cols.to_u64() * rows.to_u64() >= size.cols.to_u64() * size.rows.to_u64() { size = GridSize { cols, rows } }
+    }
+    if size.is_empty() { return }
+    if o.fixed_grid.cols != 0 { size.cols = o.fixed_grid.cols }
+    if o.fixed_grid.rows != 0 { size.rows = o.fixed_grid.rows }
+    if size == o.grid { return }
+    o.grid = size
+    source.resize(size.cols, size.rows)?
+    source.step()?
+    o.stepped = true
+}
+
+priv fn Overlay.present<S: saver.frame.Source>(mut o: Overlay, force: bool, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+    if o.grid.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if !force && now < o.next_present { return }
+    let committed = false
+    for i in 0..o.panels.len() {
+        let panel: view Panel = o.panels[i]
+        if !panel.configured || !panel.dirty || !panel.frame_ready { continue }
+        if o.present_panel(i, source.grid()) catch { std.os.Errno { code } => fail fault("creating layer buffer", errno_text(code)) } {
+            committed = true
+        }
+    }
+    if committed { o.next_present = now + FRAME_NS }
+}
+
+/// Redraws what changed on one display and commits it. False if there was nothing to do or
+/// no buffer is back yet.
+priv fn Overlay.present_panel(mut o: Overlay, index: u64, grid: saver.frame.Grid) -> bool needs { Sys } fails { std.os.Errno } {
+    let scale = o.panels[index].scale
+    let size = Size { width: o.panels[index].width * scale, height: o.panels[index].height * scale }
+    if o.panels[index].buffer_size != size {
+        o.drop_buffers(index)
+        o.panels[index].buffer_size = size
+    }
+    let layout = o.raster.layout(grid, size.width, size.height, scale)
+    let everywhere = saver.raster.Area { x: 0, y: 0, width: size.width, height: size.height }
+    let change: Change = if o.panels[index].buffers.is_empty() {
+        .Everything
+    } else {
+        o.panels[index].buffers[o.panels[index].shown].change(grid)
+    }
+    let visible: Option<saver.raster.Area> = match change {
+        .Nothing => .None
+        .Cells(span) => layout.area(span)
+        .Everything => .Some(everywhere)
+    }
+    let .Some(damage) = visible else {
+        o.panels[index].dirty = false
+        return false
+    }
+    let .Some(free) = o.free_buffer(index)? else { return false }
+    let pixels = o.panels[index].buffers[free].pixels
+    let stale = o.panels[index].buffers[free].change(grid)
+    if stale is .Everything { pixels.fill(saver.raster.OPAQUE | saver.raster.DEFAULT_BG) }
+    let span: Option<saver.raster.CellSpan> = match stale {
+        .Nothing => .None
+        .Cells(cells) => .Some(cells)
+        .Everything => .Some(saver.raster.whole(grid))
+    }
+    if span is .Some(cells) {
+        o.raster.draw(grid, layout, cells) { x, y, line =>
+            pixels.write_words((y * size.width + x).to_u64(), line)
+        }
+    }
+    o.panels[index].buffers[free].drawn.clear()
+    o.panels[index].buffers[free].drawn.append_copy(grid.cells)
+    o.panels[index].buffers[free].drawn_size = GridSize { cols: grid.cols, rows: grid.rows }
+    o.panels[index].buffers[free].busy = true
+    o.panels[index].shown = free
+    o.commit(index, o.panels[index].buffers[free].id, damage)
+    true
+}
+
+/// A buffer we may draw in: the one on screen if it is back, or else the other of two.
+priv fn Overlay.free_buffer(mut o: Overlay, index: u64) -> Option<u64> needs { Sys } fails { std.os.Errno } {
+    let shown = o.panels[index].shown
+    let count = o.panels[index].buffers.len()
+    if count > 0 && !o.panels[index].buffers[shown].busy { return .Some(shown) }
+    for i in 0..count {
+        if !o.panels[index].buffers[i].busy { return .Some(i) }
+    }
+    if count == 2 { return .None }
+    let buffer = o.create_buffer(o.panels[index].buffer_size)?
+    o.panels[index].buffers.push(move buffer)
+    .Some(count)
+}
+
+priv fn Overlay.commit(mut o: Overlay, index: u64, buffer: u32, damage: saver.raster.Area) {
+    let surface = o.panels[index].surface
+    o.wire.request(surface, SURFACE_ATTACH, [buffer, 0, 0])
+    let logical = Size { width: o.panels[index].width, height: o.panels[index].height }
+    if o.panels[index].opaque != logical {
+        let covered = o.wire.create(.Silent)
+        o.wire.request(o.compositor_id, 1, [covered])
+        o.wire.request(covered, 1, [0, 0, logical.width.to_u32(), logical.height.to_u32()])
+        o.wire.request(surface, SURFACE_SET_OPAQUE_REGION, [covered])
+        o.wire.request(covered, 0, [])
+        o.wire.forget(covered)
+        o.panels[index].opaque = logical
+    }
+    if o.compositor.version >= 4 {
+        o.wire.request(surface, SURFACE_DAMAGE_BUFFER, [damage.x.to_u32(), damage.y.to_u32(), damage.width.to_u32(), damage.height.to_u32()])
+    } else {
+        o.wire.request(surface, SURFACE_DAMAGE, [0, 0, 0x7fffffff, 0x7fffffff])
+    }
+    let frame = o.wire.create(.Frame(surface))
+    o.wire.request(surface, SURFACE_FRAME, [frame])
+    o.wire.request(surface, SURFACE_COMMIT, [])
+    o.panels[index].dirty = false
+    o.panels[index].frame_ready = false
+}
+
+/// A buffer over its own shared memory: 32-bit words, `0xAARRGGBB`.
+priv fn Overlay.create_buffer(mut o: Overlay, size: Size) -> Buffer needs { Sys } fails { std.os.Errno } {
+    let bytes = size.width.to_u64() * size.height.to_u64() * 4
+    let (pixels, fd) = Mapping.shared(bytes)?
+    let pool = o.wire.create(.Silent)
+    o.wire.request_with_fd(o.shm_id, 0, [pool, bytes.to_u32()], fd)
+    let id = o.wire.create(.Buffer)
+    let argb8888: u32 = 0
+    o.wire.request(pool, 0, [id, 0, size.width.to_u32(), size.height.to_u32(), size.width.to_u32() * 4, argb8888])
+    o.wire.request(pool, 1, [])
+    o.wire.forget(pool)
+    Buffer { id, pixels }
+}
