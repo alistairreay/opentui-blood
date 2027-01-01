@@ -19,6 +19,8 @@ priv struct Mounted<C: Discard, D: Clone + Discard> {
     active: bool
     /// Which of the slot's data it was drawn from.
     data: u64
+    /// Its box in the registry's `mounts`, for a plugin loaded at run time.
+    mount: u32 = 0
 }
 
 pub struct Slot<C: Discard, D: Clone + Discard> {
@@ -85,7 +87,7 @@ priv fn drawn<C, D: Clone>(mut ui: opentui.Ui, move parent: opentui.NodeId, mut 
 
 /// Goes by what a plugin added under `parent`, which had `before`, and what it returned: that must be one
 /// new child of `parent`. Whatever else it added is removed again.
-priv fn settle(mut ui: opentui.Ui, parent: opentui.NodeId, before: Vec<opentui.NodeId>, made: Option<opentui.NodeId>) -> Option<opentui.NodeId> {
+fn settle(mut ui: opentui.Ui, parent: opentui.NodeId, before: Vec<opentui.NodeId>, made: Option<opentui.NodeId>) -> Option<opentui.NodeId> {
     let good: Option<opentui.NodeId> = .None
     for child in ui.children_of(parent) {
         if before.contains(child) { continue }
@@ -119,9 +121,11 @@ pub fn Slot.refresh<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut regi
         }
         if m.active { registry.run_hook(m.id, name, m.filling.on_deactivate, .Dispose) }
         m.active = false
+        registry.show_mount(m.mount, false)
         let gone = !all.contains(m.id) || !registry.same(m.id, m.filling.serial)
         if gone { registry.run_hook(m.id, name, m.filling.on_dispose, .Dispose) }
         if gone || !m.filling.keep {
+            registry.close_mount(m.mount)
             if m.node is .Some(node) { ui.remove(node) }
             continue
         }
@@ -138,11 +142,23 @@ pub fn Slot.refresh<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut regi
                 break
             }
         }
-        if old is .Some(m) && m.data == s.data_revision {
+        // A loaded plugin gets other data in the box it has.
+        let broke: Option<str> = .None
+        let handed = false
+        if old is .Some(m) && m.mount > 0 {
+            broke = registry.mount_failure(m.mount)
+            if broke is .None && m.data != s.data_revision && m.filling.hosted is .Some(write) {
+                registry.set_mount_data(m.mount, write(s.data.clone()))
+                handed = true
+            }
+        }
+        if old is .Some(m) && (handed || m.data == s.data_revision) && broke is .None {
+            registry.show_mount(m.mount, true)
             if m.node is .Some(node) { ui.set_visible(node, true) }
             if !m.active { registry.run_hook(id, name, m.filling.on_activate, .Setup) }
             if move old is .Some(m) {
                 m.active = true
+                m.data = s.data_revision
                 next.push(move m)
             }
             continue
@@ -151,17 +167,27 @@ pub fn Slot.refresh<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut regi
         let was_active = false
         if old is .Some(m) {
             was_active = m.active
+            registry.close_mount(m.mount)
             if m.node is .Some(node) { ui.remove(node) }
         }
         let parent = s.node
         let node: Option<opentui.NodeId> = .None
         let why = ""
         let before = ui.children_of(parent)
-        let made = drawn(mut ui, s.node, mut registry, filling, s.data.clone(), mut why)
-        node = settle(mut ui, parent, before, made)
+        let mount: u32 = 0
+        if broke is .Some(message) {
+            why = message.clone()
+        } else if filling.hosted is .Some(write) {
+            let box = ui.group(parent, opentui.Layout {})
+            mount = registry.open_mount(id, filling.serial, name, box, write(s.data.clone()))
+            node = .Some(box)
+        } else {
+            let made = drawn(mut ui, s.node, mut registry, filling, s.data.clone(), mut why)
+            node = settle(mut ui, parent, before, made)
+        }
         if node is .None {
             if why.len() == 0 { why = not_added(id) }
-            let failure = PluginErrorEvent { plugin_id: id.clone(), slot: name.clone(), phase: .Render, message: why }
+            let failure = PluginErrorEvent { plugin_id: id.clone(), slot: name.clone(), phase: .Render, message: why, source: "core" }
             if s.placeholder is .Some(stand_in) {
                 let wrong = ""
                 let made: Option<opentui.NodeId> = match stand_in(mut ui, parent, failure) {
@@ -175,12 +201,12 @@ pub fn Slot.refresh<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut regi
                 registry.report_error(move failure)
                 if node is .None {
                     if wrong.len() == 0 { wrong = not_added("$id:error-placeholder") }
-                    registry.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: name.clone(), phase: .ErrorPlaceholder, message: wrong })
+                    registry.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: name.clone(), phase: .ErrorPlaceholder, message: wrong, source: "core" })
                 }
             } else { registry.report_error(move failure) }
         }
         if !was_active { registry.run_hook(id, name, filling.on_activate, .Setup) }
-        next.push(Mounted { id: id.clone(), node, filling, active: true, data: s.data_revision })
+        next.push(Mounted { id: id.clone(), node, filling, active: true, data: s.data_revision, mount })
     }
 
     let shown: Vec<opentui.NodeId> = []
@@ -216,6 +242,7 @@ pub fn Slot.destroy<C, D: Clone>(mut s: Slot<C, D>, mut ui: opentui.Ui, mut regi
     for m in take_all(mut s.mounted) {
         if m.active { registry.run_hook(m.id, name, m.filling.on_deactivate, .Dispose) }
         registry.run_hook(m.id, name, m.filling.on_dispose, .Dispose)
+        registry.close_mount(m.mount)
     }
     s.fallback_nodes = .None
     ui.remove(s.node)

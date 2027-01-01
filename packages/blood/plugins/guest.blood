@@ -1,0 +1,422 @@
+/// The plugin's side of a library loaded at run time.
+///
+/// A plugin is a package whose five exported functions hand on to `guest_open`, `guest_call`, `guest_take`
+/// and `guest_close`, with a state of its own and one handler:
+///
+///     namespace hello_plugin
+///
+///     struct State { clicks: u64 = 0 }
+///
+///     priv fn on(mut s: State, mut ui: opentui.plugins.Remote, ev: opentui.plugins.PluginEvent) -> Result<(), str> {
+///         match ev {
+///             .Start { .. } => ui.manifest(.{ id: "hello", slots: [.{ name: "bar" }] }),
+///             .Mount { root, .. } => { let _ = ui.text(root, .{ content: "hello" }) },
+///             _ => {},
+///         }
+///         .Ok(())
+///     }
+///
+///     @export("opentui_plugin_abi") pub fn abi() -> u32 { opentui.plugins.PLUGIN_ABI }
+///     @export("opentui_plugin_open") pub fn open() -> u64 { opentui.plugins.guest_open(State {}) }
+///     @export("opentui_plugin_call") pub fn call(h: u64, message: [u8]) -> u64 { opentui.plugins.guest_call(h, message, on) }
+///     @export("opentui_plugin_take") pub fn take(h: u64, mut into: [u8]) -> u64 { opentui.plugins.guest_take<State>(h, mut into) }
+///     @export("opentui_plugin_close") pub fn close(h: u64) -> u32 { opentui.plugins.guest_close<State>(h) }
+///
+/// with `ffi: Ffi { symbols: ["opentui_plugin_*"] }` in its `package.blood`, built by
+/// `blood build hello_plugin --emit cdylib -o hello.so`.
+namespace opentui.plugins
+
+/// A renderable of the plugin's, in one of its mounts. Only the plugin that made it can use it.
+@derive(Copy, Eq, Show)
+pub struct RemoteId {
+    pub mount: u32
+    /// 0 is the box that the slot gave the plugin.
+    pub node: u32
+}
+
+pub struct ManifestSlot {
+    pub name: str
+    /// Kept, hidden, while the slot shows another plugin; otherwise unmounted then.
+    pub keep: bool = false
+}
+
+/// What a plugin says of itself when it starts.
+pub struct Manifest {
+    pub id: str
+    pub version: str = ""
+    pub order: i32 = 0
+    /// Keys pressed anywhere, offered before the focused renderable gets them.
+    pub keys: bool = false
+    /// Mouse events on the plugin's renderables.
+    pub mouse: bool = false
+    /// The app's ticks.
+    pub ticks: bool = false
+    pub slots: Vec<ManifestSlot> = []
+}
+
+priv const WANTS_KEYS: i64 = 1
+priv const WANTS_MOUSE: i64 = 2
+priv const WANTS_TICKS: i64 = 4
+
+pub enum PluginEvent {
+    /// The first event: answer it with `Remote.manifest`. `config` is the app's, for this plugin.
+    Start { config: str, width: u32, height: u32 }
+    /// A slot shows the plugin: fill `root`. An `Err` puts the slot's placeholder there instead.
+    Mount { root: RemoteId, slot: str, data: str }
+    /// The slot has other data.
+    Data { root: RemoteId, slot: str, data: str }
+    /// The mount and everything in it is gone.
+    Unmount { root: RemoteId, slot: str }
+    /// The mount shows, or is hidden and kept.
+    Activate { root: RemoteId }
+    Deactivate { root: RemoteId }
+    /// Call `Remote.handled` to keep a key from the app and the focused renderable.
+    Key { key: opentui.KeyEvent }
+    Input { node: RemoteId, value: str }
+    Change { node: RemoteId, value: str }
+    Submit { node: RemoteId, value: str }
+    Paste { node: RemoteId, text: str }
+    SelectionChanged { node: RemoteId, index: u64 }
+    ItemSelected { node: RemoteId, index: u64 }
+    SliderChange { node: RemoteId, value: f64 }
+    Mouse { node: RemoteId, kind: opentui.MouseKind, button: u8, x: i32, y: i32, modifiers: opentui.MouseModifiers }
+    Focus { node: RemoteId, gained: bool }
+    Resize { width: u32, height: u32 }
+    Tick { elapsed_ms: u64 }
+    /// From the app, by `PluginLoader.send`.
+    Message { name: str, text: str }
+    /// The last event.
+    Stop
+}
+
+/// What a plugin does to its renderables. It has the functions of `opentui.Ui` under the same names; they
+/// are carried out once the handler returns. What is not its own it cannot name.
+pub struct Remote {
+    wire: Wire
+    last: u32 = 0
+}
+
+/// Says what the plugin is; the answer to `PluginEvent.Start`.
+pub fn Remote.manifest(mut r: Remote, m: Manifest) {
+    r.wire.open(OP_MANIFEST)
+    r.wire.text(KEY_NAME, m.id)
+    r.wire.text(KEY_VERSION, m.version)
+    r.wire.int(KEY_ORDER, m.order.to_i64())
+    let wants: i64 = 0
+    if m.keys { wants |= WANTS_KEYS }
+    if m.mouse { wants |= WANTS_MOUSE }
+    if m.ticks { wants |= WANTS_TICKS }
+    r.wire.int(KEY_WANTS, wants)
+    for s in m.slots {
+        r.wire.open(OP_SLOT)
+        r.wire.text(KEY_SLOT, s.name)
+        r.wire.flag(KEY_KEEP, s.keep)
+    }
+}
+
+/// Keeps the key being handled from the app and the focused renderable.
+pub fn Remote.handled(mut r: Remote) { r.wire.open(OP_HANDLED) }
+
+/// Reports an error that does not stop anything.
+pub fn Remote.report(mut r: Remote, message: str) {
+    r.wire.open(OP_REPORT)
+    r.wire.text(KEY_TEXT, message)
+}
+
+/// Sends the app a message of the plugin's own, for `PluginLoader.take_messages`.
+pub fn Remote.send(mut r: Remote, name: str, text: str) {
+    r.wire.open(OP_MESSAGE)
+    r.wire.text(KEY_NAME, name)
+    r.wire.text(KEY_TEXT, text)
+}
+
+priv fn Remote.make(mut r: Remote, parent: RemoteId, kind: i64) -> RemoteId {
+    r.last += 1
+    r.wire.open(OP_CREATE)
+    r.wire.int(KEY_MOUNT, parent.mount.to_i64())
+    r.wire.int(KEY_NODE, r.last.to_i64())
+    r.wire.int(KEY_PARENT, parent.node.to_i64())
+    r.wire.int(KEY_KIND, kind)
+    RemoteId { mount: parent.mount, node: r.last }
+}
+
+priv fn Remote.about(mut r: Remote, op: u16, id: RemoteId) {
+    r.wire.open(op)
+    r.wire.int(KEY_MOUNT, id.mount.to_i64())
+    r.wire.int(KEY_NODE, id.node.to_i64())
+}
+
+pub fn Remote.group(mut r: Remote, parent: RemoteId, layout: opentui.Layout) -> RemoteId {
+    let id = r.make(parent, NODE_GROUP)
+    r.wire.layout(layout)
+    id
+}
+
+pub fn Remote.box(mut r: Remote, parent: RemoteId, options: opentui.BoxOptions) -> RemoteId {
+    let id = r.make(parent, NODE_BOX)
+    r.wire.box(options)
+    id
+}
+
+pub fn Remote.text(mut r: Remote, parent: RemoteId, options: opentui.TextOptions) -> RemoteId {
+    let id = r.make(parent, NODE_TEXT)
+    r.wire.text_options(options)
+    id
+}
+
+pub fn Remote.input(mut r: Remote, parent: RemoteId, options: opentui.InputOptions) -> RemoteId {
+    let id = r.make(parent, NODE_INPUT)
+    r.wire.input(options)
+    id
+}
+
+pub fn Remote.textarea(mut r: Remote, parent: RemoteId, options: opentui.TextareaOptions) -> RemoteId {
+    let id = r.make(parent, NODE_TEXTAREA)
+    r.wire.textarea(options)
+    id
+}
+
+pub fn Remote.select(mut r: Remote, parent: RemoteId, options: opentui.SelectOptions) -> RemoteId {
+    let id = r.make(parent, NODE_SELECT)
+    r.wire.select(options)
+    id
+}
+
+pub fn Remote.tab_select(mut r: Remote, parent: RemoteId, options: opentui.TabSelectOptions) -> RemoteId {
+    let id = r.make(parent, NODE_TAB_SELECT)
+    r.wire.tab_select(options)
+    id
+}
+
+pub fn Remote.slider(mut r: Remote, parent: RemoteId, options: opentui.SliderOptions) -> RemoteId {
+    let id = r.make(parent, NODE_SLIDER)
+    r.wire.slider(options)
+    id
+}
+
+/// Children added to it scroll; there is no `content_of` to go through.
+pub fn Remote.scroll_box(mut r: Remote, parent: RemoteId, options: opentui.ScrollBoxOptions) -> RemoteId {
+    let id = r.make(parent, NODE_SCROLL_BOX)
+    r.wire.scroll_box(options)
+    id
+}
+
+pub fn Remote.ascii_font(mut r: Remote, parent: RemoteId, options: opentui.AsciiFontOptions) -> RemoteId {
+    let id = r.make(parent, NODE_ASCII_FONT)
+    r.wire.ascii_font(options)
+    id
+}
+
+/// `options.theme` stays behind: the app's own colours are used.
+pub fn Remote.code(mut r: Remote, parent: RemoteId, options: opentui.CodeOptions) -> RemoteId {
+    let id = r.make(parent, NODE_CODE)
+    r.wire.code(options)
+    id
+}
+
+pub fn Remote.update_box(mut r: Remote, id: RemoteId, options: opentui.BoxOptions) {
+    r.about(OP_UPDATE, id)
+    r.wire.box(options)
+}
+
+pub fn Remote.update_text(mut r: Remote, id: RemoteId, options: opentui.TextOptions) {
+    r.about(OP_UPDATE, id)
+    r.wire.text_options(options)
+}
+
+pub fn Remote.set_text(mut r: Remote, id: RemoteId, value: str) {
+    r.about(OP_SET, id)
+    r.wire.text(P_TEXT, value)
+}
+
+pub fn Remote.set_spans(mut r: Remote, id: RemoteId, spans: [opentui.Span]) {
+    r.about(OP_SET, id)
+    r.wire.int(P_SPANS, 1)
+    r.wire.spans(spans)
+}
+
+/// Also takes the box the slot gave the plugin, whose layout is the plugin's to choose.
+pub fn Remote.set_layout(mut r: Remote, id: RemoteId, layout: opentui.Layout) {
+    r.about(OP_SET, id)
+    r.wire.int(P_LAYOUT, 1)
+    r.wire.layout(layout)
+}
+
+pub fn Remote.set_visible(mut r: Remote, id: RemoteId, visible: bool) {
+    r.about(OP_SET, id)
+    r.wire.flag(P_VISIBLE, visible)
+}
+
+pub fn Remote.set_opacity(mut r: Remote, id: RemoteId, opacity: f64) {
+    r.about(OP_SET, id)
+    r.wire.real(P_OPACITY, opacity)
+}
+
+pub fn Remote.set_z_index(mut r: Remote, id: RemoteId, z_index: i32) {
+    r.about(OP_SET, id)
+    r.wire.int(P_Z_INDEX, z_index.to_i64())
+}
+
+pub fn Remote.set_translate(mut r: Remote, id: RemoteId, x: i32, y: i32) {
+    r.about(OP_SET, id)
+    r.wire.int(P_TRANSLATE_X, x.to_i64())
+    r.wire.int(P_TRANSLATE_Y, y.to_i64())
+}
+
+pub fn Remote.set_options(mut r: Remote, id: RemoteId, options: [opentui.Choice]) {
+    r.about(OP_SET, id)
+    r.wire.int(P_CHOICES, 1)
+    r.wire.choices(options)
+}
+
+pub fn Remote.set_selected(mut r: Remote, id: RemoteId, index: u64) {
+    r.about(OP_SET, id)
+    r.wire.number(P_SELECTED, index)
+}
+
+pub fn Remote.set_slider(mut r: Remote, id: RemoteId, value: f64) {
+    r.about(OP_SET, id)
+    r.wire.real(P_VALUE, value)
+}
+
+pub fn Remote.set_slider_range(mut r: Remote, id: RemoteId, min: f64, max: f64, viewport_size: f64) {
+    r.about(OP_SET, id)
+    r.wire.real(P_MIN, min)
+    r.wire.real(P_MAX, max)
+    r.wire.real(P_VIEWPORT, viewport_size)
+}
+
+/// Removes a renderable and everything in it. The box the slot gave the plugin stays.
+pub fn Remote.remove(mut r: Remote, id: RemoteId) { r.about(OP_REMOVE, id) }
+
+pub fn Remote.move_to(mut r: Remote, id: RemoteId, at: u64) {
+    r.about(OP_MOVE, id)
+    r.wire.number(KEY_INDEX, at)
+}
+
+pub fn Remote.focus(mut r: Remote, id: RemoteId) { r.about(OP_FOCUS, id) }
+
+pub fn Remote.scroll_to(mut r: Remote, id: RemoteId, top: i32) {
+    r.about(OP_SCROLL, id)
+    r.wire.int(KEY_Y, top.to_i64())
+}
+
+pub fn Remote.scroll_by(mut r: Remote, id: RemoteId, rows: i32) {
+    r.about(OP_SCROLL, id)
+    r.wire.int(KEY_INDEX, rows.to_i64())
+}
+
+/// A plugin between calls.
+pub struct Guest<S: Discard> {
+    state: S
+    remote: Remote
+    /// The names of the slots behind its mounts.
+    slots: Vec<(u32, str)> = []
+}
+
+/// Puts a plugin's state away and returns its handle, 0 if there is no room. For `opentui_plugin_open`.
+pub fn guest_open<S: std.Storable>(move state: S) -> u64 {
+    match std.hot.try_box_new(Guest { state: move state, remote: Remote { wire: Wire.new() } }) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+const KINDS: [opentui.MouseKind; 9] = [.Press, .Release, .Drag, .Move, .ScrollUp, .ScrollDown, .ScrollLeft, .ScrollRight, .Leave]
+
+const MOD_CTRL: i64 = 1
+const MOD_SHIFT: i64 = 2
+const MOD_META: i64 = 4
+const MOD_SUPER: i64 = 8
+const MOD_REPEATED: i64 = 16
+
+priv fn Guest.slot_name<S: std.Storable>(g: Guest<S>, mount: u32) -> str {
+    for s in g.slots { if s.0 == mount { return s.1.clone() } }
+    ""
+}
+
+priv fn event_of<S: std.Storable>(mut g: Guest<S>, r: Record) -> Option<PluginEvent> {
+    let op = r.op
+    let mount = r.small(KEY_MOUNT)
+    let root = RemoteId { mount, node: 0 }
+    let node = RemoteId { mount, node: r.small(KEY_NODE) }
+    if op == OP_START { return .Some(.Start { config: r.text(KEY_CONFIG), width: r.small(KEY_WIDTH), height: r.small(KEY_HEIGHT) }) }
+    if op == OP_MOUNT {
+        g.slots.push((mount, r.text(KEY_SLOT)))
+        return .Some(.Mount { root, slot: r.text(KEY_SLOT), data: r.text(KEY_TEXT) })
+    }
+    if op == OP_DATA { return .Some(.Data { root, slot: g.slot_name(mount), data: r.text(KEY_TEXT) }) }
+    if op == OP_UNMOUNT {
+        let slot = g.slot_name(mount)
+        g.slots.retain { s => s.0 != mount }
+        return .Some(.Unmount { root, slot })
+    }
+    if op == OP_ACTIVATE { return .Some(.Activate(root)) }
+    if op == OP_DEACTIVATE { return .Some(.Deactivate(root)) }
+    if op == OP_KEY {
+        let m = r.int(KEY_MODIFIERS)
+        let base: Option<u32> = if r.has(KEY_INDEX) { .Some(r.small(KEY_INDEX)) } else { .None }
+        return .Some(.Key(opentui.KeyEvent {
+            name: r.text(KEY_NAME), text: r.text(KEY_TEXT), ctrl: (m & MOD_CTRL) != 0, shift: (m & MOD_SHIFT) != 0,
+            meta: (m & MOD_META) != 0, super_key: (m & MOD_SUPER) != 0, repeated: (m & MOD_REPEATED) != 0, base_code: base,
+        }))
+    }
+    if op == OP_INPUT { return .Some(.Input { node, value: r.text(KEY_TEXT) }) }
+    if op == OP_CHANGE { return .Some(.Change { node, value: r.text(KEY_TEXT) }) }
+    if op == OP_SUBMIT { return .Some(.Submit { node, value: r.text(KEY_TEXT) }) }
+    if op == OP_PASTE { return .Some(.Paste { node, text: r.text(KEY_TEXT) }) }
+    if op == OP_SELECTION_CHANGED { return .Some(.SelectionChanged { node, index: r.int(KEY_INDEX).to_u64() }) }
+    if op == OP_ITEM_SELECTED { return .Some(.ItemSelected { node, index: r.int(KEY_INDEX).to_u64() }) }
+    if op == OP_SLIDER_CHANGE { return .Some(.SliderChange { node, value: r.real(KEY_VALUE) }) }
+    if op == OP_MOUSE {
+        let m = r.int(KEY_MODIFIERS)
+        return .Some(.Mouse {
+            node, kind: KINDS[std.num.min(r.small(KEY_KIND), 8).to_u64()], button: r.small(KEY_BUTTON).to_u8(), x: r.int(KEY_X).to_i32(), y: r.int(KEY_Y).to_i32(),
+            modifiers: opentui.MouseModifiers { shift: (m & MOD_SHIFT) != 0, alt: (m & MOD_META) != 0, ctrl: (m & MOD_CTRL) != 0 },
+        })
+    }
+    if op == OP_FOCUS_CHANGED { return .Some(.Focus { node, gained: r.int(KEY_VALUE) != 0 }) }
+    if op == OP_RESIZE { return .Some(.Resize { width: r.small(KEY_WIDTH), height: r.small(KEY_HEIGHT) }) }
+    if op == OP_TICK { return .Some(.Tick(r.int(KEY_MS).to_u64())) }
+    if op == OP_MESSAGE { return .Some(.Message { name: r.text(KEY_NAME), text: r.text(KEY_TEXT) }) }
+    if op == OP_STOP { return .Some(.Stop) }
+    .None
+}
+
+/// Runs the plugin's handler on each event of a message. Returns 0 if the handle or the message is no
+/// good, else 1 and the length of the answer, which `guest_take` hands out. For `opentui_plugin_call`.
+pub fn guest_call<S: std.Storable>(handle: u64, message: [u8], on: fn(mut S, mut Remote, PluginEvent) -> Result<(), str>) -> u64 {
+    let .Some(g) = std.hot.try_box_take<Guest<S>>(handle) else { return 0 }
+    g.remote.wire.clear()
+    let ok = false
+    if read_message(message) is .Ok(records) {
+        ok = true
+        for r in records {
+            let .Some(ev) = event_of(mut g, r) else { continue }
+            let why: Option<str> = match on(mut g.state, mut g.remote, ev) { .Ok(_) => .None, .Err(m) => .Some(m.clone()) }
+            if why is .Some(text) {
+                g.remote.wire.open(OP_FAIL)
+                g.remote.wire.text(KEY_TEXT, text)
+            }
+        }
+    }
+    let n: u64 = if g.remote.wire.is_empty() { 0 } else { g.remote.wire.finish().len }
+    let _ = std.hot.try_box_put(handle, move g)
+    if ok { n + 1 } else { 0 }
+}
+
+/// Copies the last answer out, as much as fits, and returns its length. For `opentui_plugin_take`.
+pub fn guest_take<S: std.Storable>(handle: u64, mut into: [u8]) -> u64 {
+    let .Some(g) = std.hot.try_box_take<Guest<S>>(handle) else { return 0 }
+    let n: u64 = 0
+    if !g.remote.wire.is_empty() {
+        let b = g.remote.wire.bytes.view_of()
+        n = b.len
+        for i in 0..std.num.min(n, into.len) { into[i] = b[i] }
+    }
+    let _ = std.hot.try_box_put(handle, move g)
+    n
+}
+
+/// Drops the plugin's state. Returns 1, or 0 if the handle is no good. For `opentui_plugin_close`.
+pub fn guest_close<S: std.Storable>(handle: u64) -> u32 { if std.hot.try_box_drop<Guest<S>>(handle) { 1 } else { 0 } }

@@ -1,0 +1,630 @@
+/// The options of renderables as fields of a message, both ways. Only what differs from the default is
+/// written. What is not in the original's options (`theme` of `code`) does not cross.
+namespace opentui.plugins
+
+const NODE_GROUP: i64 = 0
+const NODE_BOX: i64 = 1
+const NODE_TEXT: i64 = 2
+const NODE_INPUT: i64 = 3
+const NODE_TEXTAREA: i64 = 4
+const NODE_SELECT: i64 = 5
+const NODE_TAB_SELECT: i64 = 6
+const NODE_SLIDER: i64 = 7
+const NODE_SCROLL_BOX: i64 = 8
+const NODE_ASCII_FONT: i64 = 9
+const NODE_CODE: i64 = 10
+
+// Layout.
+priv const P_WIDTH: u16 = 100
+priv const P_HEIGHT: u16 = 101
+priv const P_MIN_WIDTH: u16 = 102
+priv const P_MIN_HEIGHT: u16 = 103
+priv const P_MAX_WIDTH: u16 = 104
+priv const P_MAX_HEIGHT: u16 = 105
+priv const P_FLEX_BASIS: u16 = 106
+priv const P_FLEX_GROW: u16 = 107
+priv const P_FLEX_SHRINK: u16 = 108
+priv const P_FLEX_DIRECTION: u16 = 109
+priv const P_FLEX_WRAP: u16 = 110
+priv const P_JUSTIFY_CONTENT: u16 = 111
+priv const P_ALIGN_ITEMS: u16 = 112
+priv const P_ALIGN_SELF: u16 = 113
+priv const P_POSITION: u16 = 114
+priv const P_LEFT: u16 = 115
+priv const P_TOP: u16 = 116
+priv const P_RIGHT: u16 = 117
+priv const P_BOTTOM: u16 = 118
+priv const P_MARGIN: u16 = 119
+priv const P_MARGIN_X: u16 = 120
+priv const P_MARGIN_Y: u16 = 121
+priv const P_MARGIN_TOP: u16 = 122
+priv const P_MARGIN_RIGHT: u16 = 123
+priv const P_MARGIN_BOTTOM: u16 = 124
+priv const P_MARGIN_LEFT: u16 = 125
+priv const P_PADDING: u16 = 126
+priv const P_PADDING_X: u16 = 127
+priv const P_PADDING_Y: u16 = 128
+priv const P_PADDING_TOP: u16 = 129
+priv const P_PADDING_RIGHT: u16 = 130
+priv const P_PADDING_BOTTOM: u16 = 131
+priv const P_PADDING_LEFT: u16 = 132
+priv const P_GAP: u16 = 133
+priv const P_ROW_GAP: u16 = 134
+priv const P_COLUMN_GAP: u16 = 135
+priv const P_OVERFLOW: u16 = 136
+
+// Everything else.
+priv const P_ID: u16 = 200
+const P_TEXT: u16 = 201
+priv const P_FG: u16 = 202
+priv const P_BG: u16 = 203
+priv const P_ATTRIBUTES: u16 = 204
+priv const P_WRAP_MODE: u16 = 205
+priv const P_TEXT_ALIGN: u16 = 206
+priv const P_TRUNCATE: u16 = 207
+/// One styled span: text, fg, bg, link and its attributes as a decimal number. Comes once for each.
+const P_SPAN: u16 = 208
+const P_Z_INDEX: u16 = 209
+const P_OPACITY: u16 = 210
+priv const P_SELECTABLE: u16 = 211
+priv const P_SELECTION_BG: u16 = 212
+priv const P_SELECTION_FG: u16 = 213
+priv const P_BORDER: u16 = 214
+priv const P_BORDER_SIDES: u16 = 215
+priv const P_BORDER_STYLE: u16 = 216
+priv const P_BORDER_COLOR: u16 = 217
+priv const P_FOCUSED_BORDER_COLOR: u16 = 218
+priv const P_TITLE: u16 = 219
+priv const P_TITLE_COLOR: u16 = 220
+priv const P_TITLE_ALIGN: u16 = 221
+priv const P_BOTTOM_TITLE: u16 = 222
+priv const P_BOTTOM_TITLE_ALIGN: u16 = 223
+priv const P_NO_FILL: u16 = 224
+priv const P_FOCUSABLE: u16 = 225
+priv const P_PLACEHOLDER: u16 = 226
+priv const P_PLACEHOLDER_COLOR: u16 = 227
+priv const P_MAX_LENGTH: u16 = 228
+priv const P_FOCUSED_BG: u16 = 229
+priv const P_FOCUSED_FG: u16 = 230
+/// One entry of a select: name, description and value. Comes once for each.
+const P_CHOICE: u16 = 231
+const P_SELECTED: u16 = 232
+priv const P_SELECTED_BG: u16 = 233
+priv const P_SELECTED_FG: u16 = 234
+priv const P_DESCRIPTION_COLOR: u16 = 235
+priv const P_SELECTED_DESCRIPTION_COLOR: u16 = 236
+priv const P_SCROLL_INDICATOR: u16 = 237
+priv const P_WRAP_SELECTION: u16 = 238
+priv const P_HIDE_DESCRIPTION: u16 = 239
+priv const P_HIDE_INDICATOR: u16 = 240
+priv const P_ITEM_SPACING: u16 = 241
+priv const P_FAST_SCROLL_STEP: u16 = 242
+priv const P_TAB_WIDTH: u16 = 243
+priv const P_HIDE_ARROWS: u16 = 244
+priv const P_HIDE_UNDERLINE: u16 = 245
+priv const P_VERTICAL: u16 = 246
+const P_VALUE: u16 = 247
+const P_MIN: u16 = 248
+const P_MAX: u16 = 249
+const P_VIEWPORT: u16 = 250
+priv const P_STICKY_START: u16 = 251
+priv const P_FONT: u16 = 252
+priv const P_COLORS: u16 = 253
+priv const P_FILETYPE: u16 = 254
+priv const P_LINE_NUMBERS: u16 = 255
+
+// What only `OP_SET` takes.
+const P_VISIBLE: u16 = 300
+const P_TRANSLATE_X: u16 = 301
+const P_TRANSLATE_Y: u16 = 302
+/// There is a whole new layout in the record, perhaps one of defaults only.
+const P_LAYOUT: u16 = 303
+/// There are new spans in the record, perhaps none.
+const P_SPANS: u16 = 304
+/// There are new choices in the record, perhaps none.
+const P_CHOICES: u16 = 305
+
+// Writers that leave defaults out.
+priv fn Wire.word(mut w: Wire, key: u16, value: str) { if value.len() > 0 { w.text(key, value) } }
+priv fn Wire.on(mut w: Wire, key: u16, value: bool) { if value { w.int(key, 1) } }
+priv fn Wire.count(mut w: Wire, key: u16, value: i64, other: i64) { if value != other { w.int(key, value) } }
+priv fn Wire.measure(mut w: Wire, key: u16, value: opentui.Size) { if !(value is .Auto) { w.size(key, value) } }
+priv fn Wire.share(mut w: Wire, key: u16, value: f64, other: f64) { if value != other { w.real(key, value) } }
+
+// Readers that change `into` only when the field is there.
+priv fn Record.word(r: Record, key: u16, mut into: str) { if r.has(key) { into = r.text(key) } }
+priv fn Record.on(r: Record, key: u16, mut into: bool) { if r.int(key) != 0 { into = true } }
+priv fn Record.off(r: Record, key: u16, mut into: bool) { if r.int(key) != 0 { into = false } }
+/// Numbers of cells. What is far out of range is brought near, so that no sum of them overflows.
+priv fn Record.cells(r: Record, key: u16, mut into: i32) { into = std.num.clamp(r.int(key, into.to_i64()), -1_000_001, 1_000_000).to_i32() }
+priv fn Record.measure(r: Record, key: u16, mut into: opentui.Size) {
+    for f in r.fields { if f.key == key { into = f.size } }
+}
+priv fn Record.share(r: Record, key: u16, mut into: f64) { into = r.real(key, into) }
+
+fn Wire.layout(mut w: Wire, l: opentui.Layout) {
+    w.measure(P_WIDTH, l.width)
+    w.measure(P_HEIGHT, l.height)
+    w.measure(P_MIN_WIDTH, l.min_width)
+    w.measure(P_MIN_HEIGHT, l.min_height)
+    w.measure(P_MAX_WIDTH, l.max_width)
+    w.measure(P_MAX_HEIGHT, l.max_height)
+    w.measure(P_FLEX_BASIS, l.flex_basis)
+    w.share(P_FLEX_GROW, l.flex_grow, 0.0)
+    w.share(P_FLEX_SHRINK, l.flex_shrink, -1.0)
+    w.count(P_FLEX_DIRECTION, match l.flex_direction { .Column => 0, .Row => 1, .RowReverse => 2, .ColumnReverse => 3 }, 0)
+    w.count(P_FLEX_WRAP, match l.flex_wrap { .NoWrap => 0, .Wrap => 1, .WrapReverse => 2 }, 0)
+    w.count(P_JUSTIFY_CONTENT, match l.justify_content { .FlexStart => 0, .Center => 1, .FlexEnd => 2, .SpaceBetween => 3, .SpaceAround => 4, .SpaceEvenly => 5 }, 0)
+    w.count(P_ALIGN_ITEMS, align_number(l.align_items), 1)
+    w.count(P_ALIGN_SELF, align_number(l.align_self), 0)
+    w.on(P_POSITION, l.position == opentui.Position.Absolute)
+    w.measure(P_LEFT, l.left)
+    w.measure(P_TOP, l.top)
+    w.measure(P_RIGHT, l.right)
+    w.measure(P_BOTTOM, l.bottom)
+    let unset = opentui.UNSET.to_i64()
+    w.count(P_MARGIN, l.margin.to_i64(), 0)
+    w.count(P_MARGIN_X, l.margin_x.to_i64(), unset)
+    w.count(P_MARGIN_Y, l.margin_y.to_i64(), unset)
+    w.count(P_MARGIN_TOP, l.margin_top.to_i64(), unset)
+    w.count(P_MARGIN_RIGHT, l.margin_right.to_i64(), unset)
+    w.count(P_MARGIN_BOTTOM, l.margin_bottom.to_i64(), unset)
+    w.count(P_MARGIN_LEFT, l.margin_left.to_i64(), unset)
+    w.count(P_PADDING, l.padding.to_i64(), 0)
+    w.count(P_PADDING_X, l.padding_x.to_i64(), unset)
+    w.count(P_PADDING_Y, l.padding_y.to_i64(), unset)
+    w.count(P_PADDING_TOP, l.padding_top.to_i64(), unset)
+    w.count(P_PADDING_RIGHT, l.padding_right.to_i64(), unset)
+    w.count(P_PADDING_BOTTOM, l.padding_bottom.to_i64(), unset)
+    w.count(P_PADDING_LEFT, l.padding_left.to_i64(), unset)
+    w.count(P_GAP, l.gap.to_i64(), 0)
+    w.count(P_ROW_GAP, l.row_gap.to_i64(), unset)
+    w.count(P_COLUMN_GAP, l.column_gap.to_i64(), unset)
+    w.on(P_OVERFLOW, l.overflow == opentui.Overflow.Hidden)
+}
+
+priv fn align_number(a: opentui.Align) -> i64 { match a { .Auto => 0, .Stretch => 1, .FlexStart => 2, .Center => 3, .FlexEnd => 4 } }
+
+priv fn align_from(n: i64) -> opentui.Align {
+    if n == 1 { .Stretch } else if n == 2 { .FlexStart } else if n == 3 { .Center } else if n == 4 { .FlexEnd } else { .Auto }
+}
+
+fn Record.layout(r: Record) -> opentui.Layout {
+    let l = opentui.Layout {}
+    r.measure(P_WIDTH, mut l.width)
+    r.measure(P_HEIGHT, mut l.height)
+    r.measure(P_MIN_WIDTH, mut l.min_width)
+    r.measure(P_MIN_HEIGHT, mut l.min_height)
+    r.measure(P_MAX_WIDTH, mut l.max_width)
+    r.measure(P_MAX_HEIGHT, mut l.max_height)
+    r.measure(P_FLEX_BASIS, mut l.flex_basis)
+    r.share(P_FLEX_GROW, mut l.flex_grow)
+    r.share(P_FLEX_SHRINK, mut l.flex_shrink)
+    let n = r.int(P_FLEX_DIRECTION)
+    l.flex_direction = if n == 1 { .Row } else if n == 2 { .RowReverse } else if n == 3 { .ColumnReverse } else { .Column }
+    n = r.int(P_FLEX_WRAP)
+    l.flex_wrap = if n == 1 { .Wrap } else if n == 2 { .WrapReverse } else { .NoWrap }
+    n = r.int(P_JUSTIFY_CONTENT)
+    l.justify_content = if n == 1 { .Center } else if n == 2 { .FlexEnd } else if n == 3 { .SpaceBetween } else if n == 4 { .SpaceAround } else if n == 5 { .SpaceEvenly } else { .FlexStart }
+    l.align_items = align_from(r.int(P_ALIGN_ITEMS, 1))
+    l.align_self = align_from(r.int(P_ALIGN_SELF))
+    if r.int(P_POSITION) == 1 { l.position = .Absolute }
+    r.measure(P_LEFT, mut l.left)
+    r.measure(P_TOP, mut l.top)
+    r.measure(P_RIGHT, mut l.right)
+    r.measure(P_BOTTOM, mut l.bottom)
+    r.cells(P_MARGIN, mut l.margin)
+    r.cells(P_MARGIN_X, mut l.margin_x)
+    r.cells(P_MARGIN_Y, mut l.margin_y)
+    r.cells(P_MARGIN_TOP, mut l.margin_top)
+    r.cells(P_MARGIN_RIGHT, mut l.margin_right)
+    r.cells(P_MARGIN_BOTTOM, mut l.margin_bottom)
+    r.cells(P_MARGIN_LEFT, mut l.margin_left)
+    r.cells(P_PADDING, mut l.padding)
+    r.cells(P_PADDING_X, mut l.padding_x)
+    r.cells(P_PADDING_Y, mut l.padding_y)
+    r.cells(P_PADDING_TOP, mut l.padding_top)
+    r.cells(P_PADDING_RIGHT, mut l.padding_right)
+    r.cells(P_PADDING_BOTTOM, mut l.padding_bottom)
+    r.cells(P_PADDING_LEFT, mut l.padding_left)
+    r.cells(P_GAP, mut l.gap)
+    r.cells(P_ROW_GAP, mut l.row_gap)
+    r.cells(P_COLUMN_GAP, mut l.column_gap)
+    if r.int(P_OVERFLOW) == 1 { l.overflow = .Hidden }
+    l
+}
+
+priv fn style_number(s: opentui.BorderStyle) -> i64 { match s { .Unset => 0, .Single => 1, .Double => 2, .Rounded => 3, .Heavy => 4 } }
+priv fn style_from(n: i64) -> opentui.BorderStyle {
+    if n == 1 { .Single } else if n == 2 { .Double } else if n == 3 { .Rounded } else if n == 4 { .Heavy } else { .Unset }
+}
+priv fn text_align_number(a: opentui.TextAlign) -> i64 { match a { .Left => 0, .Center => 1, .Right => 2 } }
+priv fn text_align_from(n: i64) -> opentui.TextAlign { if n == 1 { .Center } else if n == 2 { .Right } else { .Left } }
+priv fn wrap_number(m: opentui.WrapMode) -> i64 { match m { .None => 0, .Char => 1, .Word => 2 } }
+priv fn wrap_from(n: i64) -> opentui.WrapMode { if n == 0 { .None } else if n == 1 { .Char } else { .Word } }
+
+fn Wire.box(mut w: Wire, o: opentui.BoxOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_BG, o.background_color)
+    w.on(P_BORDER, o.border)
+    let sides: i64 = 0
+    if o.border_top { sides |= 1 }
+    if o.border_right { sides |= 2 }
+    if o.border_bottom { sides |= 4 }
+    if o.border_left { sides |= 8 }
+    w.count(P_BORDER_SIDES, sides, 0)
+    w.count(P_BORDER_STYLE, style_number(o.border_style), 0)
+    w.word(P_BORDER_COLOR, o.border_color)
+    w.word(P_FOCUSED_BORDER_COLOR, o.focused_border_color)
+    w.word(P_TITLE, o.title)
+    w.word(P_TITLE_COLOR, o.title_color)
+    w.count(P_TITLE_ALIGN, text_align_number(o.title_alignment), 0)
+    w.word(P_BOTTOM_TITLE, o.bottom_title)
+    w.count(P_BOTTOM_TITLE_ALIGN, text_align_number(o.bottom_title_alignment), 0)
+    w.on(P_NO_FILL, !o.should_fill)
+    w.on(P_FOCUSABLE, o.focusable)
+    w.count(P_Z_INDEX, o.z_index.to_i64(), 0)
+    w.share(P_OPACITY, o.opacity, 1.0)
+}
+
+fn Record.box(r: Record) -> opentui.BoxOptions {
+    let o = opentui.BoxOptions { layout: r.layout() }
+    r.word(P_ID, mut o.id)
+    r.word(P_BG, mut o.background_color)
+    r.on(P_BORDER, mut o.border)
+    let sides = r.int(P_BORDER_SIDES)
+    o.border_top = (sides & 1) != 0
+    o.border_right = (sides & 2) != 0
+    o.border_bottom = (sides & 4) != 0
+    o.border_left = (sides & 8) != 0
+    o.border_style = style_from(r.int(P_BORDER_STYLE))
+    r.word(P_BORDER_COLOR, mut o.border_color)
+    r.word(P_FOCUSED_BORDER_COLOR, mut o.focused_border_color)
+    r.word(P_TITLE, mut o.title)
+    r.word(P_TITLE_COLOR, mut o.title_color)
+    o.title_alignment = text_align_from(r.int(P_TITLE_ALIGN))
+    r.word(P_BOTTOM_TITLE, mut o.bottom_title)
+    o.bottom_title_alignment = text_align_from(r.int(P_BOTTOM_TITLE_ALIGN))
+    r.off(P_NO_FILL, mut o.should_fill)
+    r.on(P_FOCUSABLE, mut o.focusable)
+    r.cells(P_Z_INDEX, mut o.z_index)
+    r.share(P_OPACITY, mut o.opacity)
+    o
+}
+
+fn Wire.spans(mut w: Wire, spans: [opentui.Span]) {
+    for s in spans { w.list(P_SPAN, [s.text.clone(), s.fg.clone(), s.bg.clone(), s.link.clone(), "${s.attrs}"]) }
+}
+
+priv fn part(list: Vec<str>, i: u64) -> str { if i < list.len() { list[i].clone() } else { "" } }
+
+priv fn decimal(text: str) -> u16 {
+    let out: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' || out > 6553 { return 0 }
+        out = out * 10 + (c - '0').to_u32()
+    }
+    if out > 65535 { 0 } else { out.to_u16() }
+}
+
+fn Record.spans(r: Record) -> Vec<opentui.Span> {
+    let out: Vec<opentui.Span> = []
+    for f in r.fields {
+        if f.key != P_SPAN { continue }
+        out.push(opentui.Span { text: part(f.list, 0), fg: part(f.list, 1), bg: part(f.list, 2), link: part(f.list, 3), attrs: decimal(part(f.list, 4)) })
+    }
+    out
+}
+
+priv fn Wire.selection(mut w: Wire, selectable: bool, bg: str, fg: str) {
+    if !selectable { w.int(P_SELECTABLE, 0) }
+    w.word(P_SELECTION_BG, bg)
+    w.word(P_SELECTION_FG, fg)
+}
+
+priv fn Record.selection(r: Record, mut selectable: bool, mut bg: str, mut fg: str) {
+    selectable = r.int(P_SELECTABLE, 1) != 0
+    r.word(P_SELECTION_BG, mut bg)
+    r.word(P_SELECTION_FG, mut fg)
+}
+
+fn Wire.text_options(mut w: Wire, o: opentui.TextOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_TEXT, o.content)
+    w.spans(o.spans)
+    w.word(P_FG, o.fg)
+    w.word(P_BG, o.bg)
+    w.count(P_ATTRIBUTES, o.attributes.to_i64(), 0)
+    w.count(P_WRAP_MODE, wrap_number(o.wrap_mode), 2)
+    w.count(P_TEXT_ALIGN, text_align_number(o.text_align), 0)
+    w.on(P_TRUNCATE, o.truncate)
+    w.count(P_Z_INDEX, o.z_index.to_i64(), 0)
+    w.share(P_OPACITY, o.opacity, 1.0)
+    w.selection(o.selectable, o.selection_bg, o.selection_fg)
+}
+
+fn Record.text_options(r: Record) -> opentui.TextOptions {
+    let o = opentui.TextOptions { layout: r.layout(), spans: r.spans() }
+    r.word(P_ID, mut o.id)
+    r.word(P_TEXT, mut o.content)
+    r.word(P_FG, mut o.fg)
+    r.word(P_BG, mut o.bg)
+    o.attributes = (r.int(P_ATTRIBUTES) & 0xffff).to_u16()
+    o.wrap_mode = wrap_from(r.int(P_WRAP_MODE, 2))
+    o.text_align = text_align_from(r.int(P_TEXT_ALIGN))
+    r.on(P_TRUNCATE, mut o.truncate)
+    r.cells(P_Z_INDEX, mut o.z_index)
+    r.share(P_OPACITY, mut o.opacity)
+    r.selection(mut o.selectable, mut o.selection_bg, mut o.selection_fg)
+    o
+}
+
+fn Wire.input(mut w: Wire, o: opentui.InputOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_TEXT, o.value)
+    w.word(P_PLACEHOLDER, o.placeholder)
+    w.count(P_MAX_LENGTH, o.max_length.to_i64(), 1000)
+    w.word(P_BG, o.background_color)
+    w.word(P_FG, o.text_color)
+    w.word(P_FOCUSED_BG, o.focused_background_color)
+    w.word(P_FOCUSED_FG, o.focused_text_color)
+    w.word(P_PLACEHOLDER_COLOR, o.placeholder_color)
+    w.selection(o.selectable, o.selection_bg, o.selection_fg)
+}
+
+fn Record.input(r: Record) -> opentui.InputOptions {
+    let o = opentui.InputOptions { layout: r.layout() }
+    r.word(P_ID, mut o.id)
+    r.word(P_TEXT, mut o.value)
+    r.word(P_PLACEHOLDER, mut o.placeholder)
+    o.max_length = std.num.max(r.int(P_MAX_LENGTH, 1000), 0).to_u64()
+    r.word(P_BG, mut o.background_color)
+    r.word(P_FG, mut o.text_color)
+    r.word(P_FOCUSED_BG, mut o.focused_background_color)
+    r.word(P_FOCUSED_FG, mut o.focused_text_color)
+    r.word(P_PLACEHOLDER_COLOR, mut o.placeholder_color)
+    r.selection(mut o.selectable, mut o.selection_bg, mut o.selection_fg)
+    o
+}
+
+fn Wire.textarea(mut w: Wire, o: opentui.TextareaOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_TEXT, o.initial_value)
+    w.word(P_PLACEHOLDER, o.placeholder)
+    w.count(P_WRAP_MODE, wrap_number(o.wrap_mode), 2)
+    w.word(P_BG, o.background_color)
+    w.word(P_FG, o.text_color)
+    w.word(P_FOCUSED_BG, o.focused_background_color)
+    w.word(P_FOCUSED_FG, o.focused_text_color)
+    w.word(P_PLACEHOLDER_COLOR, o.placeholder_color)
+    w.selection(o.selectable, o.selection_bg, o.selection_fg)
+}
+
+fn Record.textarea(r: Record) -> opentui.TextareaOptions {
+    let o = opentui.TextareaOptions { layout: r.layout() }
+    r.word(P_ID, mut o.id)
+    r.word(P_TEXT, mut o.initial_value)
+    r.word(P_PLACEHOLDER, mut o.placeholder)
+    o.wrap_mode = wrap_from(r.int(P_WRAP_MODE, 2))
+    r.word(P_BG, mut o.background_color)
+    r.word(P_FG, mut o.text_color)
+    r.word(P_FOCUSED_BG, mut o.focused_background_color)
+    r.word(P_FOCUSED_FG, mut o.focused_text_color)
+    r.word(P_PLACEHOLDER_COLOR, mut o.placeholder_color)
+    r.selection(mut o.selectable, mut o.selection_bg, mut o.selection_fg)
+    o
+}
+
+fn Wire.choices(mut w: Wire, choices: [opentui.Choice]) {
+    for c in choices { w.list(P_CHOICE, [c.name.clone(), c.description.clone(), c.value.clone()]) }
+}
+
+fn Record.choices(r: Record) -> Vec<opentui.Choice> {
+    let out: Vec<opentui.Choice> = []
+    for f in r.fields {
+        if f.key == P_CHOICE { out.push(opentui.Choice { name: part(f.list, 0), description: part(f.list, 1), value: part(f.list, 2) }) }
+    }
+    out
+}
+
+fn Wire.select(mut w: Wire, o: opentui.SelectOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.choices(o.options)
+    w.count(P_SELECTED, o.selected_index.to_i64(), 0)
+    w.word(P_BG, o.background_color)
+    w.word(P_FG, o.text_color)
+    w.word(P_FOCUSED_BG, o.focused_background_color)
+    w.word(P_FOCUSED_FG, o.focused_text_color)
+    w.word(P_SELECTED_BG, o.selected_background_color)
+    w.word(P_SELECTED_FG, o.selected_text_color)
+    w.word(P_DESCRIPTION_COLOR, o.description_color)
+    w.word(P_SELECTED_DESCRIPTION_COLOR, o.selected_description_color)
+    w.on(P_SCROLL_INDICATOR, o.show_scroll_indicator)
+    w.on(P_WRAP_SELECTION, o.wrap_selection)
+    w.on(P_HIDE_DESCRIPTION, !o.show_description)
+    w.on(P_HIDE_INDICATOR, !o.show_selection_indicator)
+    w.count(P_ITEM_SPACING, o.item_spacing.to_i64(), 0)
+    w.count(P_FAST_SCROLL_STEP, o.fast_scroll_step.to_i64(), 5)
+}
+
+fn Record.select(r: Record) -> opentui.SelectOptions {
+    let o = opentui.SelectOptions { layout: r.layout(), options: r.choices(), selected_index: r.small(P_SELECTED).to_u64() }
+    r.word(P_ID, mut o.id)
+    r.word(P_BG, mut o.background_color)
+    r.word(P_FG, mut o.text_color)
+    r.word(P_FOCUSED_BG, mut o.focused_background_color)
+    r.word(P_FOCUSED_FG, mut o.focused_text_color)
+    r.word(P_SELECTED_BG, mut o.selected_background_color)
+    r.word(P_SELECTED_FG, mut o.selected_text_color)
+    r.word(P_DESCRIPTION_COLOR, mut o.description_color)
+    r.word(P_SELECTED_DESCRIPTION_COLOR, mut o.selected_description_color)
+    r.on(P_SCROLL_INDICATOR, mut o.show_scroll_indicator)
+    r.on(P_WRAP_SELECTION, mut o.wrap_selection)
+    r.off(P_HIDE_DESCRIPTION, mut o.show_description)
+    r.off(P_HIDE_INDICATOR, mut o.show_selection_indicator)
+    r.cells(P_ITEM_SPACING, mut o.item_spacing)
+    o.fast_scroll_step = r.small(P_FAST_SCROLL_STEP, 5).to_u64()
+    o
+}
+
+fn Wire.tab_select(mut w: Wire, o: opentui.TabSelectOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.choices(o.options)
+    w.count(P_TAB_WIDTH, o.tab_width.to_i64(), 20)
+    w.word(P_BG, o.background_color)
+    w.word(P_FG, o.text_color)
+    w.word(P_FOCUSED_BG, o.focused_background_color)
+    w.word(P_FOCUSED_FG, o.focused_text_color)
+    w.word(P_SELECTED_BG, o.selected_background_color)
+    w.word(P_SELECTED_FG, o.selected_text_color)
+    w.word(P_SELECTED_DESCRIPTION_COLOR, o.selected_description_color)
+    w.on(P_HIDE_ARROWS, !o.show_scroll_arrows)
+    w.on(P_HIDE_DESCRIPTION, !o.show_description)
+    w.on(P_HIDE_UNDERLINE, !o.show_underline)
+    w.on(P_WRAP_SELECTION, o.wrap_selection)
+}
+
+fn Record.tab_select(r: Record) -> opentui.TabSelectOptions {
+    let o = opentui.TabSelectOptions { layout: r.layout(), options: r.choices() }
+    r.word(P_ID, mut o.id)
+    r.cells(P_TAB_WIDTH, mut o.tab_width)
+    r.word(P_BG, mut o.background_color)
+    r.word(P_FG, mut o.text_color)
+    r.word(P_FOCUSED_BG, mut o.focused_background_color)
+    r.word(P_FOCUSED_FG, mut o.focused_text_color)
+    r.word(P_SELECTED_BG, mut o.selected_background_color)
+    r.word(P_SELECTED_FG, mut o.selected_text_color)
+    r.word(P_SELECTED_DESCRIPTION_COLOR, mut o.selected_description_color)
+    r.off(P_HIDE_ARROWS, mut o.show_scroll_arrows)
+    r.off(P_HIDE_DESCRIPTION, mut o.show_description)
+    r.off(P_HIDE_UNDERLINE, mut o.show_underline)
+    r.on(P_WRAP_SELECTION, mut o.wrap_selection)
+    o
+}
+
+fn Wire.slider(mut w: Wire, o: opentui.SliderOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.on(P_VERTICAL, o.orientation == opentui.Orientation.Vertical)
+    w.share(P_VALUE, o.value, 0.0)
+    w.share(P_MIN, o.min, 0.0)
+    w.share(P_MAX, o.max, 100.0)
+    w.share(P_VIEWPORT, o.viewport_size, 0.0)
+    w.word(P_BG, o.background_color)
+    w.word(P_FG, o.foreground_color)
+}
+
+fn Record.slider(r: Record) -> opentui.SliderOptions {
+    let o = opentui.SliderOptions { layout: r.layout() }
+    r.word(P_ID, mut o.id)
+    if r.int(P_VERTICAL) != 0 { o.orientation = .Vertical }
+    r.share(P_VALUE, mut o.value)
+    r.share(P_MIN, mut o.min)
+    r.share(P_MAX, mut o.max)
+    r.share(P_VIEWPORT, mut o.viewport_size)
+    r.word(P_BG, mut o.background_color)
+    r.word(P_FG, mut o.foreground_color)
+    o
+}
+
+fn Wire.scroll_box(mut w: Wire, o: opentui.ScrollBoxOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_BG, o.background_color)
+    w.on(P_BORDER, o.border)
+    w.count(P_BORDER_STYLE, style_number(o.border_style), 0)
+    w.word(P_BORDER_COLOR, o.border_color)
+    w.word(P_FOCUSED_BORDER_COLOR, o.focused_border_color)
+    w.word(P_TITLE, o.title)
+    w.count(P_STICKY_START, match o.sticky_start { .Off => 0, .Top => 1, .Bottom => 2 }, 0)
+}
+
+fn Record.scroll_box(r: Record) -> opentui.ScrollBoxOptions {
+    let o = opentui.ScrollBoxOptions { layout: r.layout(), border_style: style_from(r.int(P_BORDER_STYLE)) }
+    r.word(P_ID, mut o.id)
+    r.word(P_BG, mut o.background_color)
+    r.on(P_BORDER, mut o.border)
+    r.word(P_BORDER_COLOR, mut o.border_color)
+    r.word(P_FOCUSED_BORDER_COLOR, mut o.focused_border_color)
+    r.word(P_TITLE, mut o.title)
+    let n = r.int(P_STICKY_START)
+    o.sticky_start = if n == 1 { .Top } else if n == 2 { .Bottom } else { .Off }
+    o
+}
+
+priv fn font_number(f: opentui.Font) -> i64 {
+    match f { .Tiny => 0, .Block => 1, .Shade => 2, .Slick => 3, .Huge => 4, .Grid => 5, .Pallet => 6 }
+}
+
+fn Wire.ascii_font(mut w: Wire, o: opentui.AsciiFontOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_TEXT, o.text)
+    w.count(P_FONT, font_number(o.font), 0)
+    w.word(P_FG, o.color)
+    if o.colors.len() > 0 { w.list(P_COLORS, o.colors) }
+    w.word(P_BG, o.background_color)
+    w.selection(o.selectable, o.selection_bg, o.selection_fg)
+}
+
+fn Record.ascii_font(r: Record) -> opentui.AsciiFontOptions {
+    let o = opentui.AsciiFontOptions { layout: r.layout() }
+    r.word(P_ID, mut o.id)
+    r.word(P_TEXT, mut o.text)
+    let n = r.int(P_FONT)
+    o.font = if n == 1 { .Block } else if n == 2 { .Shade } else if n == 3 { .Slick } else if n == 4 { .Huge } else if n == 5 { .Grid } else if n == 6 { .Pallet } else { .Tiny }
+    r.word(P_FG, mut o.color)
+    for f in r.fields { if f.key == P_COLORS { o.colors = f.list.clone() } }
+    r.word(P_BG, mut o.background_color)
+    r.selection(mut o.selectable, mut o.selection_bg, mut o.selection_fg)
+    o
+}
+
+fn Wire.code(mut w: Wire, o: opentui.CodeOptions) {
+    w.layout(o.layout)
+    w.word(P_ID, o.id)
+    w.word(P_TEXT, o.content)
+    w.word(P_FILETYPE, o.filetype)
+    w.count(P_WRAP_MODE, wrap_number(o.wrap_mode), 0)
+    w.on(P_LINE_NUMBERS, o.line_numbers)
+    w.word(P_FG, o.fg)
+    w.word(P_BG, o.background_color)
+    w.selection(o.selectable, o.selection_bg, o.selection_fg)
+}
+
+fn Record.code(r: Record) -> opentui.CodeOptions {
+    let o = opentui.CodeOptions { layout: r.layout(), wrap_mode: wrap_from(r.int(P_WRAP_MODE, 0)) }
+    r.word(P_ID, mut o.id)
+    r.word(P_TEXT, mut o.content)
+    r.word(P_FILETYPE, mut o.filetype)
+    r.on(P_LINE_NUMBERS, mut o.line_numbers)
+    r.word(P_FG, mut o.fg)
+    r.word(P_BG, mut o.background_color)
+    r.selection(mut o.selectable, mut o.selection_bg, mut o.selection_fg)
+    o
+}
+
+/// Makes the renderable a `OP_CREATE` record describes, or `None` for a kind this version lacks.
+fn Record.create(r: Record, mut ui: opentui.Ui, parent: opentui.NodeId) -> Option<opentui.NodeId> {
+    let kind = r.int(KEY_KIND, -1)
+    let node = if kind == NODE_GROUP { ui.group(parent, r.layout()) }
+        else if kind == NODE_BOX { ui.box(parent, r.box()) }
+        else if kind == NODE_TEXT { ui.text(parent, r.text_options()) }
+        else if kind == NODE_INPUT { ui.input(parent, r.input()) }
+        else if kind == NODE_TEXTAREA { ui.textarea(parent, r.textarea()) }
+        else if kind == NODE_SELECT { ui.select(parent, r.select()) }
+        else if kind == NODE_TAB_SELECT { ui.tab_select(parent, r.tab_select()) }
+        else if kind == NODE_SLIDER { ui.slider(parent, r.slider()) }
+        else if kind == NODE_SCROLL_BOX { ui.scroll_box(parent, r.scroll_box()) }
+        else if kind == NODE_ASCII_FONT { ui.ascii_font(parent, r.ascii_font()) }
+        else if kind == NODE_CODE { ui.code(parent, r.code()) }
+        else { return .None }
+    .Some(node)
+}

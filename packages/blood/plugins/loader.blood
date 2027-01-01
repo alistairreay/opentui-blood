@@ -1,0 +1,733 @@
+/// Plugins loaded from shared libraries while the app runs: what Bun's `import()` and OpenTUI's
+/// `runtime-plugin` do for the original.
+///
+/// A library exports five C functions (`opentui_plugin.h`) and trades messages with the app, so it may be
+/// built by another version of Blood, or written in C, Rust or Zig. It never touches the app's `Ui`: it
+/// asks for changes to its own renderables, which the loader checks and makes. A Blood plugin that traps
+/// loses its place on the screen, and the app goes on.
+///
+/// Loading a library still runs its code with all the rights of the app. Load only what you trust.
+namespace opentui.plugins
+
+/// The dynamic linker, and calls to what it found. An app provides it beside `std.Unsafe`:
+/// `provide { std.Unsafe, opentui.Live, opentui.plugins.Live }`.
+pub extern service PluginSys {
+    priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn dlclose(library: u64) -> i32 = "dlclose";
+    priv fn dlerror() -> Option<std.ffi.CStr> = "dlerror";
+    priv fn mkstemp(@ptr mut template: [u8]) -> i32 fails { std.os.Errno } = "mkstemp";
+    priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn unlink(path: std.ffi.CStr) -> i32 = "unlink";
+
+    @indirect priv fn call_abi(at: u64) -> u32;
+    @indirect priv fn call_open(at: u64) -> u64;
+    @indirect priv fn call_message(at: u64, handle: u64, message: [u8]) -> u64;
+    @indirect priv fn call_take(at: u64, handle: u64, mut into: [u8]) -> u64;
+    @indirect priv fn call_close(at: u64, handle: u64) -> u32;
+    @indirect priv fn call_trap_code(at: u64) -> i32;
+    @indirect priv fn call_trap_text(at: u64) -> Option<std.ffi.CStr>;
+}
+
+/// What an app that loads plugins needs beside `opentui.Live` and `std.Unsafe`.
+pub layer Live = { PluginSys }
+
+priv const RTLD_NOW: i32 = 2
+
+pub struct LoadOptions {
+    /// Handed to the plugin when it starts, for it to make sense of.
+    pub config: str = ""
+    /// In place of the plugin's own.
+    pub order: Option<i32> = Option<i32>.None
+    /// Loads a private copy of the file, so that it can be built again, and loaded again, while it runs.
+    pub copy: bool = true
+    /// Where that copy is made; it is deleted as soon as it is open.
+    pub copy_dir: str = "/tmp"
+    /// Takes the code out of memory on unload. Off, because a library with a runtime of its own (Blood's
+    /// among them) has the system call it back when a thread that used it ends. Turn it on only if no such
+    /// thread ends before the program does.
+    pub unmap: bool = false
+}
+
+/// A message from a plugin to the app (`Remote.send`).
+pub struct PluginMessage {
+    pub plugin_id: str
+    pub name: str
+    pub text: str
+}
+
+/// What a loaded plugin has made in one box.
+priv struct LoadedMount {
+    number: u32
+    box: opentui.NodeId
+    nodes: Map<u32, opentui.NodeId>
+    data_revision: u64
+    active: bool
+}
+
+priv struct Entries {
+    call: u64
+    take: u64
+    close: u64
+    /// `blood_last_trap_code` and `blood_last_trap_msg`, 0 in a library without them.
+    trap_code: u64
+    trap_text: u64
+}
+
+priv struct Loaded {
+    id: str
+    version: str
+    path: str
+    options: LoadOptions
+    library: u64
+    entries: Entries
+    handle: u64
+    serial: u64 = 0
+    order: i32 = 0
+    wants: i64 = 0
+    slots: Vec<(str, bool)> = []
+    mounts: Vec<LoadedMount> = []
+    /// Whose each renderable is: the mount and the plugin's own number, by node.
+    owners: Map<u64, (u32, u32)>
+    crashed: bool = false
+}
+
+/// The libraries an app has loaded. End it with `close`.
+pub struct PluginLoader {
+    plugins: Vec<Loaded> = []
+    messages: Vec<PluginMessage> = []
+    seen_mounts: u64 = 0
+    seen_plugins: u64 = 0
+}
+
+pub fn PluginLoader.new() -> PluginLoader { PluginLoader {} }
+
+/// For a registry whose slots hand out text.
+pub fn as_text(move data: str) -> str { data }
+
+priv fn no_render() -> Result<opentui.NodeId, str> {
+    .Err("it was loaded at run time, and only its loader can draw it")
+}
+
+priv fn linker_error() -> str needs { PluginSys } {
+    let .Some(c) = PluginSys.dlerror() else { return "the system did not say why" }
+    try { c.to_str()? } catch { std.Malformed { .. } => "the system did not say why" }
+}
+
+/// Copies a file to a new one that only this user can read, and returns its path.
+priv fn private_copy(path: str, dir: str) -> Result<str, str> needs { PluginSys, std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .Err("could not read $path") }
+    let name = std.bytes.Bytes.new()
+    name.push_str("$dir/opentui-plugin-XXXXXX")
+    name.push_byte(0)
+    let template = name.into_vec()
+    let fd = try { PluginSys.mkstemp(mut template)? } catch { std.os.Errno { code } => return .Err("could not make a file in $dir (errno $code)") }
+    let out = std.text.from_utf8_lossy(template.view_of()[0..template.len() - 1])
+    let at: u64 = 0
+    let why = ""
+    while at < bytes.len() {
+        let wrote: i64 = try { PluginSys.write(fd, bytes.view_of()[at..bytes.len()])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                why = "could not write to $dir (errno $code)"
+                break
+            },
+        }
+        at += wrote.to_u64()
+    }
+    let _ = PluginSys.close(fd)
+    if why.len() == 0 { return .Ok(out) }
+    delete(out)
+    .Err(why)
+}
+
+priv fn delete(path: str) needs { PluginSys } {
+    provide { std.mem.Arena } { try { let _ = PluginSys.unlink(std.ffi.CStr.from_str(path)?) } catch { std.Malformed { .. } => {} } }
+}
+
+priv fn open_library(path: str) -> Result<u64, str> needs { PluginSys } {
+    let library: u64 = provide { std.mem.Arena } { try { PluginSys.dlopen(std.ffi.CStr.from_str(path)?, RTLD_NOW) } catch { std.Malformed { .. } => 0 } }
+    if library == 0 { .Err(linker_error()) } else { .Ok(library) }
+}
+
+/// Opens a library and has its plugin say what it is. Nothing of the app knows of it yet.
+priv fn start(path: str, options: LoadOptions, width: u32, height: u32, mut early: Vec<Record>) -> Result<Loaded, str> needs { PluginSys, std.sys.Fs } {
+    let from: str = path.clone()
+    if options.copy {
+        match private_copy(path, options.copy_dir) {
+            .Ok(made) => { from = made.clone() },
+            .Err(why) => return .Err(why.clone()),
+        }
+    } else if !from.contains("/") {
+        // Without a slash the linker would look in the system's folders.
+        from = "./$from"
+    }
+    let opened = open_library(from)
+    if options.copy { delete(from) }
+    let library: u64 = 0
+    match opened {
+        .Ok(l) => { library = l },
+        .Err(why) => return .Err(why.clone()),
+    }
+    let abi = PluginSys.dlsym(library, c"opentui_plugin_abi")
+    let open = PluginSys.dlsym(library, c"opentui_plugin_open")
+    let entries = Entries {
+        call: PluginSys.dlsym(library, c"opentui_plugin_call"),
+        take: PluginSys.dlsym(library, c"opentui_plugin_take"),
+        close: PluginSys.dlsym(library, c"opentui_plugin_close"),
+        trap_code: PluginSys.dlsym(library, c"blood_last_trap_code"),
+        trap_text: PluginSys.dlsym(library, c"blood_last_trap_msg"),
+    }
+    if abi == 0 || open == 0 || entries.call == 0 || entries.take == 0 || entries.close == 0 {
+        let _ = PluginSys.dlclose(library)
+        return .Err("$path is not an OpenTUI plugin: it lacks the opentui_plugin_* functions")
+    }
+    let version = PluginSys.call_abi(abi)
+    if version >> 16 != PLUGIN_ABI_MAJOR {
+        if options.unmap { let _ = PluginSys.dlclose(library) }
+        return .Err("$path was built for version ${version >> 16}.${version & 0xffff} of the plugin interface, not $PLUGIN_ABI_MAJOR.$PLUGIN_ABI_MINOR")
+    }
+    let handle = PluginSys.call_open(open)
+    let l = Loaded { id: "", version: "", path: path.clone(), options: options.clone(), library, entries, handle, owners: Map.new() }
+    if handle == 0 {
+        let why = l.trap_reason()
+        l.close()
+        return .Err("the plugin did not start$why")
+    }
+    let w = Wire.new()
+    w.open(OP_START)
+    w.text(KEY_CONFIG, options.config)
+    w.number(KEY_WIDTH, width.to_u64())
+    w.number(KEY_HEIGHT, height.to_u64())
+    let problem = ""
+    match l.exchange(mut w) {
+        .Err(why) => { problem = why.clone() },
+        .Ok(records) => {
+            for r in records {
+                if r.op == OP_FAIL { problem = r.text(KEY_TEXT) }
+                if r.op == OP_MANIFEST {
+                    l.id = r.text(KEY_NAME)
+                    l.version = r.text(KEY_VERSION)
+                    l.order = std.num.clamp(r.int(KEY_ORDER), -0x8000_0000, 0x7fff_ffff).to_i32()
+                    l.wants = r.int(KEY_WANTS)
+                }
+                if r.op == OP_SLOT { l.slots.push((r.text(KEY_SLOT), r.int(KEY_KEEP) != 0)) }
+                if r.op == OP_MESSAGE || r.op == OP_REPORT { early.push(r.clone()) }
+            }
+            if problem.len() == 0 && l.id.len() == 0 { problem = "the plugin did not say its id" }
+        },
+    }
+    if problem.len() > 0 {
+        l.close()
+        return .Err(problem)
+    }
+    if options.order is .Some(n) { l.order = n }
+    .Ok(l)
+}
+
+/// What the library's own runtime said about its last trap, as the end of a sentence.
+priv fn Loaded.trap_reason(l: Loaded) -> str needs { PluginSys } {
+    if l.entries.trap_code == 0 || l.entries.trap_text == 0 || PluginSys.call_trap_code(l.entries.trap_code) == 0 { return "" }
+    let .Some(c) = PluginSys.call_trap_text(l.entries.trap_text) else { return "" }
+    try { ": ${std.text.trim(c.to_str()?)}" } catch { std.Malformed { .. } => "" }
+}
+
+/// Sends a message and reads the answer. `Err` means that the plugin is of no more use.
+priv fn Loaded.exchange(mut l: Loaded, mut w: Wire) -> Result<Vec<Record>, str> needs { PluginSys } {
+    if l.crashed { return .Err("the plugin crashed earlier") }
+    let n = PluginSys.call_message(l.entries.call, l.handle, w.finish())
+    if n == 0 || n > MAX_MESSAGE {
+        l.crashed = true
+        return .Err(if n == 0 { "the plugin crashed${l.trap_reason()}" } else { "the plugin's answer is too long" })
+    }
+    let none: Vec<Record> = []
+    if n == 1 { return .Ok(none) }
+    let bytes: Vec<u8> = Vec.filled(n - 1, 0)
+    if PluginSys.call_take(l.entries.take, l.handle, mut bytes) != n - 1 {
+        l.crashed = true
+        return .Err("the plugin lost its answer${l.trap_reason()}")
+    }
+    match read_message(bytes) {
+        .Ok(records) => .Ok(records.clone()),
+        .Err(why) => {
+            l.crashed = true
+            .Err("the plugin's answer cannot be read: $why")
+        },
+    }
+}
+
+/// Tells the plugin it is over, frees its state and lets the library go.
+priv fn Loaded.close(mut l: Loaded) needs { PluginSys } {
+    if l.handle != 0 { let _ = PluginSys.call_close(l.entries.close, l.handle) }
+    l.handle = 0
+    if l.library != 0 && l.options.unmap { let _ = PluginSys.dlclose(l.library) }
+    l.library = 0
+}
+
+priv fn PluginLoader.at(l: PluginLoader, id: str) -> Option<u64> {
+    for i in 0..l.plugins.len() { if l.plugins[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The ids of the loaded plugins, in the order they were loaded.
+pub fn PluginLoader.ids(l: PluginLoader) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in l.plugins { out.push(p.id.clone()) }
+    out
+}
+
+/// The version a loaded plugin gave itself.
+pub fn PluginLoader.version(l: PluginLoader, id: str) -> Option<str> {
+    let .Some(i) = l.at(id) else { return .None }
+    .Some(l.plugins[i].version.clone())
+}
+
+/// Loads a library and registers the plugin in it. `data` writes what the registry's slots hand out as
+/// text for the plugin (`as_text` if it is text). Returns the plugin's id, or why it was not loaded, which
+/// the registry's errors also get. The plugin shows from the next `refresh` of its slots.
+pub fn PluginLoader.load<C, D: Clone>(mut l: PluginLoader, ui: opentui.Ui, mut registry: SlotRegistry<C, D>, path: str, data: fn(move D) -> str, options: LoadOptions = LoadOptions {}) -> Result<str, str> needs { PluginSys, std.sys.Fs } {
+    let early: Vec<Record> = []
+    match start(path, options, ui.width(), ui.height(), mut early) {
+        .Err(why) => {
+            registry.report_error(PluginErrorEvent { plugin_id: path.clone(), phase: .Setup, message: why.clone(), source: "loader" })
+            .Err(why.clone())
+        },
+        .Ok(made) => {
+            let p = made.clone()
+            if registry.has(p.id) {
+                let why = "a plugin with the id \"${p.id}\" is already registered"
+                registry.report_error(PluginErrorEvent { plugin_id: p.id.clone(), phase: .Setup, message: why.clone(), source: "loader" })
+                p.close()
+                return .Err(why)
+            }
+            let id: str = p.id.clone()
+            l.adopt(mut registry, move p, data, early)
+            .Ok(id)
+        },
+    }
+}
+
+priv fn PluginLoader.adopt<C, D: Clone>(mut l: PluginLoader, mut registry: SlotRegistry<C, D>, move p: Loaded, data: fn(move D) -> str, early: Vec<Record>) {
+    let slots: Vec<Contribution<C, D>> = []
+    for s in p.slots { slots.push(Contribution { slot: s.0.clone(), render: { (mut ui: opentui.Ui, move at: opentui.NodeId, mut context: C, move data: D) -> Result<opentui.NodeId, str> => no_render() }, keep: s.1, hosted: .Some(data) }) }
+    let _ = registry.register(Plugin { id: p.id.clone(), order: p.order, slots: move slots })
+    p.serial = registry.serial_of(p.id)
+    let id: str = p.id.clone()
+    l.plugins.push(move p)
+    for r in early { l.hear(mut registry, id, "", r) }
+}
+
+/// Takes a plugin out: off the registry, and its library closed. Its renderables go with the next `refresh`
+/// of its slots. Returns whether it was there.
+pub fn PluginLoader.unload<C, D: Clone>(mut l: PluginLoader, mut registry: SlotRegistry<C, D>, id: str) -> bool needs { PluginSys } {
+    let .Some(i) = l.at(id) else { return false }
+    l.drop_plugin(mut registry, i)
+    let _ = registry.unregister(id)
+    true
+}
+
+/// Loads the file of a plugin again, after a new build, and puts it in the old one's place and order. If
+/// the new one does not start, the old one stays and `Err` says why.
+pub fn PluginLoader.reload<C, D: Clone>(mut l: PluginLoader, ui: opentui.Ui, mut registry: SlotRegistry<C, D>, id: str, data: fn(move D) -> str) -> Result<str, str> needs { PluginSys, std.sys.Fs } {
+    let .Some(i) = l.at(id) else { return .Err("no plugin \"$id\" is loaded") }
+    let early: Vec<Record> = []
+    let options = l.plugins[i].options.clone()
+    if registry.order_of(id) is .Some(n) { options.order = .Some(n) }
+    let why = ""
+    match start(l.plugins[i].path, options, ui.width(), ui.height(), mut early) {
+        .Err(reason) => { why = reason.clone() },
+        .Ok(made) => {
+            let p = made.clone()
+            // Under another name it must not take a third plugin's place.
+            if p.id != id && registry.has(p.id) {
+                why = "a plugin with the id \"${p.id}\" is already registered"
+                p.close()
+            } else {
+                let now: str = p.id.clone()
+                let _ = l.unload(mut registry, id)
+                l.adopt(mut registry, move p, data, early)
+                return .Ok(now)
+            }
+        },
+    }
+    registry.report_error(PluginErrorEvent { plugin_id: id.clone(), phase: .Setup, message: why.clone(), source: "loader" })
+    .Err(why)
+}
+
+/// Ends the plugin at `i` and forgets it.
+priv fn PluginLoader.drop_plugin<C, D: Clone>(mut l: PluginLoader, mut registry: SlotRegistry<C, D>, i: u64) needs { PluginSys } {
+    let id: str = l.plugins[i].id.clone()
+    if !l.plugins[i].crashed {
+        let w = Wire.new()
+        for m in l.plugins[i].mounts {
+            w.open(OP_UNMOUNT)
+            w.int(KEY_MOUNT, m.number.to_i64())
+        }
+        w.open(OP_STOP)
+        match l.plugins[i].exchange(mut w) {
+            .Ok(records) => {
+                for r in records {
+                    if r.op == OP_FAIL { registry.report_error(PluginErrorEvent { plugin_id: id.clone(), phase: .Dispose, message: r.text(KEY_TEXT), source: "loader" }) }
+                    l.hear(mut registry, id, "", r)
+                }
+            },
+            .Err(why) => registry.report_error(PluginErrorEvent { plugin_id: id.clone(), phase: .Dispose, message: why.clone(), source: "loader" }),
+        }
+    }
+    l.plugins[i].close()
+    if (try l.plugins.remove(i)).ok() is .Some(p) { let _ = p }
+}
+
+/// Ends every plugin and takes them off the registry.
+pub fn PluginLoader.close<C, D: Clone>(mut l: PluginLoader, mut registry: SlotRegistry<C, D>) needs { PluginSys } {
+    while l.plugins.len() > 0 {
+        let id: str = l.plugins[l.plugins.len() - 1].id.clone()
+        let _ = l.unload(mut registry, id)
+    }
+}
+
+/// What the plugins sent with `Remote.send` since the last call.
+pub fn PluginLoader.take_messages(mut l: PluginLoader) -> Vec<PluginMessage> { take_all(mut l.messages) }
+
+/// Takes in a plugin's message or report; other records are not its business.
+priv fn PluginLoader.hear<C, D: Clone>(mut l: PluginLoader, mut registry: SlotRegistry<C, D>, id: str, slot: str, r: Record) {
+    if r.op == OP_MESSAGE { l.messages.push(PluginMessage { plugin_id: id.clone(), name: r.text(KEY_NAME), text: r.text(KEY_TEXT) }) }
+    if r.op == OP_REPORT { registry.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: slot.clone(), phase: .Render, message: r.text(KEY_TEXT), source: "plugin" }) }
+}
+
+priv fn node_key(id: opentui.NodeId) -> u64 { (id.index.to_u64() << 32) | id.generation.to_u64() }
+
+/// What came of a plugin's answer.
+priv struct Outcome {
+    handled: bool = false
+    failure: Option<str> = Option<str>.None
+}
+
+/// Sends a message to the plugin at `i` and carries out what it asks for.
+priv fn PluginLoader.ask<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, i: u64, mut w: Wire) -> Outcome needs { PluginSys } {
+    let out = Outcome {}
+    if l.plugins[i].crashed { return out }
+    let id: str = l.plugins[i].id.clone()
+    let answer = l.plugins[i].exchange(mut w)
+    match answer {
+        .Err(why) => {
+            registry.report_error(PluginErrorEvent { plugin_id: id.clone(), phase: .Render, message: why.clone(), source: "loader" })
+            // `sync` sees that it is gone, and frees it.
+            let _ = registry.unregister(id)
+        },
+        .Ok(records) => {
+            for r in records {
+                if r.op == OP_FAIL {
+                    out.failure = .Some(r.text(KEY_TEXT))
+                } else if r.op == OP_HANDLED {
+                    out.handled = true
+                } else if r.op == OP_MESSAGE || r.op == OP_REPORT {
+                    l.hear(mut registry, id, "", r)
+                } else if r.op >= OP_CREATE {
+                    let wrong = l.plugins[i].carry_out(mut ui, r)
+                    if wrong.len() > 0 { registry.report_error(PluginErrorEvent { plugin_id: id.clone(), phase: .Render, message: wrong, source: "loader" }) }
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Makes one change a plugin asked for. Returns what is wrong with it, or nothing.
+priv fn Loaded.carry_out(mut p: Loaded, mut ui: opentui.Ui, r: Record) -> str {
+    let mount = r.small(KEY_MOUNT)
+    let number = r.small(KEY_NODE)
+    let k: u64 = 0
+    while k < p.mounts.len() && p.mounts[k].number != mount { k += 1 }
+    if k == p.mounts.len() { return "it has no mount $mount" }
+    if r.op == OP_CREATE {
+        let .Some(parent) = p.node_of(k, r.small(KEY_PARENT)) else { return "it has no renderable ${r.small(KEY_PARENT)} to add to" }
+        if number == 0 || p.node_of(k, number) is .Some(_) { return "it cannot make a renderable $number: the number is taken" }
+        let .Some(made) = r.create(mut ui, ui.content_of(parent)) else { return "this app has no renderable of kind ${r.int(KEY_KIND)}" }
+        let _ = p.mounts[k].nodes.insert(number, made)
+        let _ = p.owners.insert(node_key(made), (mount, number))
+        return ""
+    }
+    let .Some(node) = p.node_of(k, number) else { return "it has no renderable $number" }
+    if r.op == OP_REMOVE {
+        if number == 0 { return "it cannot remove the box that the slot gave it" }
+        ui.remove(node)
+        p.forget_removed(ui, k)
+    } else if r.op == OP_UPDATE {
+        // Each of these leaves other kinds alone.
+        ui.update_box(node, r.box())
+        ui.update_text(node, r.text_options())
+    } else if r.op == OP_MOVE {
+        if number != 0 { ui.move_to(node, std.num.max(r.int(KEY_INDEX), 0).to_u64()) }
+    } else if r.op == OP_FOCUS {
+        ui.focus(node)
+    } else if r.op == OP_SCROLL {
+        if r.has(KEY_Y) { ui.scroll_to(node, std.num.clamp(r.int(KEY_Y), 0, 1_000_000_000).to_i32()) }
+        if r.has(KEY_INDEX) { ui.scroll_by(node, std.num.clamp(r.int(KEY_INDEX), -1_000_000, 1_000_000).to_i32()) }
+    } else if r.op == OP_SET {
+        if r.has(P_LAYOUT) { ui.set_layout(node, r.layout()) }
+        // A hidden box is the slot's doing.
+        if r.has(P_VISIBLE) && number != 0 { ui.set_visible(node, r.int(P_VISIBLE) != 0) }
+        if r.has(P_TEXT) { ui.set_text(node, r.text(P_TEXT)) }
+        if r.has(P_SPANS) { ui.set_spans(node, r.spans()) }
+        if r.has(P_OPACITY) { ui.set_opacity(node, r.real(P_OPACITY, 1.0)) }
+        if r.has(P_Z_INDEX) { ui.set_z_index(node, std.num.clamp(r.int(P_Z_INDEX), -1_000_000, 1_000_000).to_i32()) }
+        if r.has(P_TRANSLATE_X) || r.has(P_TRANSLATE_Y) {
+            ui.set_translate(node, std.num.clamp(r.int(P_TRANSLATE_X), -1_000_000, 1_000_000).to_i32(), std.num.clamp(r.int(P_TRANSLATE_Y), -1_000_000, 1_000_000).to_i32())
+        }
+        if r.has(P_CHOICES) { ui.set_options(node, r.choices()) }
+        if r.has(P_SELECTED) { ui.set_selected(node, r.small(P_SELECTED).to_u64()) }
+        if r.has(P_MIN) && r.has(P_MAX) { ui.set_slider_range(node, r.real(P_MIN), r.real(P_MAX, 100.0), r.real(P_VIEWPORT)) }
+        if r.has(P_VALUE) { ui.set_slider(node, r.real(P_VALUE)) }
+    } else { return "this app does not know op ${r.op}" }
+    ""
+}
+
+/// The renderable behind a plugin's number in its mount at `k`; 0 is the box itself.
+priv fn Loaded.node_of(p: Loaded, k: u64, number: u32) -> Option<opentui.NodeId> {
+    if number == 0 { return .Some(p.mounts[k].box) }
+    (try p.mounts[k].nodes.get(number)).ok()
+}
+
+/// After a removal, forgets what went with it.
+priv fn Loaded.forget_removed(mut p: Loaded, ui: opentui.Ui, k: u64) {
+    for e in p.mounts[k].nodes.entries() {
+        if ui.exists(e.1) { continue }
+        let _ = p.owners.remove(node_key(e.1))
+        let _ = p.mounts[k].nodes.remove(e.0)
+    }
+}
+
+/// Has the plugins fill the boxes their slots have opened for them, and hear of data, hiding and closing.
+/// `refresh` calls it; call it yourself after `Slot.refresh`. Cheap when nothing changed.
+pub fn PluginLoader.sync<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>) needs { PluginSys } {
+    if l.seen_mounts == registry.mounts_revision && l.seen_plugins == registry.revision { return }
+    l.seen_mounts = registry.mounts_revision
+    l.seen_plugins = registry.revision
+    // Those unregistered without `unload`.
+    let i: u64 = 0
+    while i < l.plugins.len() {
+        if registry.same(l.plugins[i].id, l.plugins[i].serial) { i += 1 } else { l.drop_plugin(mut registry, i) }
+    }
+    let k: u64 = 0
+    while k < registry.mounts.len() {
+        let m = registry.mounts[k].clone()
+        let owner: Option<u64> = .None
+        if l.at(m.plugin_id) is .Some(i) && l.plugins[i].serial == m.serial { owner = .Some(i) }
+        if m.closed || owner is .None {
+            let _ = try registry.mounts.remove(k)
+            if owner is .Some(i) { l.leave_mount(mut ui, mut registry, i, m.number) }
+            continue
+        }
+        k += 1
+        if owner is .Some(i) && m.failure is .None { l.follow_mount(mut ui, mut registry, i, m) }
+    }
+}
+
+priv fn PluginLoader.leave_mount<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, i: u64, number: u32) needs { PluginSys } {
+    let found: Option<u64> = .None
+    for k in 0..l.plugins[i].mounts.len() { if l.plugins[i].mounts[k].number == number { found = .Some(k) } }
+    let .Some(k) = found else { return }
+    for e in l.plugins[i].mounts[k].nodes.entries() { let _ = l.plugins[i].owners.remove(node_key(e.1)) }
+    let _ = try l.plugins[i].mounts.remove(k)
+    let w = Wire.new()
+    w.open(OP_UNMOUNT)
+    w.int(KEY_MOUNT, number.to_i64())
+    let id: str = l.plugins[i].id.clone()
+    let got = l.ask(mut ui, mut registry, i, mut w)
+    if got.failure is .Some(why) { registry.report_error(PluginErrorEvent { plugin_id: id, phase: .Dispose, message: why.clone(), source: "loader" }) }
+}
+
+priv fn PluginLoader.follow_mount<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, i: u64, m: HostedMount) needs { PluginSys } {
+    let found: Option<u64> = .None
+    for k in 0..l.plugins[i].mounts.len() { if l.plugins[i].mounts[k].number == m.number { found = .Some(k) } }
+    let w = Wire.new()
+    let .Some(k) = found else {
+        l.plugins[i].mounts.push(LoadedMount { number: m.number, box: m.node, nodes: Map.new(), data_revision: m.data_revision, active: m.active })
+        w.open(OP_MOUNT)
+        w.int(KEY_MOUNT, m.number.to_i64())
+        w.text(KEY_SLOT, m.slot)
+        w.text(KEY_TEXT, m.data)
+        // The slot reports it, and puts its placeholder there.
+        if l.ask(mut ui, mut registry, i, mut w).failure is .Some(why) {
+            registry.fail_mount(m.number, why)
+            return
+        }
+        if !m.active { return }
+        w.clear()
+        w.open(OP_ACTIVATE)
+        w.int(KEY_MOUNT, m.number.to_i64())
+        l.tell(mut ui, mut registry, i, mut w)
+        return
+    }
+    if l.plugins[i].mounts[k].data_revision != m.data_revision {
+        l.plugins[i].mounts[k].data_revision = m.data_revision
+        w.open(OP_DATA)
+        w.int(KEY_MOUNT, m.number.to_i64())
+        w.text(KEY_TEXT, m.data)
+    }
+    if l.plugins[i].mounts[k].active != m.active {
+        l.plugins[i].mounts[k].active = m.active
+        w.open(if m.active { OP_ACTIVATE } else { OP_DEACTIVATE })
+        w.int(KEY_MOUNT, m.number.to_i64())
+    }
+    if w.is_empty() { return }
+    if l.ask(mut ui, mut registry, i, mut w).failure is .Some(why) {
+        registry.report_error(PluginErrorEvent { plugin_id: m.plugin_id.clone(), slot: m.slot.clone(), phase: .Render, message: why.clone(), source: "loader" })
+    }
+}
+
+/// Brings a slot and the loaded plugins in it up to date, in place of `Slot.refresh` where plugins may be
+/// loaded. Cheap when nothing changed, so an app may call it on every event.
+pub fn PluginLoader.refresh<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, mut slot: Slot<C, D>) needs { PluginSys } {
+    // A plugin that fails, or crashes, changes the slot again.
+    for _ in 0..8 {
+        slot.refresh(mut ui, mut registry)
+        l.sync(mut ui, mut registry)
+        if slot.seen_plugins == registry.revision && l.seen_mounts == registry.mounts_revision && l.seen_plugins == registry.revision { return }
+    }
+}
+
+/// Sends a plugin a message of the app's own, which it gets as `PluginEvent.Message`. Returns whether it is
+/// loaded.
+pub fn PluginLoader.send<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, id: str, name: str, text: str) -> bool needs { PluginSys } {
+    let .Some(i) = l.at(id) else { return false }
+    let w = Wire.new()
+    w.open(OP_MESSAGE)
+    w.text(KEY_NAME, name)
+    w.text(KEY_TEXT, text)
+    l.tell(mut ui, mut registry, i, mut w)
+    true
+}
+
+/// Sends an event, reports it if the plugin could not deal with it, and returns whether it handled it.
+priv fn PluginLoader.tell<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, i: u64, mut w: Wire) -> bool needs { PluginSys } {
+    let id: str = l.plugins[i].id.clone()
+    let got = l.ask(mut ui, mut registry, i, mut w)
+    if got.failure is .Some(why) { registry.report_error(PluginErrorEvent { plugin_id: id, phase: .Render, message: why.clone(), source: "loader" }) }
+    got.handled
+}
+
+/// Whose a renderable is: the plugin's place, the mount and the plugin's own number.
+priv fn PluginLoader.owner_of(l: PluginLoader, node: opentui.NodeId) -> Option<(u64, u32, u32)> {
+    for i in 0..l.plugins.len() {
+        if (try l.plugins[i].owners.get(node_key(node))).ok() is .Some(o) { return .Some((i, o.0, o.1)) }
+    }
+    .None
+}
+
+/// Whether the event is about a renderable of a loaded plugin, which an app then leaves alone.
+pub fn PluginLoader.owns(l: PluginLoader, node: opentui.NodeId) -> bool { l.owner_of(node) is .Some(_) }
+
+priv fn about(mut w: Wire, op: u16, mount: u32, node: u32) {
+    w.open(op)
+    w.int(KEY_MOUNT, mount.to_i64())
+    w.int(KEY_NODE, node.to_i64())
+}
+
+/// Passes an event on to the plugins it concerns: what happens to their own renderables, keys, ticks and
+/// mouse events for those that asked, and the screen's size. Call it first in the app's handler, and stop
+/// there when it returns `Handled`: a plugin took the key.
+pub fn PluginLoader.handle<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, ev: opentui.Event) -> opentui.Action needs { PluginSys } {
+    if l.plugins.len() == 0 { return .Continue }
+    let w = Wire.new()
+    match ev {
+        .Key(key) => return if l.offer_key(mut ui, mut registry, key) { .Handled } else { .Continue },
+        .Input { node, value } => l.tell_text(mut ui, mut registry, OP_INPUT, node, value),
+        .Change { node, value } => l.tell_text(mut ui, mut registry, OP_CHANGE, node, value),
+        .Submit { node, value } => l.tell_text(mut ui, mut registry, OP_SUBMIT, node, value),
+        .Paste { node, text } => l.tell_text(mut ui, mut registry, OP_PASTE, node, text),
+        .SelectionChanged { node, index } => l.tell_index(mut ui, mut registry, OP_SELECTION_CHANGED, node, index),
+        .ItemSelected { node, index } => l.tell_index(mut ui, mut registry, OP_ITEM_SELECTED, node, index),
+        .SliderChange { node, value } => {
+            if l.owner_of(node) is .Some(o) {
+                about(mut w, OP_SLIDER_CHANGE, o.1, o.2)
+                w.real(KEY_VALUE, value)
+                let _ = l.tell(mut ui, mut registry, o.0, mut w)
+            }
+        },
+        .Mouse { node, kind, button, x, y, modifiers } => {
+            if l.owner_of(node) is .Some(o) && (l.plugins[o.0].wants & WANTS_MOUSE) != 0 {
+                about(mut w, OP_MOUSE, o.1, o.2)
+                let number: i64 = 0
+                for i in 0u64..9 { if KINDS[i] == kind { number = i.to_i64() } }
+                w.int(KEY_KIND, number)
+                w.int(KEY_BUTTON, button.to_i64())
+                w.int(KEY_X, x.to_i64())
+                w.int(KEY_Y, y.to_i64())
+                w.int(KEY_MODIFIERS, modifier_bits(modifiers.ctrl, modifiers.shift, modifiers.alt))
+                let _ = l.tell(mut ui, mut registry, o.0, mut w)
+            }
+        },
+        .FocusedRenderable { current, previous } => {
+            l.tell_focus(mut ui, mut registry, previous, false)
+            l.tell_focus(mut ui, mut registry, current, true)
+        },
+        .Resize { width, height } => {
+            for i in 0..l.plugins.len() {
+                w.clear()
+                w.open(OP_RESIZE)
+                w.int(KEY_WIDTH, width.to_i64())
+                w.int(KEY_HEIGHT, height.to_i64())
+                let _ = l.tell(mut ui, mut registry, i, mut w)
+            }
+        },
+        .Tick(ms) => {
+            for i in 0..l.plugins.len() {
+                if (l.plugins[i].wants & WANTS_TICKS) == 0 { continue }
+                w.clear()
+                w.open(OP_TICK)
+                w.number(KEY_MS, ms)
+                let _ = l.tell(mut ui, mut registry, i, mut w)
+            }
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+priv fn modifier_bits(ctrl: bool, shift: bool, meta: bool) -> i64 {
+    (if ctrl { MOD_CTRL } else { 0 }) | (if shift { MOD_SHIFT } else { 0 }) | (if meta { MOD_META } else { 0 })
+}
+
+/// Offers a key to the plugins that want keys, by their order, until one handles it.
+priv fn PluginLoader.offer_key<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, key: opentui.KeyEvent) -> bool needs { PluginSys } {
+    for id in registry.ids() {
+        let .Some(i) = l.at(id) else { continue }
+        if (l.plugins[i].wants & WANTS_KEYS) == 0 { continue }
+        let w = Wire.new()
+        w.open(OP_KEY)
+        w.text(KEY_NAME, key.name)
+        w.text(KEY_TEXT, key.text)
+        w.int(KEY_MODIFIERS, modifier_bits(key.ctrl, key.shift, key.meta) | (if key.super_key { MOD_SUPER } else { 0 }) | (if key.repeated { MOD_REPEATED } else { 0 }))
+        if key.base_code is .Some(c) { w.int(KEY_INDEX, c.to_i64()) }
+        if l.tell(mut ui, mut registry, i, mut w) { return true }
+    }
+    false
+}
+
+priv fn PluginLoader.tell_text<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, op: u16, node: opentui.NodeId, text: str) needs { PluginSys } {
+    let .Some(o) = l.owner_of(node) else { return }
+    let w = Wire.new()
+    about(mut w, op, o.1, o.2)
+    w.text(KEY_TEXT, text)
+    let _ = l.tell(mut ui, mut registry, o.0, mut w)
+}
+
+priv fn PluginLoader.tell_index<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, op: u16, node: opentui.NodeId, index: u64) needs { PluginSys } {
+    let .Some(o) = l.owner_of(node) else { return }
+    let w = Wire.new()
+    about(mut w, op, o.1, o.2)
+    w.number(KEY_INDEX, index)
+    let _ = l.tell(mut ui, mut registry, o.0, mut w)
+}
+
+priv fn PluginLoader.tell_focus<C, D: Clone>(mut l: PluginLoader, mut ui: opentui.Ui, mut registry: SlotRegistry<C, D>, node: Option<opentui.NodeId>, gained: bool) needs { PluginSys } {
+    let .Some(n) = node else { return }
+    let .Some(o) = l.owner_of(n) else { return }
+    let w = Wire.new()
+    about(mut w, OP_FOCUS_CHANGED, o.1, o.2)
+    w.flag(KEY_VALUE, gained)
+    let _ = l.tell(mut ui, mut registry, o.0, mut w)
+}

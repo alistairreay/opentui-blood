@@ -1,0 +1,322 @@
+/// These build `test_plugin` with the `blood` on the PATH, and `plain.c` with `cc`, and load them.
+namespace opentui.plugins
+
+priv struct Heard {
+    changes: u64 = 0
+    errors: Vec<str> = []
+}
+
+priv fn a_registry() -> SlotRegistry<Heard, str> { SlotRegistry.new(Heard {}) }
+
+priv fn run_tool(program: str, move args: Vec<str>) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args
+    let ok = try {
+        let out = std.sys.run_bytes(command, 65_536)?
+        if !(out.status is .Code(0)) { let _ = dbg(std.text.from_utf8_lossy(out.stderr)) }
+        out.status is .Code(0)
+    } catch { _ => false }
+    assert ok
+}
+
+priv fn scratch() -> str needs { std.sys.Fs } {
+    let dir = "/tmp/opentui-plugins-${std.perf.now_ns()}"
+    assert (try { std.sys.Fs.create_dir(dir)?; true } catch { _ => false })
+    dir
+}
+
+/// Builds the Blood plugin into `dir`.
+priv fn build(dir: str) -> str needs { std.sys.Process } {
+    run_tool("blood", ["build", "test_plugin", "--emit", "cdylib", "-o", "$dir/test.so"])
+    "$dir/test.so"
+}
+
+priv fn build_c(dir: str, name: str, flag: str) -> str needs { std.sys.Process } {
+    run_tool("cc", ["-shared", "-fPIC", "-std=c11", "-Wall", "-Werror", flag.clone(), "-o", "$dir/$name.so", "plugins/test_plugin/plain.c"])
+    "$dir/$name.so"
+}
+
+priv fn rows(mut ui: opentui.Ui) -> str {
+    let out = ""
+    for row in ui.capture_char_frame().split("\n") {
+        let line: str = row.trim().clone()
+        if line.len() > 0 { out = if out.len() == 0 { line } else { "$out|$line" } }
+    }
+    out
+}
+
+priv fn last_error(r: SlotRegistry<Heard, str>) -> str {
+    let all = r.plugin_errors()
+    if all.len == 0 { "" } else { all[all.len - 1].message.clone() }
+}
+
+priv fn heard(mut l: PluginLoader) -> str {
+    let out = ""
+    for m in l.take_messages() { out = "$out${m.plugin_id}:${m.name}=${m.text};" }
+    out
+}
+
+test "a library is built, loaded, used and unloaded" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = scratch()
+        let path = build(dir)
+        let ui = opentui.Ui.new(200, 12)
+        let root = ui.root()
+        let r = a_registry()
+        let l = PluginLoader.new()
+        let bar = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "one" })
+        let side = Slot.new(mut ui, root, mut r, SlotOptions { name: "side", data: "s", mode: .Replace })
+        assert l.load(ui, mut r, path, as_text) is .Ok(id) && id == "tester"
+        assert l.ids() == ["tester"] && l.version("tester") == .Some("1.200x12") && r.order_of("tester") == .Some(5)
+        assert heard(mut l) == "tester:started=;"
+        l.refresh(mut ui, mut r, mut bar)
+        l.refresh(mut ui, mut r, mut side)
+        // Both slots heard the second activation, since the log is the plugin's.
+        assert rows(mut ui) == "on on|type|on on|type"
+        assert r.plugin_errors().len == 0
+
+        // Data, in place.
+        let before = ui.children_of(bar.node)
+        bar.set_data(mut ui, mut r, "two")
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui).starts_with("on on data:two|") && ui.children_of(bar.node) == before
+
+        // Keys: one it keeps, which moves the focus to its input, and one it leaves alone.
+        assert l.handle(mut ui, mut r, opentui.Event.Key(opentui.KeyEvent.named("ctrl+f"))) == opentui.Action.Handled
+        assert l.handle(mut ui, mut r, opentui.Event.Key(opentui.KeyEvent.named("x"))) == opentui.Action.Continue
+        let _ = ui.drain { mut ui, ev => l.handle(mut ui, mut r, ev) }
+        ui.type_text("hi")
+        let _ = ui.press_key("return")
+        let _ = ui.drain { mut ui, ev => l.handle(mut ui, mut r, ev) }
+        let text = rows(mut ui)
+        assert text.contains("focus") && text.contains("in:h in:hi") && text.contains("submit:hi") && text.contains("type")
+        ui.render()
+        ui.click(1, 0)
+        let _ = ui.drain { mut ui, ev => l.handle(mut ui, mut r, ev) }
+        let _ = l.handle(mut ui, mut r, opentui.Event.Tick(40))
+        let _ = l.handle(mut ui, mut r, opentui.Event.Resize { width: 200, height: 12 })
+        assert l.send(mut ui, mut r, "tester", "hello", "app") && !l.send(mut ui, mut r, "nobody", "hello", "app")
+        text = rows(mut ui)
+        assert text.contains("press:1,0") && text.contains("tick:40") && text.contains("200x12") && text.contains("hello=app")
+
+        // Its errors, and things that are not its own.
+        let _ = l.send(mut ui, mut r, "tester", "report", "a small thing")
+        assert last_error(r) == "a small thing"
+        let _ = l.send(mut ui, mut r, "tester", "do", "fail")
+        assert last_error(r) == "told to fail"
+        r.clear_errors()
+        let _ = l.send(mut ui, mut r, "tester", "do", "stray")
+        assert r.plugin_errors().len == 5 && r.plugin_errors()[0].message == "it has no mount 999"
+        assert r.plugin_errors()[1].message == "it cannot remove the box that the slot gave it" && r.plugin_errors()[2].message == "it has no renderable 77"
+
+        // One slot goes; then the plugin.
+        let _ = heard(mut l)
+        side.destroy(mut ui, mut r)
+        l.sync(mut ui, mut r)
+        assert heard(mut l) == "tester:unmounted=side;" && r.mounts.len() == 1
+        assert l.unload(mut r, "tester") && !l.unload(mut r, "tester") && !r.has("tester")
+        assert heard(mut l) == "tester:unmounted=bar;tester:stopped=;"
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "" && ui.children_of(bar.node).len() == 0 && r.mounts.len() == 0
+        assert l.handle(mut ui, mut r, opentui.Event.Tick(1)) == opentui.Action.Continue
+        run_tool("rm", ["-r", dir])
+    }
+}
+
+test "a loaded plugin can make and change every kind of renderable" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = scratch()
+        let ui = opentui.Ui.new(60, 20)
+        let root = ui.root()
+        let r = a_registry()
+        let l = PluginLoader.new()
+        let bar = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "" })
+        assert l.load(ui, mut r, build(dir), as_text) is .Ok(_)
+        l.refresh(mut ui, mut r, mut bar)
+        let _ = l.send(mut ui, mut r, "tester", "do", "zoo")
+        assert r.plugin_errors().len == 0
+        let text = rows(mut ui)
+        for part in ["ZOO", "spans!", "dos", "tab-a", "row 0", "row 1", "let x = 1", "area", "A B"] { assert text.contains(part) }
+        assert !text.contains("HIDDEN") && !text.contains("row 2") && !text.contains("zoo") && !text.contains("bold")
+        // As with `Ui`, scrolling goes by the last layout.
+        let _ = l.send(mut ui, mut r, "tester", "do", "scroll")
+        text = rows(mut ui)
+        assert r.plugin_errors().len == 0 && text.contains("row 2") && text.contains("row 3") && !text.contains("row 1")
+        // What a removed renderable held is forgotten, and naming it again is an error.
+        let _ = l.send(mut ui, mut r, "tester", "do", "clear")
+        assert r.plugin_errors().len == 0
+        let _ = l.send(mut ui, mut r, "tester", "x", "y")
+        assert last_error(r) == "it has no renderable 1"
+        l.close(mut r)
+        run_tool("rm", ["-r", dir])
+    }
+}
+
+priv fn empty_text(mut ui: opentui.Ui, at: opentui.NodeId) { let _ = ui.text(at, .{ content: "empty" }) }
+
+priv fn sorry(mut ui: opentui.Ui, at: opentui.NodeId, e: PluginErrorEvent) -> Result<opentui.NodeId, str> { .Ok(ui.text(at, .{ content: "sorry: ${e.message}" })) }
+
+test "a plugin that fails or crashes leaves the app and the other plugins alone" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = scratch()
+        let path = build(dir)
+        let ui = opentui.Ui.new(90, 12)
+        let root = ui.root()
+        let r = a_registry()
+        let l = PluginLoader.new()
+        // At the start.
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "refuse" }) is .Err(e) && e == "told to refuse"
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "mute" }) is .Err(e) && e.contains("did not say its id")
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "crash at start" }) is .Err(e) && e.contains("the plugin crashed: ") && e.contains("bounds_check")
+        assert l.load(ui, mut r, "$dir/nothing.so", as_text) is .Err(e) && e.contains("could not read")
+        assert l.load(ui, mut r, "plugins/loader.blood", as_text) is .Err(_)
+        assert r.plugin_errors().len == 5 && r.plugin_errors()[0].source == "loader" && r.plugin_errors()[0].phase == PluginErrorPhase.Setup && l.ids().len() == 0
+
+        // In a slot: the placeholder, until there is other data.
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "a", order: .Some(1) }) is .Ok(_)
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "a" }) is .Err(e) && e.contains("already registered")
+        r.clear_errors()
+        let bar = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "fail", mode: .Replace, fallback: .Some(empty_text), failure_placeholder: .Some(sorry) })
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "sorry: no fail" && r.plugin_errors().len == 1 && r.plugin_errors()[0].slot == "bar" && r.plugin_errors()[0].plugin_id == "a"
+        l.refresh(mut ui, mut r, mut bar)
+        assert r.plugin_errors().len == 1
+        bar.set_data(mut ui, mut r, "fine")
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "on|type"
+
+        // Two instances of one library share nothing, and the one that crashes goes.
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "b", order: .Some(2) }) is .Ok(_)
+        l.refresh(mut ui, mut r, mut bar)
+        r.clear_errors()
+        let _ = l.send(mut ui, mut r, "a", "do", "crash")
+        assert r.plugin_errors().len == 1 && last_error(r).contains("bounds_check") && !r.has("a") && r.has("b")
+        assert !(l.handle(mut ui, mut r, opentui.Event.Tick(7)) is .Handled) && r.plugin_errors().len == 1
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "on tick:7|type" && l.ids() == ["b"]
+        // One that crashes as it is shown.
+        bar.set_data(mut ui, mut r, "crash")
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "empty" && l.ids().len() == 0 && r.mounts.len() == 0
+        run_tool("rm", ["-r", dir])
+    }
+}
+
+priv fn local(mut ui: opentui.Ui, move at: opentui.NodeId, mut h: Heard, move data: str) -> Result<opentui.NodeId, str> { .Ok(ui.text(at, .{ content: "local" })) }
+
+test "a kept plugin hides, and a library is loaded again in its place" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = scratch()
+        let path = build(dir)
+        let ui = opentui.Ui.new(60, 8)
+        let root = ui.root()
+        let r = a_registry()
+        let l = PluginLoader.new()
+        let _ = r.register(Plugin { id: "local", order: 1, slots: [Contribution { slot: "bar", render: local }] })
+        let bar = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "", mode: .SingleWinner })
+        assert l.load(ui, mut r, path, as_text, LoadOptions { config: "keeper", order: .Some(0) }) is .Ok(_)
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "on|type"
+        let _ = r.update_order("keeper", 2)
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "local"
+        let _ = r.update_order("keeper", 0)
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "on off on|type"
+        // A new build over the old file, which is still running from its own copy.
+        let _ = build(dir)
+        assert l.reload(ui, mut r, "keeper", as_text) is .Ok(id) && id == "keeper"
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "on|type" && r.order_of("keeper") == .Some(0) && l.ids() == ["keeper"]
+        // One that does not start leaves the old one.
+        run_tool("cp", ["plugins/loader.blood", path])
+        assert l.reload(ui, mut r, "keeper", as_text) is .Err(_)
+        assert l.ids() == ["keeper"] && rows(mut ui) == "on|type"
+        // Taken off the registry without `unload`, it is let go all the same.
+        let _ = r.unregister("keeper")
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "local" && l.ids().len() == 0
+        run_tool("rm", ["-r", dir])
+    }
+}
+
+test "a plugin in C works as well, and one that breaks the rules is let go" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = scratch()
+        let ui = opentui.Ui.new(40, 4)
+        let root = ui.root()
+        let r = a_registry()
+        let l = PluginLoader.new()
+        let bar = Slot.new(mut ui, root, mut r, SlotOptions { name: "bar", data: "" })
+        assert l.load(ui, mut r, build_c(dir, "plain", "-O1"), as_text, LoadOptions { unmap: true, copy: false }) is .Ok(id) && id == "plain"
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == "plain C" && r.plugin_errors().len == 1 && last_error(r) == "this app does not know op 9999"
+        for _ in 0..3 { let _ = l.handle(mut ui, mut r, opentui.Event.Key(opentui.KeyEvent.named("a"))) }
+        assert rows(mut ui) == "3 keys"
+        l.close(mut r)
+        l.refresh(mut ui, mut r, mut bar)
+        assert rows(mut ui) == ""
+
+        assert l.load(ui, mut r, build_c(dir, "old", "-DPLAIN_ABI=0x20003u"), as_text) is .Err(e) && e.contains("version 2.3 of the plugin interface, not 1.0")
+        for flag in ["-DPLAIN_GARBAGE", "-DPLAIN_CUT"] {
+            assert l.load(ui, mut r, build_c(dir, "bad", flag), as_text) is .Ok(_)
+            l.refresh(mut ui, mut r, mut bar)
+            assert rows(mut ui) == "plain C"
+            let _ = l.handle(mut ui, mut r, opentui.Event.Key(opentui.KeyEvent.named("a")))
+            l.refresh(mut ui, mut r, mut bar)
+            assert rows(mut ui) == "" && l.ids().len() == 0
+        }
+        run_tool("rm", ["-r", dir])
+    }
+}
+
+test "a message that was changed on the way never breaks the reader" (seed: u64) {
+    let w = Wire.new()
+    w.open(OP_CREATE)
+    w.int(KEY_MOUNT, 1)
+    w.box(opentui.BoxOptions { title: "title", border: true, layout: opentui.Layout { width: .Cells(3.0), margin: 2 } })
+    w.open(OP_SET)
+    w.spans([opentui.Span { text: "a", fg: "#fff", attrs: 3 }])
+    w.real(P_VALUE, 0.5)
+    let good = w.finish().to_vec()
+    let all = read_message(good)
+    assert all is .Ok(records) && records.len() == 2 && records[0].box().title == "title" && records[0].layout().margin == 2 && records[1].spans()[0].attrs == 3
+    for n in 0..good.len() { assert read_message(good.view_of()[0..n]) is .Err(_) }
+    let x = seed + 1
+    for _ in 0..3000 {
+        let bad = good.clone()
+        for _ in 0..3 {
+            x = (x * 48271) % 2147483647
+            bad[x % bad.len()] = (x >> 8 & 255).to_u8()
+        }
+        if read_message(bad) is .Ok(records) {
+            for r in records {
+                let _ = r.box()
+                let _ = r.spans()
+                let _ = r.slider()
+            }
+        }
+    }
+}
+
+test "options cross whole" {
+    let w = Wire.new()
+    let layout = opentui.Layout {
+        width: .Percent(50.0), min_height: .Cells(2.0), flex_grow: 1.0, flex_shrink: 0.0, flex_direction: .RowReverse, flex_wrap: .Wrap, justify_content: .SpaceEvenly,
+        align_items: .Center, align_self: .FlexEnd, position: .Absolute, left: .Cells(-1.0), margin_x: opentui.AUTO, padding_top: 0, gap: 2, overflow: .Hidden,
+    }
+    w.open(OP_CREATE)
+    w.select(opentui.SelectOptions { layout, options: [.{ name: "a", value: "v" }, .{ name: "b", description: "d" }], selected_index: 1, show_description: false, item_spacing: 1, fast_scroll_step: 9, selected_text_color: "red" })
+    w.open(OP_CREATE)
+    w.input(opentui.InputOptions { value: "v", max_length: 3, selectable: false, placeholder_color: "blue" })
+    w.open(OP_CREATE)
+    w.ascii_font(opentui.AsciiFontOptions { text: "x", font: .Huge, colors: ["red", "blue"] })
+    let .Ok(r) = read_message(w.finish()) else { assert false; return }
+    assert "${r[0].layout()}" == "$layout"
+    let s = r[0].select()
+    assert s.options.len() == 2 && s.options[0].value == "v" && s.options[1].description == "d" && s.selected_index == 1 && !s.show_description && s.item_spacing == 1 && s.fast_scroll_step == 9 && s.selected_text_color == "red" && s.show_selection_indicator
+    let i = r[1].input()
+    assert i.value == "v" && i.max_length == 3 && !i.selectable && i.placeholder_color == "blue" && "${i.layout}" == "${opentui.Layout {}}"
+    let f = r[2].ascii_font()
+    assert f.font == opentui.Font.Huge && f.colors == ["red", "blue"]
+}

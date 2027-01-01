@@ -1,0 +1,176 @@
+/// The registry's listeners, batches and debug lines, the slot tree's errors, and the slot that fills its
+/// claims (`react/tests/slot-tree.test.tsx`, `plugins/tree.test.ts`).
+namespace opentui.plugins
+
+priv struct Ledger {
+    changes: u64 = 0
+    log: Vec<str> = []
+    drawn: u64 = 0
+}
+
+priv fn count_change(mut c: Ledger) { c.changes += 1 }
+priv fn note_error(mut c: Ledger, move e: PluginErrorEvent) { c.log.push("listener:${e.plugin_id}:${e.phase.name()}:${e.source}:${e.message}") }
+priv fn handle_error(mut c: Ledger, move e: PluginErrorEvent) { c.log.push("handler:${e.plugin_id}") }
+priv fn fail_setup(mut c: Ledger) -> Result<(), str> { .Err("no setup") }
+
+priv fn bare(id: str) -> Plugin<Ledger, str> { Plugin { id: id.clone() } }
+
+test "registry: listeners hear each change, and a batch once" {
+    let r: SlotRegistry<Ledger, str> = SlotRegistry.new(Ledger {})
+    let id = r.subscribe(count_change)
+    let _ = r.register(bare("a"))
+    let _ = r.update_order("a", 3)
+    let _ = r.update_order("a", 3)
+    assert r.context.changes == 2
+    let _ = r.unregister("a")
+    r.clear()
+    assert r.context.changes == 3
+    let revision = r.revision
+    let made = r.batch { mut r =>
+        let _ = r.register(bare("a"))
+        let inner = r.batch { mut r => r.register(bare("b")) }
+        let _ = r.update_order("b", -1)
+        assert r.context.changes == 3
+        inner
+    }
+    assert made && r.context.changes == 4 && r.revision == revision + 1 && r.ids() == ["b", "a"]
+    r.batch { mut r => { let _ = r.has("a") } }
+    assert r.context.changes == 4
+    assert r.unsubscribe(id) && !r.unsubscribe(id)
+    r.clear()
+    assert r.context.changes == 4 && r.revision == revision + 2
+}
+
+test "registry: error listeners, configure and debug lines" {
+    let r: SlotRegistry<Ledger, str> = SlotRegistry.new(Ledger {})
+    let id = r.on_plugin_error(note_error)
+    assert !r.register(Plugin { id: "x", setup: .Some(fail_setup) })
+    assert r.context.log == ["listener:x:setup:registry:no setup"] && r.take_debug_lines().len() == 0
+    assert r.plugin_errors()[0].at_ms > 0
+    r.configure(RegistryOptions { on_plugin_error: .Some(handle_error), debug_plugin_errors: .Some(true), max_plugin_errors: .Some(2) })
+    r.report_error(PluginErrorEvent { plugin_id: "y", slot: "bar", phase: .ErrorPlaceholder, message: "m", source: "mine" })
+    assert r.context.log[1] == "listener:y:error_placeholder:mine:m" && r.context.log[2] == "handler:y"
+    assert r.take_debug_lines() == ["[SlotRegistry][PluginError] plugin=\"y\" phase=\"error_placeholder\" source=\"mine\" slot=\"bar\": m"]
+    assert r.unsubscribe(id)
+    // What `configure` leaves out stays.
+    r.configure(RegistryOptions { debug_plugin_errors: .Some(false) })
+    r.report_error(PluginErrorEvent { plugin_id: "z", phase: .Render, message: "m" })
+    assert r.context.log.len() == 4 && r.context.log[3] == "handler:z" && r.take_debug_lines().len() == 0
+    assert r.plugin_errors().len == 2 && r.plugin_errors()[0].plugin_id == "y"
+    r.configure(RegistryOptions { max_plugin_errors: .Some(0) })
+    assert r.plugin_errors().len == 0
+}
+
+test "tree: a batch is one change, and a listener asks for it" {
+    let t: SlotTree<str> = SlotTree {}
+    let watch = t.subscribe()
+    assert !t.take_change(mut watch)
+    let x = t.owner("x")
+    t.batch { mut t =>
+        let _ = t.mount("a")
+        let _ = t.claim(x, .Append, "a", "one")
+        // Seen inside the batch already.
+        assert t.placed("a").append.len() == 1
+        let _ = t.claim(x, .Append, "a", "two")
+    }
+    assert t.revision == 1 && t.placed("a").append.len() == 2
+    assert t.take_change(mut watch) && !t.take_change(mut watch)
+    t.batch { mut t => { let _ = t.owners() } }
+    assert !t.take_change(mut watch)
+}
+
+/// Draws a claim as its text and the slot's input, and fails on some.
+priv fn draw_claim(mut ui: opentui.Ui, move at: opentui.NodeId, mut c: Ledger, move value: str, move input: str) -> Result<opentui.NodeId, str> {
+    c.drawn += 1
+    if value == "bad" || value == "worse" { return .Err("$value claim") }
+    if value == "nowhere" { return .Ok(ui.root()) }
+    .Ok(ui.text(at, .{ content: "$value$input" }))
+}
+
+priv fn claim_placeholder(mut ui: opentui.Ui, move at: opentui.NodeId, mut c: Ledger, move e: SlotTreeErrorEvent) -> Result<opentui.NodeId, str> {
+    if e.message == "worse claim" { return .Err("no placeholder") }
+    .Ok(ui.text(at, .{ content: "(${e.owner}:${e.message})" }))
+}
+
+priv fn slot_options(path: str, within: str = "") -> TreeSlotOptions<Ledger, str, str> {
+    TreeSlotOptions {
+        path: path.clone(), within: within.clone(), input: "", layout: opentui.Layout { flex_direction: .Row }, content_layout: opentui.Layout { flex_direction: .Row },
+        render: draw_claim, placeholder: .Some(claim_placeholder),
+    }
+}
+
+priv fn line(mut ui: opentui.Ui) -> str { ui.capture_char_frame().split("\n")[0].trim().clone() }
+
+priv fn claimed(r: Result<u64, str>) -> u64 { match r { .Ok(n) => n, .Err(_) => 0 } }
+
+test "tree slot: placements around the children, and claims keep their renderables" {
+    let ui = opentui.Ui.new(80, 3)
+    let root = ui.root()
+    let t: SlotTree<str> = SlotTree {}
+    let c = Ledger {}
+    let .Ok(made) = TreeSlot.new(mut ui, root, mut t, slot_options("foot")) else { assert false; return }
+    let slot = made.clone()
+    let _ = ui.text(slot.content, .{ content: "[kids]" })
+    let x = t.owner("x")
+    let y = t.owner("y")
+    let _ = t.claim(x, .After, "foot", "af")
+    let _ = t.claim(x, .Append, "foot", "ap")
+    let _ = t.claim(y, .Prepend, "foot", "pr")
+    let _ = t.claim(y, .Before, "foot", "be")
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "bepr[kids]apaf" && c.drawn == 4
+    slot.refresh(mut ui, mut t, mut c)
+    assert c.drawn == 4
+    // Another owner reloads: only its claims are drawn.
+    t.reset(x)
+    let _ = t.claim(x, .Append, "foot", "AP")
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "bepr[kids]AP" && c.drawn == 5
+    // Replaced: the children hide, and come back.
+    let all = t.claim(y, .Replace, "foot", "ALL")
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "beALL" && c.drawn == 6
+    t.release(claimed(all))
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "bepr[kids]AP" && c.drawn == 8
+    // Other input draws them all again.
+    slot.set_input(mut ui, mut t, mut c, "!")
+    assert line(mut ui) == "be!pr![kids]AP!" && c.drawn == 11
+
+    // A nested slot takes the claim that showed here for want of it.
+    let _ = t.claim(x, .Append, "foot.mode", "M")
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "be!pr![kids]AP!M!"
+    assert TreeSlot.new(mut ui, root, mut t, slot_options("other", "foot")) is .Err(_)
+    let .Ok(nested) = TreeSlot.new(mut ui, slot.content, mut t, slot_options("foot.mode", "foot")) else { assert false; return }
+    let inner = nested.clone()
+    slot.refresh(mut ui, mut t, mut c)
+    inner.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "be!pr![kids]MAP!"
+    inner.destroy(mut ui, mut t)
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui) == "be!pr![kids]AP!M!"
+    slot.destroy(mut ui, mut t)
+    assert line(mut ui) == "" && ui.children_of(root).len() == 0
+}
+
+test "tree slot: a claim that fails gets its placeholder, and each failure is reported once" {
+    let ui = opentui.Ui.new(80, 3)
+    let root = ui.root()
+    let t: SlotTree<str> = SlotTree {}
+    let c = Ledger {}
+    let x = t.owner("x")
+    for v in ["ok", "bad", "worse", "nowhere"] { let _ = t.claim(x, .Append, "a", v.clone()) }
+    let .Ok(made) = TreeSlot.new(mut ui, root, mut t, slot_options("a")) else { assert false; return }
+    let slot = made.clone()
+    slot.refresh(mut ui, mut t, mut c)
+    assert line(mut ui).starts_with("ok(x:bad claim)(x:Claim ")
+    let e = t.errors()
+    assert e.len == 4 && e[0].message == "bad claim" && e[0].path == "a" && e[0].owner == "x" && e[0].phase == SlotTreeErrorPhase.Render
+    assert e[1].message == "worse claim" && e[2].phase == SlotTreeErrorPhase.Placeholder && e[2].message == "no placeholder" && e[3].message.contains("must return a renderable")
+    let _ = t.claim(x, .Append, "a", "more")
+    slot.refresh(mut ui, mut t, mut c)
+    assert t.errors().len == 4 && line(mut ui).ends_with("more")
+    t.clear_errors()
+    assert t.errors().len == 0
+}

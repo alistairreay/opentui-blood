@@ -1,0 +1,136 @@
+/// A plugin that logs what it hears and does as its slot's data, the app's messages and its config say.
+namespace test_plugin
+
+struct Panel {
+    root: opentui.plugins.RemoteId
+    log: opentui.plugins.RemoteId
+    input: opentui.plugins.RemoteId
+}
+
+struct State {
+    panels: Vec<Panel> = []
+    log: str = ""
+    config: str = ""
+    scroll: Option<opentui.plugins.RemoteId> = Option<opentui.plugins.RemoteId>.None
+}
+
+priv fn State.say(mut s: State, mut ui: opentui.plugins.Remote, line: str) {
+    s.log = if s.log.len() == 0 { line.clone() } else { "${s.log} $line" }
+    for p in s.panels { ui.set_text(p.log, s.log) }
+}
+
+priv fn obey(mut s: State, mut ui: opentui.plugins.Remote, order: str) -> Result<(), str> {
+    if order == "fail" { return .Err("told to fail") }
+    if order == "crash" {
+        let none: Vec<u64> = []
+        s.say(mut ui, "${none[s.log.len()]}")
+    }
+    if order == "stray" {
+        ui.set_text(opentui.plugins.RemoteId { mount: 999, node: 1 }, "not mine")
+        for p in s.panels {
+            ui.remove(p.root)
+            ui.set_text(opentui.plugins.RemoteId { mount: p.root.mount, node: 77 }, "nobody")
+        }
+    }
+    if order == "zoo" && s.panels.len() > 0 { s.scroll = .Some(zoo(mut ui, s.panels[0].root)) }
+    if order == "scroll" && s.scroll is .Some(box) {
+        ui.scroll_to(box, 1)
+        ui.scroll_by(box, 1)
+    }
+    if order == "clear" && s.panels.len() > 0 { ui.remove(s.panels[0].log) }
+    .Ok(())
+}
+
+/// One of every kind, and the calls that change them. Returns the scroll box.
+priv fn zoo(mut ui: opentui.plugins.Remote, root: opentui.plugins.RemoteId) -> opentui.plugins.RemoteId {
+    let frame = ui.box(root, .{ border: true, border_style: .Rounded, title: "zoo", layout: .{ height: .Cells(14.0), width: .Cells(40.0) } })
+    let spans = ui.text(frame, .{ spans: [.{ text: "red ", fg: "#ff0000" }, .{ text: "bold", attrs: opentui.BOLD }] })
+    ui.set_spans(spans, [.{ text: "spans" }, .{ text: "!", fg: "#00ff00" }])
+    let pick = ui.select(frame, .{ options: [.{ name: "one" }], show_description: false, layout: .{ height: .Cells(2.0) } })
+    ui.set_options(pick, [.{ name: "uno" }, .{ name: "dos" }])
+    ui.set_selected(pick, 1)
+    let _ = ui.tab_select(frame, .{ options: [.{ name: "tab-a" }, .{ name: "tab-b" }], show_description: false, show_underline: false, tab_width: 8 })
+    let slide = ui.slider(frame, .{ value: 1.0, layout: .{ height: .Cells(1.0), width: .Cells(10.0) } })
+    ui.set_slider_range(slide, 0.0, 10.0, 1.0)
+    ui.set_slider(slide, 5.0)
+    let scroll = ui.scroll_box(frame, .{ layout: .{ height: .Cells(2.0) } })
+    for i in 0u64..6 { let _ = ui.text(scroll, .{ content: "row $i" }) }
+    let _ = ui.code(frame, .{ content: "let x = 1", filetype: "blood", layout: .{ height: .Cells(1.0) } })
+    let _ = ui.textarea(frame, .{ initial_value: "area", layout: .{ height: .Cells(1.0) } })
+    let _ = ui.ascii_font(frame, .{ text: "I", font: .Tiny })
+    let hidden = ui.text(frame, .{ content: "HIDDEN" })
+    ui.set_visible(hidden, false)
+    let row = ui.group(frame, .{ flex_direction: .Row })
+    let b = ui.text(row, .{ content: "B" })
+    let a = ui.text(row, .{ content: "x" })
+    ui.update_text(a, .{ content: "A" })
+    ui.move_to(a, 0)
+    ui.set_opacity(b, 1.0)
+    ui.set_z_index(b, 1)
+    ui.set_translate(b, 1, 0)
+    ui.update_box(frame, .{ border: true, title: "ZOO", layout: .{ height: .Cells(14.0), width: .Cells(40.0) } })
+    scroll
+}
+
+priv fn on(mut s: State, mut ui: opentui.plugins.Remote, ev: opentui.plugins.PluginEvent) -> Result<(), str> {
+    match ev {
+        .Start { config, width, height } => {
+            if config == "refuse" { return .Err("told to refuse") }
+            if config == "crash at start" { return obey(mut s, mut ui, "crash") }
+            s.config = config.clone()
+            if config == "mute" { return .Ok(()) }
+            ui.manifest(.{
+                id: if config.len() > 0 { config.clone() } else { "tester" }, version: "1.${width}x$height", order: 5, keys: true, mouse: true, ticks: true,
+                slots: [.{ name: "bar", keep: config == "keeper" }, .{ name: "side" }],
+            })
+            ui.send("started", config)
+        },
+        .Mount { root, slot, data } => {
+            if data == "fail" { return .Err("no $data") }
+            if data == "crash" { return obey(mut s, mut ui, data) }
+            s.panels.push(Panel {
+                root, log: ui.text(root, .{ content: "$slot($data)" }),
+                input: ui.input(root, .{ placeholder: "type", layout: .{ width: .Cells(12.0) } }),
+            })
+        },
+        .Data { data, .. } => {
+            s.say(mut ui, "data:$data")
+            return obey(mut s, mut ui, data)
+        },
+        .Unmount { root, slot } => {
+            s.panels.retain { p => p.root != root }
+            ui.send("unmounted", slot)
+        },
+        .Activate(_) => s.say(mut ui, "on"),
+        .Deactivate(_) => s.say(mut ui, "off"),
+        .Key(key) => {
+            if key.name == "f" && key.ctrl { for p in s.panels { ui.focus(p.input) } }
+            if key.ctrl { ui.handled() }
+        },
+        .Input { value, .. } => s.say(mut ui, "in:$value"),
+        .Change { value, .. } => s.say(mut ui, "change:$value"),
+        .Submit { node, value } => {
+            s.say(mut ui, "submit:$value")
+            ui.set_text(node, "")
+        },
+        .SelectionChanged { index, .. } => s.say(mut ui, "at:$index"),
+        .Mouse { kind, x, y, .. } => { if kind == opentui.MouseKind.Press { s.say(mut ui, "press:$x,$y") } },
+        .Focus { gained, .. } => s.say(mut ui, if gained { "focus" } else { "blur" }),
+        .Resize { width, height } => s.say(mut ui, "${width}x$height"),
+        .Tick(ms) => s.say(mut ui, "tick:$ms"),
+        .Message { name, text } => {
+            if name == "do" { return obey(mut s, mut ui, text) }
+            if name == "report" { ui.report(text) }
+            s.say(mut ui, "$name=$text")
+        },
+        .Stop => ui.send("stopped", s.config),
+        _ => {},
+    }
+    .Ok(())
+}
+
+@export("opentui_plugin_abi") pub fn abi() -> u32 { opentui.plugins.PLUGIN_ABI }
+@export("opentui_plugin_open") pub fn open() -> u64 { opentui.plugins.guest_open(State {}) }
+@export("opentui_plugin_call") pub fn call(handle: u64, message: [u8]) -> u64 { opentui.plugins.guest_call(handle, message, on) }
+@export("opentui_plugin_take") pub fn take(handle: u64, mut into: [u8]) -> u64 { opentui.plugins.guest_take<State>(handle, mut into) }
+@export("opentui_plugin_close") pub fn close(handle: u64) -> u32 { opentui.plugins.guest_close<State>(handle) }

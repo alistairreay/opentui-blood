@@ -1,0 +1,56 @@
+/// A list of notes with a field to add to it, for the host's `panel` slot, and their number for its
+/// `status` slot. It is built as a shared library and knows the host only by its slots.
+namespace notes_plugin
+
+struct State {
+    notes: Vec<str> = []
+    lists: Vec<opentui.plugins.RemoteId> = []
+    counts: Vec<opentui.plugins.RemoteId> = []
+    accent: str = ""
+}
+
+priv fn count(s: State) -> str { if s.notes.len() == 1 { "1 note" } else { "${s.notes.len()} notes" } }
+
+priv fn add_line(mut ui: opentui.plugins.Remote, list: opentui.plugins.RemoteId, note: str) { let _ = ui.text(list, .{ content: "- $note" }) }
+
+priv fn on(mut s: State, mut ui: opentui.plugins.Remote, ev: opentui.plugins.PluginEvent) -> Result<(), str> {
+    match ev {
+        .Start { config, .. } => {
+            // What the host passes on from its command line: a colour here.
+            s.accent = if config.len() > 0 { config.clone() } else { "#9ece6a" }
+            ui.manifest(.{ id: "notes", version: "1.0", slots: [.{ name: "panel" }, .{ name: "status" }] })
+        },
+        .Mount { root, slot, data } => {
+            if slot == "status" {
+                s.counts.push(ui.text(root, .{ content: count(s), fg: s.accent.clone() }))
+                return .Ok(())
+            }
+            ui.set_layout(root, .{ flex_grow: 1.0 })
+            let card = ui.box(root, .{ border: true, border_style: .Rounded, border_color: s.accent.clone(), title: " Notes for $data ", layout: .{ flex_grow: 1.0, padding_x: 1 } })
+            let list = ui.scroll_box(card, .{ sticky_start: .Bottom, layout: .{ flex_grow: 1.0 } })
+            for n in s.notes { add_line(mut ui, list, n) }
+            s.lists.push(list)
+            ui.focus(ui.input(card, .{ placeholder: "Write a note, Enter adds it" }))
+        },
+        .Unmount { root, .. } => {
+            s.lists.retain { l => l.mount != root.mount }
+            s.counts.retain { c => c.mount != root.mount }
+        },
+        .Submit { node, value } => {
+            if value.len() == 0 { return .Ok(()) }
+            s.notes.push(value.clone())
+            for l in s.lists { add_line(mut ui, l, value) }
+            for c in s.counts { ui.set_text(c, count(s)) }
+            ui.set_text(node, "")
+            ui.send("added", value)
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
+@export("opentui_plugin_abi") pub fn abi() -> u32 { opentui.plugins.PLUGIN_ABI }
+@export("opentui_plugin_open") pub fn open() -> u64 { opentui.plugins.guest_open(State {}) }
+@export("opentui_plugin_call") pub fn call(handle: u64, message: [u8]) -> u64 { opentui.plugins.guest_call(handle, message, on) }
+@export("opentui_plugin_take") pub fn take(handle: u64, mut into: [u8]) -> u64 { opentui.plugins.guest_take<State>(handle, mut into) }
+@export("opentui_plugin_close") pub fn close(handle: u64) -> u32 { opentui.plugins.guest_close<State>(handle) }

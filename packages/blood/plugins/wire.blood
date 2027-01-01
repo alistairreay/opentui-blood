@@ -1,0 +1,302 @@
+/// The messages that cross between an app and a plugin loaded at run time.
+///
+/// A library built with `blood build --emit cdylib` has a runtime of its own, so no Blood value can be
+/// handed across, only numbers and bytes. Everything is therefore one message format, little-endian:
+///
+///     message:  "OTUI"  u16 major  u16 minor  u32 bytes in all  record*
+///     record:   u16 op  u16 0  u32 bytes of fields  field*
+///     field:    u16 key  u8 type  u8 0  u32 bytes of value  value
+///     value:    type 1: i64   2: f64   3: UTF-8 text   4: a size (u8 kind, then f64)
+///               5: a list of texts (each u32 bytes, text)
+///
+/// Every part says its length, so a reader skips what it does not know and a later minor version may add
+/// ops and keys. A field that is left out has its default. `opentui_plugin.h` has the same for C.
+namespace opentui.plugins
+
+/// The version of the C functions and of the messages. Another major one cannot be loaded.
+pub const PLUGIN_ABI_MAJOR: u32 = 1
+pub const PLUGIN_ABI_MINOR: u32 = 0
+
+/// What a plugin's `opentui_plugin_abi` returns.
+pub const PLUGIN_ABI: u32 = 0x1_0000
+
+priv const HEADER: u64 = 12
+/// The longest message either side takes.
+const MAX_MESSAGE: u64 = 0x1000_0000
+
+// From the app to a plugin.
+const OP_START: u16 = 1
+const OP_MOUNT: u16 = 2
+const OP_DATA: u16 = 3
+const OP_UNMOUNT: u16 = 4
+const OP_ACTIVATE: u16 = 5
+const OP_DEACTIVATE: u16 = 6
+const OP_KEY: u16 = 7
+const OP_INPUT: u16 = 8
+const OP_CHANGE: u16 = 9
+const OP_SUBMIT: u16 = 10
+const OP_PASTE: u16 = 11
+const OP_SELECTION_CHANGED: u16 = 12
+const OP_ITEM_SELECTED: u16 = 13
+const OP_SLIDER_CHANGE: u16 = 14
+const OP_MOUSE: u16 = 15
+const OP_FOCUS_CHANGED: u16 = 16
+const OP_RESIZE: u16 = 17
+const OP_TICK: u16 = 18
+const OP_STOP: u16 = 19
+/// Both ways: a message of the app's own.
+const OP_MESSAGE: u16 = 20
+
+// From a plugin to the app.
+const OP_MANIFEST: u16 = 100
+const OP_SLOT: u16 = 101
+const OP_FAIL: u16 = 102
+const OP_REPORT: u16 = 103
+const OP_HANDLED: u16 = 104
+const OP_CREATE: u16 = 110
+const OP_UPDATE: u16 = 111
+const OP_REMOVE: u16 = 112
+const OP_MOVE: u16 = 113
+const OP_SET: u16 = 114
+const OP_FOCUS: u16 = 115
+const OP_SCROLL: u16 = 116
+
+// Keys of the records themselves. Those of renderables are in `props.blood`, from 100 up.
+const KEY_MOUNT: u16 = 1
+const KEY_NODE: u16 = 2
+const KEY_PARENT: u16 = 3
+const KEY_KIND: u16 = 4
+const KEY_NAME: u16 = 5
+const KEY_TEXT: u16 = 6
+const KEY_INDEX: u16 = 7
+const KEY_VALUE: u16 = 8
+const KEY_MODIFIERS: u16 = 9
+const KEY_BUTTON: u16 = 10
+const KEY_X: u16 = 11
+const KEY_Y: u16 = 12
+const KEY_WIDTH: u16 = 13
+const KEY_HEIGHT: u16 = 14
+const KEY_MS: u16 = 15
+const KEY_SLOT: u16 = 16
+const KEY_KEEP: u16 = 17
+const KEY_ORDER: u16 = 18
+const KEY_VERSION: u16 = 19
+const KEY_WANTS: u16 = 20
+const KEY_CONFIG: u16 = 21
+
+priv const TYPE_INT: u8 = 1
+priv const TYPE_REAL: u8 = 2
+priv const TYPE_TEXT: u8 = 3
+priv const TYPE_SIZE: u8 = 4
+priv const TYPE_LIST: u8 = 5
+
+/// A message being written.
+struct Wire {
+    bytes: std.bytes.Bytes
+    /// Where the open record starts, 0 for none.
+    record: u64 = 0
+}
+
+fn Wire.new() -> Wire {
+    let w = Wire { bytes: std.bytes.Bytes.new() }
+    w.clear()
+    w
+}
+
+/// Starts again with an empty message.
+fn Wire.clear(mut w: Wire) {
+    w.bytes.clear()
+    w.record = 0
+    w.bytes.push_str("OTUI")
+    w.bytes.push_u16_le(PLUGIN_ABI_MAJOR.to_u16())
+    w.bytes.push_u16_le(PLUGIN_ABI_MINOR.to_u16())
+    w.bytes.push_u32_le(0)
+}
+
+fn Wire.is_empty(w: Wire) -> bool { w.bytes.len() <= HEADER }
+
+/// Ends the open record.
+priv fn Wire.seal(mut w: Wire) {
+    if w.record == 0 { return }
+    let at = w.record
+    w.bytes.put_u32_le(at + 4, (w.bytes.len() - at - 8).to_u32())
+    w.record = 0
+}
+
+/// Starts a record; the fields written next are its.
+fn Wire.open(mut w: Wire, op: u16) {
+    w.seal()
+    w.record = w.bytes.len()
+    w.bytes.push_u16_le(op)
+    w.bytes.push_u16_le(0)
+    w.bytes.push_u32_le(0)
+}
+
+priv fn Wire.field(mut w: Wire, key: u16, kind: u8, bytes: u64) {
+    w.bytes.push_u16_le(key)
+    w.bytes.push_byte(kind)
+    w.bytes.push_byte(0)
+    w.bytes.push_u32_le(bytes.to_u32())
+}
+
+fn Wire.int(mut w: Wire, key: u16, value: i64) {
+    w.field(key, TYPE_INT, 8)
+    w.bytes.push_u64_le(value.to_u64())
+}
+
+fn Wire.number(mut w: Wire, key: u16, value: u64) { w.int(key, value.to_i64()) }
+
+fn Wire.flag(mut w: Wire, key: u16, value: bool) { w.int(key, if value { 1 } else { 0 }) }
+
+fn Wire.real(mut w: Wire, key: u16, value: f64) {
+    w.field(key, TYPE_REAL, 8)
+    w.bytes.push_u64_le(std.f64.to_bits(value))
+}
+
+fn Wire.text(mut w: Wire, key: u16, value: str) {
+    w.field(key, TYPE_TEXT, value.len())
+    w.bytes.push_str(value)
+}
+
+fn Wire.size(mut w: Wire, key: u16, value: opentui.Size) {
+    w.field(key, TYPE_SIZE, 9)
+    let (kind, n): (u8, f64) = match value { .Auto => (0, 0.0), .Cells(n) => (1, n), .Percent(pct) => (2, pct) }
+    w.bytes.push_byte(kind)
+    w.bytes.push_u64_le(std.f64.to_bits(n))
+}
+
+fn Wire.list(mut w: Wire, key: u16, values: Vec<str>) {
+    let n: u64 = 0
+    for v in values { n += 4 + v.len() }
+    w.field(key, TYPE_LIST, n)
+    for v in values {
+        w.bytes.push_u32_le(v.len().to_u32())
+        w.bytes.push_str(v)
+    }
+}
+
+/// The finished message.
+fn Wire.finish(mut w: Wire) -> [u8] from { w } {
+    w.seal()
+    w.bytes.put_u32_le(8, w.bytes.len().to_u32())
+    w.bytes.view_of()
+}
+
+/// A field as it was read. Which of the values counts is up to its type; the rest hold nothing.
+struct Field {
+    key: u16
+    kind: u8
+    int: i64 = 0
+    real: f64 = 0.0
+    text: str = ""
+    size: opentui.Size = opentui.Size.Auto
+    list: Vec<str> = []
+}
+
+struct Record {
+    op: u16
+    fields: Vec<Field> = []
+}
+
+priv fn Record.at(r: Record, key: u16, kind: u8) -> Option<u64> {
+    for i in 0..r.fields.len() { if r.fields[i].key == key && r.fields[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+fn Record.int(r: Record, key: u16, other: i64 = 0) -> i64 {
+    let .Some(i) = r.at(key, TYPE_INT) else { return other }
+    r.fields[i].int
+}
+
+/// A number that must fit 32 bits, such as the number of a renderable; out of range reads as `other`.
+fn Record.small(r: Record, key: u16, other: u32 = 0) -> u32 {
+    let n = r.int(key, -1)
+    if n < 0 || n > 0xffff_ffff { other } else { n.to_u64().to_u32() }
+}
+
+fn Record.real(r: Record, key: u16, other: f64 = 0.0) -> f64 {
+    let .Some(i) = r.at(key, TYPE_REAL) else { return other }
+    r.fields[i].real
+}
+
+fn Record.text(r: Record, key: u16) -> str {
+    let .Some(i) = r.at(key, TYPE_TEXT) else { return "" }
+    r.fields[i].text.clone()
+}
+
+fn Record.has(r: Record, key: u16) -> bool {
+    for f in r.fields { if f.key == key { return true } }
+    false
+}
+
+priv fn read_le(b: [u8], at: u64, width: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..width { out |= b[at + i].to_u64() << (8 * i) }
+    out
+}
+
+priv fn read_text(b: [u8]) -> Option<str> { try { .Some(std.bytes.to_str(b)?) } catch { std.Malformed { .. } => .None } }
+
+/// A number no further from 0 than `limit`, and 0 for NaN, so that no plugin can upset a layout's sums.
+priv fn near(n: f64, limit: f64) -> f64 { if n >= 0.0 - limit && n <= limit { n } else if n > limit { limit } else if n < 0.0 { 0.0 - limit } else { 0.0 } }
+
+priv fn read_field(key: u16, kind: u8, b: [u8]) -> Option<Field> {
+    let f = Field { key, kind }
+    if kind == TYPE_INT || kind == TYPE_REAL {
+        if b.len() != 8 { return .None }
+        let bits = read_le(b, 0, 8)
+        if kind == TYPE_INT { f.int = bits.to_i64() } else { f.real = near(std.f64.from_bits(bits), 1e15) }
+    } else if kind == TYPE_TEXT {
+        let .Some(text) = read_text(b) else { return .None }
+        f.text = text
+    } else if kind == TYPE_SIZE {
+        if b.len() != 9 { return .None }
+        let n = near(std.f64.from_bits(read_le(b, 1, 8)), 1e6)
+        if b[0] == 1 { f.size = .Cells(n) }
+        if b[0] == 2 { f.size = .Percent(n) }
+    } else if kind == TYPE_LIST {
+        let at: u64 = 0
+        while at < b.len() {
+            if b.len() - at < 4 { return .None }
+            let n = read_le(b, at, 4)
+            at += 4
+            if n > b.len() - at { return .None }
+            let .Some(text) = read_text(b[at..at + n]) else { return .None }
+            f.list.push(text)
+            at += n
+        }
+    }
+    .Some(f)
+}
+
+/// Reads a message. Nothing in it is trusted: lengths, text and versions are checked, and `Err` says what
+/// is wrong.
+fn read_message(b: [u8]) -> Result<Vec<Record>, str> {
+    let out: Vec<Record> = []
+    if b.len() < HEADER || !(b[0] == 'O' && b[1] == 'T' && b[2] == 'U' && b[3] == 'I') { return .Err("it is not an OpenTUI plugin message") }
+    let major = read_le(b, 4, 2)
+    if major != PLUGIN_ABI_MAJOR.to_u64() { return .Err("the message has version $major, not $PLUGIN_ABI_MAJOR") }
+    if read_le(b, 8, 4) != b.len() { return .Err("the message is cut short") }
+    let at = HEADER
+    while at < b.len() {
+        if b.len() - at < 8 { return .Err("a record is cut short") }
+        let record = Record { op: read_le(b, at, 2).to_u16() }
+        let n = read_le(b, at + 4, 4)
+        at += 8
+        if n > b.len() - at { return .Err("a record is cut short") }
+        let end = at + n
+        while at < end {
+            if end - at < 8 { return .Err("a field is cut short") }
+            let key = read_le(b, at, 2).to_u16()
+            let kind = b[at + 2]
+            let size = read_le(b, at + 4, 4)
+            at += 8
+            if size > end - at { return .Err("a field is cut short") }
+            let .Some(field) = read_field(key, kind, b[at..at + size]) else { return .Err("field $key of op ${record.op} is malformed") }
+            record.fields.push(field)
+            at += size
+        }
+        out.push(record)
+    }
+    .Ok(out)
+}

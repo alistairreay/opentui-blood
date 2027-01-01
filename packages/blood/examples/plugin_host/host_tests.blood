@@ -1,0 +1,40 @@
+namespace plugin_host
+
+priv fn run_tool(program: str, move args: Vec<str>) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args
+    let ok = try { std.sys.run_bytes(command, 65_536)?.status is .Code(0) } catch { _ => false }
+    assert ok
+}
+
+priv fn press(mut ui: opentui.Ui, mut app: App, name: str) needs { opentui.plugins.PluginSys, std.sys.Fs } {
+    let _ = ui.dispatch_key(opentui.KeyEvent.named(name)) { mut ui, ev => app.on(mut ui, ev) }
+}
+
+test "the notes plugin is built, loaded, used and loaded again" {
+    provide { std.sys.Host, std.Unsafe, opentui.plugins.Live } {
+        let dir = "/tmp/opentui-notes-${std.perf.now_ns()}"
+        run_tool("mkdir", [dir.clone()])
+        let path = "$dir/notes.so"
+        let ui = opentui.Ui.new(60, 10)
+        let app = build(mut ui, path, "")
+        app.load(mut ui)
+        let frame = ui.capture_char_frame()
+        assert frame.contains("No plugin fills this panel") && frame.contains("could not read")
+        run_tool("blood", ["build", "notes_plugin", "--emit", "cdylib", "-o", path])
+        press(mut ui, mut app, "ctrl+l")
+        frame = ui.capture_char_frame()
+        assert frame.contains("Notes for you") && frame.contains("0 notes") && frame.contains("notes 1.0 loaded")
+        for k in ["h", "i", "return"] { press(mut ui, mut app, k) }
+        frame = ui.capture_char_frame()
+        assert frame.contains("- hi") && frame.contains("1 note") && frame.contains("notes added \"hi\"") && app.registry.context.added == 1
+        press(mut ui, mut app, "ctrl+r")
+        frame = ui.capture_char_frame()
+        assert !frame.contains("- hi") && frame.contains("0 notes") && frame.contains("loaded again")
+        press(mut ui, mut app, "ctrl+l")
+        frame = ui.capture_char_frame()
+        assert frame.contains("No plugin fills this panel") && !frame.contains("0 notes")
+        assert app.registry.plugin_errors().len == 1
+        run_tool("rm", ["-r", dir])
+    }
+}

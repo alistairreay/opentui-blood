@@ -206,11 +206,36 @@ priv struct Mount {
     path: str
 }
 
+@derive(Copy, Eq, Show)
+pub enum SlotTreeErrorPhase { Render, Placeholder }
+
+/// A claim that failed to render in the mounted `path`, or whose placeholder failed.
+pub struct SlotTreeErrorEvent {
+    pub owner: str
+    pub path: str
+    pub claim: u64
+    pub phase: SlotTreeErrorPhase
+    pub message: str
+}
+
+/// What one listener of a tree has seen; see `SlotTree.subscribe`.
+@derive(Copy, Eq, Show)
+pub struct SlotTreeWatch { priv seen: u64 }
+
+/// The most errors a tree keeps.
+priv const MAX_TREE_ERRORS: u64 = 100
+
 /// Owners and their claims, the mounted paths, and the resolution of both. Claims are in the owners'
 /// order, then in the order each owner made them.
 pub struct SlotTree<T: Discard> {
-    /// Goes up with every change that can change the resolution, in place of the original's listeners.
+    /// Goes up with every change that can change the resolution, and what `subscribe` goes by.
     pub revision: u64 = 0
+    /// Hears each error, beside `errors`.
+    pub on_error: Option<fn(SlotTreeErrorEvent) -> ()> = .None
+    errors: Vec<SlotTreeErrorEvent> = []
+    batches: u64 = 0
+    /// Something changed in a batch that has not ended.
+    pending: bool = false
     claims: Vec<SlotClaim<T>> = []
     owners: Vec<OwnerState> = []
     /// The latest `order` list, which also places owners created after it.
@@ -220,6 +245,51 @@ pub struct SlotTree<T: Discard> {
     cached: SlotResolution = SlotResolution {}
     cached_at: Option<u64> = Option<u64>.None
 }
+
+/// Counts a change, or leaves that to the end of the batch.
+priv fn SlotTree.changed<T>(mut t: SlotTree<T>) {
+    t.cached_at = .None
+    if t.batches > 0 { t.pending = true } else { t.revision += 1 }
+}
+
+/// Makes several changes that raise the revision once, at the end, if anything changed.
+pub fn SlotTree.batch<T, R>(mut t: SlotTree<T>, run: (mut SlotTree<T>) -> R) -> R {
+    t.batches += 1
+    let out = run(mut t)
+    t.batches -= 1
+    if t.batches == 0 && t.pending {
+        t.pending = false
+        t.changed()
+    }
+    out
+}
+
+/// Starts to watch for changes. The original calls a closure at each one; Blood keeps none that captures,
+/// so a listener asks `take_change` instead, which is cheap enough for every event.
+pub fn SlotTree.subscribe<T>(t: SlotTree<T>) -> SlotTreeWatch { SlotTreeWatch { seen: t.revision } }
+
+/// Whether the tree changed since `watch` last asked.
+pub fn SlotTree.take_change<T>(t: SlotTree<T>, mut watch: SlotTreeWatch) -> bool {
+    let new = watch.seen != t.revision
+    watch.seen = t.revision
+    new
+}
+
+/// Reports that a claim, or its placeholder, failed in the mounted `path`, and returns the event.
+pub fn SlotTree.report_error<T>(mut t: SlotTree<T>, claim: u64, path: str, message: str, phase: SlotTreeErrorPhase = .Render) -> SlotTreeErrorEvent {
+    let owner = ""
+    for c in t.claims { if c.id == claim { owner = c.owner.clone() } }
+    let event = SlotTreeErrorEvent { owner, path: path.clone(), claim, phase, message: message.clone() }
+    t.errors.push(event.clone())
+    while t.errors.len() > MAX_TREE_ERRORS { let _ = try t.errors.remove(0) }
+    if t.on_error is .Some(call) { call(event) }
+    event
+}
+
+/// The latest errors, the oldest first.
+pub fn SlotTree.errors<T>(t: SlotTree<T>) -> [SlotTreeErrorEvent] from { t } { t.errors }
+
+pub fn SlotTree.clear_errors<T>(mut t: SlotTree<T>) { t.errors.clear() }
 
 priv fn SlotTree.next_id<T>(mut t: SlotTree<T>) -> u64 {
     t.last_id += 1
@@ -274,7 +344,7 @@ priv fn SlotTree.sweep<T>(mut t: SlotTree<T>) {
 /// Drops an owner's claims and ends its stages; the owner keeps its place: a hot reload or a disable.
 pub fn SlotTree.reset<T>(mut t: SlotTree<T>, owner: u64) {
     let .Some(i) = t.owner_at(owner) else { return }
-    if t.owners[i].shown.len() > 0 { t.revision += 1 }
+    if t.owners[i].shown.len() > 0 { t.changed() }
     t.owners[i].shown.clear()
     t.owners[i].stages.clear()
     t.sweep()
@@ -293,7 +363,7 @@ pub fn SlotTree.clear<T>(mut t: SlotTree<T>) {
     for o in t.owners { if o.shown.len() > 0 { any = true } }
     t.owners.clear()
     t.claims.clear()
-    if any { t.revision += 1 }
+    if any { t.changed() }
 }
 
 /// Sets the owners' order. Listed owners take the places the listed owners hold, in list order; the rest
@@ -313,7 +383,7 @@ pub fn SlotTree.order<T>(mut t: SlotTree<T>, names: Vec<str>) {
         t.owners.swap(from, to)
         moved = true
     }
-    if moved { t.revision += 1 }
+    if moved { t.changed() }
 }
 
 priv fn SlotTree.add<T>(mut t: SlotTree<T>, owner: str, kind: SlotPlacementKind, target: str, move value: T) -> u64 {
@@ -332,7 +402,7 @@ pub fn SlotTree.claim<T>(mut t: SlotTree<T>, owner: u64, kind: SlotPlacementKind
     let name: str = t.owners[i].name.clone()
     let id = t.add(name, kind, target, move value)
     t.owners[i].shown.push(id)
-    t.revision += 1
+    t.changed()
     .Ok(id)
 }
 
@@ -346,7 +416,7 @@ pub fn SlotTree.release<T>(mut t: SlotTree<T>, claim: u64) {
         }
         for s in mut o.stages { s.held.retain { c => c != claim } }
     }
-    if shown { t.revision += 1 }
+    if shown { t.changed() }
     t.sweep()
 }
 
@@ -394,7 +464,7 @@ pub fn SlotTree.commit<T>(mut t: SlotTree<T>, stage: u64) {
     if t.owners[at.0].stages[at.1].committed { return }
     let held = t.owners[at.0].stages[at.1].held.clone()
     // A claim it kept may have been released since.
-    if held != t.owners[at.0].shown { t.revision += 1 }
+    if held != t.owners[at.0].shown { t.changed() }
     t.owners[at.0].shown = move held
     t.owners[at.0].stages.clear()
     t.owners[at.0].stages.push(StageState { id: stage, committed: true })
@@ -408,7 +478,7 @@ pub fn SlotTree.dispose_stage<T>(mut t: SlotTree<T>, stage: u64) {
     let committed = t.owners[at.0].stages[at.1].committed
     let _ = try t.owners[at.0].stages.remove(at.1)
     if committed {
-        if t.owners[at.0].shown.len() > 0 { t.revision += 1 }
+        if t.owners[at.0].shown.len() > 0 { t.changed() }
         t.owners[at.0].shown.clear()
     }
     t.sweep()
@@ -424,7 +494,7 @@ pub fn SlotTree.mount<T>(mut t: SlotTree<T>, path: str, within: str = "") -> Res
     for m in t.mounts { if m.path == path { known = true } }
     let id = t.next_id()
     t.mounts.push(Mount { id, path: path.clone() })
-    if !known { t.revision += 1 }
+    if !known { t.changed() }
     .Ok(id)
 }
 
@@ -435,7 +505,7 @@ pub fn SlotTree.unmount<T>(mut t: SlotTree<T>, mount: u64) {
     if path.len() == 0 { return }
     t.mounts.retain { m => m.id != mount }
     for m in t.mounts { if m.path == path { return } }
-    t.revision += 1
+    t.changed()
 }
 
 /// The claims of the mounted paths, by claim number: placed, suppressed and degraded.
