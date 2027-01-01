@@ -1,0 +1,66 @@
+namespace opentui.fetch_http
+
+/// Polls until the request ends and answers the head's status, the body and the failure, if any.
+fn drain(t: opentui.fetch.Ticket) -> (u16, str, str) needs { opentui.fetch.Fetcher, std.sys.Clock } {
+    let status: u16 = 0
+    let body: Vec<u8> = []
+    for _ in 0..3000 {
+        match opentui.fetch.Fetcher.poll(t) {
+            .Pending => std.sys.Clock.sleep(std.time.millis(1)),
+            .Head { head } => status = head.status,
+            .Data { bytes } => body.push_bytes(bytes),
+            .End => return (status, std.text.from_utf8_lossy(body), ""),
+            .Failed { message } => return (status, std.text.from_utf8_lossy(body), message.clone()),
+        }
+    }
+    (status, std.text.from_utf8_lossy(body), "timed out")
+}
+
+test "a body arrives in steps, with its status and headers sent and read" {
+    provide { Local, http.Client.Reactor(to_localhost()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve(listener, [reply("200 OK", b"hello"), reply("404 Not Found", b"no")]) }
+            run() {
+                let a = opentui.fetch.Fetcher.start(.{ url: "http://127.0.0.1:$port/a?b=1", headers: [opentui.fetch.Header { name: "Icy-MetaData", value: "1" }] })
+                let (status, body, why) = drain(a)
+                assert status == 200 && body == "hello" && why == ""
+                let b = opentui.fetch.Fetcher.start(.{ url: "http://127.0.0.1:$port/missing" })
+                let (status2, body2, _) = drain(b)
+                assert status2 == 404 && body2 == "no"
+                assert opentui.fetch.Fetcher.poll(b) is .Failed { .. }
+            }
+            let asked = server.join_ok()
+            assert asked[0].starts_with("GET /a?b=1 HTTP/1.1\r\n") && asked[0].lower().contains("icy-metadata: 1")
+        }
+    }
+}
+
+test "giving up ends a silent connection, and nobody listening is a failure" {
+    provide { Local, http.Client.Reactor(to_localhost()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let begun = std.perf.now_ns()
+        scope {
+            let server = fork { serve(listener, [Reply { parts: [b"HTTP/1.1 200 OK\r\n\r\nab"], hang: true }]) }
+            run() {
+                let t = opentui.fetch.Fetcher.start(.{ url: "http://127.0.0.1:$port/" })
+                for _ in 0..2000 {
+                    if opentui.fetch.Fetcher.poll(t) is .Data { .. } { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                opentui.fetch.Fetcher.cancel(t)
+                // The server's read returns only when the client has closed.
+                let _ = server.join_ok()
+                let bad = opentui.fetch.Fetcher.start(.{ url: "ftp://127.0.0.1/" })
+                assert drain(bad).2 != ""
+                let unknown = opentui.fetch.Fetcher.start(.{ url: "http://127.0.0.1:$port/", method: "BREW" })
+                assert drain(unknown).2.contains("BREW")
+            }
+        }
+        assert std.perf.now_ns() - begun < 5_000_000_000
+    }
+}

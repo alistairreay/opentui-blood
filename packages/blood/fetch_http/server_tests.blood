@@ -1,0 +1,54 @@
+/// A server on localhost that answers each connection from a script.
+namespace opentui.fetch_http
+
+/// One connection's answer.
+struct Reply {
+    /// Sent as they are, one after the other with a pause between.
+    parts: Vec<Vec<u8>>
+    pause_ms: u64 = 0
+    /// Keeps the connection open and silent at the end until the client goes.
+    hang: bool = false
+}
+
+fn reply(head: str, body: [u8]) -> Reply {
+    Reply { parts: [std.bytes.of_str("HTTP/1.1 $head\r\nContent-Length: ${body.len()}\r\n\r\n"), body.to_vec()] }
+}
+
+/// An answer that ends when the connection does, or breaks off before `length`.
+fn open_reply(head: str, body: [u8]) -> Reply {
+    Reply { parts: [std.bytes.of_str("HTTP/1.1 $head\r\nConnection: close\r\n\r\n"), body.to_vec()] }
+}
+
+fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        let n = std.sys.Net.recv(fd, mut got) ?? 0
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Answers one connection for each reply, then returns what was asked.
+fn serve(listener: std.os.Fd, replies: [Reply]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let asked: Vec<str> = []
+    for r in replies {
+        let fd = std.sys.Net.accept(listener) catch { _ => return asked }
+        asked.push(read_request(fd))
+        for p in r.parts {
+            let sent = try std.sys.Net.send(fd, p)
+            if sent.is_err() { break }
+            if r.pause_ms > 0 { let _ = try std.tasks.sleep(std.time.millis(r.pause_ms.to_i64())) }
+        }
+        if r.hang {
+            let rest = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv(fd, mut rest)
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    asked
+}
+
+layer Local = { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, Background }
+
+/// Lets `http.Client.Reactor` talk to this machine.
+fn to_localhost() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }

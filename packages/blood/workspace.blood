@@ -9,6 +9,8 @@ Workspace {
         "scroll_bar",
         "three",
         "markdown",
+        "fetch",
+        "fetch_http",
         "images",
         "audio",
         "video",
@@ -32,5 +34,11 @@ Workspace {
         "renderer_parity",
         "retained",
         "examples/*",
+    ]
+    // `opentui.fetch_http` gets URLs with Blood's `http`.
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
     ]
 }

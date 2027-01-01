@@ -1,0 +1,6 @@
+/// `opentui.fetch`: getting a URL without stopping the event loop. This package holds the service that images and audio
+/// ask, and a scripted one for tests; `opentui.fetch_http` answers it over the network (`namespace opentui.fetch`).
+Package {
+    name: "opentui.fetch"
+    caps: []
+}

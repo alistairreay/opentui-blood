@@ -1,0 +1,13 @@
+/// `opentui.fetch_http`: answers `opentui.fetch.Fetcher` over HTTP, on tasks beside the event loop, with Blood's `http`
+/// package (`namespace opentui.fetch_http`).
+///
+/// Blood's own TLS is early pre-alpha and unaudited; see README.md.
+Package {
+    name: "opentui.fetch_http"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "opentui.fetch" },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

@@ -1,0 +1,207 @@
+/// `opentui.fetch.Fetcher` over HTTP. `Background` keeps the requests and `run` the tasks that carry them out, so an app
+/// provides the one and wraps its event loop in the other.
+namespace opentui.fetch_http
+
+/// How many requests go on at once. A stream takes one for as long as it plays.
+pub const WORKERS: u64 = 8
+
+/// How much of a body waits to be polled before reading on stops.
+priv const AHEAD: u64 = 262_144
+
+priv struct Job {
+    id: u64
+    request: Option<opentui.fetch.Request>
+    steps: std.VecDeque<opentui.fetch.Step>
+    queued: u64 = 0
+}
+
+priv struct Board {
+    jobs: Vec<Job> = []
+    last: u64 = 0
+    closed: bool = false
+}
+
+/// How a worker's step was received.
+@derive(Copy, Eq)
+pub enum Posted { Taken, Full, Gone }
+
+/// The workers' side of `Background`.
+pub shareable service Jobs {
+    /// A request nobody has begun, after waiting a while for one.
+    fn next() -> Option<(u64, opentui.fetch.Request)>
+    fn post(id: u64, step: opentui.fetch.Step) -> Posted
+    /// Whether the request has been given up.
+    fn gone(id: u64) -> bool
+    /// Ends the workers.
+    fn close()
+    fn closed() -> bool
+}
+
+priv fn new_board() -> std.sync.Mutex<Board> { std.sync.Mutex.new<Board>(Board {}) }
+
+priv fn Board.find(b: Board, id: u64) -> Option<u64> { b.jobs.find_index { j => j.id == id } }
+
+priv fn Board.start(mut b: Board, request: opentui.fetch.Request) -> u64 {
+    b.last += 1
+    b.jobs.push(Job { id: b.last, request: .Some(request.clone()), steps: std.VecDeque.new<opentui.fetch.Step>() })
+    b.last
+}
+
+priv fn Board.poll(mut b: Board, id: u64) -> opentui.fetch.Step {
+    let .Some(i) = b.find(id) else { return .Failed("no such request") }
+    let .Some(step) = b.jobs[i].steps.pop_front() else { return .Pending }
+    if step is .Data { bytes } { b.jobs[i].queued -= bytes.len() }
+    if step is .End | .Failed { .. } { b.drop(id) }
+    step
+}
+
+priv fn Board.drop(mut b: Board, id: u64) {
+    if b.find(id) is .Some(i) { let _ = try b.jobs.remove(i) }
+}
+
+priv fn Board.next(mut b: Board) -> Option<(u64, opentui.fetch.Request)> {
+    for i in 0..b.jobs.len() {
+        if b.jobs[i].request.is_none() { continue }
+        let .Some(r) = std.mem.replace(mut b.jobs[i].request, Option<opentui.fetch.Request>.None) else { continue }
+        return .Some((b.jobs[i].id, r))
+    }
+    .None
+}
+
+priv fn Board.post(mut b: Board, id: u64, step: opentui.fetch.Step) -> Posted {
+    let .Some(i) = b.find(id) else { return .Gone }
+    if b.closed { return .Gone }
+    if step is .Data { bytes } {
+        if b.jobs[i].queued > 0 && b.jobs[i].queued + bytes.len() > AHEAD { return .Full }
+        b.jobs[i].queued += bytes.len()
+    }
+    b.jobs[i].steps.push_back(step.clone())
+    .Taken
+}
+
+/// Keeps the requests for the tasks of `run`.
+pub layer Background: opentui.fetch.Fetcher, Jobs {
+    let board: std.sync.Mutex<Board> = new_board()
+    let work: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn start(request: opentui.fetch.Request) -> opentui.fetch.Ticket {
+        let id = board.with { mut b => b.start(request) }
+        work.notify_all()
+        opentui.fetch.Ticket { id }
+    }
+    fn poll(ticket: opentui.fetch.Ticket) -> opentui.fetch.Step { board.with { mut b => b.poll(ticket.id) } }
+    fn cancel(ticket: opentui.fetch.Ticket) { board.with { mut b => b.drop(ticket.id) } }
+    fn next() -> Option<(u64, opentui.fetch.Request)> {
+        let found = board.with { mut b => b.next() }
+        if found.is_some() { return found }
+        // A start between the look and the wait is found on the next round.
+        let _ = work.wait_timeout(100_000_000)
+        board.with { mut b => b.next() }
+    }
+    fn post(id: u64, step: opentui.fetch.Step) -> Posted { board.with { mut b => b.post(id, step) } }
+    fn gone(id: u64) -> bool { board.with { mut b => b.closed || b.find(id).is_none() } }
+    fn close() {
+        board.with { mut b => b.closed = true }
+        work.notify_all()
+    }
+    fn closed() -> bool { board.with { mut b => b.closed } }
+}
+
+/// Runs `app` with the tasks that carry out its requests beside it, and ends them when it returns:
+/// `opentui.fetch_http.run() { opentui.run(mut ui, .{ tick_ms: 20 }) { ... } }`.
+@inline
+pub fn run<T: std.Portable>(app: || -> T) -> T needs { Jobs, http.Client, std.tasks.Tasks } {
+    scope {
+        let crew = fork { std.tasks.for_n_unordered(WORKERS, WORKERS) { _ => work() } }
+        let out = app()
+        Jobs.close()
+        crew.cancel()
+        out
+    }
+}
+
+fn work() needs { Jobs, http.Client, std.tasks.Tasks } {
+    while !Jobs.closed() {
+        if Jobs.next() is .Some((id, request)) {
+            // Giving the request up stops a wait on the network at once.
+            scope {
+                let job = fork { carry_out(id, request) }
+                while !job.is_finished() && !Jobs.gone(id) { let _ = try std.tasks.sleep(std.time.millis(10)) }
+                job.cancel()
+            }
+        }
+    }
+}
+
+priv fn message_of(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Insecure => "plain http is not allowed by this program's http.Client",
+            .PrivateAddress { host, .. } => "$host is on a private network, which this program's http.Client does not allow",
+            _ => e.describe(),
+        },
+        _ => e.describe(),
+    }
+}
+
+priv fn method_of(name: str) -> Option<http.Method> {
+    match name.upper() {
+        "GET" => .Some(.Get),
+        "HEAD" => .Some(.Head),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        _ => .None,
+    }
+}
+
+priv fn build(r: opentui.fetch.Request) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.new(method_of(r.method) ?? .Get, r.url)
+    for h in r.headers { req = req.with_added_header(h.name, h.value)? }
+    req.with_timeout(http.ClientTimeout { connect_ms: r.connect_ms, headers_ms: r.headers_ms, idle_ms: r.idle_ms, total_ms: r.total_ms })
+        .with_max_response_bytes(std.u64.MAX)
+}
+
+/// Posts a step, waiting for room. False when nobody wants it any more.
+priv fn deliver(id: u64, step: opentui.fetch.Step) -> bool needs { Jobs, std.tasks.Tasks } {
+    loop {
+        match Jobs.post(id, step) {
+            .Taken => return true,
+            .Gone => return false,
+            .Full => { let _ = try std.tasks.sleep(std.time.millis(5)) },
+        }
+        if std.tasks.scope_cancelled() { return false }
+    }
+}
+
+priv fn carry_out(id: u64, r: opentui.fetch.Request) needs { Jobs, http.Client, std.tasks.Tasks } {
+    if method_of(r.method).is_none() {
+        let _ = deliver(id, .Failed("unsupported method ${r.method}"))
+        return
+    }
+    let req = match try build(r) {
+        .Ok(q) => q,
+        .Err(e) => { let _ = deliver(id, .Failed("bad header: $e")); return },
+    }
+    match try http.Client.open(req) {
+        .Err(e) => { let _ = deliver(id, .Failed(message_of(e))) },
+        .Ok(opened) => {
+            let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move body)
+            let head = opentui.fetch.Head { status }
+            for h in headers.entries() {
+                head.headers.push(opentui.fetch.Header { name: h.name.clone(), value: std.text.from_utf8_lossy(h.value) })
+            }
+            if !deliver(id, .Head { head }) { return }
+            while true {
+                match try http.Client.read_body(mut body, 16_384) {
+                    .Err(e) => { let _ = deliver(id, .Failed(message_of(e))); return },
+                    .Ok(chunk) => {
+                        let done = chunk.done
+                        if chunk.data.len() > 0 && !deliver(id, .Data { bytes: chunk.data }) { return }
+                        if done { let _ = deliver(id, .End); return }
+                    },
+                }
+            }
+        },
+    }
+}

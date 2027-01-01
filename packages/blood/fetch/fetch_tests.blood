@@ -1,0 +1,31 @@
+namespace opentui.fetch
+
+test "schemes, paths and drives" {
+    assert scheme_of("HTTPS://a/b") == .Some("https")
+    assert scheme_of("data:,x") == .Some("data")
+    assert scheme_of("ftp://a") == .Some("ftp")
+    assert scheme_of("photo.png").is_none() && scheme_of("c:/photo.png").is_none() && scheme_of("a:b").is_none()
+    assert scheme_of("notes:today.png").is_none()
+}
+
+test "data and file URLs" {
+    assert data_url("data:text/plain;base64,aGk=") == .Some(b"hi")
+    assert data_url("data:,a%20b%2") == .Some(b"a b%2")
+    assert data_url("data:;base64,a!").is_none()
+    assert file_url("file:///tmp/a%20b.png?x") == .Some("/tmp/a b.png")
+    assert file_url("file://localhost/tmp/a") == .Some("/tmp/a")
+    assert file_url("file://elsewhere/tmp/a").is_none()
+}
+
+test "a script plays its steps and then is spent" {
+    provide { Scripted([Script { steps: [.Head { head: Head { status: 200 } }, .Data { bytes: [1, 2] }, .End] }]) } {
+        let t = Fetcher.start(.{ url: "http://x/" })
+        assert Fetcher.poll(t) is .Head { .. }
+        assert Fetcher.poll(t) == Step.Data { bytes: [1, 2] }
+        assert Fetcher.poll(t) == Step.End
+        assert Fetcher.poll(t) is .Failed { .. }
+        let other = Fetcher.start(.{ url: "http://y/" })
+        Fetcher.cancel(other)
+        assert ScriptedControl.cancelled() == 1 && ScriptedControl.requests()[1].url == "http://y/"
+    }
+}
