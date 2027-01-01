@@ -5,6 +5,7 @@ namespace scroll_bar
 @derive(Copy, Eq, Show)
 pub enum ScrollUnit { Absolute, Viewport, Content, Step }
 
+@derive(Eq)
 pub struct ScrollBarOptions {
     pub id: str = ""
     pub layout: opentui.Layout = opentui.Layout {}

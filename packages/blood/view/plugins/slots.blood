@@ -1,0 +1,111 @@
+/// Plugin slots in a view: `slot` is the original's `<Slot name=... mode=...>`, with its children as the fallback, and a
+/// `Slots` beside the tree and the registry fills them.
+namespace opentui.view_plugins
+
+pub struct SlotElement {
+    pub name: str
+    pub mode: opentui.plugins.SlotMode
+    pub layout: opentui.Layout
+    /// What the plugins get, as `Slots.read` makes it into the registry's own type.
+    pub data: str
+    pub place: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    /// Around the children.
+    pub fallback: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+}
+
+impl opentui.view.Widget for SlotElement {
+    fn mount(mut w: SlotElement, mut ui: opentui.Ui, parent: opentui.NodeId) -> Result<opentui.NodeId, str> {
+        let id = ui.group(parent, w.layout)
+        w.place = .Some(id)
+        w.fallback = .Some(ui.group(id, inside(w.layout)))
+        .Ok(id)
+    }
+    fn update(mut w: SlotElement, mut ui: opentui.Ui, move next: SlotElement) {
+        if w.place is .Some(id) && w.fallback is .Some(below) && next.layout != w.layout {
+            ui.set_layout(id, next.layout)
+            ui.set_layout(below, inside(next.layout))
+        }
+        let SlotElement { name, mode, layout, data, .. } = move next
+        w.name = move name
+        w.mode = mode
+        w.layout = layout
+        w.data = move data
+    }
+    fn host(w: SlotElement) -> Option<opentui.NodeId> { w.fallback }
+}
+
+/// The same direction and gaps, for a group inside the slot's own.
+priv fn inside(l: opentui.Layout) -> opentui.Layout {
+    opentui.Layout { flex_direction: l.flex_direction, flex_wrap: l.flex_wrap, align_items: l.align_items, gap: l.gap, row_gap: l.row_gap, column_gap: l.column_gap }
+}
+
+/// A place that plugins fill. `children` show as the slot's mode says: always with `.Append`, else while no plugin does.
+pub fn slot(name: str, mode: opentui.plugins.SlotMode = .Append, data: str = "", layout: opentui.Layout = opentui.Layout {}, move children: Vec<opentui.view.Element> = [], key: str = "") -> opentui.view.Element {
+    opentui.view.widget(SlotElement { name: name.clone(), mode, layout, data: data.clone() }, key, move children)
+}
+
+priv struct Filled<C: Discard, D: Clone + Discard> {
+    place: opentui.NodeId
+    fallback: opentui.NodeId
+    data: str
+    slot: opentui.plugins.Slot<C, D>
+}
+
+pub struct Slots<C: Discard, D: Clone + Discard> {
+    /// Makes what the plugins get from an element's `data`.
+    read: fn(move str) -> D
+    placeholder: Option<fn(mut opentui.Ui, opentui.NodeId, opentui.plugins.PluginErrorEvent) -> Result<opentui.NodeId, str>>
+    filled: Vec<Filled<C, D>> = []
+}
+
+/// `placeholder` makes what stands in for a plugin that failed: see `opentui.plugins.SlotOptions`.
+pub fn Slots.new<C, D: Clone>(read: fn(move str) -> D, placeholder: Option<fn(mut opentui.Ui, opentui.NodeId, opentui.plugins.PluginErrorEvent) -> Result<opentui.NodeId, str>> = .None) -> Slots<C, D> {
+    Slots { read, placeholder }
+}
+
+/// Fills the slots of the tree from the registry, and hides or shows their children. Call it after `render` and after
+/// plugins changed; it does little when neither did.
+pub fn Slots.sync<C: std.Storable, D: Clone + std.Storable>(mut s: Slots<C, D>, mut ui: opentui.Ui, mut tree: opentui.view.Tree, mut registry: opentui.plugins.SlotRegistry<C, D>) {
+    let wanted: Vec<(opentui.NodeId, opentui.NodeId, str, opentui.plugins.SlotMode, str, opentui.Layout)> = []
+    tree.each_widget<SlotElement> { mut w =>
+        if w.place is .Some(place) && w.fallback is .Some(below) { wanted.push((place, below, w.name.clone(), w.mode, w.data.clone(), w.layout)) }
+    }
+    let k: u64 = 0
+    while k < s.filled.len() {
+        let stays = false
+        // A slot of another name has other plugins.
+        for w in wanted { if w.0 == s.filled[k].place && w.2 == s.filled[k].slot.name { stays = true } }
+        if stays { k += 1 } else {
+            s.filled[k].slot.destroy(mut ui, mut registry)
+            let _ = try s.filled.remove(k)
+        }
+    }
+    for w in wanted {
+        let at: Option<u64> = .None
+        for k in 0..s.filled.len() { if s.filled[k].place == w.0 { at = .Some(k) } }
+        if at is .None {
+            let slot = opentui.plugins.Slot.new(mut ui, w.0, mut registry, opentui.plugins.SlotOptions {
+                name: w.2.clone(), data: (s.read)(w.4.clone()), mode: w.3, layout: inside(w.5), failure_placeholder: s.placeholder,
+            })
+            s.filled.push(Filled { place: w.0, fallback: w.1, data: w.4.clone(), slot: move slot })
+            at = .Some(s.filled.len() - 1)
+        }
+        let .Some(k) = at else { continue }
+        if s.filled[k].slot.mode() != w.3 { s.filled[k].slot.set_mode(mut ui, mut registry, w.3) }
+        if s.filled[k].data != w.4 {
+            s.filled[k].data = w.4.clone()
+            s.filled[k].slot.set_data(mut ui, mut registry, (s.read)(w.4.clone()))
+        }
+        s.filled[k].slot.refresh(mut ui, mut registry)
+        let empty = true
+        for child in ui.children_of(s.filled[k].slot.node) { if ui.is_visible(child) { empty = false } }
+        let shows = w.3 == opentui.plugins.SlotMode.Append || empty
+        if ui.is_visible(w.1) != shows { ui.set_visible(w.1, shows) }
+    }
+}
+
+/// Takes the plugins out of every slot, telling them.
+pub fn Slots.close<C, D: Clone>(mut s: Slots<C, D>, mut ui: opentui.Ui, mut registry: opentui.plugins.SlotRegistry<C, D>) {
+    for k in 0..s.filled.len() { s.filled[k].slot.destroy(mut ui, mut registry) }
+    s.filled.clear()
+}

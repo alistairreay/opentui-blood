@@ -1,0 +1,32 @@
+/// Elements that go into the terminal's scrollback above a split footer, once and for good (`solid/src/scrollback.ts`).
+namespace opentui.view
+
+/// Draws `element` and adds its rows to the scrollback above the footer: `writeSolidToScrollback`. Its components are
+/// mounted, drawn and unmounted at once, so they get no events. Returns false without `ScreenMode.SplitFooter`.
+///
+/// `options.width` is the element's width, and `Ui.tail_column` says where a row that was left open ends.
+pub fn write_to_scrollback(mut ui: opentui.Ui, move element: Element, options: opentui.ScrollbackOptions = opentui.ScrollbackOptions {}) -> bool {
+    let waiting = one(move element)
+    let problem: Option<str> = .None
+    let done = ui.write_to_scrollback(options) { mut own, root =>
+        if (try waiting.pop()).ok() is .Some(e) {
+            let tree = Tree.under(root)
+            tree.render(mut own, move e)
+            problem = tree.error()
+            // What they drew goes with the surface, and their states go here.
+            tree.let_go(mut own)
+        }
+    }
+    discard_all(move waiting)
+    if problem is .Some(message) { ui.report_error(message, .Render) }
+    done
+}
+
+/// Ends the components and leaves their renderables where they are, which another holder removes.
+pub fn Tree.let_go(mut tree: Tree, mut ui: opentui.Ui) {
+    tree.scope.begin(ui)
+    let list = take_all(mut tree.mounted)
+    for m in move list { retire(mut ui, mut tree.scope, move m, false) }
+    tree.scope.messages.clear()
+    tree.scope.store.clear()
+}

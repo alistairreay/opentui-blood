@@ -1,0 +1,172 @@
+/// New options for a renderable that is already there, as setting an original renderable's properties one by one:
+/// what the user did with it stays, such as typed text, the cursor, scrolling and the selected row. `update_box`,
+/// `update_text`, `update_select` and the like are beside their renderables.
+namespace opentui
+
+/// What every kind of text renderable keeps in its node.
+priv fn Ui.take_selection_options(mut ui: Ui, id: NodeId, selectable: bool, bg: str, fg: str) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].selectable = selectable
+    ui.nodes[i].selection_bg = color_opt(bg)
+    ui.nodes[i].selection_fg = color_opt(fg)
+}
+
+/// Gives an `Input` new options. The text stays: `Ui.set_text` changes that.
+pub fn Ui.update_input(mut ui: Ui, id: NodeId, options: InputOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Editor(_)) { return }
+    let layout = options.layout
+    layout.height = Size.Cells(1.0)
+    ui.take_node_options(id, layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.take_selection_options(id, options.selectable, options.selection_bg, options.selection_fg)
+    ui.set_placeholder(id, options.placeholder)
+    ui.set_field_colors(id, .Some(options.text_color.clone()), .Some(options.background_color.clone()),
+        .Some(or_else(options.focused_text_color, options.text_color)),
+        .Some(or_else(options.focused_background_color, options.background_color)), .Some(options.placeholder_color.clone()))
+    ui.set_field_attributes(id, options.attributes)
+    ui.set_scroll_margin(id, options.scroll_margin)
+    ui.set_field_cursor(id, options.show_cursor, options.cursor)
+    ui.set_selection_occupancy(id, options.selection_occupancy)
+    ui.set_tab_indicator(id, options.tab_indicator, options.tab_indicator_color)
+    ui.set_edit_bindings(id, options.key_bindings, options.key_aliases)
+    ui.set_min_length(id, options.min_length)
+    ui.set_max_length(id, options.max_length)
+}
+
+/// Gives a `Textarea` new options. The text stays, and `initial_value` is not looked at.
+pub fn Ui.update_textarea(mut ui: Ui, id: NodeId, options: TextareaOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Editor(_)) { return }
+    ui.take_node_options(id, options.layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.take_selection_options(id, options.selectable, options.selection_bg, options.selection_fg)
+    ui.set_placeholder(id, options.placeholder, options.placeholder_spans)
+    ui.set_field_colors(id, .Some(options.text_color.clone()), .Some(options.background_color.clone()),
+        .Some(or_else(options.focused_text_color, options.text_color)),
+        .Some(or_else(options.focused_background_color, options.background_color)), .Some(options.placeholder_color.clone()))
+    ui.set_field_attributes(id, options.attributes)
+    ui.set_scroll_margin(id, options.scroll_margin)
+    ui.set_scroll_speed(id, options.scroll_speed)
+    ui.set_field_cursor(id, options.show_cursor, options.cursor)
+    ui.set_selection_occupancy(id, options.selection_occupancy)
+    ui.set_tab_indicator(id, options.tab_indicator, options.tab_indicator_color)
+    ui.set_edit_bindings(id, options.key_bindings, options.key_aliases)
+    ui.set_wrap_mode(id, options.wrap_mode)
+}
+
+priv fn or_else(own: str, other: str) -> str { if own.len() > 0 { own.clone() } else { other.clone() } }
+
+/// Gives a `Code` new options, its content included. It stays scrolled where it is and keeps its line marks.
+/// Where only the content is new, `Ui.set_text` does less.
+pub fn Ui.update_code(mut ui: Ui, id: NodeId, options: CodeOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Code(_)) { return }
+    ui.take_node_options(id, options.layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.take_selection_options(id, options.selectable, options.selection_bg, options.selection_fg)
+    let hooks = CodeHooks { on_highlight: options.on_highlight, on_chunks: options.on_chunks, context: options.hook_context, connected: ui.highlighting.has(options.highlighter) }
+    let asks = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Code(state) => {
+            let old = move state
+            let s = new_code_state(options, hooks)
+            s.scroll_x = if options.wrap_mode == WrapMode.None { old.scroll_x } else { 0 }
+            s.scroll_y = old.scroll_y
+            s.pair = old.pair
+            s.sync_scroll = old.sync_scroll
+            s.more.version = old.more.version + 1
+            s.more.marks = std.mem.replace(mut old.more.marks, [])
+            if s.more.marks.len() > 0 {
+                let _ = s.restart(hooks)
+            }
+            asks = s.more.waiting
+            Widget.Code(move s)
+        },
+        other => move other,
+    }
+    ui.keep_code_hooks(id, hooks)
+    if asks { ui.highlighting.waiting.push(id) }
+}
+
+/// Gives a `Ui.line_numbers` node new options, in place of the colours, signs and numbers it had.
+pub fn Ui.update_line_numbers(mut ui: Ui, id: NodeId, options: LineNumberOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Lines(_)) { return }
+    let (outer, gutter) = line_number_layouts(options)
+    ui.take_node_options(id, outer, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.set_gutter_layout(id, gutter)
+    ui.set_gutter_colors(id, .Some(options.fg.clone()), .Some(options.bg.clone()))
+    ui.set_line_number_offset(id, options.line_number_offset)
+    ui.set_show_line_numbers(id, options.show_line_numbers)
+    ui.set_line_colors(id, options.line_colors)
+    ui.set_line_signs(id, options.line_signs)
+    ui.set_line_numbers(id, options.line_numbers)
+    ui.set_hide_line_numbers(id, options.hide_line_numbers)
+}
+
+/// The layouts of the whole and of its gutter.
+fn line_number_layouts(options: LineNumberOptions) -> (Layout, GutterLayout) {
+    let outer = options.layout
+    outer.flex_direction = Direction.Row
+    outer.height = Size.Auto
+    let layout = GutterLayout {}
+    if options.min_width != UNSET {
+        layout.min_width = options.min_width
+        if outer.min_width == Size.Auto { outer.min_width = cells(options.min_width) }
+    }
+    if options.padding_right != UNSET {
+        layout.padding_right = options.padding_right
+        if outer.padding_right == UNSET { outer.padding_right = options.padding_right }
+    }
+    (outer, layout)
+}
+
+/// Gives a text table new options, its content included.
+pub fn Ui.update_text_table(mut ui: Ui, id: NodeId, options: TextTableOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Table(_)) { return }
+    let layout = options.layout
+    if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
+    ui.take_node_options(id, layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.set_table_options(id, options)
+}
+
+/// Gives a frame buffer new options. What is drawn in it stays.
+pub fn Ui.update_frame_buffer(mut ui: Ui, id: NodeId, options: FrameBufferOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Canvas(_)) { return }
+    let layout = options.layout
+    if options.width > 0 && layout.width == Size.Auto { layout.width = cells(options.width.to_i32()) }
+    if options.height > 0 && layout.height == Size.Auto { layout.height = cells(options.height.to_i32()) }
+    ui.take_node_options(id, layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.nodes[i].overlay = options.overlay
+    ui.draw(id) { mut b => b.respect_alpha = options.respect_alpha }
+}
+
+/// Gives a renderable of the app's own new options and functions. Its `state` stays: see `Ui.edit_custom`.
+pub fn Ui.update_custom(mut ui: Ui, id: NodeId, options: CustomOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Custom(_)) { return }
+    ui.take_node_options(id, options.layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.nodes[i].selectable = options.selectable
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Custom(own) => {
+            let c = move own
+            c.context = options.context
+            c.measured = options.kind.measure is .Some(_)
+            Widget.Custom(move c)
+        },
+        other => move other,
+    }
+    let at = ui.hooked_at(i)
+    ui.hooked[at].kind = options.kind
+}
+
+/// Gives a `Ui.time_to_first_draw` new options. The time it shows stays.
+pub fn Ui.update_first_draw(mut ui: Ui, id: NodeId, options: TimeToFirstDrawOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    let .FirstDraw(old) = ui.nodes[i].widget else { return }
+    let runtime_ms = old.runtime_ms
+    ui.take_node_options(id, options.layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.nodes[i].widget = Widget.FirstDraw(FirstDrawState { runtime_ms, fg: parse_color(options.fg), label: options.label.clone(), precision: options.precision })
+}

@@ -1,0 +1,13 @@
+/// `opentui.view_images`: pictures as elements of an `opentui.view`.
+Package {
+    name: "opentui.view_images"
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler, .Fs]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.fetch" },
+    ]
+    ffi: Ffi {}
+}

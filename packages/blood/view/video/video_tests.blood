@@ -1,0 +1,47 @@
+namespace opentui.view_video
+
+layer OnlyVideo = { std.sys.Host, opentui.audio.Mixer }
+
+priv fn film(path: str, loops: bool) -> opentui.view.Element {
+    video(path, .{ audio: false, loop_video: loops, image: .{ fit: .Fill, layout: .{ flex_grow: 1.0 } } }, "film")
+}
+
+priv fn color(ui: opentui.Ui) -> str {
+    let c = ui.buffer.get(5, 4).fg
+    if c.r > 200 && c.b < 50 { "red" } else if c.b > 200 && c.r < 50 { "blue" } else { "other" }
+}
+
+test "a video opens with its element, follows its options and closes with it" {
+    provide { OnlyVideo } {
+        let ui = opentui.Ui.new(32, 9)
+        let images = opentui.images.Images.new()
+        let tree = opentui.view.Tree.new()
+        let videos = Videos.new()
+        tree.render(mut ui, film("video/fixtures/two.mp4", false))
+        for _ in 0..1000u64 {
+            images.sync(mut ui)
+            videos.sync(mut ui, mut images, mut tree)
+            images.sync(mut ui)
+            if color(ui) == "red" { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert color(ui) == "red"
+        let news = videos.take_events()
+        assert news.len() > 0 && news[0].event is .Ready { .. } && tree.key_of(news[0].node) == "film"
+        let at: u64 = 0
+        let found = videos.change(mut tree, "film") { mut v =>
+            v.seek_ms(1500)
+            at = v.current_ms()
+        }
+        assert found && at == 1500
+        tree.render(mut ui, film("video/package.blood", true))
+        videos.sync(mut ui, mut images, mut tree)
+        assert videos.take_failures().len() == 1
+        tree.render(mut ui, opentui.view.label("no film"))
+        videos.sync(mut ui, mut images, mut tree)
+        images.sync(mut ui)
+        assert ui.buffer.char_frame().starts_with("no film")
+        Videos.close(move videos)
+        tree.unmount(mut ui)
+    }
+}

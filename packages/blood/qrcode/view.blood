@@ -9,6 +9,7 @@ pub enum Fit {
     None
 }
 
+@derive(Eq)
 pub struct ViewOptions {
     pub id: str = ""
     pub layout: opentui.Layout = opentui.Layout {}

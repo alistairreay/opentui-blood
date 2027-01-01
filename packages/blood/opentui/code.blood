@@ -24,6 +24,7 @@ pub fn tone_color(tone: syntax.Tone) -> Rgba {
 }
 
 /// How one kind of token looks. An empty `fg` keeps the text's colour.
+@derive(Eq)
 pub struct ToneStyle {
     pub tone: syntax.Tone
     pub fg: str = ""

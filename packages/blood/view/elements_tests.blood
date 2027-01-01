@@ -1,0 +1,215 @@
+namespace opentui.view
+
+priv fn two(move a: Element, move b: Element) -> Vec<Element> {
+    let out = one(move a)
+    out.push(move b)
+    out
+}
+
+priv fn paint_x(mut b: opentui.Buffer, context: u64) {
+    b.clear(opentui.TRANSPARENT)
+    let _ = b.draw_text(0, 0, if context == 1 { "one" } else { "two" }, opentui.WHITE, opentui.TRANSPARENT, 0)
+}
+
+priv fn measure_word(ui: opentui.Ui, id: opentui.NodeId, room: opentui.MeasureRoom, context: u64) -> (f32, f32) { (ui.custom_text(id).len().to_f32(), 1.0) }
+
+priv fn paint_word(ui: opentui.Ui, mut b: opentui.Buffer, info: opentui.PaintInfo) {
+    let _ = b.draw_text(info.rect.x, info.rect.y, ui.custom_text(info.node), opentui.WHITE, opentui.TRANSPARENT, 0)
+}
+
+priv fn word(content: str) -> Element {
+    custom(.{ kind: opentui.CustomKind { measure: .Some(measure_word), paint: .Some(paint_word) }, state: opentui.CustomState { text: content.clone() } }, [], "word")
+}
+
+const PATCH: str = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n"
+
+/// Renders both, and says whether the second left the renderable of the first in place.
+priv fn in_place(move a: Element, move b: Element, first: str, second: str) -> bool needs { std.test.Asserts } {
+    let v = test_render(move a, .{ width: 60, height: 14 })
+    let was = v.terminal.ui.children_of(v.terminal.ui.root())
+    let before = v.frame()
+    if !before.contains(first) {
+        std.test.fail_msg("first: $before")
+        return false
+    }
+    v.render(move b)
+    let after = v.frame()
+    if !after.contains(second) || v.tree.error() is .Some(_) {
+        std.test.fail_msg("second: $after")
+        return false
+    }
+    was == v.terminal.ui.children_of(v.terminal.ui.root())
+}
+
+test "every kind of element shows, and changes in place" {
+    assert in_place(text_table(.{ content: [[[opentui.Span { text: "cell" }]]] }), text_table(.{ content: [[[opentui.Span { text: "other" }]]], border_style: .Double }), "│cell", "║other")
+    assert in_place(frame_buffer(.{ width: 5, height: 1 }, .Some(paint_x), 1), frame_buffer(.{ width: 5, height: 1 }, .Some(paint_x), 2), "one", "two")
+    assert in_place(time_to_first_draw(.{ label: "took" }), time_to_first_draw(.{ label: "needed" }), "took: ", "needed: ")
+    assert in_place(word("abc"), word("abcdef"), "abc", "abcdef")
+    assert in_place(markdown(.{ content: "# Head\n\n- a" }), markdown(.{ content: "# Head\n\n- a\n- bcd", fg: "red" }), "Head", "bcd")
+    assert in_place(diff(.{ diff: PATCH }), diff(.{ diff: PATCH, view: .Split, show_line_numbers: false }), "+ new", "new")
+    assert in_place(qr_code(.{ content: "hello", fit: .None }), qr_code(.{ content: "other", fit: .None, quiet_zone: 5 }), "█", "█")
+    assert in_place(scrollbar(.{ scroll_size: 50.0, viewport_size: 5.0, layout: .{ height: .Cells(8.0) } }), scrollbar(.{ scroll_size: 50.0, viewport_size: 5.0, scroll_position: 20, show_arrows: true, layout: .{ height: .Cells(8.0) } }), "", "▼")
+    assert in_place(line_numbers(.{}, code(.{ content: "a\nb" })), line_numbers(.{ line_number_offset: 9, line_signs: [(1, opentui.LineSign { after: "!" })] }, code(.{ content: "a\nbb" })), " 2 b", "11! bb")
+    assert in_place(code(.{ content: "let a = 1", filetype: "blood" }), code(.{ content: "let b = 1", filetype: "ts", line_numbers: true }), "let a", "1  let b")
+    assert in_place(ascii_font(.{ text: "A" }), ascii_font(.{ text: "B", font: .Block }), "▄", "█")
+    assert in_place(tab_select(.{ options: [opentui.Choice { name: "One" }] }), tab_select(.{ options: [opentui.Choice { name: "Two" }], tab_width: 9 }), "One", "Two")
+    assert in_place(slider(.{ value: 10.0, layout: .{ height: .Cells(1.0) } }), slider(.{ value: 10.0, max: 20.0, layout: .{ height: .Cells(1.0) } }), "█", "█")
+    assert in_place(scroll_box(.{ border: true, title: "x" }, one(label("in"))), scroll_box(.{ border: true, title: "y", border_style: .Double }, one(label("in"))), "┌─x", "╔═y")
+}
+
+test "options change around what the user did" {
+    let v = test_render(input(.{ placeholder: "name" }, "f").focused(), .{ width: 30, height: 4 })
+    v.type_text("abc")
+    v.press("left")
+    v.render(input(.{ placeholder: "other", text_color: "red", max_length: 5, layout: .{ width: .Cells(10.0) } }, "f").focused())
+    v.type_text("xyz")
+    assert v.frame().starts_with("abxyc ") 
+    // The state has its say only when it changes.
+    v.render(input(.{ value: "new", max_length: 5 }, "f").focused())
+    assert v.frame().starts_with("new")
+    v.render(input(.{ value: "new", max_length: 5 }, "f").focused(false))
+    assert v.terminal.ui.focused() is .None
+
+    let choices = [opentui.Choice { name: "a" }, opentui.Choice { name: "b" }, opentui.Choice { name: "c" }]
+    v.render(select(.{ options: choices.to_vec(), show_description: false, layout: .{ height: .Cells(4.0) } }, "s").focused())
+    v.press("down")
+    v.render(select(.{ options: choices.to_vec(), show_description: false, layout: .{ height: .Cells(4.0) }, text_color: "blue" }, "s").focused())
+    assert v.frame().contains("▶ b")
+    v.render(select(.{ options: choices.to_vec(), show_description: false, layout: .{ height: .Cells(4.0) }, selected_index: 2 }, "s").focused())
+    assert v.frame().contains("▶ c")
+
+    v.render(textarea(.{ initial_value: "one two" }, "t").focused())
+    v.type_text("0")
+    v.render(textarea(.{ initial_value: "one two", background_color: "blue", wrap_mode: .None }, "t").focused())
+    v.type_text("1")
+    assert v.frame().starts_with("01one two")
+}
+
+test "a render with nothing new leaves the screen alone" {
+    let v = test_render(box(.{ border: true }, two(rich_text(.{ content: "a" }, one(bold(one(words("b"))))), code(.{ content: "x" }))), .{ width: 10, height: 5 })
+    let _ = v.frame()
+    v.tree.render(mut v.terminal.ui, box(.{ border: true }, two(rich_text(.{ content: "a" }, one(bold(one(words("b"))))), code(.{ content: "x" }))))
+    assert v.terminal.ui.stale == 0 && v.terminal.ui.damaged.len() == 0
+    // New words of the same width repaint their row and lay nothing out.
+    v.tree.render(mut v.terminal.ui, box(.{ border: true }, two(rich_text(.{ content: "a" }, one(bold(one(words("c"))))), code(.{ content: "x" }))))
+    assert v.terminal.ui.stale == 0 && v.terminal.ui.damaged.len() == 1
+    assert v.frame().contains("│ac")
+}
+
+// ---- inline elements ----
+
+struct Name { name: str }
+
+impl Component for Name {
+    fn take_props(mut c: Name, move next: Name) -> bool { c.name = next.name.clone(); true }
+    fn render(mut c: Name, mut cx: Scope) -> Element { fragment(two(words("<${c.name}"), words(">"))) }
+    fn on(mut c: Name, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Key(key) {
+            c.name = key.name.clone()
+            return .Handled
+        }
+        .Continue
+    }
+}
+
+test "inline elements nest and add their styles" {
+    let inner: Vec<Element> = two(words("x"), italic(one(words("y"))))
+    inner.push(line_break())
+    inner.push(link("https://a.b", one(words("z"))))
+    inner.push(component(Name { name: "me" }))
+    let v = test_render(rich_text(.{ content: "in ", fg: "red" }, one(span(.{ fg: "blue", attributes: opentui.BOLD }, move inner))), .{ width: 12, height: 3 })
+    assert v.frame().starts_with("in xy") && v.frame().contains("\nz<me>")
+    let blue = opentui.parse_color("blue")
+    let b = v.terminal.ui.buffer.get(3, 0)
+    assert b.fg == blue && b.attrs == opentui.BOLD
+    assert v.terminal.ui.buffer.get(4, 0).attrs == opentui.BOLD | opentui.ITALIC
+    assert v.terminal.ui.buffer.get(0, 0).fg == opentui.parse_color("red")
+    assert v.terminal.ui.link_at(0, 1) == "https://a.b"
+    v.press("q")
+    assert v.frame().contains("\nz<q>")
+}
+
+// ---- places ----
+
+test "fragments keep the order of what is around them" {
+    let v = test_render(group(.{}, two(fragment(two(label("a", "a"), label("b", "b")), "f"), label("end"))), .{ width: 10, height: 6 })
+    assert v.frame().starts_with("a         \nb         \nend")
+    let three = two(label("c", "c"), label("a", "a"))
+    three.push(label("b", "b"))
+    v.render(group(.{}, two(fragment(move three, "f"), label("end"))))
+    assert v.frame().starts_with("c         \na         \nb         \nend")
+    v.render(group(.{}, two(fragment([], "f"), label("end"))))
+    assert v.frame().starts_with("end")
+    v.render(group(.{}, two(fragment(one(label("new")), "f"), label("end"))))
+    assert v.frame().starts_with("new       \nend")
+}
+
+struct Listener { heard: str = "" }
+
+impl Component for Listener {
+    fn take_props(mut c: Listener, move next: Listener) -> bool { false }
+    fn render(mut c: Listener, mut cx: Scope) -> Element {
+        box(.{ id: "small", layout: .{ width: .Cells(6.0), height: .Cells(1.0), overflow: .Hidden } },
+            two(label(if c.heard.len() > 0 { c.heard.clone() } else { "none" }), portal(.Root, .{ position: .Absolute, left: .Cells(2.0), top: .Cells(3.0) }, one(label("dialog", "dialog")))))
+    }
+    fn on(mut c: Listener, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Mouse { kind, .. } && kind == opentui.MouseKind.Press {
+            c.heard = cx.key()
+            return .Handled
+        }
+        .Continue
+    }
+}
+
+test "a portal shows elsewhere and tells its own component" {
+    let v = test_render(component(Listener {}), .{ width: 12, height: 5 })
+    assert v.frame().split("\n")[3].starts_with("  dialog")
+    v.click(3, 3)
+    assert v.frame().starts_with("dialog")
+    v.render(two_places("small"))
+    assert v.frame().starts_with("there")
+    v.render(two_places("nowhere"))
+    assert v.frame().contains("\nthere")
+    v.render(label("x"))
+    assert !v.frame().contains("there")
+}
+
+priv fn two_places(name: str) -> Element {
+    group(.{}, two(portal(.Named(name.clone()), .{}, one(label("there"))), box(.{ id: "small", layout: .{ height: .Cells(2.0) } }, [])))
+}
+
+test "trees can share a Ui" {
+    let ui = opentui.Ui.new(20, 6)
+    let _ = ui.text(ui.root(), .{ content: "mine" })
+    let side = ui.box(ui.root(), .{ border: true })
+    let a = Tree.new()
+    let b = Tree.under(side)
+    a.render(mut ui, label("top"))
+    b.render(mut ui, group(.{}, two(label("x", "x"), label("y", "y"))))
+    b.render(mut ui, group(.{}, two(label("y", "y"), label("x", "x"))))
+    assert ui.capture_char_frame().starts_with("mine")
+    assert ui.capture_char_frame().contains("│y") && ui.capture_char_frame().contains("\ntop")
+    b.unmount(mut ui)
+    a.render(mut ui, label("still"))
+    let frame = ui.capture_char_frame()
+    assert !frame.contains("│y") && frame.contains("still") && frame.contains("┌")
+    a.unmount(mut ui)
+    assert ui.capture_char_frame().contains("mine") && ui.children_of(ui.root()).len() == 2
+}
+
+test "elements can be drawn into the scrollback" {
+    let v = test_render(label("footer"), .{ width: 20, height: 10, screen_mode: .SplitFooter, footer_height: 3 })
+    assert write_to_scrollback(mut v.terminal.ui, box(.{ border: true }, one(rich_text(.{}, two(words("done "), bold(one(words("now")))))), ""))
+    draw_on(mut v.terminal, mut v.tree)
+    let text = v.terminal.take_external_text()
+    assert text.contains("│done now") && text.contains("└──")
+    assert v.frame().starts_with("footer")
+}
+
+test "scroll bars and links send messages" {
+    let v = test_render(scrollbar(.{ scroll_size: 50.0, viewport_size: 5.0, layout: .{ height: .Cells(5.0) } }, "bar"), .{ width: 20, height: 5 })
+    v.click(19, 4)
+    let sent = v.tree.take_messages()
+    assert sent.len() > 0 && sent[0].key == "bar" && sent[0].name == "scroll" && sent[0].number > 0.0
+}

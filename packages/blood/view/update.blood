@@ -1,0 +1,354 @@
+/// Changing in place what differs between two elements, so that a renderable keeps what the user did with it.
+namespace opentui.view
+
+/// Applies to a mounted element what changed in `element`. Hands `element` back where it is a component or
+/// widget of another type.
+fn update(mut ui: opentui.Ui, mut cx: Scope, parent: opentui.NodeId, mut m: Mounted, move element: Element) -> Option<Element> {
+    // Something else removed its renderable, such as the target of a portal that went.
+    if m.node is .Some(id) && !ui.exists(id) { return .Some(move element) }
+    let children = take_all(mut element.children)
+    match (m.kind, element.kind) {
+        (.Component(old), .Component(next)) => {
+            let given = children.len() > 0 || m.local[0].waiting.len() > 0
+            let old_raw = old.raw
+            let news = (old.adopt)(old_raw, next.raw)
+            if news == 0 {
+                element.children = move children
+                return .Some(move element)
+            }
+            // Children that it no longer gets have to go from its outlet too.
+            let had = m.local[0].had_children
+            m.local[0].had_children = children.len() > 0
+            m.local[0].given_by = cx.me
+            m.local[0].inherited = cx.context.clone()
+            if given || had {
+                discard_all(take_all(mut m.local[0].waiting))
+                m.local[0].waiting = move children
+                draw(mut ui, mut cx, mut m, parent, true)
+            } else if news == 2 || cx.context.len() > 0 {
+                draw(mut ui, mut cx, mut m, parent, false)
+            }
+            return .None
+        },
+        (.Extension(old), .Extension(next)) => {
+            if !(old.adopt)(old.raw, next.raw, mut ui) {
+                element.children = move children
+                return .Some(move element)
+            }
+            take_extra(mut ui, mut m, element.extra)
+            fill(mut ui, mut cx, mut m, parent, move children)
+            return .None
+        },
+        (.Outlet, .Outlet) => {
+            fill_outlet(mut ui, mut cx, mut m, parent)
+            return .None
+        },
+        (.Boundary { reset_key: was, .. }, .Boundary { reset_key, .. }) => {
+            if was != reset_key && m.caught is .Some(_) {
+                m.caught = .None
+                retire_all(mut ui, mut cx, take_all(mut m.children))
+                cx.moved = true
+            }
+        },
+        _ => {},
+    }
+    let Element { kind, extra, .. } = move element
+    if m.node is .Some(id) {
+        if change(mut ui, mut cx, id, mut m, kind) { m.kind = move kind }
+        take_extra(mut ui, mut m, extra)
+    } else {
+        m.kind = move kind
+    }
+    match tag_of(m.kind) {
+        27 => guard(mut ui, mut cx, mut m, parent, move children),
+        2 => fill_text(mut ui, mut cx, mut m, move children),
+        _ => fill(mut ui, mut cx, mut m, parent, move children),
+    }
+    .None
+}
+
+priv fn take_extra(mut ui: opentui.Ui, mut m: Mounted, next: Extra) {
+    let .Some(id) = m.node else { return }
+    if next.hooks is .Some(h) {
+        if !(m.extra.hooks is .Some(old) && old.context == h.context) { ui.set_hooks(id, h) }
+    } else if m.extra.hooks is .Some(_) { ui.set_hooks(id, opentui.Hooks {}) }
+    if next.translate != m.extra.translate {
+        let to = next.translate ?? (0, 0)
+        ui.set_translate(id, to.0, to.1)
+    }
+    if next.live != m.extra.live { ui.set_live(id, next.live ?? false) }
+    if next.focused != m.extra.focused && next.focused is .Some(on) {
+        if on { ui.focus(id) } else if ui.is_focused(id) { ui.blur() }
+    }
+    m.extra = Extra { hooks: next.hooks, focused: next.focused, live: next.live, translate: next.translate }
+}
+
+/// Gives node `id` the options in `next` that differ from the old ones. Returns whether anything did.
+priv fn change(mut ui: opentui.Ui, mut cx: Scope, id: opentui.NodeId, mut m: Mounted, next: Kind) -> bool {
+    match (m.kind, next) {
+        (.Group(a), .Group(b)) => {
+            if a == b { return false }
+            ui.set_layout(id, b)
+        },
+        (.Box(a), .Box(b)) => {
+            if a == b { return false }
+            ui.update_box(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.Text(a), .Text(b)) => {
+            if a == b { return false }
+            let as_before = b.clone()
+            as_before.content = a.content.clone()
+            as_before.spans = a.spans.clone()
+            if as_before == a {
+                // Only the words changed: where they measure the same, nothing is laid out again. With inline
+                // children, `show_spans` shows them.
+                if m.children.len() == 0 {
+                    if b.spans.len() == 0 && a.spans.len() == 0 { ui.set_text(id, b.content) } else { ui.set_spans(id, with_content(b)) }
+                }
+            } else {
+                ui.update_text(id, b)
+                name(mut ui, id, a.id, b.id)
+                m.spans = []
+            }
+        },
+        (.Input(a), .Input(b)) => {
+            if a == b { return false }
+            let was = a.value.clone()
+            let rest = b.clone()
+            rest.value = was.clone()
+            if rest != a { ui.update_input(id, b) }
+            name(mut ui, id, a.id, b.id)
+            // Only a value the state changed is written, so the cursor stays while typing.
+            if b.value != was && b.value != ui.value(id) { ui.set_text(id, b.value) }
+        },
+        (.Textarea(a), .Textarea(b)) => {
+            let rest = b.clone()
+            rest.initial_value = a.initial_value.clone()
+            if rest == a { return false }
+            ui.update_textarea(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.Select(a), .Select(b)) => {
+            if a == b { return false }
+            let o = b.clone()
+            if a.selected_index == b.selected_index { o.selected_index = ui.selected(id) }
+            ui.update_select(id, o)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.TabSelect(a), .TabSelect(b)) => {
+            if a == b { return false }
+            ui.update_tab_select(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.Slider(a), .Slider(b)) => {
+            if a == b { return false }
+            let o = b.clone()
+            if a.value == b.value { o.value = ui.slider_value(id) }
+            ui.update_slider(id, o)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.ScrollBox(a), .ScrollBox(b)) => {
+            if same_scroll_box(a, b) { return false }
+            ui.update_scroll_box(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.Code(a), .Code(b)) => {
+            if same_code(a, b) {
+                if a.content == b.content { return false }
+                ui.set_text(id, b.content)
+            } else {
+                ui.update_code(id, b)
+                name(mut ui, id, a.id, b.id)
+            }
+        },
+        (.AsciiFont(a), .AsciiFont(b)) => {
+            if a == b { return false }
+            ui.update_ascii_font(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.LineNumbers(a), .LineNumbers(b)) => {
+            if a == b { return false }
+            ui.update_line_numbers(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.TextTable(a), .TextTable(b)) => {
+            if a == b { return false }
+            ui.update_text_table(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.FrameBuffer { options: a, context: was, .. }, .FrameBuffer { options: b, paint, context }) => {
+            let same = a == b
+            if same && was == context { return false }
+            if !same {
+                ui.update_frame_buffer(id, b)
+                name(mut ui, id, a.id, b.id)
+            }
+            if was != context && paint is .Some(f) { ui.draw(id) { mut cells => f(mut cells, context) } }
+        },
+        (.TimeToFirstDraw(a), .TimeToFirstDraw(b)) => {
+            if a == b { return false }
+            ui.update_first_draw(id, b)
+            name(mut ui, id, a.id, b.id)
+        },
+        (.Custom(a), .Custom(b)) => {
+            let fresh = a.state.numbers != b.state.numbers || a.state.text != b.state.text
+            let same = a.id == b.id && a.layout == b.layout && a.context == b.context && a.visible == b.visible && a.opacity == b.opacity
+                && a.z_index == b.z_index && a.buffered == b.buffered && a.focusable == b.focusable && a.selectable == b.selectable
+            if same && !fresh { return false }
+            ui.update_custom(id, b)
+            name(mut ui, id, a.id, b.id)
+            if fresh {
+                let numbers = b.state.numbers.clone()
+                let words = b.state.text.clone()
+                ui.edit_custom(id) { mut s =>
+                    s.numbers = numbers.clone()
+                    s.text = words.clone()
+                }
+                ui.invalidate_intrinsic_size(id)
+            }
+        },
+        (.Portal { to: a, layout: was }, .Portal { to: b, layout }) => {
+            if a == b && was == layout { return false }
+            if was != layout { ui.set_layout(id, layout) }
+            if a != b {
+                if b is .Named(_) { cx.portals = true } else { let _ = ui.add(target_of(ui, b), id) }
+            }
+        },
+        (.Markdown(a), .Markdown(b)) => return m.live.doc.len() > 0 && change_markdown(mut ui, id, mut m.live.doc[0], a, b),
+        (.Diff(a), .Diff(b)) => {
+            if a == b { return false }
+            if a.layout != b.layout { ui.set_layout(id, b.layout) }
+            name(mut ui, id, a.id, b.id)
+            if m.live.diff.len() > 0 { m.live.diff[0].change(mut ui) { mut o => o = b.clone() } }
+        },
+        (.QrCode(a), .QrCode(b)) => {
+            if a == b { return false }
+            if a.layout != b.layout { ui.set_layout(id, b.layout) }
+            name(mut ui, id, a.id, b.id)
+            if m.live.qr.len() > 0 && change_qr(mut ui, mut m.live.qr[0], a, b) is .Some(message) { cx.fail(message) }
+        },
+        (.ScrollBar(a), .ScrollBar(b)) => {
+            if a == b { return false }
+            name(mut ui, id, a.id, b.id)
+            if m.live.bar.len() > 0 { change_bar(mut ui, mut m.live.bar[0], a, b) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn name(mut ui: opentui.Ui, id: opentui.NodeId, was: str, now: str) { if was != now { ui.set_name(id, now) } }
+
+priv fn with_content(o: opentui.TextOptions) -> Vec<opentui.Span> {
+    let all: Vec<opentui.Span> = []
+    if o.content.len() > 0 { all.push(opentui.Span { text: o.content.clone() }) }
+    for s in o.spans { all.push(s.clone()) }
+    all
+}
+
+/// Functions cannot be compared, so their context stands for them.
+priv fn same_scroll_box(a: opentui.ScrollBoxOptions, b: opentui.ScrollBoxOptions) -> bool {
+    a.id == b.id && a.layout == b.layout && a.content_layout == b.content_layout && a.visible == b.visible && a.opacity == b.opacity
+        && a.z_index == b.z_index && a.buffered == b.buffered && a.focusable == b.focusable && a.background_color == b.background_color
+        && a.border == b.border && a.border_top == b.border_top && a.border_right == b.border_right && a.border_bottom == b.border_bottom
+        && a.border_left == b.border_left && a.border_style == b.border_style && a.border_color == b.border_color
+        && a.focused_border_color == b.focused_border_color && a.custom_border_chars == b.custom_border_chars && a.title == b.title
+        && a.title_color == b.title_color && a.title_alignment == b.title_alignment && a.bottom_title == b.bottom_title
+        && a.bottom_title_alignment == b.bottom_title_alignment && a.should_fill == b.should_fill && a.wrapper_background == b.wrapper_background
+        && a.viewport_background == b.viewport_background && a.content_background == b.content_background
+        && a.viewport_padding == b.viewport_padding && a.scroll_x == b.scroll_x && a.scroll_y == b.scroll_y && a.sticky_start == b.sticky_start
+        && a.sticky_scroll == b.sticky_scroll && a.scrollbar == b.scrollbar && a.vertical_scrollbar == b.vertical_scrollbar
+        && a.horizontal_scrollbar == b.horizontal_scrollbar && same_acceleration(a.scroll_acceleration, b.scroll_acceleration)
+        && a.viewport_culling == b.viewport_culling && a.hooks.context == b.hooks.context
+}
+
+priv fn same_acceleration(a: opentui.ScrollAcceleration, b: opentui.ScrollAcceleration) -> bool {
+    match (a, b) {
+        (.Linear, .Linear) => true,
+        (.MacOs { a: a1, tau: t1, max_multiplier: m1 }, .MacOs { a: a2, tau: t2, max_multiplier: m2 }) => a1 == a2 && t1 == t2 && m1 == m2,
+        (.Custom { .. }, .Custom { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether nothing differs but, perhaps, the content.
+priv fn same_code(a: opentui.CodeOptions, b: opentui.CodeOptions) -> bool {
+    a.id == b.id && a.layout == b.layout && a.visible == b.visible && a.opacity == b.opacity && a.z_index == b.z_index
+        && a.buffered == b.buffered && a.focusable == b.focusable && a.filetype == b.filetype && a.wrap_mode == b.wrap_mode
+        && a.line_numbers == b.line_numbers && a.fg == b.fg && a.bg == b.bg && a.background_color == b.background_color && a.theme == b.theme
+        && a.selectable == b.selectable && a.selection_bg == b.selection_bg && a.selection_fg == b.selection_fg
+        && a.syntax_style == b.syntax_style && a.attributes == b.attributes && a.conceal == b.conceal
+        && a.draw_unstyled_text == b.draw_unstyled_text && a.streaming == b.streaming && a.initial_styled_text == b.initial_styled_text
+        && a.base_highlight == b.base_highlight && a.hook_context == b.hook_context && a.highlighter == b.highlighter
+        && a.text_align == b.text_align && a.tab_indicator == b.tab_indicator && a.tab_indicator_color == b.tab_indicator_color
+}
+
+priv fn change_markdown(mut ui: opentui.Ui, id: opentui.NodeId, mut d: r#markdown.Markdown, a: r#markdown.MarkdownOptions, b: r#markdown.MarkdownOptions) -> bool {
+    let changed = false
+    if a.layout != b.layout {
+        let layout = b.layout
+        if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
+        layout.flex_direction = .Column
+        layout.row_gap = 1
+        ui.set_layout(id, layout)
+        changed = true
+    }
+    if a.id != b.id {
+        ui.set_name(id, b.id)
+        changed = true
+    }
+    // The end of a stream settles what its last text did not.
+    if a.content != b.content { changed = true; d.set_content(mut ui, b.content) }
+    if a.streaming != b.streaming { changed = true; d.set_streaming(mut ui, b.streaming) }
+    if a.syntax_style != b.syntax_style { changed = true; d.set_syntax_style(mut ui, b.syntax_style) }
+    if a.fg != b.fg || a.bg != b.bg { changed = true; d.set_colors(mut ui, b.fg, b.bg) }
+    if a.conceal != b.conceal { changed = true; d.set_conceal(mut ui, b.conceal) }
+    if a.conceal_code != b.conceal_code { changed = true; d.set_conceal_code(mut ui, b.conceal_code) }
+    if a.unchecked != b.unchecked || a.checked != b.checked { changed = true; d.set_task_markers(mut ui, b.unchecked, b.checked) }
+    if a.table_options != b.table_options { changed = true; d.set_table_options(mut ui, b.table_options) }
+    changed
+}
+
+priv fn change_qr(mut ui: opentui.Ui, mut v: qrcode.View, a: qrcode.ViewOptions, b: qrcode.ViewOptions) -> Option<str> {
+    let problem: Option<str> = .None
+    problem = try {
+        if a.error_correction_level != b.error_correction_level { v.set_error_correction_level(mut ui, b.error_correction_level)? }
+        if a.content != b.content { v.set_content(mut ui, b.content)? }
+        if a.quiet_zone != b.quiet_zone { v.set_quiet_zone(mut ui, b.quiet_zone)? }
+        Option<str>.None
+    } catch { e => Option<str>.Some("No QR code: ${no_code(e)}") }
+    if a.scale != b.scale { v.set_scale(mut ui, b.scale) }
+    if a.fit != b.fit { v.set_fit(mut ui, b.fit) }
+    if a.foreground_color != b.foreground_color || a.background_color != b.background_color || a.fallback_color != b.fallback_color {
+        v.set_colors(mut ui, b.foreground_color, b.background_color, b.fallback_color)
+    }
+    if a.fallback_content != b.fallback_content { v.set_fallback_content(mut ui, b.fallback_content) }
+    problem
+}
+
+priv fn change_bar(mut ui: opentui.Ui, mut s: scroll_bar.ScrollBar, a: scroll_bar.ScrollBarOptions, b: scroll_bar.ScrollBarOptions) {
+    if a.layout != b.layout {
+        let layout = b.layout
+        layout.flex_direction = if b.orientation == opentui.Orientation.Vertical { .Column } else { .Row }
+        if layout.align_self == opentui.Align.Auto { layout.align_self = .Stretch }
+        ui.set_layout(s.node, layout)
+    }
+    if a.scroll_size != b.scroll_size || a.viewport_size != b.viewport_size { s.set_sizes(mut ui, b.scroll_size, b.viewport_size) }
+    if a.scroll_position != b.scroll_position { s.set_position(mut ui, b.scroll_position) }
+    if a.scroll_step != b.scroll_step { s.set_scroll_step(b.scroll_step) }
+    if a.show_arrows != b.show_arrows { s.set_show_arrows(mut ui, b.show_arrows) }
+    if a.track_color != b.track_color || a.thumb_color != b.thumb_color { s.set_track(mut ui, b.track_color, b.thumb_color) }
+    s.set_arrows(mut ui, scroll_bar.ArrowLook {
+        color: if b.arrow_color.len() > 0 { b.arrow_color.clone() } else { b.arrow_background_color.clone() }, background_color: b.arrow_background_color.clone(),
+        attributes: .Some(b.arrow_attributes), start: b.start_arrow.clone(), end: b.end_arrow.clone(),
+    })
+}
+
+/// What keeps a text out of a QR code.
+fn no_code(e: qrcode.Error) -> str {
+    match e {
+        .OutOfRange { what } => "the $what is out of range",
+        _ => "the content does not fit in one",
+    }
+}

@@ -1,0 +1,325 @@
+/// Components with a state of their own, and widgets that other packages bring.
+///
+/// Both are plain structs with an `impl`. The view keeps each in a box that only its type opens, so they may hold what
+/// they like but functions, which Blood lets no such box hold; a `context` number can stand for one.
+namespace opentui.view
+
+/// A part of a view that keeps its own state while it shows. Its fields are its properties and its state:
+///
+/// ```blood
+/// struct Counter { label: str, count: u64 = 0 }
+///
+/// impl opentui.view.Component for Counter {
+///     fn take_props(mut c: Counter, move next: Counter) -> bool {
+///         c.label = next.label.clone()
+///         true
+///     }
+///     fn render(mut c: Counter, mut cx: opentui.view.Scope) -> opentui.view.Element {
+///         opentui.view.label("${c.label}: ${c.count}")
+///     }
+///     fn on(mut c: Counter, mut ui: opentui.Ui, mut cx: opentui.view.Scope, ev: opentui.Event) -> opentui.Action {
+///         if ev is .Key(key) && key.name == "+" {
+///             c.count += 1
+///             return .Handled
+///         }
+///         .Continue
+///     }
+/// }
+/// ```
+///
+/// `opentui.view.component(Counter { label: "clicks" }, "counter")` is the element.
+pub trait Component {
+    /// What it shows now. Reading `cx.dimensions()` or a signal draws it again when those change.
+    fn render(mut c: Self, mut cx: Scope) -> Element
+    /// Takes the properties from `next`, which the view around it just made, and keeps the state. Returns whether it has
+    /// to be drawn again.
+    fn take_props(mut c: Self, move next: Self) -> bool
+    /// After it first shows; `cx.node(key)` has the renderables it made.
+    fn on_mount(mut c: Self, mut ui: opentui.Ui, mut cx: Scope) {}
+    /// Before it goes.
+    fn on_unmount(mut c: Self, mut ui: opentui.Ui, mut cx: Scope) {}
+    /// An event from a renderable inside it, or one that belongs to none: keys, pastes, the size, the window's focus, a
+    /// selection, and a tick when `cx.set_tick` or `cx.motion` has one due. The innermost components get it first.
+    /// `Handled` keeps it from the others, and draws this one again; so does `cx.refresh()` with `Continue`.
+    fn on(mut c: Self, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action { .Continue }
+    /// What a component or widget inside it sent with `emit`. True keeps it from those further out.
+    fn on_message(mut c: Self, mut ui: opentui.Ui, mut cx: Scope, message: Message) -> bool { false }
+}
+
+/// What a component tells whatever it is in, as the original's `on...` properties do.
+pub struct Message {
+    /// The key of the element it came from, as the receiver knows it.
+    pub key: str = ""
+    pub name: str
+    pub text: str = ""
+    pub number: f64 = 0.0
+    /// Whose it is, on its way out.
+    owner: u64 = 0
+}
+
+/// A component whose type is not in sight.
+pub struct AnyComponent {
+    raw: u64
+    draw: fn(u64, mut Scope, mut Vec<Element>) -> ()
+    /// Gives the first box the properties in the second: 0 for another type, 1 for nothing new, 2 for new ones.
+    adopt: fn(u64, u64) -> u8
+    mounted: fn(u64, mut opentui.Ui, mut Scope) -> ()
+    unmounted: fn(u64, mut opentui.Ui, mut Scope) -> ()
+    event: fn(u64, mut opentui.Ui, mut Scope, opentui.Event) -> opentui.Action
+    message: fn(u64, mut opentui.Ui, mut Scope, Message) -> bool
+    release: fn(u64) -> ()
+}
+
+fn AnyComponent.drop_it(c: AnyComponent) { (c.release)(c.raw) }
+
+priv fn draw_it<C: Component + std.Storable>(raw: u64, mut cx: Scope, mut out: Vec<Element>) {
+    let c = std.hot.box_take<C>(raw)
+    out.push(Component.render<C>(mut c, mut cx))
+    std.hot.box_put<C>(raw, move c)
+}
+
+priv fn adopt_it<C: Component + std.Storable>(raw: u64, next: u64) -> u8 {
+    let .Some(given) = std.hot.try_box_into_inner<C>(next) else { return 0 }
+    let c = std.hot.box_take<C>(raw)
+    let again = Component.take_props<C>(mut c, move given)
+    std.hot.box_put<C>(raw, move c)
+    if again { 2 } else { 1 }
+}
+
+priv fn mounted_it<C: Component + std.Storable>(raw: u64, mut ui: opentui.Ui, mut cx: Scope) {
+    let c = std.hot.box_take<C>(raw)
+    Component.on_mount<C>(mut c, mut ui, mut cx)
+    std.hot.box_put<C>(raw, move c)
+}
+
+priv fn unmounted_it<C: Component + std.Storable>(raw: u64, mut ui: opentui.Ui, mut cx: Scope) {
+    let c = std.hot.box_take<C>(raw)
+    Component.on_unmount<C>(mut c, mut ui, mut cx)
+    std.hot.box_put<C>(raw, move c)
+}
+
+priv fn event_it<C: Component + std.Storable>(raw: u64, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+    let c = std.hot.box_take<C>(raw)
+    let out = Component.on<C>(mut c, mut ui, mut cx, ev)
+    std.hot.box_put<C>(raw, move c)
+    out
+}
+
+priv fn message_it<C: Component + std.Storable>(raw: u64, mut ui: opentui.Ui, mut cx: Scope, message: Message) -> bool {
+    let c = std.hot.box_take<C>(raw)
+    let out = Component.on_message<C>(mut c, mut ui, mut cx, message)
+    std.hot.box_put<C>(raw, move c)
+    out
+}
+
+/// An element that shows a component. `children` go where the component puts its `outlet()`.
+pub fn component<C: Component + std.Storable>(move value: C, key: str = "", move children: Vec<Element> = []) -> Element {
+    let any = AnyComponent {
+        raw: std.hot.box_new<C>(move value),
+        draw: { raw, mut cx, mut out => draw_it<C>(raw, mut cx, mut out) },
+        adopt: { raw, next => adopt_it<C>(raw, next) },
+        mounted: { raw, mut ui, mut cx => mounted_it<C>(raw, mut ui, mut cx) },
+        unmounted: { raw, mut ui, mut cx => unmounted_it<C>(raw, mut ui, mut cx) },
+        event: { raw, mut ui, mut cx, ev => event_it<C>(raw, mut ui, mut cx, ev) },
+        message: { raw, mut ui, mut cx, m => message_it<C>(raw, mut ui, mut cx, m) },
+        release: { raw => let _ = std.hot.try_box_drop<C>(raw) },
+    }
+    Element { key: key.clone(), kind: Kind.Component(move any), children: move children }
+}
+
+/// Something that puts renderables of its own in the `Ui`, such as the types of the other packages here. `widget`
+/// makes an element of one, so any type can join the elements above (the original's `extend`).
+pub trait Widget {
+    /// Adds its renderables under `parent`, all below the one it returns.
+    fn mount(mut w: Self, mut ui: opentui.Ui, parent: opentui.NodeId) -> Result<opentui.NodeId, str>
+    /// Goes over to the options in `next`, which was never mounted.
+    fn update(mut w: Self, mut ui: opentui.Ui, move next: Self)
+    /// Where the element's children go; `None` for the node that `mount` returned.
+    fn host(w: Self) -> Option<opentui.NodeId> { .None }
+    /// Every event. `cx.emit` tells the components around it.
+    fn on(mut w: Self, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action { .Continue }
+    /// Before its node is removed.
+    fn unmount(mut w: Self, mut ui: opentui.Ui) {}
+}
+
+/// A widget whose type is not in sight.
+pub struct AnyWidget {
+    raw: u64
+    /// Writes why it failed in the last one.
+    mount: fn(u64, mut opentui.Ui, opentui.NodeId, mut str) -> Option<opentui.NodeId>
+    adopt: fn(u64, u64, mut opentui.Ui) -> bool
+    host: fn(u64) -> Option<opentui.NodeId>
+    event: fn(u64, mut opentui.Ui, mut Scope, opentui.Event) -> opentui.Action
+    unmount: fn(u64, mut opentui.Ui) -> ()
+    release: fn(u64) -> ()
+}
+
+fn AnyWidget.drop_it(w: AnyWidget) { (w.release)(w.raw) }
+
+priv fn mount_widget<W: Widget + std.Storable>(raw: u64, mut ui: opentui.Ui, parent: opentui.NodeId, mut why: str) -> Option<opentui.NodeId> {
+    let w = std.hot.box_take<W>(raw)
+    let out: Option<opentui.NodeId> = match Widget.mount<W>(mut w, mut ui, parent) {
+        .Ok(id) => .Some(id),
+        .Err(message) => {
+            why = message.clone()
+            .None
+        },
+    }
+    std.hot.box_put<W>(raw, move w)
+    out
+}
+
+priv fn adopt_widget<W: Widget + std.Storable>(raw: u64, next: u64, mut ui: opentui.Ui) -> bool {
+    let .Some(given) = std.hot.try_box_into_inner<W>(next) else { return false }
+    let w = std.hot.box_take<W>(raw)
+    Widget.update<W>(mut w, mut ui, move given)
+    std.hot.box_put<W>(raw, move w)
+    true
+}
+
+priv fn host_widget<W: Widget + std.Storable>(raw: u64) -> Option<opentui.NodeId> {
+    let w = std.hot.box_take<W>(raw)
+    let out = Widget.host<W>(w)
+    std.hot.box_put<W>(raw, move w)
+    out
+}
+
+priv fn event_widget<W: Widget + std.Storable>(raw: u64, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+    let w = std.hot.box_take<W>(raw)
+    let out = Widget.on<W>(mut w, mut ui, mut cx, ev)
+    std.hot.box_put<W>(raw, move w)
+    out
+}
+
+priv fn unmount_widget<W: Widget + std.Storable>(raw: u64, mut ui: opentui.Ui) {
+    let w = std.hot.box_take<W>(raw)
+    Widget.unmount<W>(mut w, mut ui)
+    std.hot.box_put<W>(raw, move w)
+}
+
+/// An element that shows a `Widget`. `Tree.edit_widget` reaches the widget itself.
+pub fn widget<W: Widget + std.Storable>(move value: W, key: str = "", move children: Vec<Element> = []) -> Element {
+    let any = AnyWidget {
+        raw: std.hot.box_new<W>(move value),
+        mount: { raw, mut ui, parent, mut why => mount_widget<W>(raw, mut ui, parent, mut why) },
+        adopt: { raw, next, mut ui => adopt_widget<W>(raw, next, mut ui) },
+        host: { raw => host_widget<W>(raw) },
+        event: { raw, mut ui, mut cx, ev => event_widget<W>(raw, mut ui, mut cx, ev) },
+        unmount: { raw, mut ui => unmount_widget<W>(raw, mut ui) },
+        release: { raw => let _ = std.hot.try_box_drop<W>(raw) },
+    }
+    Element { key: key.clone(), kind: Kind.Extension(move any), children: move children }
+}
+
+/// What the children of a component are waiting in, on their way to its outlet.
+struct Passed {
+    /// `None` leaves those that show as they are.
+    items: Option<Vec<Element>>
+    /// Who made them.
+    owner: u64
+}
+
+/// What a component can reach beside its own fields.
+pub struct Scope {
+    /// The component's own timelines and numbers, in place of `useTimeline`. They play by themselves, and draw the
+    /// component again when they move.
+    pub motion: animation.Engine = animation.Engine.new()
+    /// The signals of the whole tree.
+    pub store: Store = Store {}
+    /// The time since the component's last tick, in a tick.
+    pub delta_ms: f64 = 0.0
+    width: u32 = 0
+    height: u32 = 0
+    /// Which component is running, 0 for the app itself.
+    me: u64 = 0
+    source: str = ""
+    sized: bool = false
+    again: bool = false
+    rate: f64 = 0.0
+    problem: Option<str> = Option<str>.None
+    messages: Vec<Message> = []
+    /// Signals under a name, for those inside the components that gave them one: name, cell and serial.
+    context: Vec<(str, u32, u32)> = []
+    owned: Vec<(u32, u32)> = []
+    next_id: u64 = 0
+    passed: Vec<Passed> = []
+    names: Map<str, opentui.NodeId> = Map.new<str, opentui.NodeId>()
+    /// Depth of texts being filled.
+    in_text: u64 = 0
+    /// Children moved, came or went at the nearest host.
+    moved: bool = false
+    /// An outlet shows children that only the app can make again.
+    starved: bool = false
+    portals: bool = false
+    /// The nodes from the event's up to the root, and the keys found on the way: owner and key.
+    trail: Vec<opentui.NodeId> = []
+    path: Vec<(u64, str)> = []
+    outcome: opentui.Action = opentui.Action.Continue
+    now: u64 = 0
+}
+
+/// Draws the component again after the event.
+pub fn Scope.refresh(mut cx: Scope) { cx.again = true }
+
+/// Gives up on the component: the nearest `boundary` shows its fallback. The first failure counts.
+pub fn Scope.fail(mut cx: Scope, message: str) { if cx.problem is .None { cx.problem = .Some(message.clone()) } }
+
+/// Sends a message to the components around this one, and to `Tree.take_messages` if none of them keeps it.
+pub fn Scope.emit(mut cx: Scope, name: str, text: str = "", number: f64 = 0.0) {
+    cx.messages.push(Message { name: name.clone(), text: text.clone(), number })
+}
+
+/// The key of this component's element that the event came from: that of the innermost one around the renderable which
+/// this component made itself.
+pub fn Scope.key(cx: Scope) -> str { cx.source.clone() }
+
+/// The renderable of this component's element with a key, which has to be unique among those it makes.
+pub fn Scope.node(cx: Scope, key: str) -> Option<opentui.NodeId> {
+    if cx.names.get_view(name_for(cx.me, key)) is .Some(id) { .Some(id) } else { .None }
+}
+
+fn name_for(owner: u64, key: str) -> str { "$owner $key" }
+
+/// The size of the terminal, or of what the tree is drawn on. A component that reads it is drawn again when it changes
+/// (`useTerminalDimensions`).
+pub fn Scope.dimensions(mut cx: Scope) -> (u32, u32) {
+    cx.sized = true
+    (cx.width, cx.height)
+}
+
+/// Sends the component an `Event.Tick` this many times a second, and 0 for none (`useAnimationTick`). Components with
+/// equal rates tick together.
+pub fn Scope.set_tick(mut cx: Scope, fps: f64) { cx.rate = std.num.max(fps, 0.0) }
+
+/// Makes a signal that goes when the component does.
+pub fn Scope.signal<T: std.Storable>(mut cx: Scope, move value: T) -> Signal<T> {
+    let s = cx.store.signal(move value)
+    cx.own(s.id, s.serial)
+    s
+}
+
+/// Makes a memo that goes when the component does.
+pub fn Scope.memo<M: Memo + std.Storable>(mut cx: Scope, move value: M) -> Signal<M> {
+    let s = cx.store.memo(move value)
+    cx.own(s.id, s.serial)
+    s
+}
+
+fn Scope.own(mut cx: Scope, id: u32, serial: u32) { cx.owned.push((id, serial)) }
+
+pub fn Scope.get<T: std.Storable + Clone>(mut cx: Scope, signal: Signal<T>) -> T { cx.store.get(signal) }
+
+pub fn Scope.set<T: std.Storable>(mut cx: Scope, signal: Signal<T>, move value: T) { cx.store.set(signal, move value) }
+
+/// Lets the components inside this one find a signal by name (`createContext`). Call it in `render`.
+pub fn Scope.share<T>(mut cx: Scope, name: str, signal: Signal<T>) {
+    cx.context.retain { c => c.0 != name }
+    cx.context.push((name.clone(), signal.id, signal.serial))
+}
+
+/// The signal that the nearest component around this one shares under a name. `T` has to be the type it was made
+/// with, which `Scope.get` checks and `Store.try_get` answers `None` for.
+pub fn Scope.shared<T>(cx: Scope, name: str) -> Option<Signal<T>> {
+    for c in cx.context { if c.0 == name { return .Some(Signal<T> { id: c.1, serial: c.2 }) } }
+    .None
+}

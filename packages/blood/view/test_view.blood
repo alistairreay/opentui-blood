@@ -1,0 +1,61 @@
+/// A view on a pretended terminal, for an app's own tests: `testRender` of the original.
+namespace opentui.view
+
+/// A `testing.TestRenderer` with a tree on it that gets every event.
+pub struct TestView {
+    pub terminal: opentui.testing.TestRenderer
+    pub tree: Tree = Tree {}
+}
+
+/// Renders `element` on a terminal of this size. Call `render` again with the next one, and `unmount` at the end.
+pub fn test_render(move element: Element, options: opentui.testing.TestOptions = opentui.testing.TestOptions {}) -> TestView {
+    let v = TestView { terminal: opentui.testing.TestRenderer.new(options) }
+    v.render(move element)
+    v
+}
+
+pub fn TestView.render(mut v: TestView, move element: Element) {
+    v.tree.render(mut v.terminal.ui, move element)
+    draw_on(mut v.terminal, mut v.tree)
+}
+
+/// The screen as text.
+pub fn TestView.frame(mut v: TestView) -> str { v.terminal.ui.capture_char_frame() }
+
+/// Presses a key by its name, such as `"return"` or `"a"`.
+pub fn TestView.press(mut v: TestView, key: str, modifiers: opentui.testing.KeyModifiers = opentui.testing.KeyModifiers {}) {
+    press_on(mut v.terminal, mut v.tree, key, modifiers)
+}
+
+pub fn TestView.type_text(mut v: TestView, text: str) { type_text_on(mut v.terminal, mut v.tree, text) }
+
+pub fn TestView.paste(mut v: TestView, text: str) { paste_on(mut v.terminal, mut v.tree, text) }
+
+pub fn TestView.click(mut v: TestView, x: i32, y: i32) {
+    click_on(mut v.terminal, mut v.tree, x, y)
+}
+
+pub fn TestView.resize(mut v: TestView, width: u32, height: u32) { resize_on(mut v.terminal, mut v.tree, width, height) }
+
+/// Lets time pass on the test's clock, with the ticks and frames that are due.
+pub fn TestView.advance(mut v: TestView, ms: u64) { advance_on(mut v.terminal, mut v.tree, ms) }
+
+/// The renderable of the element with this key.
+pub fn TestView.node(v: TestView, key: str) -> Option<opentui.NodeId> { v.tree.node_of(key) }
+
+pub fn TestView.unmount(mut v: TestView) { v.tree.unmount(mut v.terminal.ui) }
+
+// A closure may hold one field of a view while the call changes another only where they come apart.
+priv fn press_on(mut t: opentui.testing.TestRenderer, mut tree: Tree, key: str, modifiers: opentui.testing.KeyModifiers) { t.press(key, modifiers) { mut ui, ev => tree.on(mut ui, ev) } }
+
+priv fn type_text_on(mut t: opentui.testing.TestRenderer, mut tree: Tree, text: str) { t.type_text(text) { mut ui, ev => tree.on(mut ui, ev) } }
+
+priv fn paste_on(mut t: opentui.testing.TestRenderer, mut tree: Tree, text: str) { t.paste(text) { mut ui, ev => tree.on(mut ui, ev) } }
+
+priv fn click_on(mut t: opentui.testing.TestRenderer, mut tree: Tree, x: i32, y: i32) { t.click(x, y, opentui.testing.MouseOptions {}) { mut ui, ev => tree.on(mut ui, ev) } }
+
+priv fn resize_on(mut t: opentui.testing.TestRenderer, mut tree: Tree, width: u32, height: u32) { t.resize(width, height) { mut ui, ev => tree.on(mut ui, ev) } }
+
+priv fn advance_on(mut t: opentui.testing.TestRenderer, mut tree: Tree, ms: u64) { t.advance(ms) { mut ui, ev => tree.on(mut ui, ev) } }
+
+priv fn draw_on(mut t: opentui.testing.TestRenderer, mut tree: Tree) { t.render() { mut ui, ev => tree.on(mut ui, ev) } }

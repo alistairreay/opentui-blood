@@ -37,6 +37,18 @@ pub struct SyntaxStyle {
 
 pub fn SyntaxStyle.new() -> SyntaxStyle { SyntaxStyle {} }
 
+impl Eq for SyntaxStyle {
+    fn eq(a: SyntaxStyle, b: SyntaxStyle) -> bool {
+        if a.styles.len() != b.styles.len() { return false }
+        let same = true
+        for name in a.styles.keys_view() {
+            if b.styles.get_view(name) is .Some(other) && a.styles.get_view(name) is .Some(own) && own == other { continue }
+            same = false
+        }
+        same
+    }
+}
+
 /// A style per scope from a theme's rules. Later rules replace earlier ones for the same scope.
 pub fn SyntaxStyle.from_theme(theme: [ThemeRule]) -> SyntaxStyle {
     let s = SyntaxStyle {}

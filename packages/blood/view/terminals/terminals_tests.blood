@@ -1,0 +1,42 @@
+namespace opentui.view_terminals
+
+test "a program runs in a terminal of a view, and ends with it" {
+    provide { std.sys.Host, std.os.Libc, embedded_terminal.Live } {
+        let ui = opentui.Ui.new(30, 5)
+        let tree = opentui.view.Tree.new()
+        let terminals = Terminals.new()
+        let run = embedded_terminal.ProcessOptions { program: "/bin/sh", args: ["-c", "echo ready; read x; echo got $$x; sleep 30"] }
+        tree.render(mut ui, terminal(.Some(run), .{ layout: .{ flex_grow: 1.0 } }, "sh"))
+        terminals.sync(mut ui, mut tree)
+        let wait = std.perf.now_ns() + 5_000_000_000
+        while !ui.capture_char_frame().contains("ready") && std.perf.now_ns() < wait { terminals.sync(mut ui, mut tree) }
+        let .Some(node) = terminals.node_of(mut tree, "sh") else {
+            assert false
+            return
+        }
+        ui.focus(node)
+        for name in ["h", "i", "return"] { let _ = terminals.on(mut ui, .Key(opentui.KeyEvent { name: name.clone(), text: if name.len() == 1 { name.clone() } else { "" } })) }
+        while !ui.capture_char_frame().contains("got hi") && std.perf.now_ns() < wait { terminals.sync(mut ui, mut tree) }
+        assert ui.capture_char_frame().contains("got hi")
+        tree.render(mut ui, opentui.view.label("closed"))
+        terminals.sync(mut ui, mut tree)
+        assert ui.capture_char_frame().starts_with("closed")
+        Terminals.close(move terminals)
+        tree.unmount(mut ui)
+    }
+}
+
+test "a terminal without a program shows what the app writes" {
+    provide { std.sys.Host, std.os.Libc, embedded_terminal.Live } {
+        let ui = opentui.Ui.new(30, 5)
+        let tree = opentui.view.Tree.new()
+        let terminals = Terminals.new()
+        tree.render(mut ui, terminal(.None, .{ cols: 20, rows: 3 }, "t"))
+        terminals.sync(mut ui, mut tree)
+        let _ = terminals.change(mut tree, "t") { mut t => t.write_str("one\r\ntwo") }
+        terminals.sync(mut ui, mut tree)
+        assert ui.capture_char_frame().starts_with("one") && ui.capture_char_frame().contains("\ntwo")
+        Terminals.close(move terminals)
+        tree.unmount(mut ui)
+    }
+}

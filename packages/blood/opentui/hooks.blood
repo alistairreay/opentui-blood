@@ -216,8 +216,8 @@ pub fn Ui.hooks_of(ui: Ui, id: NodeId) -> Hooks {
 /// Gives a node its functions, in place of those it had.
 pub fn Ui.set_hooks(mut ui: Ui, id: NodeId, hooks: Hooks) {
     let .Some(i) = ui.slot(id) else { return }
-    ui.repaint()
     let at = ui.hooked_at(i)
+    if paints(hooks) || paints(ui.hooked[at].hooks) { ui.repaint() }
     ui.hooked[at].hooks = hooks
 }
 
@@ -231,7 +231,7 @@ fn Ui.kind_of(ui: Ui, i: u64) -> CustomKind {
 fn Ui.context_of(ui: Ui, i: u64) -> u64 { if ui.nodes[i].widget is .Custom(c) { c.context } else { 0 } }
 
 /// The entry of a node in `hooked`, a new one if it has none.
-priv fn Ui.hooked_at(mut ui: Ui, i: u64) -> u64 {
+fn Ui.hooked_at(mut ui: Ui, i: u64) -> u64 {
     if ui.nodes[i].hooks == NO_HOOKS {
         let at = ui.hooked.len()
         for k in 0..ui.hooked.len() { if ui.hooked[k].node == NO_NODE { at = k } }
@@ -350,3 +350,5 @@ fn Ui.paint_own(mut ui: Ui, i: u64, r: Rect, focused: bool) {
         ui.cursor = if ui.cursor is .Some((x, y)) { .Some((x + r.x, y + r.y)) } else { before }
     }
 }
+
+priv fn paints(h: Hooks) -> bool { h.render_before is .Some(_) || h.render_after is .Some(_) }

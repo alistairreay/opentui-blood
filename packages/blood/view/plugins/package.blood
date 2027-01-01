@@ -1,0 +1,12 @@
+/// `opentui.view_plugins`: places in an `opentui.view` that plugins fill.
+Package {
+    name: "opentui.view_plugins"
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.plugins", caps: [.Env], allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

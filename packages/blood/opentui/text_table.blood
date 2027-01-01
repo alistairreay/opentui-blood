@@ -10,6 +10,7 @@ pub enum ColumnWidthMode { Content, Full }
 @derive(Copy, Eq, Show)
 pub enum ColumnFitter { Proportional, Balanced }
 
+@derive(Eq)
 pub struct TextTableOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}

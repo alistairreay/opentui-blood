@@ -1,0 +1,35 @@
+namespace opentui.view_images
+
+priv fn red_png() -> Vec<u8> fails { opentui.images.PictureError } {
+    let pixels: Vec<u8> = []
+    for _ in 0..16u64 { for c in [255u8, 0, 0, 255] { pixels.push(c) } }
+    opentui.images.Picture.from_rgba(pixels, 4, 4)?.encode_png()?
+}
+
+test "a picture loads, changes and goes with its element" {
+    provide { std.sys.MemFs, opentui.fetch.Offline } {
+        let png = red_png()?
+        std.sys.Fs.write("red.png", png)?
+        let ui = opentui.Ui.new(20, 6)
+        let tree = opentui.view.Tree.new()
+        let pictures = Pictures.new()
+        tree.render(mut ui, image("red.png", .{ fit: .Fill, protocol: .Blocks, layout: .{ width: .Cells(8.0), height: .Cells(3.0) } }, "pic"))
+        for _ in 0..50u64 { pictures.sync(mut ui, mut tree) }
+        let news = pictures.take_events()
+        assert news.len() == 1 && news[0] is .Loaded { node, .. } && tree.key_of(node) == "pic"
+        assert ui.buffer.get(0, 0).bg == opentui.parse_color("#ff0000") || ui.buffer.get(0, 0).fg == opentui.parse_color("#ff0000")
+        assert ui.buffer.get(9, 0).bg != opentui.parse_color("#ff0000")
+        tree.render(mut ui, image("red.png", .{ fit: .Fill, protocol: .Blocks, layout: .{ width: .Cells(12.0), height: .Cells(3.0) } }, "pic"))
+        pictures.sync(mut ui, mut tree)
+        assert ui.buffer.get(9, 0) == ui.buffer.get(0, 0)
+        tree.render(mut ui, image("none.png", .{}, "pic"))
+        for _ in 0..50u64 { pictures.sync(mut ui, mut tree) }
+        let bad = pictures.take_events()
+        assert bad.len() == 1 && bad[0] is .Failed { .. }
+        tree.render(mut ui, opentui.view.label("gone"))
+        pictures.sync(mut ui, mut tree)
+        assert pictures.node_of(mut tree, "pic") is .None
+        pictures.close(mut ui)
+        tree.unmount(mut ui)
+    }
+}

@@ -2,6 +2,7 @@
 /// scenes and embedded terminals are built on it.
 namespace opentui
 
+@derive(Eq)
 pub struct FrameBufferOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}

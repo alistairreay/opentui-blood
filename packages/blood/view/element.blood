@@ -1,0 +1,263 @@
+/// What a view is made of.
+///
+/// A view is a tree of `Element`s built fresh from your state. `Tree.render` compares it with the
+/// last one and changes only what differs, so focus, typed text, cursors and scrolling stay.
+///
+/// Elements with a `key` are matched by it, so a list keeps its rows' state when it is reordered;
+/// the rest are matched by position. Events are reported with the key of the element they came from.
+namespace opentui.view
+
+pub enum Kind {
+    Group { layout: opentui.Layout }
+    Box { options: opentui.BoxOptions }
+    Text { options: opentui.TextOptions }
+    Input { options: opentui.InputOptions }
+    Textarea { options: opentui.TextareaOptions }
+    Select { options: opentui.SelectOptions }
+    TabSelect { options: opentui.TabSelectOptions }
+    Slider { options: opentui.SliderOptions }
+    ScrollBox { options: opentui.ScrollBoxOptions }
+    Code { options: opentui.CodeOptions }
+    AsciiFont { options: opentui.AsciiFontOptions }
+    LineNumbers { options: opentui.LineNumberOptions }
+    TextTable { options: opentui.TextTableOptions }
+    FrameBuffer { options: opentui.FrameBufferOptions, paint: Option<fn(mut opentui.Buffer, u64) -> ()>, context: u64 }
+    TimeToFirstDraw { options: opentui.TimeToFirstDrawOptions }
+    /// A renderable of the app's own: see `opentui.Ui.custom`.
+    Custom { options: opentui.CustomOptions }
+    Markdown { options: markdown.MarkdownOptions }
+    Diff { options: diff_view.DiffOptions }
+    QrCode { options: qrcode.ViewOptions }
+    ScrollBar { options: scroll_bar.ScrollBarOptions }
+    /// A `Widget` of the app's own, or of another package.
+    Extension { widget: AnyWidget }
+
+    // Inside a text.
+    Words { text: str }
+    Inline { options: opentui.TextNodeOptions }
+
+    // These show nothing themselves.
+    /// Its children stand where it does.
+    Fragment
+    /// Its children stand somewhere else.
+    Portal { to: PortalTarget, layout: opentui.Layout }
+    Component { component: AnyComponent }
+    /// Where a component puts the children it was given.
+    Outlet
+    /// Shows `fallback` in place of its children when one of them fails.
+    Boundary { reset_key: str, fallback: Option<fn(move str) -> Element> }
+}
+
+/// Where the children of a `portal` go.
+@derive(Eq)
+pub enum PortalTarget {
+    Root
+    Node(opentui.NodeId)
+    /// The renderable with this `id` option, as `Ui.find` has it. The root while there is none.
+    Named(str)
+}
+
+/// What any element can have beside its options. Each `None` leaves the renderable alone.
+pub struct Extra {
+    /// Functions for the renderable's mouse, keys and painting. They are set again when their `context` changes, so
+    /// other functions need another context.
+    pub hooks: Option<opentui.Hooks> = Option<opentui.Hooks>.None
+    /// Takes the focus when this becomes true, and gives it up when it becomes false.
+    pub focused: Option<bool> = Option<bool>.None
+    /// Keeps frames coming: see `Ui.set_live`.
+    pub live: Option<bool> = Option<bool>.None
+    /// See `Ui.set_translate`.
+    pub translate: Option<(i32, i32)> = Option<(i32, i32)>.None
+}
+
+pub struct Element {
+    pub key: str
+    pub kind: Kind
+    pub children: Vec<Element> = []
+    pub extra: Extra = Extra {}
+}
+
+pub fn Element.with_hooks(move e: Element, hooks: opentui.Hooks) -> Element {
+    e.extra.hooks = .Some(hooks)
+    e
+}
+
+/// `focused` of the original: `false` is not the same as leaving it out.
+pub fn Element.focused(move e: Element, focused: bool = true) -> Element {
+    e.extra.focused = .Some(focused)
+    e
+}
+
+pub fn Element.live(move e: Element, live: bool = true) -> Element {
+    e.extra.live = .Some(live)
+    e
+}
+
+pub fn Element.translated(move e: Element, x: i32, y: i32) -> Element {
+    e.extra.translate = .Some((x, y))
+    e
+}
+
+pub fn group(layout: opentui.Layout, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Group(layout), children: move children }
+}
+
+pub fn box(move options: opentui.BoxOptions, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Box(move options), children: move children }
+}
+
+pub fn text(move options: opentui.TextOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Text(move options) } }
+
+/// Text with inline elements after its `content`: `words`, `span`, `bold`, `link` and the like, nested as you wish,
+/// and components and fragments of them.
+pub fn rich_text(move options: opentui.TextOptions, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Text(move options), children: move children }
+}
+
+/// Plain text with no options.
+pub fn label(content: str, key: str = "") -> Element { text(.{ content: content.clone() }, key) }
+
+/// A controlled input: give `value` your state, and change the state on `Input`.
+pub fn input(move options: opentui.InputOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Input(move options) } }
+
+/// `initial_value` is read once, when the textarea appears.
+pub fn textarea(move options: opentui.TextareaOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Textarea(move options) }
+}
+
+/// The user moves the selection; `selected_index` moves it when it changes.
+pub fn select(move options: opentui.SelectOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Select(move options) } }
+
+pub fn tab_select(move options: opentui.TabSelectOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.TabSelect(move options) }
+}
+
+pub fn slider(move options: opentui.SliderOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Slider(move options) } }
+
+pub fn scroll_box(move options: opentui.ScrollBoxOptions, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.ScrollBox(move options), children: move children }
+}
+
+pub fn code(move options: opentui.CodeOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Code(move options) } }
+
+pub fn ascii_font(move options: opentui.AsciiFontOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.AsciiFont(move options) }
+}
+
+/// A gutter of numbers and signs beside `child`, which is a `code`, a `text` or a `textarea`.
+pub fn line_numbers(move options: opentui.LineNumberOptions, move child: Element, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.LineNumbers(move options), children: one(move child) }
+}
+
+pub fn text_table(move options: opentui.TextTableOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.TextTable(move options) }
+}
+
+/// Cells to draw in. `paint` runs when it appears and when `context` changes; without one, draw with `Ui.draw` on
+/// `Tree.node_of`.
+pub fn frame_buffer(move options: opentui.FrameBufferOptions, paint: Option<fn(mut opentui.Buffer, u64) -> ()> = .None, context: u64 = 0, key: str = "") -> Element {
+    Element { key: key.clone(), kind: .FrameBuffer { options: move options, paint, context } }
+}
+
+pub fn time_to_first_draw(move options: opentui.TimeToFirstDrawOptions = opentui.TimeToFirstDrawOptions {}, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.TimeToFirstDraw(move options) }
+}
+
+/// A renderable of the app's own. Its functions are taken again when its `context` or its `state` changes, and a new
+/// `state` replaces the one it has.
+pub fn custom(move options: opentui.CustomOptions, move children: Vec<Element> = [], key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Custom(move options), children: move children }
+}
+
+/// A press on a link sends the message `link` with its address.
+pub fn markdown(move options: r#markdown.MarkdownOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Markdown(move options) }
+}
+
+pub fn diff(move options: diff_view.DiffOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.Diff(move options) } }
+
+/// Fails where the content fits in no code.
+pub fn qr_code(move options: qrcode.ViewOptions, key: str = "") -> Element { Element { key: key.clone(), kind: Kind.QrCode(move options) } }
+
+/// Sends the message `scroll` with the place the user scrolled to.
+pub fn scrollbar(move options: scroll_bar.ScrollBarOptions, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.ScrollBar(move options) }
+}
+
+/// Words inside a `rich_text`.
+pub fn words(content: str) -> Element { Element { key: "", kind: Kind.Words(content.clone()) } }
+
+/// Gives the words in it a style, which adds to that of what it is in.
+pub fn span(move options: opentui.TextNodeOptions, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: Kind.Inline(move options), children: move children }
+}
+
+/// `<b>` and `<strong>`.
+pub fn bold(move children: Vec<Element>) -> Element { span(.{ attributes: opentui.BOLD }, move children) }
+
+/// `<i>` and `<em>`.
+pub fn italic(move children: Vec<Element>) -> Element { span(.{ attributes: opentui.ITALIC }, move children) }
+
+/// `<u>`.
+pub fn underline(move children: Vec<Element>) -> Element { span(.{ attributes: opentui.UNDERLINE }, move children) }
+
+/// `<a>`.
+pub fn link(href: str, move children: Vec<Element>) -> Element { span(.{ link: href.clone() }, move children) }
+
+/// `<br>`.
+pub fn line_break() -> Element { words("\n") }
+
+/// Elements that stand side by side with nothing around them.
+pub fn fragment(move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: .Fragment, children: move children }
+}
+
+/// Shows its children elsewhere, in a box with this layout: a dialog outside a box that would cut it off, say. Their
+/// events still reach the components that the portal is in.
+pub fn portal(to: PortalTarget, layout: opentui.Layout, move children: Vec<Element>, key: str = "") -> Element {
+    Element { key: key.clone(), kind: .Portal { to: to.clone(), layout }, children: move children }
+}
+
+/// Where a component shows the children it was given.
+pub fn outlet() -> Element { Element { key: "", kind: .Outlet } }
+
+/// Keeps a failure inside `children` from taking the whole view: `fallback` makes what shows in their place from the
+/// message, or else it shows in red. They are tried again when `reset_key` changes.
+///
+/// A failure is a component's `Scope.fail`, or an element that cannot be made. A trap still ends the program, as Blood
+/// has nothing to catch one with.
+pub fn boundary(move children: Vec<Element>, fallback: Option<fn(move str) -> Element> = .None, reset_key: str = "", key: str = "") -> Element {
+    Element { key: key.clone(), kind: .Boundary { reset_key: reset_key.clone(), fallback }, children: move children }
+}
+
+/// A list of one element, which a literal cannot be made from without `move`.
+pub fn one(move e: Element) -> Vec<Element> {
+    let out: Vec<Element> = []
+    out.push(move e)
+    out
+}
+
+/// Drops an element that will not be rendered, with the states and widgets inside it. One that `Tree.render` gets needs
+/// no such care.
+pub fn Element.discard(move e: Element) {
+    match e.kind {
+        .Component(c) => c.drop_it(),
+        .Extension(w) => w.drop_it(),
+        _ => {},
+    }
+    let Element { children, .. } = move e
+    discard_all(move children)
+}
+
+fn discard_all(move list: Vec<Element>) { for e in move list { Element.discard(move e) } }
+
+/// Which kind an element is, for telling whether it can take over from another.
+fn tag_of(kind: Kind) -> u8 {
+    match kind {
+        .Group(_) => 0, .Box(_) => 1, .Text(_) => 2, .Input(_) => 3, .Textarea(_) => 4, .Select(_) => 5,
+        .TabSelect(_) => 6, .Slider(_) => 7, .ScrollBox(_) => 8, .Code(_) => 9, .AsciiFont(_) => 10, .LineNumbers(_) => 11,
+        .TextTable(_) => 12, .FrameBuffer { .. } => 13, .TimeToFirstDraw(_) => 14, .Custom(_) => 15, .Markdown(_) => 16, .Diff(_) => 17,
+        .QrCode(_) => 18, .ScrollBar(_) => 19, .Extension(_) => 20, .Words(_) => 21, .Inline(_) => 22, .Fragment => 23,
+        .Portal { .. } => 24, .Component(_) => 25, .Outlet => 26, .Boundary { .. } => 27,
+    }
+}

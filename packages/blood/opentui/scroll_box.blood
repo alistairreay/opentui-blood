@@ -18,6 +18,7 @@ pub enum ScrollAlign { Nearest, Start, End }
 pub const SCROLL_END: i32 = std.i32.MAX
 
 /// How one of a scroll box's bars looks and when it shows.
+@derive(Eq)
 pub struct ScrollBarStyle {
     /// Holds the bar shown or hidden; without it, the bar shows while there is something to scroll.
     pub visible: Option<bool> = Option<bool>.None

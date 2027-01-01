@@ -1,0 +1,199 @@
+/// Values that components read and that draw them again when they change, as Solid's signals do.
+///
+/// Solid tracks each expression in a closure. Blood can keep no closure that captures, so here a whole component is the
+/// unit: one that read a signal while it drew is drawn again when the signal changes, and the others are left alone.
+namespace opentui.view
+
+/// A name for a value in a `Store`. Keep it in a component, or hand it to others.
+@derive(Copy, Eq)
+pub struct Signal<T> {
+    id: u32
+    serial: u32
+}
+
+/// A value worked out from signals. `compute` fills in the value's fields from what it reads in the store, and
+/// runs when somebody reads the memo after one of those changed.
+pub trait Memo {
+    fn compute(mut m: Self, mut store: Store)
+}
+
+priv struct Cell {
+    /// The box that holds the value, 0 for a free cell.
+    raw: u64 = 0
+    serial: u32 = 0
+    revision: u64 = 0
+    /// What a memo read last, and how it works itself out.
+    reads: Vec<Read> = []
+    refresh: Option<fn(u64, mut Store) -> ()> = .None
+    drop_box: Option<fn(u64) -> ()> = .None
+}
+
+/// A signal and the revision that was read.
+@derive(Copy, Eq)
+struct Read {
+    id: u32
+    serial: u32
+    revision: u64
+}
+
+pub struct Store {
+    cells: Vec<Cell> = []
+    free: Vec<u32> = []
+    revision: u64 = 0
+    /// What was read since the reader began.
+    reads: Vec<Read> = []
+}
+
+priv fn Store.put(mut s: Store, move cell: Cell) -> (u32, u32) {
+    s.revision += 1
+    cell.revision = s.revision
+    if (try s.free.pop()).ok() is .Some(id) {
+        let serial = s.cells[id.to_u64()].serial + 1
+        cell.serial = serial
+        s.cells[id.to_u64()] = move cell
+        return (id, serial)
+    }
+    s.cells.push(move cell)
+    (s.cells.len().to_u32() - 1, 0)
+}
+
+pub fn Store.signal<T: std.Storable>(mut s: Store, move value: T) -> Signal<T> {
+    let (id, serial) = s.put(Cell { raw: std.hot.box_new<T>(move value), drop_box: .Some({ raw => let _ = std.hot.try_box_drop<T>(raw) }) })
+    Signal<T> { id, serial }
+}
+
+/// Adds a value that is worked out from others, and kept until they change.
+pub fn Store.memo<M: Memo + std.Storable>(mut s: Store, move value: M) -> Signal<M> {
+    let (id, serial) = s.put(Cell {
+        raw: std.hot.box_new<M>(move value), drop_box: .Some({ raw => let _ = std.hot.try_box_drop<M>(raw) }),
+        refresh: .Some({ raw, mut store => compute_memo<M>(raw, mut store) }),
+    })
+    // It has read nothing, so that the first reader has it computed.
+    s.cells[id.to_u64()].reads.push(Read { id: std.u32.MAX, serial: 0, revision: 0 })
+    Signal<M> { id, serial }
+}
+
+priv fn compute_memo<M: Memo + std.Storable>(raw: u64, mut store: Store) {
+    let value = std.hot.box_take<M>(raw)
+    Memo.compute<M>(mut value, mut store)
+    std.hot.box_put<M>(raw, move value)
+}
+
+priv fn Store.at(s: Store, id: u32, serial: u32) -> Option<u64> {
+    let k = id.to_u64()
+    if k < s.cells.len() && s.cells[k].raw != 0 && s.cells[k].serial == serial { .Some(k) } else { .None }
+}
+
+/// Whether something in `reads` has changed since it was read. Memos among them are brought up to date.
+fn Store.stale(mut s: Store, reads: [Read]) -> bool {
+    for r in reads {
+        let .Some(k) = s.at(r.id, r.serial) else { return true }
+        s.settle(k)
+        if s.cells[k].revision != r.revision { return true }
+    }
+    false
+}
+
+/// Brings a memo up to date; does nothing to a plain signal.
+priv fn Store.settle(mut s: Store, k: u64) {
+    let .Some(refresh) = s.cells[k].refresh else { return }
+    let reads = s.cells[k].reads.clone()
+    if !s.stale(reads) { return }
+    let outer = std.mem.replace(mut s.reads, [])
+    refresh(s.cells[k].raw, mut s)
+    s.cells[k].reads = std.mem.replace(mut s.reads, move outer)
+    s.revision += 1
+    s.cells[k].revision = s.revision
+}
+
+priv fn Store.note(mut s: Store, k: u64) {
+    s.settle(k)
+    let read = Read { id: k.to_u32(), serial: s.cells[k].serial, revision: s.cells[k].revision }
+    if !s.reads.contains(read) { s.reads.push(read) }
+}
+
+/// What a box holds, or `None` for one of another type.
+priv fn copy_of<T: std.Storable + Clone>(raw: u64) -> Option<T> {
+    match std.hot.try_box_claim<T>(raw) {
+        .Claimed(value) => {
+            let v = move value
+            let out = v.clone()
+            std.hot.box_put<T>(raw, move v)
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+/// The value, for a component to draw with: it is drawn again when the value changes. `None` for a signal that is gone.
+pub fn Store.try_get<T: std.Storable + Clone>(mut s: Store, signal: Signal<T>) -> Option<T> {
+    let .Some(k) = s.at(signal.id, signal.serial) else { return .None }
+    s.note(k)
+    copy_of<T>(s.cells[k].raw)
+}
+
+/// The value of a signal that is there. Traps for one that is gone, such as one of a component that was removed.
+pub fn Store.get<T: std.Storable + Clone>(mut s: Store, signal: Signal<T>) -> T {
+    let raw: u64 = 0
+    if s.at(signal.id, signal.serial) is .Some(k) {
+        s.note(k)
+        raw = s.cells[k].raw
+    }
+    let value = std.hot.box_take<T>(raw)
+    let out = value.clone()
+    std.hot.box_put<T>(raw, move value)
+    out
+}
+
+/// The value without becoming its reader, as Solid's `untrack`.
+pub fn Store.peek<T: std.Storable + Clone>(mut s: Store, signal: Signal<T>) -> Option<T> {
+    let .Some(k) = s.at(signal.id, signal.serial) else { return .None }
+    s.settle(k)
+    copy_of<T>(s.cells[k].raw)
+}
+
+/// Gives a signal another value. `Tree.flush` draws its readers, as `Tree.on` does when it is done.
+pub fn Store.set<T: std.Storable>(mut s: Store, signal: Signal<T>, move value: T) {
+    let .Some(k) = s.at(signal.id, signal.serial) else { return }
+    let raw = s.cells[k].raw
+    let _ = std.hot.box_take<T>(raw)
+    std.hot.box_put<T>(raw, move value)
+    s.revision += 1
+    s.cells[k].revision = s.revision
+}
+
+/// Changes the value in place.
+@inline
+pub fn Store.change<T: std.Storable>(mut s: Store, signal: Signal<T>, edit: (mut T) -> ()) {
+    let .Some(k) = s.cell_of(signal.id, signal.serial) else { return }
+    let value = std.hot.box_take<T>(s.raw_of(k))
+    edit(mut value)
+    std.hot.box_put<T>(s.raw_of(k), move value)
+    s.mark_changed(k)
+}
+
+// For `change`, which is compiled into the app.
+pub fn Store.cell_of(s: Store, id: u32, serial: u32) -> Option<u64> { s.at(id, serial) }
+
+pub fn Store.raw_of(s: Store, k: u64) -> u64 { s.cells[k].raw }
+
+pub fn Store.mark_changed(mut s: Store, k: u64) {
+    s.revision += 1
+    s.cells[k].revision = s.revision
+}
+
+pub fn Signal.exists<T>(signal: Signal<T>, s: Store) -> bool { s.at(signal.id, signal.serial) is .Some(_) }
+
+/// Frees a signal. Those that a component made go with it.
+pub fn Store.drop<T>(mut s: Store, signal: Signal<T>) { s.release(signal.id, signal.serial) }
+
+fn Store.release(mut s: Store, id: u32, serial: u32) {
+    let .Some(k) = s.at(id, serial) else { return }
+    if s.cells[k].drop_box is .Some(f) { f(s.cells[k].raw) }
+    s.cells[k] = Cell { serial }
+    s.free.push(id)
+}
+
+fn Store.clear(mut s: Store) {
+    for k in 0..s.cells.len() { if s.cells[k].raw != 0 { s.release(k.to_u32(), s.cells[k].serial) } }
+}

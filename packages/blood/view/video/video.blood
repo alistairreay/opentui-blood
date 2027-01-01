@@ -1,0 +1,156 @@
+/// Videos in a view. `video` is the element, and a `Videos` beside the tree opens, plays and closes them, with the
+/// `Images` that the app's pictures are in.
+namespace opentui.view_video
+
+pub struct VideoElement {
+    pub path: str
+    pub options: opentui.video.VideoOptions
+    pub place: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+}
+
+impl opentui.view.Widget for VideoElement {
+    fn mount(mut w: VideoElement, mut ui: opentui.Ui, parent: opentui.NodeId) -> Result<opentui.NodeId, str> {
+        let id = ui.box(parent, .{ id: w.options.image.id.clone(), layout: w.options.image.layout })
+        w.place = .Some(id)
+        .Ok(id)
+    }
+    fn update(mut w: VideoElement, mut ui: opentui.Ui, move next: VideoElement) {
+        let VideoElement { path, options, .. } = move next
+        if w.place is .Some(id) && options.image.layout != w.options.image.layout { ui.set_layout(id, options.image.layout) }
+        w.path = move path
+        w.options = move options
+    }
+}
+
+/// `options` are the properties of the original's `<video>`; `autoplay` counts when a source opens. Playing, pausing and
+/// seeking go through `Videos.change`.
+pub fn video(path: str, move options: opentui.video.VideoOptions = opentui.video.VideoOptions {}, key: str = "") -> opentui.view.Element {
+    opentui.view.widget(VideoElement { path: path.clone(), options: move options }, key)
+}
+
+/// What happened to the video of one element.
+pub struct VideoNews {
+    /// The element's renderable: `tree.key_of(node)` names it.
+    pub node: opentui.NodeId
+    pub event: opentui.video.VideoEvent
+}
+
+/// Why a video did not open.
+pub struct VideoFailure {
+    pub node: opentui.NodeId
+    pub path: str
+    pub error: opentui.video.VideoError
+}
+
+priv struct Shown {
+    place: opentui.NodeId
+    path: str
+    options: opentui.video.VideoOptions
+    /// Empty while nothing could be opened.
+    video: Vec<opentui.video.Video> = []
+}
+
+pub struct Videos {
+    shown: Vec<Shown> = []
+    news: Vec<VideoNews> = []
+    failures: Vec<VideoFailure> = []
+}
+
+pub fn Videos.new() -> Videos { Videos {} }
+
+/// Opens, changes and closes videos to match the tree, and shows the frames that are due. Call it on every event, before
+/// `Images.sync` (or `Pictures.sync`), which draws them.
+pub fn Videos.sync(mut v: Videos, mut ui: opentui.Ui, mut images: opentui.images.Images, mut tree: opentui.view.Tree) needs { std.sys.Process, opentui.audio.Mixer } {
+    let wanted: Vec<(opentui.NodeId, str, opentui.video.VideoOptions)> = []
+    tree.each_widget<VideoElement> { mut w => if w.place is .Some(place) { wanted.push((place, w.path.clone(), w.options.clone())) } }
+    let gone: u64 = 0
+    while gone < v.shown.len() {
+        if ui.exists(v.shown[gone].place) { gone += 1 } else { v.end(gone) }
+    }
+    for w in wanted {
+        let at: Option<u64> = .None
+        for k in 0..v.shown.len() { if v.shown[k].place == w.0 { at = .Some(k) } }
+        if at is .None {
+            v.shown.push(Shown { place: w.0, path: "", options: w.2.clone() })
+            at = .Some(v.shown.len() - 1)
+        }
+        if at is .Some(k) { v.match_one(k, mut ui, mut images, w.1, w.2) }
+    }
+    for k in 0..v.shown.len() {
+        if v.shown[k].video.len() == 0 { continue }
+        let place = v.shown[k].place
+        let _ = v.shown[k].video[0].update(ui, mut images)
+        for event in v.shown[k].video[0].take_events() { v.news.push(VideoNews { node: place, event }) }
+        if v.shown[k].video[0].is_playing() { ui.wake_after(10) }
+    }
+}
+
+priv fn Videos.match_one(mut v: Videos, k: u64, mut ui: opentui.Ui, mut images: opentui.images.Images, path: str, o: opentui.video.VideoOptions) needs { std.sys.Process, opentui.audio.Mixer } {
+    let place = v.shown[k].place
+    let old = v.shown[k].options.clone()
+    if v.shown[k].path != path {
+        v.shown[k].path = path.clone()
+        let failed: Option<opentui.video.VideoError> = .None
+        if v.shown[k].video.len() > 0 {
+            failed = (try v.shown[k].video[0].set_source(images, path)).err()
+        } else if path.len() > 0 {
+            let inner = o.clone()
+            inner.image.id = ""
+            inner.image.layout = opentui.Layout { flex_grow: 1.0, flex_shrink: 1.0, width: .Percent(100.0), height: .Percent(100.0) }
+            match try opentui.video.Video.open(mut ui, mut images, place, path, inner) {
+                .Ok(video) => v.shown[k].video.push(video),
+                .Err(e) => failed = .Some(e),
+            }
+            old = o.clone()
+        }
+        if failed is .Some(error) { v.failures.push(VideoFailure { node: place, path: path.clone(), error: error.clone() }) }
+    }
+    if v.shown[k].video.len() > 0 {
+        if old.loop_video != o.loop_video { v.shown[k].video[0].set_loop(o.loop_video) }
+        if old.muted != o.muted { v.shown[k].video[0].set_muted(o.muted) }
+        if old.volume != o.volume { v.shown[k].video[0].set_volume(o.volume) }
+        if old.audio != o.audio { v.shown[k].video[0].set_audio(o.audio) }
+        if old.autoplay != o.autoplay { v.shown[k].video[0].set_autoplay(o.autoplay) }
+        if old.av_sync_offset_ms != o.av_sync_offset_ms { v.shown[k].video[0].set_av_sync_offset_ms(o.av_sync_offset_ms) }
+        if old.max_fps != o.max_fps { v.shown[k].video[0].set_max_fps(o.max_fps) }
+        if old.image.fit != o.image.fit { v.shown[k].video[0].set_fit(mut images, o.image.fit) }
+        if old.image.crop != o.image.crop { let _ = v.shown[k].video[0].set_crop(mut images, o.image.crop) }
+        let node = v.shown[k].video[0].node
+        if old.image.opacity != o.image.opacity { images.set_opacity(node, o.image.opacity) }
+        if old.image.protocol != o.image.protocol { images.set_protocol(node, o.image.protocol) }
+    }
+    v.shown[k].options = o.clone()
+}
+
+/// Lets `run` play, pause or seek the video of the element with a key. Returns false where none is open.
+pub fn Videos.change(mut v: Videos, mut tree: opentui.view.Tree, key: str, run: (mut opentui.video.Video) -> ()) -> bool {
+    let .Some(k) = v.index_of(mut tree, key) else { return false }
+    run(mut v.shown[k].video[0])
+    true
+}
+
+priv fn Videos.index_of(v: Videos, mut tree: opentui.view.Tree, key: str) -> Option<u64> {
+    let place: Option<opentui.NodeId> = .None
+    let _ = tree.edit_widget<VideoElement>(key) { mut w => place = w.place }
+    for k in 0..v.shown.len() { if place == .Some(v.shown[k].place) && v.shown[k].video.len() > 0 { return .Some(k) } }
+    .None
+}
+
+pub fn Videos.take_events(mut v: Videos) -> Vec<VideoNews> { std.mem.replace(mut v.news, []) }
+
+pub fn Videos.take_failures(mut v: Videos) -> Vec<VideoFailure> { std.mem.replace(mut v.failures, []) }
+
+/// Stops and closes every video. Call it before the app ends.
+pub fn Videos.close(move v: Videos) needs { std.sys.Process, opentui.audio.Mixer } {
+    let Videos { shown, .. } = move v
+    for s in move shown {
+        let Shown { video, .. } = move s
+        for one in move video { opentui.video.Video.close(move one) }
+    }
+}
+
+priv fn Videos.end(mut v: Videos, k: u64) needs { std.sys.Process, opentui.audio.Mixer } {
+    let gone = v.shown.remove(k) catch { std.NotFound { .. } => return }
+    let Shown { video, .. } = move gone
+    for one in move video { opentui.video.Video.close(move one) }
+}

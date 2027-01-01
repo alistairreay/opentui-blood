@@ -1,0 +1,38 @@
+namespace opentui.view_plugins
+
+struct Host { drawn: u64 = 0 }
+
+priv fn same(move data: str) -> str { data }
+
+priv fn hello(mut ui: opentui.Ui, move at: opentui.NodeId, mut host: Host, move data: str) -> Result<opentui.NodeId, str> {
+    host.drawn += 1
+    .Ok(ui.text(at, .{ content: "hello $data" }))
+}
+
+priv fn shown(name: str, mode: opentui.plugins.SlotMode, data: str) -> opentui.view.Element {
+    let inside: Vec<opentui.view.Element> = []
+    inside.push(opentui.view.label("nobody"))
+    slot(name, mode, data, opentui.Layout {}, move inside, "bar")
+}
+
+test "plugins fill a slot of a view, and its children stand in for them" {
+    let ui = opentui.Ui.new(20, 4)
+    let tree = opentui.view.Tree.new()
+    let registry: opentui.plugins.SlotRegistry<Host, str> = opentui.plugins.SlotRegistry.new(Host {})
+    let slots: Slots<Host, str> = Slots.new(same)
+    tree.render(mut ui, shown("bar", .Replace, "1"))
+    slots.sync(mut ui, mut tree, mut registry)
+    assert ui.capture_char_frame().starts_with("nobody")
+    let _ = registry.register(opentui.plugins.Plugin { id: "p", slots: [opentui.plugins.Contribution { slot: "bar", render: hello }] })
+    slots.sync(mut ui, mut tree, mut registry)
+    assert ui.capture_char_frame().starts_with("hello 1")
+    tree.render(mut ui, shown("bar", .Append, "2"))
+    slots.sync(mut ui, mut tree, mut registry)
+    assert ui.capture_char_frame().starts_with("nobody") && ui.capture_char_frame().contains("\nhello 2")
+    assert registry.context.drawn == 2
+    tree.render(mut ui, shown("other", .Replace, "2"))
+    slots.sync(mut ui, mut tree, mut registry)
+    assert ui.capture_char_frame().starts_with("nobody") && !ui.capture_char_frame().contains("hello")
+    slots.close(mut ui, mut registry)
+    tree.unmount(mut ui)
+}

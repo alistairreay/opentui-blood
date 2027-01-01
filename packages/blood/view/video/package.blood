@@ -1,0 +1,14 @@
+/// `opentui.view_video`: videos as elements of an `opentui.view`. It builds the audio engine in C.
+Package {
+    name: "opentui.view_video"
+    caps: [.Env]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.video", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.audio", allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

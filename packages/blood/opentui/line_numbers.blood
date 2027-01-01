@@ -3,12 +3,14 @@
 namespace opentui
 
 /// A line's colours. With only `gutter`, the text gets the same colour a fifth darker.
+@derive(Eq)
 pub struct LineColor {
     pub gutter: str = ""
     pub content: str = ""
 }
 
 /// Marks before and after a line's number. Empty colours take the gutter's.
+@derive(Eq)
 pub struct LineSign {
     pub before: str = ""
     pub before_color: str = ""
@@ -29,6 +31,7 @@ pub struct GutterLayout {
     pub min_after_width: i32 = 0
 }
 
+@derive(Eq)
 pub struct LineNumberOptions {
     pub id: str = ""
     /// The height always follows the content.
@@ -139,18 +142,7 @@ priv fn sign_color(c: str) -> Option<Rgba> { if c.len() > 0 { .Some(parse_color(
 /// A gutter for the first `code`, `text` or `textarea` added to the returned node.
 pub fn Ui.line_numbers(mut ui: Ui, parent: NodeId, options: LineNumberOptions) -> NodeId {
     ui.touch()
-    let outer = options.layout
-    outer.flex_direction = Direction.Row
-    outer.height = Size.Auto
-    let layout = GutterLayout {}
-    if options.min_width != UNSET {
-        layout.min_width = options.min_width
-        if outer.min_width == Size.Auto { outer.min_width = cells(options.min_width) }
-    }
-    if options.padding_right != UNSET {
-        layout.padding_right = options.padding_right
-        if outer.padding_right == UNSET { outer.padding_right = options.padding_right }
-    }
+    let (outer, layout) = line_number_layouts(options)
     let id = ui.attach(parent, Node { name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
         buffered: options.buffered, focusable: options.focusable, layout: outer, parent: 0, widget: Widget.Group })
     let owner = id.index.to_u64()

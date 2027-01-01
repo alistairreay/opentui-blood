@@ -8,6 +8,7 @@ pub enum WrapMode { None, Char, Word }
 pub enum TextAlign { Left, Center, Right }
 
 /// A stretch of text with its own colours and attributes. Empty colours take the text's.
+@derive(Eq)
 pub struct Span {
     pub text: str
     pub fg: str = ""

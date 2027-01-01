@@ -1,0 +1,383 @@
+namespace opentui.view
+
+// ---- components and their state ----
+
+struct Counter { label: str, step: u64 = 1, count: u64 = 0, drawn: u64 = 0 }
+
+impl Component for Counter {
+    fn take_props(mut c: Counter, move next: Counter) -> bool {
+        let changed = c.label != next.label || c.step != next.step
+        c.label = next.label.clone()
+        c.step = next.step
+        changed
+    }
+    fn render(mut c: Counter, mut cx: Scope) -> Element {
+        c.drawn += 1
+        label("${c.label} ${c.count} drawn ${c.drawn}", "line")
+    }
+    fn on(mut c: Counter, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Key(key) && key.name == "+" {
+            c.count += c.step
+            cx.emit("count", "", c.count.to_f64())
+            return .Handled
+        }
+        if ev is .Mouse { kind, .. } && kind == opentui.MouseKind.Press {
+            cx.emit("pressed", cx.key())
+            return .Handled
+        }
+        .Continue
+    }
+}
+
+priv fn first_row(mut v: TestView) -> str {
+    let frame = v.frame()
+    let row: str = frame.split("\n")[0].trim().clone()
+    row
+}
+
+test "a component keeps its state through new properties" {
+    let v = test_render(component(Counter { label: "a" }, "c"), .{ width: 30, height: 3 })
+    assert first_row(mut v) == "a 0 drawn 1"
+    v.press("+")
+    assert first_row(mut v) == "a 1 drawn 2"
+    v.render(component(Counter { label: "a" }, "c"))
+    assert first_row(mut v) == "a 1 drawn 2"
+    v.render(component(Counter { label: "b", step: 5 }, "c"))
+    v.press("+")
+    assert first_row(mut v) == "b 6 drawn 4"
+    let said = v.tree.take_messages()
+    assert said.len() == 2 && said[1].name == "count" && said[1].key == "c" && said[1].number == 6.0
+    v.click(0, 0)
+    let pressed = v.tree.take_messages()
+    assert pressed.len() == 1 && pressed[0].text == "line"
+    // Another key is another component.
+    v.render(component(Counter { label: "c" }, "d"))
+    assert first_row(mut v) == "c 0 drawn 1"
+    v.unmount()
+    assert v.frame().trim() == ""
+}
+
+/// Reads a log from a signal, to see when it comes and goes.
+struct Noted { name: str, log: Signal<str> }
+
+impl Component for Noted {
+    fn take_props(mut c: Noted, move next: Noted) -> bool { false }
+    fn render(mut c: Noted, mut cx: Scope) -> Element { label(c.name) }
+    fn on_mount(mut c: Noted, mut ui: opentui.Ui, mut cx: Scope) { cx.store.change(c.log) { mut s => s.push("+${c.name}") } }
+    fn on_unmount(mut c: Noted, mut ui: opentui.Ui, mut cx: Scope) { cx.store.change(c.log) { mut s => s.push("-${c.name}") } }
+}
+
+test "components are told when they come and go" {
+    let v = test_render(group(.{}, []), .{ width: 10, height: 3 })
+    let log: Signal<str> = v.tree.scope.store.signal("")
+    let two: Vec<Element> = []
+    two.push(component(Noted { name: "a", log }, "a"))
+    two.push(component(Noted { name: "b", log }, "b"))
+    v.render(group(.{}, move two))
+    v.render(group(.{}, one(component(Noted { name: "b", log }, "b"))))
+    assert v.tree.scope.store.get(log) == "+a+b-a"
+    // One of another type in the same place.
+    v.resize(20, 3)
+    v.render(group(.{}, one(component(Counter { label: "x" }, "b"))))
+    assert v.tree.scope.store.get(log) == "+a+b-a-b"
+    assert first_row(mut v) == "x 0 drawn 1"
+}
+
+/// A frame around whatever it is given, which `h` hides.
+struct Frame { title: str, hidden: bool = false, heard: str = "" }
+
+impl Component for Frame {
+    fn take_props(mut c: Frame, move next: Frame) -> bool { c.title = next.title.clone(); true }
+    fn render(mut c: Frame, mut cx: Scope) -> Element {
+        let inside: Vec<Element> = []
+        if !c.hidden { inside.push(outlet()) }
+        inside.push(label("heard ${c.heard}"))
+        box(.{ border: true, title: c.title.clone() }, move inside, "frame")
+    }
+    fn on(mut c: Frame, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Key(key) && key.name == "h" {
+            c.hidden = !c.hidden
+            return .Handled
+        }
+        .Continue
+    }
+    fn on_message(mut c: Frame, mut ui: opentui.Ui, mut cx: Scope, message: Message) -> bool {
+        c.heard = "${message.key}:${message.name}"
+        message.name == "count"
+    }
+}
+
+test "children go to the outlet, and their messages to the components around them" {
+    let v = test_render(component(Frame { title: "f" }, "f", one(component(Counter { label: "in" }, "inner"))), .{ width: 30, height: 6 })
+    assert v.frame().contains("│in 0 drawn 1")
+    v.press("+")
+    assert v.frame().contains("│in 1 drawn 2")
+    assert v.frame().contains("heard inner:count")
+    assert v.tree.take_messages().len() == 0
+    // Drawing the frame again leaves them alone.
+    assert !v.tree.wants_render()
+    v.press("h")
+    assert !v.frame().contains("in 1")
+    v.press("h")
+    assert v.tree.wants_render()
+    v.render(component(Frame { title: "g" }, "f", one(component(Counter { label: "in" }, "inner"))))
+    assert v.frame().contains("in 0 drawn 1") && v.frame().contains("─g─") && !v.tree.wants_render()
+}
+
+// ---- failures ----
+
+struct Brittle { good: bool }
+
+impl Component for Brittle {
+    fn take_props(mut c: Brittle, move next: Brittle) -> bool { c.good = next.good; true }
+    fn render(mut c: Brittle, mut cx: Scope) -> Element {
+        if !c.good { cx.fail("it broke") }
+        label("fine")
+    }
+    fn on(mut c: Brittle, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Key(key) && key.name == "x" {
+            c.good = false
+            return .Handled
+        }
+        .Continue
+    }
+}
+
+priv fn sorry(move message: str) -> Element { label("sorry: $message") }
+
+priv fn guarded(good: bool, reset_key: str) -> Element {
+    let list: Vec<Element> = []
+    list.push(boundary(one(box(.{}, one(component(Brittle { good }, "b")))), .Some(sorry), reset_key))
+    list.push(label("beside"))
+    group(.{}, move list)
+}
+
+test "a boundary shows its fallback until its key changes" {
+    let v = test_render(guarded(true, "1"), .{ width: 20, height: 3 })
+    assert v.frame().starts_with("fine") && v.frame().contains("beside")
+    v.press("x")
+    assert v.frame().starts_with("sorry: it broke") && v.frame().contains("beside")
+    v.render(guarded(true, "1"))
+    assert v.frame().starts_with("sorry")
+    v.render(guarded(true, "2"))
+    assert v.frame().starts_with("fine") && v.frame().contains("\nbeside")
+    v.render(guarded(false, "3"))
+    assert v.frame().starts_with("sorry") && v.tree.error() is .None
+}
+
+test "without a boundary the view shows what went wrong" {
+    let v = test_render(component(Brittle { good: false }), .{ width: 20, height: 5 })
+    assert v.frame().contains("  it broke") && v.tree.error() == .Some("it broke")
+    v.render(component(Brittle { good: true }))
+    assert v.frame().starts_with("fine") && v.tree.error() is .None
+    v.render(qr_code(.{ content: "x".repeat(4000) }))
+    assert (v.tree.error() ?? "").contains("QR")
+    v.render(words("loose"))
+    assert (v.tree.error() ?? "").contains("must have a text as a parent")
+    v.render(rich_text(.{}, one(box(.{}, []))))
+    assert (v.tree.error() ?? "").contains("Only inline")
+}
+
+// ---- hooks ----
+
+/// Shows everything it hears.
+struct Ear { log: str = "" }
+
+impl Component for Ear {
+    fn take_props(mut c: Ear, move next: Ear) -> bool { false }
+    fn render(mut c: Ear, mut cx: Scope) -> Element {
+        let (w, h) = cx.dimensions()
+        label("${w}x$h${c.log}")
+    }
+    fn on(mut c: Ear, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        let heard: str = match ev {
+            .Key(key) => "key ${key.name}",
+            .PasteStart(p) => "paste ${p.text()}",
+            .TerminalFocus(gained) => "focus $gained",
+            .Selection(text) => "selected $text",
+            _ => return .Continue,
+        }
+        c.log = " $heard"
+        cx.refresh()
+        .Continue
+    }
+}
+
+test "a component hears keys, pastes, the window and the size" {
+    let v = test_render(component(Ear {}), .{ width: 30, height: 3 })
+    assert first_row(mut v) == "30x3"
+    v.press("a")
+    assert first_row(mut v) == "30x3 key a"
+    v.paste("hi")
+    assert first_row(mut v) == "30x3 paste hi"
+    v.resize(25, 4)
+    assert first_row(mut v) == "25x4 paste hi"
+    let _ = v.tree.on(mut v.terminal.ui, .TerminalFocus(false))
+    assert first_row(mut v) == "25x4 focus false"
+    let _ = v.tree.on(mut v.terminal.ui, .Selection("x"))
+    assert first_row(mut v) == "25x4 selected x"
+}
+
+struct Clock { ticks: u64 = 0, slide: Option<animation.TargetId> = .None }
+
+impl Component for Clock {
+    fn take_props(mut c: Clock, move next: Clock) -> bool { false }
+    fn on_mount(mut c: Clock, mut ui: opentui.Ui, mut cx: Scope) { cx.set_tick(10.0) }
+    fn render(mut c: Clock, mut cx: Scope) -> Element {
+        let x = if c.slide is .Some(t) { cx.motion.value(t, "x") } else { 0.0 }
+        label("ticks ${c.ticks} x ${x.to_i64()}")
+    }
+    fn on(mut c: Clock, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        match ev {
+            .Tick(_) => {
+                c.ticks += 1
+                assert cx.delta_ms > 99.0 && cx.delta_ms < 101.0
+                if c.ticks == 5 { cx.set_tick(0.0) }
+                return .Handled
+            },
+            .Key(_) => {
+                let t = cx.motion.target([("x", 0.0)])
+                if (try cx.motion.timeline(.{ duration: 1000.0 })).ok() is .Some(line) { let _ = cx.motion.add(line, [t], [("x", 100.0)], .{ duration: 1000.0 }) }
+                c.slide = .Some(t)
+                return .Handled
+            },
+            _ => {},
+        }
+        .Continue
+    }
+}
+
+test "ticks come at the rate asked for, and timelines play by themselves" {
+    let v = test_render(component(Clock {}), .{ width: 30, height: 1 })
+    v.advance(250)
+    assert first_row(mut v) == "ticks 2 x 0"
+    v.advance(1000)
+    assert first_row(mut v) == "ticks 5 x 0"
+    v.press("g")
+    v.advance(500)
+    let half = first_row(mut v)
+    assert half.starts_with("ticks 5 x 4") || half.starts_with("ticks 5 x 5")
+    v.advance(700)
+    assert first_row(mut v) == "ticks 5 x 100"
+}
+
+// ---- signals ----
+
+struct Reader { price: Signal<u64>, drawn: u64 = 0 }
+
+impl Component for Reader {
+    fn take_props(mut c: Reader, move next: Reader) -> bool { false }
+    fn render(mut c: Reader, mut cx: Scope) -> Element {
+        c.drawn += 1
+        label("price ${cx.get(c.price)} drawn ${c.drawn}")
+    }
+}
+
+struct Total { price: Signal<u64>, count: Signal<u64>, sum: u64 = 0, worked: u64 = 0 }
+
+impl Memo for Total {
+    fn compute(mut m: Total, mut store: Store) {
+        m.sum = store.get(m.price) * store.get(m.count)
+        m.worked += 1
+    }
+}
+
+struct Bill { total: Signal<Total> }
+
+impl Component for Bill {
+    fn take_props(mut c: Bill, move next: Bill) -> bool { false }
+    fn render(mut c: Bill, mut cx: Scope) -> Element {
+        let t = cx.get(c.total)
+        label("sum ${t.sum} worked ${t.worked}")
+    }
+}
+
+/// Finds the price by name.
+struct Distant {}
+
+impl Component for Distant {
+    fn take_props(mut c: Distant, move next: Distant) -> bool { false }
+    fn render(mut c: Distant, mut cx: Scope) -> Element {
+        let price: Option<Signal<u64>> = cx.shared("price")
+        label(if price is .Some(p) { "found ${cx.get(p)}" } else { "nothing" })
+    }
+}
+
+struct Shop { price: Option<Signal<u64>> = .None }
+
+impl Component for Shop {
+    fn take_props(mut c: Shop, move next: Shop) -> bool { false }
+    fn render(mut c: Shop, mut cx: Scope) -> Element {
+        if c.price is .None { c.price = .Some(cx.signal(7u64)) }
+        if c.price is .Some(p) { cx.share("price", p) }
+        box(.{}, one(component(Distant {})))
+    }
+    fn on(mut c: Shop, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Key(_) && c.price is .Some(p) { cx.set(p, 8) }
+        .Continue
+    }
+}
+
+test "only the readers of a signal are drawn again" {
+    let v = test_render(group(.{}, []), .{ width: 30, height: 4 })
+    let price: Signal<u64> = v.tree.scope.store.signal(3u64)
+    let count: Signal<u64> = v.tree.scope.store.signal(2u64)
+    let total = v.tree.scope.store.memo(Total { price, count })
+    let list: Vec<Element> = []
+    list.push(component(Reader { price }))
+    list.push(component(Bill { total }))
+    v.render(group(.{}, move list))
+    assert v.frame().contains("price 3 drawn 1") && v.frame().contains("sum 6 worked 1")
+    v.tree.scope.store.set(count, 5)
+    v.tree.flush(mut v.terminal.ui)
+    assert v.frame().contains("price 3 drawn 1") && v.frame().contains("sum 15 worked 2")
+    v.tree.scope.store.change(price) { mut p => p += 1 }
+    v.tree.flush(mut v.terminal.ui)
+    assert v.frame().contains("price 4 drawn 2") && v.frame().contains("sum 20 worked 3")
+}
+
+test "components find what those around them share" {
+    let list: Vec<Element> = []
+    list.push(component(Shop {}))
+    list.push(component(Distant {}))
+    let v = test_render(group(.{}, move list), .{ width: 30, height: 2 })
+    assert v.frame().starts_with("found 7") && v.frame().contains("\nnothing")
+    v.press("a")
+    assert v.frame().starts_with("found 8")
+}
+
+// ---- widgets ----
+
+/// A widget of an app's own: a row of stars.
+struct Stars { count: u64, node: Option<opentui.NodeId> = .None, pressed: u64 = 0 }
+
+impl Widget for Stars {
+    fn mount(mut w: Stars, mut ui: opentui.Ui, parent: opentui.NodeId) -> Result<opentui.NodeId, str> {
+        if w.count == 0 { return .Err("no stars") }
+        let id = ui.text(parent, .{ content: "*".repeat(w.count) })
+        w.node = .Some(id)
+        .Ok(id)
+    }
+    fn update(mut w: Stars, mut ui: opentui.Ui, move next: Stars) {
+        if w.count == next.count { return }
+        w.count = next.count
+        if w.node is .Some(id) { ui.set_text(id, "*".repeat(w.count)) }
+    }
+    fn on(mut w: Stars, mut ui: opentui.Ui, mut cx: Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Key(_) { w.pressed += 1 }
+        .Continue
+    }
+}
+
+test "an app's own widget is an element like the others" {
+    let v = test_render(widget(Stars { count: 3 }, "s"), .{ width: 30, height: 2 })
+    assert first_row(mut v) == "***"
+    v.press("a")
+    v.render(widget(Stars { count: 5 }, "s"))
+    assert first_row(mut v) == "*****"
+    let pressed: u64 = 0
+    assert v.tree.edit_widget<Stars>("s") { mut w => pressed = w.pressed }
+    assert pressed == 1
+    v.render(widget(Stars { count: 0 }, "other"))
+    assert v.tree.error() == .Some("no stars")
+}

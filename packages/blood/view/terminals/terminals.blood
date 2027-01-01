@@ -1,0 +1,156 @@
+/// Embedded terminals in a view. `terminal` is the element, and a `Terminals` beside the tree runs their programs:
+///
+/// ```blood
+/// let action = terminals.on(mut ui, ev)
+/// if action == opentui.Action.Continue { action = tree.on(mut ui, ev) }
+/// terminals.sync(mut ui, mut tree)
+/// ```
+namespace opentui.view_terminals
+
+pub struct TerminalElement {
+    /// The program to start in it; `None` leaves the bytes to the app, through `Terminals.change`.
+    pub process: Option<embedded_terminal.ProcessOptions>
+    /// `cols`, `rows`, `max_scrollback` and the like count when it appears.
+    pub options: embedded_terminal.EmbeddedTerminalOptions
+    pub place: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+}
+
+impl opentui.view.Widget for TerminalElement {
+    fn mount(mut w: TerminalElement, mut ui: opentui.Ui, parent: opentui.NodeId) -> Result<opentui.NodeId, str> {
+        let id = ui.box(parent, .{ id: w.options.id.clone(), layout: w.options.layout })
+        w.place = .Some(id)
+        .Ok(id)
+    }
+    fn update(mut w: TerminalElement, mut ui: opentui.Ui, move next: TerminalElement) {
+        let TerminalElement { options, .. } = move next
+        if w.place is .Some(id) && options.layout != w.options.layout { ui.set_layout(id, options.layout) }
+        w.options = move options
+    }
+}
+
+/// A terminal and the program in it, which keeps running while the element is there.
+pub fn terminal(process: Option<embedded_terminal.ProcessOptions>, move options: embedded_terminal.EmbeddedTerminalOptions = embedded_terminal.EmbeddedTerminalOptions {}, key: str = "") -> opentui.view.Element {
+    opentui.view.widget(TerminalElement { process: process.clone(), options: move options }, key)
+}
+
+@derive(Eq, Show)
+pub enum TerminalEvent {
+    /// The program could not be started.
+    Failed { node: opentui.NodeId, program: str }
+    Ended { node: opentui.NodeId }
+    /// It gave itself another title.
+    Title { node: opentui.NodeId, title: str }
+}
+
+priv struct Shown {
+    place: opentui.NodeId
+    terminal: embedded_terminal.EmbeddedTerminal
+    /// None or one.
+    process: Vec<embedded_terminal.TerminalProcess> = []
+    title: str = ""
+    ended: bool = false
+}
+
+pub struct Terminals {
+    shown: Vec<Shown> = []
+    events: Vec<TerminalEvent> = []
+}
+
+pub fn Terminals.new() -> Terminals { Terminals {} }
+
+/// Gives keys, pastes and the mouse to the terminal they belong to. Typing goes back to the live screen.
+pub fn Terminals.on(mut t: Terminals, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    for k in 0..t.shown.len() {
+        if !ui.exists(t.shown[k].place) { continue }
+        if t.shown[k].terminal.handle(mut ui, ev) != opentui.Action.Handled { continue }
+        t.shown[k].terminal.scroll_to_bottom()
+        return .Handled
+    }
+    .Continue
+}
+
+/// Starts and ends terminals to match the tree, and moves bytes between them and their programs. Call it last, on every
+/// event.
+pub fn Terminals.sync(mut t: Terminals, mut ui: opentui.Ui, mut tree: opentui.view.Tree) needs { pty.PtySys, std.os.Libc } {
+    let wanted: Vec<(opentui.NodeId, Option<embedded_terminal.ProcessOptions>, embedded_terminal.EmbeddedTerminalOptions)> = []
+    tree.each_widget<TerminalElement> { mut w => if w.place is .Some(place) { wanted.push((place, w.process.clone(), w.options.clone())) } }
+    let at: u64 = 0
+    while at < t.shown.len() {
+        if ui.exists(t.shown[at].place) { at += 1 } else { t.end(at) }
+    }
+    for w in wanted {
+        let have = false
+        for s in t.shown { if s.place == w.0 { have = true } }
+        if have { continue }
+        let inner = w.2.clone()
+        inner.id = ""
+        inner.layout = opentui.Layout { width: .Percent(100.0), height: .Percent(100.0) }
+        let s = Shown { place: w.0, terminal: embedded_terminal.EmbeddedTerminal.new(mut ui, w.0, inner) }
+        // Its size has to be known for the program to start with it.
+        s.terminal.sync(mut ui)
+        if w.1 is .Some(options) {
+            match try embedded_terminal.TerminalProcess.spawn(s.terminal, options) {
+                .Ok(p) => s.process.push(p),
+                .Err(_) => t.events.push(.Failed { node: w.0, program: options.program.clone() }),
+            }
+        }
+        t.shown.push(move s)
+    }
+    let running = false
+    for k in 0..t.shown.len() {
+        t.shown[k].terminal.sync(mut ui)
+        if t.shown[k].process.len() > 0 && !t.shown[k].ended {
+            let place = t.shown[k].place
+            let alive = t.shown[k].process[0].pump(mut t.shown[k].terminal)
+            if alive { running = true } else {
+                t.shown[k].ended = true
+                t.events.push(.Ended { node: place })
+            }
+            let title = t.shown[k].terminal.title()
+            if title != t.shown[k].title {
+                t.shown[k].title = title.clone()
+                t.events.push(.Title { node: place, title })
+            }
+            t.shown[k].terminal.sync(mut ui)
+        }
+    }
+    // A program's output is looked for, as the terminal's own input is all that wakes the app.
+    if running { ui.wake_after(16) }
+}
+
+/// The renderable of the terminal of the element with a key, to focus it.
+pub fn Terminals.node_of(t: Terminals, mut tree: opentui.view.Tree, key: str) -> Option<opentui.NodeId> {
+    if t.index_of(mut tree, key) is .Some(k) { .Some(t.shown[k].terminal.node) } else { .None }
+}
+
+/// Lets `run` write to, scroll or read the terminal of the element with a key.
+pub fn Terminals.change(mut t: Terminals, mut tree: opentui.view.Tree, key: str, run: (mut embedded_terminal.EmbeddedTerminal) -> ()) -> bool {
+    let found = t.index_of(mut tree, key)
+    let .Some(k) = found else { return false }
+    run(mut t.shown[k].terminal)
+    true
+}
+
+priv fn Terminals.index_of(t: Terminals, mut tree: opentui.view.Tree, key: str) -> Option<u64> {
+    let place: Option<opentui.NodeId> = .None
+    let _ = tree.edit_widget<TerminalElement>(key) { mut w => place = w.place }
+    for k in 0..t.shown.len() { if place == .Some(t.shown[k].place) { return .Some(k) } }
+    .None
+}
+
+pub fn Terminals.take_events(mut t: Terminals) -> Vec<TerminalEvent> { std.mem.replace(mut t.events, []) }
+
+/// Ends every program. Call it before the app ends.
+pub fn Terminals.close(move t: Terminals) needs { pty.PtySys, std.os.Libc } {
+    let Terminals { shown, .. } = move t
+    for s in move shown {
+        let Shown { process, .. } = move s
+        for p in move process { let _ = embedded_terminal.TerminalProcess.close(move p) }
+    }
+}
+
+priv fn Terminals.end(mut t: Terminals, k: u64) needs { pty.PtySys, std.os.Libc } {
+    let gone = t.shown.remove(k) catch { std.NotFound { .. } => return }
+    let Shown { process, .. } = move gone
+    for p in move process { let _ = embedded_terminal.TerminalProcess.close(move p) }
+}

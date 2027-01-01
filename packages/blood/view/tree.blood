@@ -1,0 +1,653 @@
+/// Keeping the `Ui` in step with the elements: what is new is made, what changed is changed in place, and what is gone is
+/// removed.
+namespace opentui.view
+
+/// What a component element keeps beside the component.
+priv struct Local {
+    serial: u64
+    motion: animation.Engine = animation.Engine.new()
+    rate: f64 = 0.0
+    last_tick: u64 = 0
+    reads: Vec<Read> = []
+    sized: bool = false
+    again: bool = false
+    owned: Vec<(u32, u32)> = []
+    /// What it inherits, and what it shares itself on top of that.
+    inherited: Vec<(str, u32, u32)> = []
+    context: Vec<(str, u32, u32)> = []
+    /// Children it was given and has no outlet for now, and who made them.
+    waiting: Vec<Element> = []
+    given_by: u64 = 0
+    had_children: bool = false
+}
+
+/// The object behind an element that is more than one renderable: at most one of these. Each is in a list so that it
+/// can be changed in place.
+priv struct Live {
+    doc: Vec<markdown.Markdown> = []
+    diff: Vec<diff_view.DiffView> = []
+    qr: Vec<qrcode.View> = []
+    bar: Vec<scroll_bar.ScrollBar> = []
+}
+
+/// An element as it stands in the `Ui`.
+priv struct Mounted {
+    key: str
+    /// The component whose drawing made it.
+    owner: u64
+    /// The options it was last given.
+    kind: Kind
+    extra: Extra
+    /// Its renderable, or the outermost one; `None` for elements that show nothing themselves.
+    node: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    live: Live = Live {}
+    children: Vec<Mounted> = []
+    /// One for a component, which can then be changed in place.
+    local: Vec<Local> = []
+    /// What the children of a text came to.
+    spans: Vec<opentui.Span> = []
+    /// The failure that a boundary's fallback stands for.
+    caught: Option<str> = Option<str>.None
+}
+
+/// The elements under one node of a `Ui`. There can be several in one `Ui`, each rendered by itself.
+pub struct Tree {
+    /// Where it hangs; `None` is the root.
+    under: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    mounted: Vec<Mounted> = []
+    /// What components share, signals and messages among it.
+    pub scope: Scope = Scope {}
+    error: Option<str> = Option<str>.None
+}
+
+pub fn Tree.new() -> Tree { Tree {} }
+
+/// A tree whose elements go under `node`, after what the app puts there itself.
+pub fn Tree.under(node: opentui.NodeId) -> Tree { Tree { under: .Some(node) } }
+
+fn Tree.host(tree: Tree, ui: opentui.Ui) -> opentui.NodeId { ui.content_of(tree.under ?? ui.root()) }
+
+/// Makes the `Ui` show `element`.
+pub fn Tree.render(mut tree: Tree, mut ui: opentui.Ui, move element: Element) {
+    let next: Vec<Element> = []
+    next.push(move element)
+    let host = tree.host(ui)
+    tree.scope.begin(ui)
+    tree.scope.starved = false
+    tree.error = .None
+    let old = take_all(mut tree.mounted)
+    tree.mounted = reconcile(mut ui, mut tree.scope, host, move old, move next)
+    tree.settle(mut ui)
+}
+
+/// Takes everything the tree shows off the `Ui`, telling its components. The tree can be rendered again.
+pub fn Tree.unmount(mut tree: Tree, mut ui: opentui.Ui) {
+    tree.scope.begin(ui)
+    retire_all(mut ui, mut tree.scope, take_all(mut tree.mounted))
+    tree.scope.messages.clear()
+    tree.scope.store.clear()
+}
+
+/// What went wrong in the last `render` outside any `boundary`. The view then shows this in place of the elements.
+pub fn Tree.error(tree: Tree) -> Option<str> { tree.error.clone() }
+
+/// Whether a component has to show children again that only a new `render` can make: an outlet was gone and came back.
+pub fn Tree.wants_render(tree: Tree) -> bool { tree.scope.starved }
+
+/// Takes what components sent with `Scope.emit` and no other component kept.
+pub fn Tree.take_messages(mut tree: Tree) -> Vec<Message> { take_all(mut tree.scope.messages) }
+
+fn Scope.begin(mut cx: Scope, ui: opentui.Ui) {
+    cx.width = ui.width()
+    cx.height = ui.height()
+    cx.now = ui.now_ms()
+    cx.me = 0
+    cx.context = []
+    cx.problem = .None
+    cx.moved = false
+}
+
+/// Puts the top of the tree in order after its elements changed, and sees to failures, components that asked to be
+/// drawn again, portals and ticks.
+fn Tree.settle(mut tree: Tree, mut ui: opentui.Ui) {
+    tree.failures(mut ui)
+    let host = tree.host(ui)
+    // A component that asks for it every time it is drawn must not hang the app.
+    for _ in 0..25u64 {
+        let asked = false
+        for k in 0..tree.mounted.len() { if refresh(mut ui, mut tree.scope, mut tree.mounted[k], host) { asked = true } }
+        tree.failures(mut ui)
+        if !asked { break }
+    }
+    if tree.scope.moved {
+        tree.scope.moved = false
+        put_in_order(mut ui, host, tree.mounted)
+    }
+    if tree.scope.portals { place_portals(mut ui, tree.mounted) }
+    tree.schedule(mut ui)
+}
+
+/// Shows a failure that no boundary caught, as the error boundary around each of the original's React roots does.
+priv fn Tree.failures(mut tree: Tree, mut ui: opentui.Ui) {
+    let .Some(message) = tree.scope.problem.clone() else { return }
+    tree.scope.problem = .None
+    retire_all(mut ui, mut tree.scope, take_all(mut tree.mounted))
+    tree.error = .Some(message.clone())
+    let host = tree.host(ui)
+    tree.mounted.push(mount(mut ui, mut tree.scope, host, default_fallback(message)))
+    ui.report_error(message, .Render)
+}
+
+priv fn default_fallback(message: str) -> Element {
+    box(.{ layout: .{ flex_direction: .Column, padding: 2 } }, one(text(.{ content: message.clone(), fg: "red" })))
+}
+
+fn take_all<T>(mut from: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    while (try from.pop()).ok() is .Some(x) { out.push(move x) }
+    out.reverse()
+    out
+}
+
+/// Whether the node that shows `old` can go over to `next`.
+priv fn fits(old: Mounted, next: Element) -> bool {
+    if tag_of(old.kind) != tag_of(next.kind) { return false }
+    match (old.kind, next.kind) {
+        // What these have no way to change.
+        (.Markdown(a), .Markdown(b)) => a.math == b.math && a.highlighter == b.highlighter && a.hyperlinks == b.hyperlinks
+            && a.hook_context == b.hook_context && a.render_context == b.render_context,
+        (.ScrollBar(a), .ScrollBar(b)) => a.orientation == b.orientation,
+        _ => true,
+    }
+}
+
+/// What was there and has not been matched yet.
+priv struct Left {
+    /// The old ones from the last to the first, while each new one takes over from the next of them.
+    stack: Vec<Mounted> = []
+    /// After the first that does not: those that were left, each in a list that is empty once it is taken.
+    slots: Vec<Vec<Mounted>> = []
+    /// The place of the first slot, and the places of the keys among them.
+    from: u64 = 0
+    places: Map<str, u64> = Map.new<str, u64>()
+    split: bool = false
+}
+
+/// The old one for an element: by key, or else the unkeyed one in the same place.
+priv fn Left.take(mut left: Left, element: Element, at: u64, mut cx: Scope) -> Option<Mounted> {
+    if !left.split {
+        let n = left.stack.len()
+        if n == 0 { return .None }
+        if left.stack[n - 1].key == element.key && fits(left.stack[n - 1], element) { return try left.stack.pop() }
+        left.split = true
+        left.from = at
+        while (try left.stack.pop()).ok() is .Some(x) {
+            let m = move x
+            if m.key.len() > 0 && !left.places.contains(m.key) { left.places.insert(m.key.clone(), left.slots.len()) }
+            let slot: Vec<Mounted> = []
+            slot.push(move m)
+            left.slots.push(move slot)
+        }
+    }
+    let k = at - left.from
+    if element.key.len() > 0 {
+        let .Some(place) = left.places.get_view(element.key) else { return .None }
+        k = place
+    }
+    if k >= left.slots.len() || left.slots[k].len() == 0 { return .None }
+    if left.slots[k][0].key != element.key || !fits(left.slots[k][0], element) { return .None }
+    if k != at - left.from { cx.moved = true }
+    try left.slots[k].pop()
+}
+
+fn reconcile(mut ui: opentui.Ui, mut cx: Scope, parent: opentui.NodeId, move old: Vec<Mounted>, move next: Vec<Element>) -> Vec<Mounted> {
+    let left = Left { stack: move old }
+    left.stack.reverse()
+    let out: Vec<Mounted> = []
+    let at: u64 = 0
+    for given in move next {
+        let element = move given
+        let kept = left.take(element, at, mut cx)
+        at += 1
+        if move kept is .Some(node) {
+            let m = move node
+            let back = update(mut ui, mut cx, parent, mut m, move element)
+            if move back is .Some(e) {
+                // A component or widget of another type.
+                retire(mut ui, mut cx, move m, true)
+                cx.moved = true
+                out.push(mount(mut ui, mut cx, parent, move e))
+            } else { out.push(move m) }
+            continue
+        }
+        cx.moved = true
+        out.push(mount(mut ui, mut cx, parent, move element))
+    }
+    let Left { stack, slots, .. } = move left
+    for m in move stack {
+        retire(mut ui, mut cx, move m, true)
+        cx.moved = true
+    }
+    for slot in move slots {
+        for m in move slot {
+            retire(mut ui, mut cx, move m, true)
+            cx.moved = true
+        }
+    }
+    out
+}
+
+/// Takes an element off the `Ui`. `remove` is false below a node that goes as a whole.
+fn retire(mut ui: opentui.Ui, mut cx: Scope, move m: Mounted, remove: bool) {
+    let Mounted { key, owner, kind, node, children, local, .. } = move m
+    let gone = false
+    match kind {
+        .Component(c) => {
+            for l in move local {
+                let own = move l
+                cx.enter(mut own, cx.now)
+                (c.unmounted)(c.raw, mut ui, mut cx)
+                cx.leave(mut own)
+                discard_all(take_all(mut own.waiting))
+                for s in own.owned { cx.store.release(s.0, s.1) }
+            }
+            c.drop_it()
+        },
+        .Extension(w) => {
+            if node is .Some(_) { (w.unmount)(w.raw, mut ui) }
+            w.drop_it()
+        },
+        .Portal { .. } => gone = true,
+        _ => {},
+    }
+    let below = remove && node is .None
+    for child in move children { retire(mut ui, mut cx, move child, below) }
+    if node is .Some(id) {
+        if key.len() > 0 {
+            let name = name_for(owner, key)
+            if cx.names.get_view(name) is .Some(now) && now == id { let _ = cx.names.remove(name) }
+        }
+        if remove || gone { ui.remove(id) }
+    }
+}
+
+fn retire_all(mut ui: opentui.Ui, mut cx: Scope, move list: Vec<Mounted>) { for m in move list { retire(mut ui, mut cx, move m, true) } }
+
+fn mount(mut ui: opentui.Ui, mut cx: Scope, parent: opentui.NodeId, move element: Element) -> Mounted {
+    let Element { key, kind, children, extra } = move element
+    let m = Mounted { key, owner: cx.me, kind: move kind, extra: move extra }
+    let given = move children
+    let tag = tag_of(m.kind)
+    if tag < 21 && cx.in_text > 0 { cx.fail("Only inline elements can go in a text") }
+    if (tag == 21 || tag == 22) && cx.in_text == 0 { cx.fail("An inline element must have a text as a parent") }
+    if cx.problem is .Some(_) {
+        // Nothing of this will stay, so it is not made.
+        give_up(mut m, move given)
+        return m
+    }
+    match m.kind {
+        .Group(layout) => m.node = .Some(ui.group(parent, layout)),
+        .Box(options) => m.node = .Some(ui.box(parent, options)),
+        .Text(options) => m.node = .Some(ui.text(parent, options)),
+        .Input(options) => m.node = .Some(ui.input(parent, options)),
+        .Textarea(options) => m.node = .Some(ui.textarea(parent, options)),
+        .Select(options) => {
+            let id = ui.select(parent, options)
+            ui.set_selected(id, options.selected_index)
+            m.node = .Some(id)
+        },
+        .TabSelect(options) => m.node = .Some(ui.tab_select(parent, options)),
+        .Slider(options) => m.node = .Some(ui.slider(parent, options)),
+        .ScrollBox(options) => m.node = .Some(ui.scroll_box(parent, options)),
+        .Code(options) => m.node = .Some(ui.code(parent, options)),
+        .AsciiFont(options) => m.node = .Some(ui.ascii_font(parent, options)),
+        .LineNumbers(options) => m.node = .Some(ui.line_numbers(parent, options)),
+        .TextTable(options) => m.node = .Some(ui.text_table(parent, options)),
+        .FrameBuffer { options, paint, context } => {
+            let id = ui.frame_buffer(parent, options)
+            if paint is .Some(f) { ui.draw(id) { mut b => f(mut b, context) } }
+            m.node = .Some(id)
+        },
+        .TimeToFirstDraw(options) => m.node = .Some(ui.time_to_first_draw(parent, options)),
+        .Custom(options) => m.node = .Some(ui.custom(parent, options)),
+        .Markdown(options) => {
+            let doc = r#markdown.Markdown.new(mut ui, parent, options)
+            m.node = .Some(doc.node)
+            m.live.doc.push(move doc)
+        },
+        .Diff(options) => {
+            let view = diff_view.DiffView.new(mut ui, parent, options)
+            m.node = .Some(view.node)
+            m.live.diff.push(move view)
+        },
+        .QrCode(options) => {
+            match try qrcode.View.new(mut ui, parent, options) {
+                .Ok(view) => {
+                    m.node = .Some(view.node)
+                    m.live.qr.push(move view)
+                },
+                .Err(e) => cx.fail("No QR code: ${no_code(e)}"),
+            }
+        },
+        .ScrollBar(options) => {
+            let bar = scroll_bar.ScrollBar.new(mut ui, parent, options)
+            m.node = .Some(bar.node)
+            m.live.bar.push(move bar)
+        },
+        .Extension(w) => {
+            let why = ""
+            m.node = (w.mount)(w.raw, mut ui, parent, mut why)
+            if m.node is .None { cx.fail(why) }
+        },
+        .Portal { to, layout } => {
+            // A name is looked up when everything is in place: what has it now may be about to go.
+            let id = ui.group(if to is .Named(_) { ui.root() } else { target_of(ui, to) }, layout)
+            if to is .Named(_) { cx.portals = true }
+            m.node = .Some(id)
+        },
+        _ => {},
+    }
+    if m.node is .Some(id) {
+        if m.key.len() > 0 { cx.names.insert(name_for(m.owner, m.key), id) }
+        if m.extra.hooks is .Some(h) { ui.set_hooks(id, h) }
+        if m.extra.translate is .Some(at) { ui.set_translate(id, at.0, at.1) }
+        if m.extra.live is .Some(live) { ui.set_live(id, live) }
+    }
+    if cx.problem is .Some(_) {
+        give_up(mut m, move given)
+        return m
+    }
+    match tag {
+        25 => {
+            cx.next_id += 1
+            m.local.push(Local { serial: cx.next_id, last_tick: cx.now, had_children: given.len() > 0, waiting: move given, given_by: cx.me, inherited: cx.context.clone() })
+            draw(mut ui, mut cx, mut m, parent, true)
+            if cx.problem is .None { tell_mounted(mut ui, mut cx, mut m) }
+        },
+        26 => fill_outlet(mut ui, mut cx, mut m, parent),
+        27 => guard(mut ui, mut cx, mut m, parent, move given),
+        2 => fill_text(mut ui, mut cx, mut m, move given),
+        _ => fill(mut ui, mut cx, mut m, parent, move given),
+    }
+    // Last, for a node that holds something to focus.
+    if m.extra.focused is .Some(true) && m.node is .Some(id) { ui.focus(id) }
+    m
+}
+
+/// Leaves an element unmade: its children and boxes go.
+priv fn give_up(mut m: Mounted, move children: Vec<Element>) {
+    discard_all(move children)
+    let old = std.mem.replace(mut m.node, m.node)
+    if old is .None {
+        match m.kind {
+            .Component(c) => c.drop_it(),
+            .Extension(w) => w.drop_it(),
+            _ => {},
+        }
+        if tag_of(m.kind) == 25 || tag_of(m.kind) == 20 { m.kind = .Fragment }
+    }
+}
+
+/// Where the children of a mounted element go.
+fn host_of(ui: opentui.Ui, m: Mounted, parent: opentui.NodeId) -> opentui.NodeId {
+    let .Some(id) = m.node else { return parent }
+    if m.kind is .Extension(w) { return ui.content_of((w.host)(w.raw) ?? id) }
+    ui.content_of(id)
+}
+
+/// Gives a mounted element its children, and puts them in order.
+fn fill(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId, move next: Vec<Element>) {
+    if m.children.len() == 0 && next.len() == 0 { return }
+    let host = host_of(ui, m, parent)
+    let outer = cx.moved
+    cx.moved = false
+    let old = take_all(mut m.children)
+    m.children = reconcile(mut ui, mut cx, host, move old, move next)
+    if m.node is .None {
+        // It is the node further up that has the order.
+        cx.moved = cx.moved || outer
+        return
+    }
+    if cx.moved { put_in_order(mut ui, host, m.children) }
+    cx.moved = outer
+}
+
+/// The renderables that stand directly under the host of these elements.
+fn nodes_of(list: [Mounted], mut out: Vec<opentui.NodeId>) {
+    for m in list {
+        if m.kind is .Portal { .. } { continue }
+        if m.node is .Some(id) { out.push(id) } else { nodes_of(m.children, mut out) }
+    }
+}
+
+/// Puts the renderables of `list` one after the other, where the first of them is. What else is under `host` keeps its
+/// place around them.
+priv fn put_in_order(mut ui: opentui.Ui, host: opentui.NodeId, list: [Mounted]) {
+    let ours: Vec<opentui.NodeId> = []
+    nodes_of(list, mut ours)
+    if ours.len() < 2 { return }
+    let now = ui.children_of(host)
+    let places: Map<u32, u64> = Map.new<u32, u64>()
+    for k in 0..ours.len() { places.insert(ours[k].index, k) }
+    let first: Option<u64> = .None
+    let seen: u64 = 0
+    let right = true
+    for k in 0..now.len() {
+        if places.get_view(now[k].index) is .Some(place) {
+            if first is .None { first = .Some(k) }
+            // They must also stand together, as something else between them would not know its place.
+            if place != seen || k != (first ?? 0) + seen { right = false }
+            seen += 1
+        }
+    }
+    if right || seen != ours.len() { return }
+    let start = first ?? 0
+    for k in 0..ours.len() { let _ = ui.add(host, ours[k], .Some(start + k)) }
+}
+
+/// The children of a text, which make its spans.
+fn fill_text(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, move next: Vec<Element>) {
+    if m.children.len() == 0 && next.len() == 0 { return }
+    let .Some(id) = m.node else { return }
+    cx.in_text += 1
+    let outer = cx.moved
+    let old = take_all(mut m.children)
+    m.children = reconcile(mut ui, mut cx, id, move old, move next)
+    cx.in_text -= 1
+    cx.moved = outer
+    show_spans(mut ui, mut m)
+}
+
+/// Shows what the inline elements of a text come to, if that is new.
+priv fn show_spans(mut ui: opentui.Ui, mut m: Mounted) {
+    let .Some(id) = m.node else { return }
+    let .Text(options) = m.kind else { return }
+    let spans: Vec<opentui.Span> = []
+    if options.content.len() > 0 { spans.push(opentui.Span { text: options.content.clone() }) }
+    for s in options.spans { spans.push(s.clone()) }
+    gather(m.children, opentui.Span { text: "" }, mut spans)
+    if spans == m.spans { return }
+    ui.set_spans(id, spans)
+    m.spans = move spans
+}
+
+priv fn gather(list: [Mounted], style: opentui.Span, mut out: Vec<opentui.Span>) {
+    for m in list {
+        match m.kind {
+            .Words(content) => {
+                let s = style.clone()
+                s.text = content.clone()
+                out.push(move s)
+            },
+            .Inline(o) => {
+                let s = style.clone()
+                if o.fg.len() > 0 { s.fg = o.fg.clone() }
+                if o.bg.len() > 0 { s.bg = o.bg.clone() }
+                if o.link.len() > 0 { s.link = o.link.clone() }
+                s.attrs |= o.attributes
+                gather(m.children, s, mut out)
+            },
+            .Portal { .. } => {},
+            _ => gather(m.children, style, mut out),
+        }
+    }
+}
+
+fn target_of(ui: opentui.Ui, to: PortalTarget) -> opentui.NodeId {
+    match to {
+        .Root => ui.root(),
+        .Node(id) => id,
+        .Named(name) => ui.find(name) ?? ui.root(),
+    }
+}
+
+/// Moves portals to targets that came or went with this render.
+priv fn place_portals(mut ui: opentui.Ui, list: [Mounted]) {
+    for m in list {
+        if m.kind is .Portal { to, .. } && m.node is .Some(id) {
+            let want = ui.content_of(target_of(ui, to))
+            if ui.parent_of(id) != .Some(want) { let _ = ui.add(want, id) }
+        }
+        place_portals(mut ui, m.children)
+    }
+}
+
+// ---- components ----
+
+/// Lends a component's own things to the scope while its code runs.
+fn Scope.enter(mut cx: Scope, mut l: Local, now: u64) {
+    std.mem.swap(mut cx.motion, mut l.motion)
+    std.mem.swap(mut cx.context, mut l.context)
+    std.mem.swap(mut cx.owned, mut l.owned)
+    std.mem.swap(mut cx.me, mut l.serial)
+    cx.rate = l.rate
+    cx.again = false
+    cx.source = ""
+}
+
+/// Takes them back. `l.serial` holds the component around it meanwhile.
+fn Scope.leave(mut cx: Scope, mut l: Local) {
+    std.mem.swap(mut cx.motion, mut l.motion)
+    std.mem.swap(mut cx.context, mut l.context)
+    std.mem.swap(mut cx.owned, mut l.owned)
+    std.mem.swap(mut cx.me, mut l.serial)
+    if cx.rate > 0.0 && l.rate == 0.0 { l.last_tick = cx.now }
+    l.rate = cx.rate
+    if cx.again { l.again = true }
+    cx.again = false
+}
+
+/// Draws a component again, and brings what it shows in line. `given` says whether `waiting` holds the children the
+/// view around it just gave it.
+fn draw(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId, given: bool) {
+    let .Component(c) = m.kind else { return }
+    let raw = c.raw
+    let render = c.draw
+    let outer_reads = std.mem.replace(mut cx.store.reads, [])
+    let inherited = m.local[0].inherited.clone()
+    m.local[0].context = inherited
+    m.local[0].again = false
+    cx.sized = false
+    cx.enter(mut m.local[0], cx.now)
+    let made: Vec<Element> = []
+    render(raw, mut cx, mut made)
+    cx.leave(mut m.local[0])
+    m.local[0].again = false
+    m.local[0].reads = std.mem.replace(mut cx.store.reads, move outer_reads)
+    m.local[0].sized = cx.sized
+    if cx.problem is .Some(_) {
+        discard_all(move made)
+        return
+    }
+    // What is below it is its own.
+    let waiting = take_all(mut m.local[0].waiting)
+    let items: Option<Vec<Element>> = if given || waiting.len() > 0 { .Some(move waiting) } else { .None }
+    cx.passed.push(Passed { items: move items, owner: m.local[0].given_by })
+    let context = m.local[0].context.clone()
+    let outer_context = std.mem.replace(mut cx.context, move context)
+    let outer = cx.me
+    cx.me = m.local[0].serial
+    let old = take_all(mut m.children)
+    m.children = reconcile(mut ui, mut cx, parent, move old, move made)
+    cx.me = outer
+    cx.context = move outer_context
+    if (try cx.passed.pop()).ok() is .Some(p) {
+        let Passed { items: rest, .. } = move p
+        if move rest is .Some(r) { m.local[0].waiting = move r }
+    }
+}
+
+priv fn tell_mounted(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted) {
+    let .Component(c) = m.kind else { return }
+    let raw = c.raw
+    let mounted = c.mounted
+    cx.enter(mut m.local[0], cx.now)
+    mounted(raw, mut ui, mut cx)
+    cx.leave(mut m.local[0])
+}
+
+/// Shows the children that the component around an outlet was given.
+fn fill_outlet(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId) {
+    let .Some(top) = (try cx.passed.pop()).ok() else { return }
+    let Passed { items, owner } = move top
+    let shows = m.children.len() > 0
+    let outer = cx.me
+    cx.me = owner
+    if move items is .Some(list) {
+        fill(mut ui, mut cx, mut m, parent, move list)
+    } else if !shows { cx.starved = true }
+    cx.me = outer
+    // Nothing is left for a second outlet, which shows nothing.
+    cx.passed.push(Passed { items: .None, owner })
+}
+
+/// The children of a boundary, or its fallback once one of them fails.
+fn guard(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId, move next: Vec<Element>) {
+    if m.caught is .Some(_) {
+        discard_all(move next)
+        return
+    }
+    fill(mut ui, mut cx, mut m, parent, move next)
+    catch_problem(mut ui, mut cx, mut m, parent)
+}
+
+priv fn catch_problem(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId) {
+    let .Some(message) = cx.problem.clone() else { return }
+    let .Boundary { fallback, .. } = m.kind else { return }
+    let stand_in = if fallback is .Some(make) { make(message.clone()) } else { default_fallback(message) }
+    cx.problem = .None
+    m.caught = .Some(message.clone())
+    retire_all(mut ui, mut cx, take_all(mut m.children))
+    cx.moved = true
+    let outer = cx.me
+    cx.me = m.owner
+    fill(mut ui, mut cx, mut m, parent, one(move stand_in))
+    cx.me = outer
+}
+
+/// Draws the components again that asked for it or whose signals changed. Returns whether there were any.
+fn refresh(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId) -> bool {
+    let any = false
+    if m.local.len() > 0 {
+        let reads = m.local[0].reads.clone()
+        if m.local[0].again || cx.store.stale(reads) {
+            draw(mut ui, mut cx, mut m, parent, false)
+            any = true
+        }
+    }
+    if m.children.len() == 0 { return any }
+    let host = host_of(ui, m, parent)
+    let is_text = m.kind is .Text(_)
+    let outer = cx.moved
+    if m.node is .Some(_) { cx.moved = false }
+    if is_text { cx.in_text += 1 }
+    let below = false
+    for k in 0..m.children.len() { if refresh(mut ui, mut cx, mut m.children[k], host) { below = true } }
+    if is_text { cx.in_text -= 1 }
+    if m.node is .Some(_) {
+        if is_text { if below { show_spans(mut ui, mut m) } } else if cx.moved { put_in_order(mut ui, host, m.children) }
+        cx.moved = outer
+    }
+    if m.kind is .Boundary { .. } { catch_problem(mut ui, mut cx, mut m, parent) }
+    any || below
+}

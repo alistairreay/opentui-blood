@@ -1,0 +1,121 @@
+/// Pictures in a view. `image` is the element, and a `Pictures` beside the tree loads and draws what those elements ask
+/// for, since a function kept in a tree can reach neither files nor the network:
+///
+/// ```blood
+/// let action = tree.on(mut ui, ev)
+/// tree.render(mut ui, draw(state))
+/// pictures.sync(mut ui, mut tree)
+/// ```
+namespace opentui.view_images
+
+/// The element's own part. `place` is the renderable that the picture goes in.
+pub struct Image {
+    /// A path, or an `http:`, `https:`, `file:` or `data:` URL; empty shows nothing, or what the app puts there.
+    pub source: str
+    pub options: opentui.images.ImageOptions
+    pub place: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+}
+
+impl opentui.view.Widget for Image {
+    fn mount(mut w: Image, mut ui: opentui.Ui, parent: opentui.NodeId) -> Result<opentui.NodeId, str> {
+        let id = ui.box(parent, .{ id: w.options.id.clone(), layout: w.options.layout })
+        w.place = .Some(id)
+        .Ok(id)
+    }
+    fn update(mut w: Image, mut ui: opentui.Ui, move next: Image) {
+        let Image { source, options, .. } = move next
+        if w.place is .Some(id) && options.layout != w.options.layout { ui.set_layout(id, options.layout) }
+        w.source = move source
+        w.options = move options
+    }
+}
+
+pub fn image(source: str, move options: opentui.images.ImageOptions = opentui.images.ImageOptions {}, key: str = "") -> opentui.view.Element {
+    opentui.view.widget(Image { source: source.clone(), options: move options }, key)
+}
+
+priv struct Shown {
+    place: opentui.NodeId
+    node: opentui.NodeId
+    source: str = ""
+    options: opentui.images.ImageOptions
+}
+
+/// The pictures of one `Ui`. `images` is there for what the element has no option for.
+pub struct Pictures {
+    pub images: opentui.images.Images = opentui.images.Images.new()
+    shown: Vec<Shown> = []
+    /// What loaded or failed since the last `take_events`, by the place of its element.
+    events: Vec<opentui.images.LoadEvent> = []
+}
+
+pub fn Pictures.new() -> Pictures { Pictures {} }
+
+/// The layout that fills the element's own box.
+priv fn filling() -> opentui.Layout { opentui.Layout { flex_grow: 1.0, flex_shrink: 1.0, width: .Percent(100.0), height: .Percent(100.0) } }
+
+/// The `opentui.images` renderable of the element with a key, once `sync` has made it.
+pub fn Pictures.node_of(p: Pictures, mut tree: opentui.view.Tree, key: str) -> Option<opentui.NodeId> {
+    let place: Option<opentui.NodeId> = .None
+    let _ = tree.edit_widget<Image>(key) { mut w => place = w.place }
+    for s in p.shown { if place == .Some(s.place) { return .Some(s.node) } }
+    .None
+}
+
+/// Makes, changes and drops pictures to match the tree, moves loading on and draws them. Call it last, on every event.
+pub fn Pictures.sync(mut p: Pictures, mut ui: opentui.Ui, mut tree: opentui.view.Tree) needs { opentui.fetch.Fetcher, std.sys.Fs } {
+    let wanted: Vec<(opentui.NodeId, str, opentui.images.ImageOptions)> = []
+    tree.each_widget<Image> { mut w => if w.place is .Some(place) { wanted.push((place, w.source.clone(), w.options.clone())) } }
+    p.forget(ui)
+    for w in wanted {
+        let at: Option<u64> = .None
+        for k in 0..p.shown.len() { if p.shown[k].place == w.0 { at = .Some(k) } }
+        if at is .None {
+            let inner = w.2.clone()
+            inner.layout = filling()
+            inner.id = ""
+            let node = p.images.image(mut ui, w.0, inner)
+            p.shown.push(Shown { place: w.0, node, options: w.2.clone() })
+            at = .Some(p.shown.len() - 1)
+        }
+        let .Some(k) = at else { continue }
+        let node = p.shown[k].node
+        if p.shown[k].source != w.1 {
+            p.shown[k].source = w.1.clone()
+            if w.1.len() > 0 { p.images.set_source(node, opentui.images.Source.of(w.1)) } else {
+                p.images.cancel_load(node)
+                p.images.clear_picture(node)
+            }
+        }
+        let old = p.shown[k].options.clone()
+        if old.fit != w.2.fit { p.images.set_fit(node, w.2.fit) }
+        if old.protocol != w.2.protocol { p.images.set_protocol(node, w.2.protocol) }
+        if old.opacity != w.2.opacity { p.images.set_opacity(node, w.2.opacity) }
+        if old.crop != w.2.crop { let _ = p.images.set_crop(node, w.2.crop) }
+        p.shown[k].options = w.2.clone()
+    }
+    for e in p.images.poll_loads() { p.events.push(p.by_place(e)) }
+    for s in p.shown { if p.images.is_loading(s.node) { ui.wake_after(30) } }
+    p.images.sync(mut ui)
+}
+
+/// Forgets the pictures whose elements are gone. `Images.sync` frees what the terminal holds of them.
+priv fn Pictures.forget(mut p: Pictures, ui: opentui.Ui) { p.shown.retain { s => ui.exists(s.node) } }
+
+priv fn Pictures.place_of(p: Pictures, node: opentui.NodeId) -> opentui.NodeId {
+    for s in p.shown { if s.node == node { return s.place } }
+    node
+}
+
+priv fn Pictures.by_place(p: Pictures, e: opentui.images.LoadEvent) -> opentui.images.LoadEvent {
+    match e {
+        .Loaded { node, width, height } => .Loaded { node: p.place_of(node), width, height },
+        .Failed { node, error } => .Failed { node: p.place_of(node), error: error.clone() },
+    }
+}
+
+/// What loaded or failed since the last call, with the element's renderable: `tree.key_of(node)` names it.
+pub fn Pictures.take_events(mut p: Pictures) -> Vec<opentui.images.LoadEvent> { std.mem.replace(mut p.events, []) }
+
+/// Takes every picture off the terminal. Call it before the app ends.
+pub fn Pictures.close(mut p: Pictures, mut ui: opentui.Ui) { p.images.close(mut ui) }

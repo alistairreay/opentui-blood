@@ -9,6 +9,7 @@ pub enum BorderStyle { Unset, Single, Double, Rounded, Heavy }
 pub enum BorderSide { Top, Right, Bottom, Left }
 
 /// The characters of a border, one cell wide each; an empty one draws a blank.
+@derive(Eq)
 pub struct BorderCharacters {
     pub top_left: str = ""
     pub top_right: str = ""
@@ -37,6 +38,7 @@ pub fn border_characters(style: BorderStyle) -> BorderCharacters {
     }
 }
 
+@derive(Eq)
 pub struct BoxOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
@@ -80,6 +82,7 @@ pub struct BoxOptions {
     pub should_fill: bool = true
 }
 
+@derive(Eq)
 pub struct TextOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
@@ -114,12 +117,14 @@ pub struct TextOptions {
 }
 
 /// One entry of a `Select` or `TabSelect`.
+@derive(Eq)
 pub struct Choice {
     pub name: str
     pub description: str = ""
     pub value: str = ""
 }
 
+@derive(Eq)
 pub struct SelectOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
@@ -156,6 +161,7 @@ pub struct SelectOptions {
     pub key_aliases: Vec<KeyAlias> = []
 }
 
+@derive(Eq)
 pub struct TabSelectOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
@@ -190,6 +196,7 @@ pub struct TabSelectOptions {
 @derive(Copy, Eq, Show)
 pub enum Orientation { Horizontal, Vertical }
 
+@derive(Eq)
 pub struct SliderOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
@@ -213,6 +220,7 @@ pub struct SliderOptions {
     pub foreground_color: str = ""
 }
 
+@derive(Eq)
 pub struct AsciiFontOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}

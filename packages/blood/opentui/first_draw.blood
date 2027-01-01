@@ -2,6 +2,7 @@
 /// (`renderables/TimeToFirstDraw.ts`).
 namespace opentui
 
+@derive(Eq)
 pub struct TimeToFirstDrawOptions {
     pub id: str = ""
     pub layout: Layout = Layout { width: percent(100.0), height: Size.Cells(1.0), flex_shrink: 0.0, align_self: Align.Center }

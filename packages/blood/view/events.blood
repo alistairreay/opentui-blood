@@ -1,0 +1,279 @@
+/// Events on their way to the components, and the clock that wakes them.
+namespace opentui.view
+
+/// The renderable an event came from, if it names one.
+pub fn node_in(ev: opentui.Event) -> Option<opentui.NodeId> {
+    match ev {
+        .Input { node, .. } => .Some(node),
+        .Change { node, .. } => .Some(node),
+        .Submit { node, .. } => .Some(node),
+        .CursorChange { node, .. } => .Some(node),
+        .TraitsChanged { node } => .Some(node),
+        .Paste { node, .. } => .Some(node),
+        .SelectionChanged { node, .. } => .Some(node),
+        .ItemSelected { node, .. } => .Some(node),
+        .SliderChange { node, .. } => .Some(node),
+        .ScrollChange { node, .. } => .Some(node),
+        .Mouse { node, .. } => .Some(node),
+        _ => .None,
+    }
+}
+
+/// Gives an event to the components and widgets of the tree, and then draws what changed. Call it from the handler of
+/// `opentui.run` with every event. `Handled` means that one of them took it.
+pub fn Tree.on(mut tree: Tree, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    tree.scope.begin(ui)
+    tree.scope.outcome = .Continue
+    tree.scope.path.clear()
+    tree.scope.trail.clear()
+    let at = node_in(ev)
+    while at is .Some(id) {
+        tree.scope.trail.push(id)
+        at = ui.parent_of(id)
+    }
+    let host = tree.host(ui)
+    for k in 0..tree.mounted.len() { offer(mut ui, mut tree.scope, mut tree.mounted[k], host, ev) }
+    tree.scope.trail.clear()
+    if ev is .Destroy { return .Continue }
+    tree.settle(mut ui)
+    tree.scope.outcome
+}
+
+/// Draws the components whose signals the app changed, and plays the timelines on. `Tree.on` does this too.
+pub fn Tree.flush(mut tree: Tree, mut ui: opentui.Ui) {
+    tree.scope.begin(ui)
+    tree.settle(mut ui)
+}
+
+/// Runs the view on the terminal until something answers `Quit` or `quit_on` is pressed: `render` of the original. Use
+/// `opentui.run` and `Tree.on` for an app with a handler of its own.
+pub fn Tree.run(mut tree: Tree, mut ui: opentui.Ui, options: opentui.RunOptions = opentui.RunOptions {}, quit_on: str = "") -> i32
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys, std.sys.Env, opentui.CaptureSys, opentui.MediaSys, opentui.LinkSys }
+{
+    opentui.run(mut ui, options) { mut ui, ev =>
+        let action = tree.on(mut ui, ev)
+        if action == opentui.Action.Continue && ev is .Key(key) && quit_on.len() > 0 && key.name == quit_on { opentui.Action.Quit } else { action }
+    }
+}
+
+priv fn offer(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, parent: opentui.NodeId, ev: opentui.Event) {
+    let targeted = cx.trail.len() > 0
+    let here = m.node is .Some(id) && cx.trail.contains(id)
+    // What is under a portal is not under the nodes around it, so those that hold one are all looked into.
+    let before = cx.path.len()
+    let first = cx.messages.len()
+    let known = before > 0
+    if m.children.len() > 0 {
+        let host = host_of(ui, m, parent)
+        for k in 0..m.children.len() {
+            offer(mut ui, mut cx, mut m.children[k], host, ev)
+            if targeted && cx.path.len() > before { break }
+        }
+    }
+    let inside = !targeted || (!known && (here || cx.path.len() > before))
+    if targeted && inside { cx.path.push((m.owner, m.key.clone())) }
+    match m.kind {
+        .ScrollBar(_) => {
+            if m.live.bar.len() > 0 && m.live.bar[0].handle(mut ui, ev) is .Some(to) {
+                cx.messages.push(Message { key: m.key.clone(), name: "scroll", number: to.to_f64(), owner: m.owner })
+            }
+        },
+        .QrCode(_) => { if m.live.qr.len() > 0 { m.live.qr[0].fit(mut ui) } },
+        .Markdown(_) => {
+            if here && ev is .Mouse { kind, x, y, .. } && kind == opentui.MouseKind.Press && m.live.doc.len() > 0 && m.live.doc[0].target_at(mut ui, x, y) is .Some(target) {
+                cx.messages.push(Message { key: m.key.clone(), name: "link", text: target.clone(), owner: m.owner })
+            }
+        },
+        .Extension(w) => {
+            if cx.outcome == opentui.Action.Continue && m.node is .Some(_) {
+                let mark = cx.messages.len()
+                cx.source = m.key.clone()
+                let got = (w.event)(w.raw, mut ui, mut cx, ev)
+                if got != opentui.Action.Continue { cx.outcome = got }
+                for k in mark..cx.messages.len() {
+                    cx.messages[k].key = m.key.clone()
+                    cx.messages[k].owner = m.owner
+                }
+            }
+        },
+        .Component(_) => offer_component(mut ui, mut cx, mut m, ev, inside, first),
+        _ => {},
+    }
+}
+
+priv fn offer_component(mut ui: opentui.Ui, mut cx: Scope, mut m: Mounted, ev: opentui.Event, inside: bool, first: u64) {
+    let .Component(c) = m.kind else { return }
+    let raw = c.raw
+    let on_event = c.event
+    let on_message = c.message
+    let me = m.local[0].serial
+    // What was sent from inside.
+    let sent: Vec<Message> = []
+    while cx.messages.len() > first { if (try cx.messages.pop()).ok() is .Some(x) { sent.push(move x) } }
+    sent.reverse()
+    for message in move sent {
+        cx.enter(mut m.local[0], cx.now)
+        let mark = cx.messages.len()
+        let kept = on_message(raw, mut ui, mut cx, message)
+        cx.leave(mut m.local[0])
+        for k in mark..cx.messages.len() {
+            cx.messages[k].owner = m.owner
+            cx.messages[k].key = m.key.clone()
+        }
+        if kept {
+            m.local[0].again = true
+            continue
+        }
+        let on = move message
+        // Those outside know the keys of this component's own elements by none but its own.
+        if on.owner == me {
+            on.key = m.key.clone()
+            on.owner = m.owner
+        }
+        cx.messages.push(move on)
+    }
+    if ev is .Resize { .. } && m.local[0].sized { m.local[0].again = true }
+    if !inside || cx.outcome != opentui.Action.Continue { return }
+    let ticks = ev is .Tick(_)
+    if ticks {
+        let due = tick_local(mut m.local[0], cx.now)
+        if !due { return }
+    }
+    cx.enter(mut m.local[0], cx.now)
+    if ticks { cx.delta_ms = (cx.now - m.local[0].last_tick).to_f64() }
+    for k in 0..cx.path.len() {
+        if cx.path[k].0 == me && cx.path[k].1.len() > 0 {
+            cx.source = cx.path[k].1.clone()
+            break
+        }
+    }
+    let mark = cx.messages.len()
+    let got = on_event(raw, mut ui, mut cx, ev)
+    cx.leave(mut m.local[0])
+    for k in mark..cx.messages.len() {
+        cx.messages[k].owner = m.owner
+        cx.messages[k].key = m.key.clone()
+    }
+    if ticks {
+        m.local[0].last_tick = cx.now
+        // Every component has a clock of its own, so a tick is never kept from the others.
+        if got != opentui.Action.Continue { m.local[0].again = true }
+        if got == opentui.Action.Quit { cx.outcome = got }
+        return
+    }
+    if got != opentui.Action.Continue {
+        cx.outcome = got
+        m.local[0].again = true
+    }
+}
+
+/// Plays a component's timelines on, and says whether its own tick is due.
+fn tick_local(mut l: Local, now: u64) -> bool {
+    if l.motion.tick(now) { l.again = true }
+    l.rate > 0.0 && now >= next_tick(l.last_tick, l.rate)
+}
+
+/// The first beat of a clock with this rate after `last`. All count from 0, so that equal rates tick as one.
+priv fn next_tick(last: u64, rate: f64) -> u64 {
+    let period = 1000.0 / rate
+    let beat = std.f64.floor(last.to_f64() / period + 0.001) + 1.0
+    std.f64.ceil(beat * period - 0.001).to_u64()
+}
+
+/// Asks for a tick when the first component or timeline needs one.
+fn Tree.schedule(mut tree: Tree, mut ui: opentui.Ui) {
+    let due: Option<u64> = .None
+    for k in 0..tree.mounted.len() { first_due(mut tree.mounted[k], tree.scope.now, mut due) }
+    if due is .Some(ms) { ui.wake_after(ms) }
+}
+
+priv fn first_due(mut m: Mounted, now: u64, mut due: Option<u64>) {
+    if m.local.len() > 0 {
+        if m.local[0].motion.due_in() is .Some(ms) { due = .Some(std.num.min(due ?? ms, ms)) }
+        if m.local[0].rate > 0.0 {
+            let ms = std.num.max(next_tick(m.local[0].last_tick, m.local[0].rate).saturating_sub(now), 1)
+            due = .Some(std.num.min(due ?? ms, ms))
+        }
+    }
+    for k in 0..m.children.len() { first_due(mut m.children[k], now, mut due) }
+}
+
+// ---- finding ----
+
+/// The key of the element that shows node `id`, or of its nearest keyed ancestor.
+pub fn Tree.key_of(tree: Tree, id: opentui.NodeId) -> str { find_key(tree.mounted, [id]) ?? "" }
+
+/// The key of the element that an event came from, or "" for one that names none. It also knows the renderables inside
+/// an element, such as the blocks of a Markdown document.
+pub fn Tree.key_in(tree: Tree, ui: opentui.Ui, ev: opentui.Event) -> str {
+    let trail: Vec<opentui.NodeId> = []
+    let at = node_in(ev)
+    while at is .Some(n) {
+        trail.push(n)
+        at = ui.parent_of(n)
+    }
+    find_key(tree.mounted, trail) ?? ""
+}
+
+/// The renderable of the element with this key, to focus it or read it: the first in the tree's order.
+pub fn Tree.node_of(tree: Tree, key: str) -> Option<opentui.NodeId> { find_node(tree.mounted, key) }
+
+priv fn find_key(nodes: [Mounted], trail: Vec<opentui.NodeId>) -> Option<str> {
+    for k in 0..nodes.len() {
+        if find_key(nodes[k].children, trail) is .Some(found) {
+            return .Some(if found.len() > 0 { found.clone() } else { nodes[k].key.clone() })
+        }
+        if nodes[k].node is .Some(id) && trail.contains(id) { return .Some(nodes[k].key.clone()) }
+    }
+    .None
+}
+
+priv fn find_node(nodes: [Mounted], key: str) -> Option<opentui.NodeId> {
+    for k in 0..nodes.len() {
+        if nodes[k].key == key {
+            if nodes[k].node is .Some(id) { return .Some(id) }
+            let inside: Vec<opentui.NodeId> = []
+            nodes_of(nodes[k].children, mut inside)
+            if inside.len() > 0 { return .Some(inside[0]) }
+        }
+        if find_node(nodes[k].children, key) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Changes the `Widget` of the element with this key, such as a picture's or a terminal's. Returns false where there is
+/// none of this type.
+@inline
+pub fn Tree.edit_widget<W: Widget + std.Storable>(mut tree: Tree, key: str, edit: (mut W) -> ()) -> bool {
+    let .Some(raw) = tree.widget_box(key) else { return false }
+    std.hot.try_with_box_mut<W, ()>(raw) { mut w => edit(mut w) } is .Some(_)
+}
+
+/// Runs `visit` on every widget of one type, for a host that serves them all.
+@inline
+pub fn Tree.each_widget<W: Widget + std.Storable>(mut tree: Tree, visit: (mut W) -> ()) {
+    for raw in tree.widget_boxes() { let _ = std.hot.try_with_box_mut<W, ()>(raw) { mut w => visit(mut w) } }
+}
+
+pub fn Tree.widget_boxes(tree: Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    gather_widgets(tree.mounted, mut out)
+    out
+}
+
+priv fn gather_widgets(list: [Mounted], mut out: Vec<u64>) {
+    for m in list {
+        if m.kind is .Extension(w) && m.node is .Some(_) { out.push(w.raw) }
+        gather_widgets(m.children, mut out)
+    }
+}
+
+pub fn Tree.widget_box(tree: Tree, key: str) -> Option<u64> { find_widget(tree.mounted, key) }
+
+priv fn find_widget(list: [Mounted], key: str) -> Option<u64> {
+    for m in list {
+        if m.key == key && m.kind is .Extension(w) { return .Some(w.raw) }
+        if find_widget(m.children, key) is .Some(raw) { return .Some(raw) }
+    }
+    .None
+}

@@ -2,6 +2,7 @@
 namespace opentui
 
 /// A key with exactly these modifiers, and what it does.
+@derive(Eq)
 pub struct KeyBinding<A> {
     pub name: str
     pub ctrl: bool = false
@@ -12,6 +13,7 @@ pub struct KeyBinding<A> {
 }
 
 /// A binding for the key `name` also answers to the key `means`.
+@derive(Eq)
 pub struct KeyAlias {
     pub name: str
     pub means: str

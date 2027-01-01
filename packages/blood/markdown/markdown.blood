@@ -6,6 +6,7 @@ namespace markdown
 @derive(Copy, Eq, Show)
 pub enum TableStyle { Grid, Columns }
 
+@derive(Eq)
 pub struct TableOptions {
     pub style: TableStyle = TableStyle.Grid
     /// `None` fills the width in a grid, and fits the text in columns.
