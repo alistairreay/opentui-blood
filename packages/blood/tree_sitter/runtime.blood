@@ -1,0 +1,281 @@
+/// Tree-sitter's C library, opened while the app runs, and the grammars that go with it.
+namespace opentui.tree_sitter
+
+/// A place in a text: its line and its bytes from that line's start, both from 0.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Point {
+    pub row: u32
+    pub column: u32
+}
+
+/// A change to a text, as `TSInputEdit`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Edit {
+    pub start_index: u32
+    pub old_end_index: u32
+    pub new_end_index: u32
+    pub start_position: Point
+    pub old_end_position: Point
+    pub new_end_position: Point
+}
+
+/// `TSNode`.
+@repr(C) @derive(Copy)
+priv struct Node {
+    start: u32
+    row: u32
+    column: u32
+    alias: u32
+    id: u64
+    tree: u64
+}
+
+/// `TSQueryCapture`.
+@repr(C) @derive(Copy)
+priv struct RawCapture {
+    node: Node
+    index: u32
+    _pad: u32
+}
+
+/// `TSQueryMatch`.
+@repr(C) @derive(Copy)
+priv struct RawMatch {
+    id: u32
+    pattern: u16
+    count: u16
+    captures: u64
+}
+
+/// `TSRange`.
+@repr(C) @derive(Copy)
+priv struct Range {
+    start: Point
+    end: Point
+    start_byte: u32
+    end_byte: u32
+}
+
+/// `TSQueryPredicateStep`.
+@repr(C) @derive(Copy)
+priv struct Step {
+    kind: u32
+    value: u32
+}
+
+/// The dynamic linker, and calls to what it found. An app provides it beside `std.Unsafe`:
+/// `provide { std.Unsafe, opentui.Live, opentui.tree_sitter.Live }`.
+pub shareable extern service TreeSitterSys {
+    priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn dlclose(library: u64) -> i32 = "dlclose";
+    priv fn dlerror() -> Option<std.ffi.CStr> = "dlerror";
+    priv fn strlen(text: u64) -> u64 = "strlen";
+    priv fn copy_bytes(@ptr mut into: [u8], from: u64, count: u64) -> u64 = "memcpy";
+    priv fn free(at: u64) = "free";
+
+    @indirect priv fn make(at: u64) -> u64;
+    @indirect priv fn drop(at: u64, thing: u64);
+    @indirect priv fn number_of(at: u64, thing: u64) -> u32;
+    @indirect priv fn set_language(at: u64, parser: u64, language: u64) -> bool;
+    @indirect priv fn parse(at: u64, parser: u64, old: u64, @ptr text: [u8], len: u32) -> u64;
+    @indirect priv fn root(at: u64, tree: u64) -> Node;
+    @indirect priv fn edit(at: u64, tree: u64, change: Edit);
+    @indirect priv fn changed(at: u64, old: u64, new: u64, mut count: u32) -> u64;
+    @indirect priv fn query(at: u64, language: u64, @ptr text: [u8], len: u32, mut offset: u32, mut kind: u32) -> u64;
+    @indirect priv fn string_of(at: u64, query: u64, id: u32, mut len: u32) -> u64;
+    @indirect priv fn exec(at: u64, cursor: u64, query: u64, move node: Node);
+    @indirect priv fn next_capture(at: u64, cursor: u64, mut found: RawMatch, mut index: u32) -> bool;
+    @indirect priv fn set_bytes(at: u64, cursor: u64, from: u32, to: u32);
+    @indirect priv fn node_number(at: u64, move node: Node) -> u32;
+    @indirect priv fn node_point(at: u64, move node: Node) -> Point;
+    @indirect priv fn node_text(at: u64, move node: Node) -> u64;
+    @indirect priv fn node_parent(at: u64, move node: Node) -> Node;
+    @indirect priv fn node_child(at: u64, move node: Node, index: u32) -> Node;
+    @indirect priv fn node_between(at: u64, move node: Node, move from: Point, move to: Point) -> Node;
+}
+
+/// What an app that highlights with Tree-sitter needs beside `opentui.Live` and `std.Unsafe`.
+pub layer Live = { TreeSitterSys }
+
+priv const RTLD_NOW: i32 = 2
+
+/// The library's functions, by address.
+@derive(Copy)
+struct Runtime {
+    library: u64
+    parser_new: u64
+    parser_delete: u64
+    parser_set_language: u64
+    parser_parse: u64
+    tree_delete: u64
+    tree_root: u64
+    tree_edit: u64
+    tree_changed: u64
+    query_new: u64
+    query_delete: u64
+    query_patterns: u64
+    query_captures: u64
+    query_strings: u64
+    query_capture_name: u64
+    query_string: u64
+    query_predicates: u64
+    cursor_new: u64
+    cursor_delete: u64
+    cursor_exec: u64
+    cursor_next: u64
+    cursor_bytes: u64
+    node_start: u64
+    node_end: u64
+    node_start_point: u64
+    node_end_point: u64
+    node_type: u64
+    node_parent: u64
+    node_child: u64
+    node_child_count: u64
+    node_between: u64
+}
+
+priv fn linker_error() -> str needs { TreeSitterSys } {
+    let .Some(c) = TreeSitterSys.dlerror() else { return "the system did not say why" }
+    try { c.to_str()? } catch { std.Malformed { .. } => "the system did not say why" }
+}
+
+fn open_library(path: str) -> Result<u64, str> needs { TreeSitterSys } {
+    let library: u64 = provide { std.mem.Arena } { try { TreeSitterSys.dlopen(std.ffi.CStr.from_str(path)?, RTLD_NOW) } catch { std.Malformed { .. } => 0 } }
+    if library == 0 { .Err(linker_error()) } else { .Ok(library) }
+}
+
+fn symbol_of(library: u64, name: str) -> u64 needs { TreeSitterSys } {
+    provide { std.mem.Arena } { try { TreeSitterSys.dlsym(library, std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 0 } }
+}
+
+/// Where systems keep the runtime: what the linker finds by name, then Homebrew's.
+priv const RUNTIME_NAMES: [str; 10] = [
+    "libtree-sitter.so", "libtree-sitter.so.0", "libtree-sitter.so.0.26", "libtree-sitter.so.0.25", "libtree-sitter.so.0.24",
+    "libtree-sitter.so.0.23", "libtree-sitter.so.0.22", "libtree-sitter.dylib", "/opt/homebrew/lib/libtree-sitter.dylib",
+    "/usr/local/lib/libtree-sitter.dylib",
+]
+
+/// Opens the library at `path`, or the system's when that is empty.
+fn open_runtime(path: str) -> Result<Runtime, str> needs { TreeSitterSys } {
+    let library: u64 = 0
+    let why = ""
+    if path.len() > 0 {
+        match open_library(path) {
+            .Ok(l) => library = l,
+            .Err(reason) => why = reason.clone(),
+        }
+    } else {
+        for name in RUNTIME_NAMES {
+            if library == 0 && open_library(name) is .Ok(l) { library = l }
+        }
+        why = "no Tree-sitter library is installed"
+    }
+    if library == 0 { return .Err(why) }
+    let missing = ""
+    let find: Vec<u64> = []
+    for name in [
+        "ts_parser_new", "ts_parser_delete", "ts_parser_set_language", "ts_parser_parse_string", "ts_tree_delete", "ts_tree_root_node",
+        "ts_tree_edit", "ts_tree_get_changed_ranges", "ts_query_new", "ts_query_delete", "ts_query_pattern_count", "ts_query_capture_count",
+        "ts_query_string_count", "ts_query_capture_name_for_id", "ts_query_string_value_for_id", "ts_query_predicates_for_pattern",
+        "ts_query_cursor_new", "ts_query_cursor_delete", "ts_query_cursor_exec", "ts_query_cursor_next_capture",
+        "ts_query_cursor_set_byte_range", "ts_node_start_byte", "ts_node_end_byte", "ts_node_start_point", "ts_node_end_point",
+        "ts_node_type", "ts_node_parent", "ts_node_child", "ts_node_child_count", "ts_node_descendant_for_point_range",
+    ] {
+        let at = symbol_of(library, name)
+        if at == 0 && missing.len() == 0 { missing = name.clone() }
+        find.push(at)
+    }
+    if missing.len() > 0 {
+        let _ = TreeSitterSys.dlclose(library)
+        return .Err("the library has no $missing")
+    }
+    .Ok(Runtime {
+        library, parser_new: find[0], parser_delete: find[1], parser_set_language: find[2], parser_parse: find[3], tree_delete: find[4],
+        tree_root: find[5], tree_edit: find[6], tree_changed: find[7], query_new: find[8], query_delete: find[9], query_patterns: find[10],
+        query_captures: find[11], query_strings: find[12], query_capture_name: find[13], query_string: find[14], query_predicates: find[15],
+        cursor_new: find[16], cursor_delete: find[17], cursor_exec: find[18], cursor_next: find[19], cursor_bytes: find[20],
+        node_start: find[21], node_end: find[22], node_start_point: find[23], node_end_point: find[24], node_type: find[25],
+        node_parent: find[26], node_child: find[27], node_child_count: find[28], node_between: find[29],
+    })
+}
+
+/// Text that C holds, as a copy.
+fn text_at(at: u64, len: u64) -> str needs { TreeSitterSys } {
+    if at == 0 || len == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(len, 0)
+    let _ = TreeSitterSys.copy_bytes(mut bytes, at, len)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn load_u32(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+
+priv fn load_u64(bytes: [u8], at: u64) -> u64 { load_u32(bytes, at).to_u64() | (load_u32(bytes, at + 4).to_u64() << 32) }
+
+fn steps_at(at: u64, count: u64) -> Vec<Step> needs { TreeSitterSys } {
+    let out: Vec<Step> = []
+    if at == 0 || count == 0 { return out }
+    let size = count * 8
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let _ = TreeSitterSys.copy_bytes(mut bytes, at, size)
+    for i in 0..count { out.push(Step { kind: load_u32(bytes, i * 8), value: load_u32(bytes, i * 8 + 4) }) }
+    out
+}
+
+/// The captures of a match.
+fn captures_at(at: u64, count: u64, mut out: Vec<RawCapture>) needs { TreeSitterSys } {
+    out.clear()
+    if count == 0 { return }
+    let size = count * 40
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let _ = TreeSitterSys.copy_bytes(mut bytes, at, size)
+    for i in 0..count {
+        let b = i * 40
+        let node = Node { start: load_u32(bytes, b), row: load_u32(bytes, b + 4), column: load_u32(bytes, b + 8), alias: load_u32(bytes, b + 12), id: load_u64(bytes, b + 16), tree: load_u64(bytes, b + 24) }
+        out.push(RawCapture { node, index: load_u32(bytes, b + 32), _pad: 0 })
+    }
+}
+
+/// Where two trees of the same text differ.
+fn Runtime.changed_ranges(r: Runtime, old: u64, new: u64) -> Vec<Range> needs { TreeSitterSys } {
+    let count: u32 = 0
+    let at = TreeSitterSys.changed(r.tree_changed, old, new, mut count)
+    let out: Vec<Range> = []
+    if at == 0 { return out }
+    let size = count.to_u64() * 24
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    if count > 0 { let _ = TreeSitterSys.copy_bytes(mut bytes, at, size) }
+    TreeSitterSys.free(at)
+    for i in 0..count.to_u64() {
+        let b = i * 24
+        out.push(Range {
+            start: Point { row: load_u32(bytes, b), column: load_u32(bytes, b + 4) }, end: Point { row: load_u32(bytes, b + 8), column: load_u32(bytes, b + 12) },
+            start_byte: load_u32(bytes, b + 16), end_byte: load_u32(bytes, b + 20),
+        })
+    }
+    out
+}
+
+fn Runtime.start_of(r: Runtime, n: Node) -> u64 needs { TreeSitterSys } { TreeSitterSys.node_number(r.node_start, n).to_u64() }
+
+fn Runtime.end_of(r: Runtime, n: Node) -> u64 needs { TreeSitterSys } { TreeSitterSys.node_number(r.node_end, n).to_u64() }
+
+fn Runtime.type_of(r: Runtime, n: Node) -> str needs { TreeSitterSys } {
+    let at = TreeSitterSys.node_text(r.node_type, n)
+    if at == 0 { "" } else { text_at(at, TreeSitterSys.strlen(at)) }
+}
+
+/// The first child of a type.
+fn Runtime.child_of_type(r: Runtime, n: Node, kind: str) -> Option<Node> needs { TreeSitterSys } {
+    for i in 0..TreeSitterSys.node_number(r.node_child_count, n) {
+        let child = TreeSitterSys.node_child(r.node_child, n, i)
+        if r.type_of(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+/// Parses a text, from an edited tree of its earlier form when `old` is one. 0 if it fails.
+fn Runtime.parse(r: Runtime, parser: u64, old: u64, text: str) -> u64 needs { TreeSitterSys } {
+    TreeSitterSys.parse(r.parser_parse, parser, old, text, text.len().to_u32())
+}

@@ -8,6 +8,7 @@ Workspace {
         "diff_view",
         "scroll_bar",
         "three",
+        "tree_sitter",
         "physics2d",
         "markdown",
         "fetch",
