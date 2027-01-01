@@ -19,7 +19,9 @@ fn run(args: [str]) -> u8 needs { std.sys.Host, saver.wayland.Sys } {
     let art = saver.options.load_art(options) catch {
         saver.options.Problem { message } => return complain(message, 1)
     }
-    let source = animation(options, art)
+    // Without a seed, each run needs its own randomness.
+    let entropy = std.rand.below(std.u64.MAX) ?? std.perf.now_ns()
+    let source = Screensaver.new(move art, options.clone(), entropy)
     if options.headless {
         let cols: u32 = if options.cols > 0 { options.cols.to_u32() } else { 80 }
         let rows: u32 = if options.rows > 0 { options.rows.to_u32() } else { 24 }
@@ -39,9 +41,6 @@ fn run(args: [str]) -> u8 needs { std.sys.Host, saver.wayland.Sys } {
     claim.release()
     code
 }
-
-/// What to show. The effect engine takes this stand-in's place.
-fn animation(_options: saver.options.Options, art: str) -> saver.frame.Still { saver.frame.Still.new(art) }
 
 /// The checks that `force` skips, then the overlay.
 fn start<S: saver.frame.Source>(options: saver.options.Options, mut source: S) -> u8 needs { std.sys.Host, saver.wayland.Sys } {

@@ -1,0 +1,69 @@
+/// The effect engine as the display's source.
+namespace saver
+
+/// The endless animation behind [[saver.frame.Source]]. The effect is built at the first
+/// `resize`, when the size of the display is known.
+struct Screensaver {
+    priv art: str
+    priv options: saver.options.Options
+    priv entropy: u64
+    /// Empty until the first `resize`, then exactly one.
+    priv animators: Vec<saver.effects.Animator>
+    priv cells: saver.frame.Grid
+}
+
+fn Screensaver.new(move art: str, move options: saver.options.Options, entropy: u64) -> Screensaver {
+    Screensaver {
+        art: move art
+        options: move options
+        entropy
+        animators: []
+        cells: saver.frame.Grid.blank(1, 1)
+    }
+}
+
+fn Screensaver.settings(s: Screensaver) -> saver.effects.Settings {
+    saver.effects.Settings {
+        seed: s.options.seed
+        entropy: s.entropy
+        effect: (s.options.effect ?? "").clone()
+        include: s.options.include_effects.clone()
+        exclude: s.options.exclude_effects.clone()
+        canvas_width: if s.options.canvas_width > 0 { s.options.canvas_width.to_u32() } else { 0 }
+        canvas_height: if s.options.canvas_height > 0 { s.options.canvas_height.to_u32() } else { 0 }
+        anchor_canvas: s.options.anchor_canvas.clone()
+        anchor_text: s.options.anchor_text.clone()
+    }
+}
+
+impl saver.frame.Source for Screensaver {
+    fn resize(mut s: Screensaver, cols: u32, rows: u32) fails { saver.frame.Fault } {
+        if s.animators.is_empty() {
+            let animator = saver.effects.Animator.new(s.art.clone(), cols, rows, s.settings()) catch {
+                error => fail saver.frame.Fault { message: saver.effects.AnimatorError.message(error) },
+            }
+            s.animators.push(move animator)
+        } else {
+            s.animators[0].resize(cols, rows) catch {
+                error => fail saver.frame.Fault { message: saver.effects.AnimatorError.message(error) },
+            }
+        }
+        if s.cells.cols != cols || s.cells.rows != rows { s.cells = saver.frame.Grid.blank(cols, rows) }
+    }
+
+    fn step(mut s: Screensaver) fails { saver.frame.Fault } {
+        if s.animators.is_empty() { return }
+        s.animators[0].advance() catch {
+            error => fail saver.frame.Fault { message: saver.effects.AnimatorError.message(error) },
+        }
+    }
+
+    fn grid(mut s: Screensaver) -> view saver.frame.Grid {
+        if !s.animators.is_empty() { let _ = s.animators[0].draw(mut s.cells) }
+        s.cells
+    }
+
+    fn effect(s: Screensaver) -> str {
+        if s.animators.is_empty() { "" } else { s.animators[0].effect_name() }
+    }
+}
