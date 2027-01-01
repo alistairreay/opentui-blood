@@ -20,21 +20,62 @@ result.action()
 let _ = map.tick(mut ui, elapsed_ms) { _, _, _ => .Handled }
 ```
 
+## Code of your own inside the keymap
+
+What the original takes as callbacks is a plugin here: a type that implements `keymap.Plugin` with the methods it needs,
+and keeps whatever state it likes. `Extended` is a keymap with a plugin; `Both` puts two in one.
+
+```blood
+struct Vim { mode: str = "normal" }
+
+impl keymap.Plugin for Vim {
+    // Layers, commands and bindings name their condition in `enabled_when`.
+    fn enabled(p: Vim, map: keymap.Keymap, name: str) -> bool { p.mode == name }
+    fn key(mut p: Vim, mut map: keymap.Keymap, mut input: keymap.KeyInput) -> () {
+        if input.key.name == "escape" {
+            p.mode = "normal"
+            input.consume()
+        }
+    }
+}
+
+let map = keymap.Extended.new(.{}, Vim {})
+let _ = map.register_layer(.{ bindings: [keymap.Binding { key: "i", action: "insert", enabled_when: "normal" }] })
+```
+
+`Extended` has the keymap's calls under the same names; `map.map` is the `Keymap` itself.
+
 ## Differences from the original
 
-Blood cannot store closures, so whatever the original takes as a callback is a value here:
+Blood cannot store closures that capture, so callbacks are values, or methods of a plugin:
 
 | Original | Here |
 | --- | --- |
 | a command's `run`, an inline handler | the closure passed to `handle_key`; `Binding.action` needs no registered command |
-| `enabled: () => boolean`, reactive matchers, field compilers | `enabled`, `set_layer_enabled`, `set_command_enabled`, and `when` with `set_data` |
-| addons | `KeymapOptions`, `register_leader`, `register_timed_leader`, `register_managed_textarea` |
-| `on("state")`, `on("warning")`, `on("dispatch")` | `revision`, `take_diagnostics`, `take_dispatch_events` |
-| `intercept("key")`, `intercept("key:after")` | code before `handle_key`, and its `KeyResult` |
-| disambiguation resolvers | `KeymapOptions.disambiguation` |
-| a pattern's `match` and `finalize` | `PatternMatch`, `Invocation.pattern_text` |
+| a command that returns a promise | `Reply.Pending`, and `settle` with the invocation's `id` when it is over |
+| `enabled: () => boolean`, reactive matchers | `Plugin.enabled` and `conditions_changed`; or `enabled`, `set_layer_enabled`, and `when` with `set_data` |
+| `registerBindingFields`, `registerCommandFields`, `registerLayerFields` | `fields`, and `Plugin.field` |
+| `prependBindingParser`, `prependBindingExpander` | `Plugin.parse`, `Plugin.expand` |
+| layer bindings, binding and command transformers | `Plugin.layer_bindings`, `Plugin.binding`, `Plugin.command` |
+| `prependCommandResolver`, `prependLayerAnalyzer` | `Plugin.resolve`, `Plugin.analyze` |
+| `prependEventMatchResolver`, `registerBaseLayoutFallback` | `Plugin.match_key`, `KeymapOptions.base_layout_fallback` |
+| disambiguation resolvers and `ctx.defer` | `Plugin.disambiguate` and `decide_later`, or `KeymapOptions.disambiguation` |
+| a pattern's `match` and `finalize` | `PatternMatch.Custom` with `Plugin.take` and `finalize`, or the other `PatternMatch`es |
+| `intercept("key")`, `("key:after")`, `("raw")` and priorities | `Plugin.key`, `key_after` and `raw`; the order in `Both` |
+| `on("pendingSequence")`, `on("dispatch")` | `Plugin.pending_sequence`, `Plugin.dispatched`; or `take_dispatch_events` |
+| `on("state")`, `on("warning")`, `on("error")` | `revision`, `take_diagnostics` |
+| `clearBindingParsers`, `clearEventMatchResolvers` | `KeymapOptions.default_keys` and `default_event_match` set to false |
+| addons | `KeymapOptions`, `register_leader`, `register_timed_leader` |
+| `registerManagedTextareaLayer`, `registerEditBufferCommands`, `registerTextareaMappingSuspension` | `register_managed_textareas`, `register_edit_commands`, `suspend_textarea_keys` |
+| `getGraphSnapshot`, `getHostMetadata`, `createKeyMatcher` | `graph`, `host_metadata`, `create_key_matcher` |
 | `namespace` | `Command.scope`; `namespace` is a reserved word |
 
-Not here: custom parsers, transformers and command resolvers, async commands, the graph snapshot, raw input intercepts,
-the HTML, React and Solid adapters, and base-layout matching (`opentui.KeyEvent.base_code` has the key for it).
+Plugin methods run before the built-in work of their kind. Values of fields, data and payloads are text.
+
+- The keymap has no event loop: timers move with `tick`, and it notices a new focus at its next call, or at `follow_focus`.
+- `Plugin.raw` runs when you pass what the terminal sent to `handle_raw`, before you `feed` it. `opentui.run` reads the
+  terminal itself and has no place for that.
+- A pending sequence that changes more than once within one call is told to the plugin once.
+
+Not here: the HTML host, which needs a browser's DOM, and the React and Solid adapters.
 `Release` bindings work through `handle_release`: run with `RunOptions.key_releases` and pass it each `Event.KeyRelease`.

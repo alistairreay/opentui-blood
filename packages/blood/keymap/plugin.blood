@@ -1,0 +1,569 @@
+/// Code of your own inside the keymap: what the original takes as callbacks to
+/// `prependBindingParser`, `registerBindingFields`, `intercept` and the like.
+///
+/// A plugin is a type that implements `Plugin`, with the methods it needs and whatever state it
+/// keeps. Put it beside a keymap with `Extended`, and two or more with `Both`. Blood could store
+/// plain functions instead, but lets no struct that holds one be used again after a call that was
+/// given a closure over a local variable.
+namespace keymap
+
+/// Where code can be plugged in. Every method does nothing unless you write it. A context's `reject`
+/// turns a problem into a diagnostic.
+pub trait Plugin {
+    /// Whether a layer, command or binding with this `enabled_when` is active now: OpenTUI's `enabled`
+    /// callbacks. Asked again for every key and query. Call `conditions_changed` when something it
+    /// goes by changes in between, so that `revision` moves on.
+    fn enabled(p: Self, keymap: Keymap, name: str) -> bool { true }
+    /// Reads one step of a key string, before the built-in parser.
+    fn parse(p: Self, keymap: Keymap, mut c: ParserContext) -> () {}
+    /// Turns a key string into others, before the built-in expanders (`comma_bindings`, `mod`, aliases).
+    fn expand(p: Self, keymap: Keymap, mut c: ExpanderContext) -> () {}
+    /// Changes the bindings of a layer that is being added.
+    fn layer_bindings(p: Self, keymap: Keymap, mut c: LayerBindingsContext) -> () {}
+    /// Changes, adds or drops a binding after its key was read.
+    fn binding(p: Self, keymap: Keymap, mut c: BindingContext) -> () {}
+    /// The same for a command, before ex commands get their names.
+    fn command(p: Self, keymap: Keymap, mut c: CommandContext) -> () {}
+    /// Gives the custom field `name` its meaning. Returns whether it has one; a binding's or layer's
+    /// field without one is reported.
+    fn field(p: Self, keymap: Keymap, kind: FieldKind, name: str, value: str, mut c: FieldContext) -> bool { false }
+    /// Finds the command for a name that no layer has, before ex commands.
+    fn resolve(p: Self, keymap: Keymap, mut c: ResolverContext) -> () {}
+    /// Looks over a layer's compiled bindings. Report with `keymap.warn`, `warn_first` and `error`.
+    fn analyze(p: Self, mut keymap: Keymap, c: AnalysisContext) -> () {}
+    /// Says what a pressed or released key matches.
+    fn match_key(p: Self, keymap: Keymap, mut c: MatchContext) -> () {}
+    /// What a `PatternMatch.Custom` pattern takes from a key, if it does.
+    fn take(p: Self, keymap: Keymap, pattern: str, key: opentui.KeyEvent) -> Option<PatternValue> { .None }
+    /// Makes the payload of a pattern with `finalize` from the values it took. A reason in `Err` leaves
+    /// it out.
+    fn finalize(p: Self, keymap: Keymap, pattern: str, values: [str]) -> Result<Vec<str>, str> { .Ok(values.to_vec()) }
+    /// Decides between a binding and the longer ones it starts, before `KeymapOptions.disambiguation`.
+    /// Needs `disambiguates`.
+    fn disambiguate(mut p: Self, mut keymap: Keymap, mut c: DisambiguationContext) -> () {}
+    /// A decision that `DisambiguationContext.defer` put off.
+    fn decide_later(mut p: Self, mut keymap: Keymap, mut c: DeferredContext) -> () {}
+    /// Whether `disambiguate` may decide, so that one layer can have both `g` and `gg`.
+    fn disambiguates(p: Self) -> bool { false }
+    /// Sees a key before any binding; `KeyInput.consume` ends it there.
+    fn key(mut p: Self, mut keymap: Keymap, mut input: KeyInput) -> () {}
+    /// Sees it after them, with what came of it.
+    fn key_after(mut p: Self, mut keymap: Keymap, mut input: KeyAfterInput) -> () {}
+    /// What the terminal sent, before it is read as keys; see `Extended.handle_raw`.
+    fn raw(mut p: Self, mut keymap: Keymap, mut input: RawInput) -> () {}
+    /// The keys that wait for more have changed; none when a sequence ended.
+    fn pending_sequence(mut p: Self, mut keymap: Keymap, sequence: [Part]) -> () {}
+    /// A step of dispatch, for key loggers.
+    fn dispatched(mut p: Self, mut keymap: Keymap, event: DispatchEvent) -> () {}
+}
+
+/// No plugin.
+pub struct NoPlugin {}
+
+impl Plugin for NoPlugin {}
+
+/// Two plugins as one, the first asked first. Nest it for more. What the first one settles, such as a
+/// step it parsed, a field it knew or a key it stopped, does not reach the second.
+pub struct Both<A: Discard, B: Discard> {
+    pub first: A
+    pub second: B
+}
+
+impl<A: Plugin, B: Plugin> Plugin for Both<A, B> {
+    fn enabled(p: Both<A, B>, keymap: Keymap, name: str) -> bool { p.first.enabled(keymap, name) && p.second.enabled(keymap, name) }
+    fn parse(p: Both<A, B>, keymap: Keymap, mut c: ParserContext) -> () {
+        p.first.parse(keymap, mut c)
+        if !c.taken && c.problem is .None { p.second.parse(keymap, mut c) }
+    }
+    fn expand(p: Both<A, B>, keymap: Keymap, mut c: ExpanderContext) -> () {
+        p.first.expand(keymap, mut c)
+        if c.problem.is_some() { return }
+        let .Some(list) = c.out.clone() else {
+            p.second.expand(keymap, mut c)
+            return
+        }
+        let all: Vec<Expansion> = []
+        for one in list {
+            let next = ExpanderContext { input: one.key.clone(), displays: one.displays.clone(), layer: c.layer.clone() }
+            p.second.expand(keymap, mut next)
+            if next.problem.is_some() {
+                c.problem = next.problem.clone()
+                return
+            }
+            if next.out is .Some(more) { for e in more { all.push(e.clone()) } } else { all.push(one.clone()) }
+        }
+        c.out = .Some(all)
+    }
+    fn layer_bindings(p: Both<A, B>, keymap: Keymap, mut c: LayerBindingsContext) -> () {
+        p.first.layer_bindings(keymap, mut c)
+        if c.problem is .None { p.second.layer_bindings(keymap, mut c) }
+    }
+    fn binding(p: Both<A, B>, keymap: Keymap, mut c: BindingContext) -> () {
+        p.first.binding(keymap, mut c)
+        p.second.binding(keymap, mut c)
+    }
+    fn command(p: Both<A, B>, keymap: Keymap, mut c: CommandContext) -> () {
+        p.first.command(keymap, mut c)
+        p.second.command(keymap, mut c)
+    }
+    fn field(p: Both<A, B>, keymap: Keymap, kind: FieldKind, name: str, value: str, mut c: FieldContext) -> bool {
+        p.first.field(keymap, kind, name, value, mut c) || p.second.field(keymap, kind, name, value, mut c)
+    }
+    fn resolve(p: Both<A, B>, keymap: Keymap, mut c: ResolverContext) -> () {
+        p.first.resolve(keymap, mut c)
+        if c.found is .None { p.second.resolve(keymap, mut c) }
+    }
+    fn analyze(p: Both<A, B>, mut keymap: Keymap, c: AnalysisContext) -> () {
+        p.first.analyze(mut keymap, c)
+        p.second.analyze(mut keymap, c)
+    }
+    fn match_key(p: Both<A, B>, keymap: Keymap, mut c: MatchContext) -> () {
+        p.first.match_key(keymap, mut c)
+        p.second.match_key(keymap, mut c)
+    }
+    fn take(p: Both<A, B>, keymap: Keymap, pattern: str, key: opentui.KeyEvent) -> Option<PatternValue> {
+        let first = p.first.take(keymap, pattern, key)
+        if first.is_some() { first } else { p.second.take(keymap, pattern, key) }
+    }
+    fn finalize(p: Both<A, B>, keymap: Keymap, pattern: str, values: [str]) -> Result<Vec<str>, str> {
+        match p.first.finalize(keymap, pattern, values) {
+            .Ok(made) => p.second.finalize(keymap, pattern, made),
+            .Err(reason) => .Err(reason.clone()),
+        }
+    }
+    fn disambiguate(mut p: Both<A, B>, mut keymap: Keymap, mut c: DisambiguationContext) -> () {
+        p.first.disambiguate(mut keymap, mut c)
+        if c.decision is .None { p.second.disambiguate(mut keymap, mut c) }
+    }
+    fn decide_later(mut p: Both<A, B>, mut keymap: Keymap, mut c: DeferredContext) -> () {
+        p.first.decide_later(mut keymap, mut c)
+        if c.decision is .None && c.again is .None { p.second.decide_later(mut keymap, mut c) }
+    }
+    fn disambiguates(p: Both<A, B>) -> bool { p.first.disambiguates() || p.second.disambiguates() }
+    fn key(mut p: Both<A, B>, mut keymap: Keymap, mut input: KeyInput) -> () {
+        p.first.key(mut keymap, mut input)
+        if !input.stopped { p.second.key(mut keymap, mut input) }
+    }
+    fn key_after(mut p: Both<A, B>, mut keymap: Keymap, mut input: KeyAfterInput) -> () {
+        p.first.key_after(mut keymap, mut input)
+        p.second.key_after(mut keymap, mut input)
+    }
+    fn raw(mut p: Both<A, B>, mut keymap: Keymap, mut input: RawInput) -> () {
+        p.first.raw(mut keymap, mut input)
+        if !input.stopped { p.second.raw(mut keymap, mut input) }
+    }
+    fn pending_sequence(mut p: Both<A, B>, mut keymap: Keymap, sequence: [Part]) -> () {
+        p.first.pending_sequence(mut keymap, sequence)
+        p.second.pending_sequence(mut keymap, sequence)
+    }
+    fn dispatched(mut p: Both<A, B>, mut keymap: Keymap, event: DispatchEvent) -> () {
+        p.first.dispatched(mut keymap, event)
+        p.second.dispatched(mut keymap, event)
+    }
+}
+
+/// What can have custom fields.
+@derive(Copy, Eq, Show)
+pub enum FieldKind { Binding, Command, Layer }
+
+// ---- contexts ----
+
+/// One step of reading `input`, from `index` on.
+pub struct ParserContext {
+    pub input: str
+    /// In bytes.
+    pub index: u64
+    /// The layer's custom fields.
+    pub layer: Vec<(str, str)>
+    parts: Vec<Part> = []
+    next: u64 = 0
+    taken: bool = false
+    has_tokens: bool = false
+    unknown: Vec<str> = []
+    problem: Option<str> = Option<str>.None
+}
+
+/// Reads up to byte `next` as `parts`. Without it the next parser gets its turn.
+pub fn ParserContext.take(mut c: ParserContext, parts: [Part], next: u64) {
+    c.parts = parts.to_vec()
+    c.next = next
+    c.taken = true
+}
+
+/// Says that this step depends on the token `name`, so that the binding is read again when tokens
+/// change, and sleeps while `known` is false.
+pub fn ParserContext.use_token(mut c: ParserContext, name: str, known: bool) {
+    c.has_tokens = true
+    if !known && !c.unknown.contains(name) { c.unknown.push(name.clone()) }
+}
+
+pub fn ParserContext.reject(mut c: ParserContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+/// A key string on its way to the parsers.
+pub struct Expansion {
+    pub key: str
+    /// How each step shows; `None` shows it as read.
+    pub displays: Option<Vec<str>> = Option<Vec<str>>.None
+}
+
+pub struct ExpanderContext {
+    pub input: str
+    pub displays: Option<Vec<str>>
+    pub layer: Vec<(str, str)>
+    out: Option<Vec<Expansion>> = Option<Vec<Expansion>>.None
+    problem: Option<str> = Option<str>.None
+}
+
+/// Puts `list` in the key's place.
+pub fn ExpanderContext.expand(mut c: ExpanderContext, list: [Expansion]) { c.out = .Some(list.to_vec()) }
+
+pub fn ExpanderContext.reject(mut c: ExpanderContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+pub struct LayerBindingsContext {
+    pub layer: Layer
+    /// Change these.
+    pub bindings: Vec<Binding>
+    problem: Option<str> = Option<str>.None
+}
+
+/// Gives the whole layer up.
+pub fn LayerBindingsContext.reject(mut c: LayerBindingsContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+/// A binding whose key was read.
+pub struct ParsedBinding {
+    pub binding: Binding
+    pub sequence: Vec<Part>
+}
+
+pub struct BindingContext {
+    /// Change these for what comes next.
+    pub binding: Binding
+    pub sequence: Vec<Part>
+    pub layer: Vec<(str, str)>
+    added: Vec<ParsedBinding> = []
+    skipped: bool = false
+    problem: Option<str> = Option<str>.None
+}
+
+pub fn BindingContext.add(mut c: BindingContext, binding: ParsedBinding) { c.added.push(binding.clone()) }
+
+/// Leaves out the binding itself, but not what was added.
+pub fn BindingContext.skip_original(mut c: BindingContext) { c.skipped = true }
+
+pub fn BindingContext.reject(mut c: BindingContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+pub struct CommandContext {
+    /// Change this.
+    pub command: Command
+    pub layer: Layer
+    added: Vec<Command> = []
+    skipped: bool = false
+    problem: Option<str> = Option<str>.None
+}
+
+pub fn CommandContext.add(mut c: CommandContext, command: Command) { c.added.push(command.clone()) }
+
+pub fn CommandContext.skip_original(mut c: CommandContext) { c.skipped = true }
+
+pub fn CommandContext.reject(mut c: CommandContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+pub struct ResolverContext {
+    /// What a binding or caller asked for.
+    pub command: str
+    /// These go to the command; change them as needed.
+    pub input: str
+    pub args: Vec<str>
+    pub payload: Vec<(str, Vec<str>)>
+    /// Whether only commands that can be reached count.
+    active: bool
+    found: Option<Command> = Option<Command>.None
+    problem: Option<str> = Option<str>.None
+}
+
+pub fn ResolverContext.resolve(mut c: ResolverContext, command: Command) { c.found = .Some(command.clone()) }
+
+/// The registered command called `name`, if the one who asked may run it.
+pub fn ResolverContext.get_command(c: ResolverContext, keymap: Keymap, name: str) -> Option<Command> {
+    let .Some((i, k)) = keymap.named_command(name, c.active) else { return .None }
+    let found = keymap.layers[i].commands[k].clone()
+    found.origin = keymap.layers[i].order + 1
+    .Some(found)
+}
+
+pub fn ResolverContext.reject(mut c: ResolverContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+/// One compiled binding as an analyzer sees it.
+pub struct BindingAnalysis {
+    pub sequence: Vec<Part>
+    pub command: str
+    pub is_action: bool
+    pub event: BindingEvent
+    pub prevent_default: bool
+    pub fallthrough: bool
+    pub attrs: Vec<(str, str)>
+    /// Its place in `AnalysisContext.source_bindings`.
+    pub source: u64
+    /// Whether a binding at this very sequence has a command, and whether longer ones follow.
+    pub has_command_at_sequence: bool
+    pub has_continuations: bool
+}
+
+pub struct AnalysisContext {
+    pub layer: LayerId
+    pub target: Option<opentui.NodeId>
+    pub source_bindings: Vec<Binding>
+    pub bindings: Vec<BindingAnalysis>
+    pub has_tokens: bool
+    commands: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Resolution { Resolved, Unresolved, Error }
+
+pub struct MatchContext {
+    pub key: opentui.KeyEvent
+    /// Ids, best first: the key's own, and its base layout's with `base_layout_fallback`. Change them as
+    /// needed.
+    pub matches: Vec<str>
+}
+
+/// Lets the key match bindings for `stroke`, after what it matches already.
+pub fn MatchContext.add(mut c: MatchContext, stroke: Stroke) { c.add_id(stroke.matches()) }
+
+/// Lets it match the parts that a parser gave this id (`text_match`).
+pub fn MatchContext.add_id(mut c: MatchContext, id: str) { if !c.matches.contains(id) { c.matches.push(id.clone()) } }
+
+priv enum Decision { RunExact, ContinueSequence, Clear, Defer { wait_ms: u64 } }
+
+/// A binding that the keys so far fit, and longer ones that they start.
+pub struct DisambiguationContext {
+    pub key: opentui.KeyEvent
+    pub focused: Option<opentui.NodeId>
+    pub sequence: Vec<Part>
+    /// The last step of it.
+    pub stroke: Part
+    pub exact: Vec<ActiveBinding>
+    pub continuations: Vec<ActiveKey>
+    decision: Option<Decision> = Option<Decision>.None
+    problem: Option<str> = Option<str>.None
+}
+
+pub fn DisambiguationContext.run_exact(mut c: DisambiguationContext) { c.decision = .Some(.RunExact) }
+
+pub fn DisambiguationContext.continue_sequence(mut c: DisambiguationContext) { c.decision = .Some(.ContinueSequence) }
+
+pub fn DisambiguationContext.clear(mut c: DisambiguationContext) { c.decision = .Some(.Clear) }
+
+/// Waits for more keys, and asks `Plugin.decide_later` after `wait_ms` without one. Needs `tick`.
+pub fn DisambiguationContext.defer(mut c: DisambiguationContext, wait_ms: u64) { c.decision = .Some(.Defer { wait_ms }) }
+
+pub fn DisambiguationContext.reject(mut c: DisambiguationContext, reason: str) { c.problem = .Some(reason.clone()) }
+
+/// A decision put off, whose time has come. Deciding nothing keeps waiting for a key.
+pub struct DeferredContext {
+    pub sequence: Vec<Part>
+    pub focused: Option<opentui.NodeId>
+    /// How often `sleep` has put it off again.
+    pub step: u64
+    decision: Option<Decision> = Option<Decision>.None
+    again: Option<u64> = Option<u64>.None
+}
+
+pub fn DeferredContext.run_exact(mut c: DeferredContext) { c.decision = .Some(.RunExact) }
+
+pub fn DeferredContext.continue_sequence(mut c: DeferredContext) { c.decision = .Some(.ContinueSequence) }
+
+pub fn DeferredContext.clear(mut c: DeferredContext) { c.decision = .Some(.Clear) }
+
+/// Comes back in another `ms`, unless a key does first.
+pub fn DeferredContext.sleep(mut c: DeferredContext, ms: u64) { c.again = .Some(ms) }
+
+pub struct FieldContext {
+    /// The field's name.
+    pub field: str
+    wanted: Vec<(str, str)> = []
+    attrs: Vec<(str, str)> = []
+    checks: Vec<str> = []
+    problem: Option<str> = Option<str>.None
+}
+
+priv fn merge_pair(mut pairs: Vec<(str, str)>, name: str, value: str) -> bool {
+    for (known, old) in pairs { if known == name { return old == value } }
+    pairs.push((name.clone(), value.clone()))
+    true
+}
+
+/// Active only while the keymap's data has `value` for `name`.
+pub fn FieldContext.require(mut c: FieldContext, name: str, value: str) {
+    if !merge_pair(mut c.wanted, name, value) { c.reject("Conflicting keymap requirement for \"$name\" from field ${c.field}") }
+}
+
+/// Shows up in queries.
+pub fn FieldContext.attr(mut c: FieldContext, name: str, value: str) {
+    if !merge_pair(mut c.attrs, name, value) { c.reject("Conflicting keymap attribute for \"$name\" from field ${c.field}") }
+}
+
+/// Active only while `Plugin.enabled` says so for `condition`.
+pub fn FieldContext.active_when(mut c: FieldContext, condition: str) { c.checks.push(condition.clone()) }
+
+pub fn FieldContext.reject(mut c: FieldContext, reason: str) { if c.problem is .None { c.problem = .Some(reason.clone()) } }
+
+pub struct KeyInput {
+    pub key: opentui.KeyEvent
+    /// `Release` for a key that came up.
+    pub event: BindingEvent
+    prevented: bool = false
+    stopped: bool = false
+}
+
+/// Takes the key. With `stop` false the bindings still get it, but the focused renderable does not.
+pub fn KeyInput.consume(mut input: KeyInput, stop: bool = true) {
+    input.prevented = true
+    if stop { input.stopped = true }
+}
+
+pub struct KeyAfterInput {
+    pub key: opentui.KeyEvent
+    pub event: BindingEvent
+    /// The focus when the key came.
+    pub focused: Option<opentui.NodeId>
+    pub handled: bool
+    pub reason: KeyReason
+    pub sequence: Vec<Part>
+    pub pending: Vec<Part>
+    prevented: bool = false
+}
+
+/// Keeps the key from the focused renderable.
+pub fn KeyAfterInput.consume(mut input: KeyAfterInput) { input.prevented = true }
+
+pub struct RawInput {
+    pub sequence: str
+    stopped: bool = false
+}
+
+/// Lets nothing else see it.
+pub fn RawInput.stop(mut input: RawInput) { input.stopped = true }
+
+priv fn reserved(kind: FieldKind, name: str) -> bool {
+    match kind {
+        .Binding => ["key", "stroke", "cmd", "action", "event", "prevent_default", "fallthrough"].to_vec().contains(name),
+        .Command => ["name", "fields", "attrs"].to_vec().contains(name),
+        .Layer => ["target", "target_mode", "priority", "bindings", "commands"].to_vec().contains(name),
+    }
+}
+
+/// What the custom fields of one binding, command or layer come to.
+struct CompiledFields {
+    wanted: Vec<(str, str)> = []
+    attrs: Vec<(str, str)> = []
+    checks: Vec<str> = []
+}
+
+fn Keymap.compile_fields<P: Plugin>(mut keymap: Keymap, plug: P, kind: FieldKind, fields: [(str, str)]) -> CompiledFields fails { Invalid } {
+    let out = CompiledFields {}
+    let word = match kind { .Binding => "binding", .Command => "command", .Layer => "layer" }
+    for (name, value) in fields {
+        if reserved(kind, name) {
+            keymap.report(Severity.Error, "reserved-$word-field", "Keymap $word field \"$name\" is reserved")
+            continue
+        }
+        let c = FieldContext { field: name.clone(), wanted: out.wanted.clone(), attrs: out.attrs.clone(), checks: out.checks.clone() }
+        // Commands keep unknown fields for queries.
+        if !plug.field(keymap, kind, name, value, mut c) && kind != FieldKind.Command {
+            keymap.warn_once("$word:$name", "unknown-$word-field", "[Keymap] Unknown $word field \"$name\" was ignored")
+        }
+        if c.problem is .Some(message) { fail Invalid { message: message.clone() } }
+        out = CompiledFields { wanted: c.wanted.clone(), attrs: c.attrs.clone(), checks: c.checks.clone() }
+    }
+    out
+}
+
+// ---- conditions ----
+
+fn Keymap.conditions_changed_with<P: Plugin>(mut keymap: Keymap, mut plug: P) {
+    keymap.version += 1
+    keymap.validate_pending(plug)
+    keymap.tell_pending(mut plug)
+}
+
+/// Forgets what conditions said, which may be different at the next key.
+fn Keymap.forget_checks(mut keymap: Keymap) { if keymap.has_checks { keymap.view.version = 0 } }
+
+fn Keymap.passes<P: Plugin>(keymap: Keymap, plug: P, checks: [str]) -> bool {
+    for name in checks { if !plug.enabled(keymap, name) { return false } }
+    true
+}
+
+// ---- helpers for plugins ----
+
+/// A part for a parser to return. An empty `display` takes the canonical spelling and empty
+/// `matches` what the stroke matches.
+pub fn key_part(stroke: Stroke, display: str = "", matches: str = "", token: str = "") -> Part fails { Invalid } {
+    let part = part_of(stroke, display)?
+    if matches.len() > 0 { part.matches = matches.clone() }
+    part.token = token.clone()
+    part
+}
+
+/// An id for a part that stands for no key, to be matched through `Plugin.match_key`.
+pub fn text_match(id: str) -> str { "text:${id.trim()}" }
+
+/// The part for `<name>`, if the token is registered.
+pub fn Keymap.token_part(keymap: Keymap, name: str) -> Option<Part> {
+    let clean = std.text.ascii_lower_str(name.trim())
+    for t in keymap.tokens {
+        if t.name != clean { continue }
+        let part = (try part_of(t.stroke, "<$clean>")).ok() ?? { return .None }
+        part.token = clean
+        return .Some(part)
+    }
+    .None
+}
+
+/// The part for `{name}`, if the pattern is registered.
+pub fn Keymap.pattern_part(keymap: Keymap, name: str) -> Option<Part> {
+    let clean = std.text.ascii_lower_str(name.trim())
+    let .Some(p) = keymap.pattern(clean) else { return .None }
+    pattern_step(keymap.patterns[p])
+}
+
+/// Adds a warning to the diagnostics, for analyzers.
+pub fn Keymap.warn(mut keymap: Keymap, code: str, message: str) { keymap.report(Severity.Warning, code, message) }
+
+/// The same, once per `key`.
+pub fn Keymap.warn_first(mut keymap: Keymap, key: str, code: str, message: str) { keymap.warn_once(key, code, message) }
+
+pub fn Keymap.error(mut keymap: Keymap, code: str, message: str) { keymap.report(Severity.Error, code, message) }
+
+/// Whether a command name leads anywhere, counting the analyzed layer's own commands.
+pub fn AnalysisContext.resolution<P: Plugin>(c: AnalysisContext, mut keymap: Keymap, plug: P, command: str) -> Resolution {
+    if c.commands.contains(command) { .Resolved } else { keymap.resolution_of(plug, command) }
+}
+
+/// `active_keys` for a plugin, which has no `Ui` at hand: by the focus the keymap last saw.
+pub fn Keymap.active_keys_now<P: Plugin>(mut keymap: Keymap, plug: P) -> Vec<ActiveKey> { keymap.active_keys_here(plug) }
+
+// ---- telling plugins ----
+
+/// Tells the plugin about the keys that wait, if they changed since it last heard.
+fn Keymap.tell_pending<P: Plugin>(mut keymap: Keymap, mut plug: P) {
+    if !keymap.pending_moved { return }
+    keymap.pending_moved = false
+    let parts = merged_parts(keymap.pending)
+    plug.pending_sequence(mut keymap, parts)
+}
+
+/// Shows `result` to the plugin after a key, and lets it consume the key.
+fn Keymap.tell_after<P: Plugin>(mut keymap: Keymap, mut plug: P, key: opentui.KeyEvent, event: BindingEvent, focused: Option<opentui.NodeId>, mut result: KeyResult,
+) {
+    let input = KeyAfterInput {
+        key: key.clone(), event, focused, handled: result.handled, reason: result.reason, sequence: result.sequence.clone(),
+        pending: result.pending.clone(),
+    }
+    plug.key_after(mut keymap, mut input)
+    if input.prevented {
+        result.consumed = true
+        result.prevented = true
+    }
+}

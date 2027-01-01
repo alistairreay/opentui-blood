@@ -29,7 +29,10 @@ pub struct Part {
 }
 
 pub fn Stroke.from_event(key: opentui.KeyEvent) -> Stroke {
-    Stroke { name: std.text.ascii_lower_str(key.name.trim()), ctrl: key.ctrl, shift: key.shift, meta: key.meta, super_key: key.super_key }
+    Stroke {
+        name: std.text.ascii_lower_str(key.name.trim()), ctrl: key.ctrl, shift: key.shift, meta: key.meta, super_key: key.super_key,
+        hyper: key.hyper,
+    }
 }
 
 priv fn joined(stroke: Stroke, name: str) -> str {

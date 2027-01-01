@@ -1,0 +1,195 @@
+namespace keymap
+
+/// A bit of everything a plugin can do.
+priv struct Tricks {
+    heard: Vec<str> = []
+    runs: bool = false
+}
+
+impl Plugin for Tricks {
+    fn enabled(p: Tricks, map: Keymap, name: str) -> bool { map.get_data(name).is_some() }
+    fn parse(p: Tricks, map: Keymap, mut c: ParserContext) -> () {
+        if c.input.byte(c.index) != '%' { return }
+        if (try key_part(.{ name: "f1" }, "%")).ok() is .Some(part) { c.take([part.clone()], c.index + 1) }
+    }
+    fn expand(p: Tricks, map: Keymap, mut c: ExpanderContext) -> () {
+        if c.input == "both" { c.expand([Expansion { key: "a", displays: .Some(["A!"]) }, Expansion { key: "b" }]) }
+        if c.input == "none" { c.expand([]) }
+    }
+    fn field(p: Tricks, map: Keymap, kind: FieldKind, name: str, value: str, mut c: FieldContext) -> bool {
+        if name != "mode" && name != "twice" { return false }
+        c.require("mode", value)
+        c.attr("shown", value)
+        if name == "twice" { c.attr("shown", "other") }
+        true
+    }
+    fn resolve(p: Tricks, map: Keymap, mut c: ResolverContext) -> () {
+        if c.command.starts_with("do ") { if c.get_command(map, c.command[3..].clone()) is .Some(found) { c.resolve(found) } }
+    }
+    fn take(p: Tricks, map: Keymap, pattern: str, key: opentui.KeyEvent) -> Option<PatternValue> {
+        if key.name == "return" { .None } else { .Some(.{ value: key.name.clone(), display: "·" }) }
+    }
+    fn finalize(p: Tricks, map: Keymap, pattern: str, values: [str]) -> Result<Vec<str>, str> { .Ok(["${values.len()} keys"]) }
+    fn disambiguates(p: Tricks) -> bool { true }
+    fn disambiguate(mut p: Tricks, mut map: Keymap, mut c: DisambiguationContext) -> () {
+        p.heard.push("choose ${c.exact.len()} or ${c.continuations[0].display}")
+        if p.runs { c.run_exact() } else { c.defer(50) }
+    }
+    fn decide_later(mut p: Tricks, mut map: Keymap, mut c: DeferredContext) -> () { if c.step == 0 { c.sleep(50) } else { c.clear() } }
+    fn key(mut p: Tricks, mut map: Keymap, mut input: KeyInput) -> () {
+        if input.key.name == "f9" { input.consume() }
+        if input.key.name == "f8" { input.consume(false) }
+    }
+    fn key_after(mut p: Tricks, mut map: Keymap, mut input: KeyAfterInput) -> () { if input.reason == .NoMatch { input.consume() } }
+    fn raw(mut p: Tricks, mut map: Keymap, mut input: RawInput) -> () { if input.sequence == "\x1b[I" { input.stop() } }
+    fn pending_sequence(mut p: Tricks, mut map: Keymap, sequence: [Part]) -> () { p.heard.push("waits ${sequence_text(sequence, "", true)}") }
+}
+
+priv fn press<P: Plugin>(mut map: Extended<P>, mut screen: opentui.Ui, keys: [str]) -> Vec<str> {
+    let ran: Vec<str> = []
+    for key in keys {
+        let _ = map.handle_key(mut screen, opentui.KeyEvent.named(key)) { _, _, call =>
+            ran.push("${call.command}${call.pattern_text("typed")}")
+            .Handled
+        }
+    }
+    ran
+}
+
+test "a plugin reads keys, gives fields a meaning and finds commands" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Extended.new(.{}, Tricks {})
+    let _ = map.register_layer(.{
+        commands: [Command { name: "go" }, Command { name: "stop", enabled_when: "loud" }],
+        bindings: [
+            Binding { key: "%", cmd: "go" }, Binding { key: "both", cmd: "do go" }, Binding { key: "x", cmd: "stop" },
+            Binding { key: "y", cmd: "go", fields: [("mode", "insert"), ("color", "red")] },
+            Binding { key: "none", cmd: "go" }, Binding { key: "z", cmd: "go", fields: [("twice", "insert")] },
+        ],
+    })
+    let codes: Vec<str> = []
+    for d in map.map.take_diagnostics() { codes.push(d.code.clone()) }
+    assert codes == ["unknown-binding-field", "binding-expand-error", "binding-compile-error"]
+    assert press(mut map, mut screen, ["f1", "a", "b", "x", "y"]) == ["go", "go", "go"]
+    map.set_data("loud", "1")
+    map.set_data("mode", "insert")
+    assert press(mut map, mut screen, ["x", "y"]) == ["stop", "go"]
+    let all = map.command_bindings(screen, "go", .Registered)
+    assert attr(all[1].attrs, "shown") == "insert"
+    assert map.active_keys(screen)[1].display == "A!"
+}
+
+test "a plugin decides, puts off and hears of sequences" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Extended.new(.{}, Both { first: NoPlugin {}, second: Tricks {} })
+    assert map.register_sequence_pattern(.{ name: "typed", matches: .Custom, finalize: true })
+    let _ = map.register_layer(.{
+        commands: [Command { name: "one" }, Command { name: "two" }, Command { name: "say" }],
+        bindings: [Binding { key: "g", cmd: "one" }, Binding { key: "gg", cmd: "two" }, Binding { key: "'{typed}return", cmd: "say" }],
+    })
+    assert press(mut map, mut screen, ["'", "h", "i", "return"]) == ["say2 keys"]
+    map.plugin.second.heard = []
+    assert press(mut map, mut screen, ["g"]).len() == 0
+    for now in [0u64, 50, 99] { let _ = map.tick(mut screen, now) { _, _, _ => .Handled } }
+    assert map.pending_sequence(screen).len() == 1
+    let _ = map.tick(mut screen, 100) { _, _, _ => .Handled }
+    assert map.pending_sequence(screen).len() == 0
+    assert map.plugin.second.heard == ["choose 1 or g", "waits g", "waits "]
+    map.plugin.second.runs = true
+    assert press(mut map, mut screen, ["g"]) == ["one"]
+}
+
+test "a plugin sees keys before and after, and raw input" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Extended.new(.{}, Tricks {})
+    let _ = map.register_layer(.{ bindings: [Binding { key: "f9", action: "nine" }, Binding { key: "f8", action: "eight", prevent_default: false }] })
+    let nine = map.handle_key(mut screen, opentui.KeyEvent.named("f9")) { _, _, _ => .Handled }
+    assert nine.reason == .InterceptConsumed && nine.consumed
+    let eight = map.handle_key(mut screen, opentui.KeyEvent.named("f8")) { _, _, _ => .Handled }
+    assert eight.reason == .BindingHandled && eight.consumed
+    let other = map.handle_key(mut screen, opentui.KeyEvent.named("q")) { _, _, _ => .Handled }
+    assert other.reason == .NoMatch && other.consumed
+    assert map.handle_raw("\x1b[I") && !map.handle_raw("q")
+}
+
+test "one managed layer serves every textarea, under names of your own" {
+    let screen = opentui.Ui.new(20, 9)
+    let first = screen.textarea(screen.root(), .{ initial_value: "ab" })
+    let second = screen.textarea(screen.root(), .{ initial_value: "cd" })
+    let line = screen.input(screen.root(), .{ value: "ef" })
+    let map = Keymap.new(.{})
+    let options = EditCommandOptions {
+        fine_group: true, command_names: [("buffer-end", "editor.end")], descriptions: [("buffer-end", "To the end")],
+    }
+    let id = map.register_managed_textareas(.{ bindings: [Binding { key: "ctrl+t", cmd: "editor.end" }, Binding { key: "backspace", action: "mine" }] }, options)?
+    for field in [first, second] {
+        screen.focus(field)
+        for key in ["ctrl+t", "backspace", "left"] {
+            assert map.handle_key(mut screen, opentui.KeyEvent.named(key)) { _, _, _ => .Handled }.consumed
+        }
+    }
+    assert screen.value(first) == "ab" && screen.value(second) == "cd"
+    let end = map.command_bindings(screen, "editor.end", .Registered)
+    assert attr(end[1].attrs, "fine_group") == "Cursor" && attr(end[1].attrs, "desc") == "To the end"
+    // An input keeps its own keys, and so does everything once the layer is gone.
+    screen.focus(line)
+    assert !(map.handle_key(mut screen, opentui.KeyEvent.named("ctrl+y")) { _, _, _ => .Handled }.consumed)
+    map.unregister_layer(id)
+    screen.focus(first)
+    assert !(map.handle_key(mut screen, opentui.KeyEvent.named("ctrl+t")) { _, _, _ => .Handled }.consumed)
+    assert map.commands(screen, .{ visibility: .Registered }) { _ => true }.len() == 0
+    let clash = try map.register_managed_textareas(.{}, .{ command_names: [("undo", "x"), ("redo", "x")] })
+    assert clash.is_err()
+}
+
+test "a command that is not done yet reports back later" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{})
+    let _ = map.register_layer(.{ bindings: [Binding { key: "x", action: "fetch" }] })
+    let result = map.handle_key(mut screen, opentui.KeyEvent.named("x")) { _, _, _ => .Pending }
+    assert result.handled && map.running_commands().len() == 1
+    let id = map.running_commands()[0].0
+    assert map.settle(id, .Some("offline")) && !map.settle(id)
+    assert map.take_diagnostics()[0].message == "[Keymap] Async error in command \"fetch\": offline"
+}
+
+test "other layouts, matchers and the host" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{ base_layout_fallback: true })
+    let _ = map.register_layer(.{ bindings: [Binding { key: "ctrl+c", action: "copy" }, Binding { key: "ctrl+k", action: "kill" }] })
+    let korean = opentui.KeyEvent { name: "ㅊ", ctrl: true, base_code: .Some('c') }
+    assert map.handle_key(mut screen, korean) { _, _, _ => .Handled }.handled
+    let dvorak = opentui.KeyEvent { name: "j", ctrl: true, base_code: .Some('k') }
+    assert !(map.handle_key(mut screen, dvorak) { _, _, _ => .Handled }.handled)
+    let _ = map.register_leader("ctrl+x")
+    let leader = map.create_key_matcher("<leader>")?
+    assert leader.accepts(opentui.KeyEvent.named("ctrl+x")) && !leader.accepts(opentui.KeyEvent.named("x"))
+    let host = host_metadata(screen)
+    assert host.modifiers.super_key == .Unknown && host.modifier() == (if host.platform == .MacOs { "super" } else { "ctrl" })
+}
+
+test "the graph shows what hides what" {
+    let screen = opentui.Ui.new(10, 2)
+    let map = Keymap.new(.{})
+    let _ = map.register_layer(.{ commands: [Command { name: "go" }], bindings: [Binding { key: "gx", cmd: "go" }, Binding { key: "h", cmd: "nope" }] })
+    let _ = map.register_layer(.{ priority: 1, bindings: [Binding { key: "g", action: "first" }] })
+    let g = map.graph(screen)
+    assert g.layers[0].id == "layer:1" && g.layers[1].commands == ["command:0:0"]
+    assert g.bindings[1].shadowed && g.bindings[1].inactive_reasons == [InactiveReason.Shadowed]
+    assert g.bindings[2].inactive_reasons == [InactiveReason.CommandUnresolved]
+    assert g.nodes[3].display == "g" && g.nodes[3].children == ["node:0:2"]
+}
+
+test "a lookup keeps groups and fills in defaults" {
+    let lookup = BindingLookup.from_bindings([("save", [Binding { key: "ctrl+s" }]), ("quit", [Binding { key: "q", desc: "Leave" }])], []) { command, b =>
+        let own = b.clone()
+        if own.desc.len() == 0 { own.desc = "Do $command" }
+        own
+    }
+    assert lookup.get("save")[0].desc == "Do save" && lookup.get("quit")[0].desc == "Leave"
+    assert lookup.gather("file", ["save"]).len() == 1
+    assert lookup.pick_from("file", ["save", "quit"]).len() == 1 && lookup.omit_from("file", ["save"]).len() == 0
+    lookup.update([("save", ["x", "y"])])
+    assert lookup.all().len() == 2 && lookup.pick_from("file", ["save"]).len() == 0
+    assert command_binding_overrides([("a", "1"), (" a ", "2")]) == [("a", "1", "2")]
+}

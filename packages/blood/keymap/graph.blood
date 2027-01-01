@@ -1,0 +1,293 @@
+/// The whole keymap as a graph, for inspectors and debuggers (`packages/keymap/src/extras/graph.ts`).
+namespace keymap
+
+@derive(Copy, Eq, Show)
+pub enum InactiveReason {
+    Focus, TargetDestroyed, LayerDisabled, BindingDisabled, CommandDisabled, CommandInactive, CommandUnresolved, Shadowed,
+}
+
+/// Ids are `layer:0`, `command:0:1`, `binding:0:1` and `node:0:1`: the layer's order, and a place in it.
+pub struct GraphLayer {
+    pub id: str
+    pub layer: LayerId
+    pub priority: i64
+    pub target: Option<opentui.NodeId>
+    /// `None` without a target.
+    pub target_mode: Option<TargetMode>
+    pub fields: Vec<(str, str)>
+    pub attrs: Vec<(str, str)>
+    pub active: bool
+    pub focus_active: bool
+    pub enabled: bool
+    pub inactive_reasons: Vec<InactiveReason>
+    pub root_node: str
+    pub bindings: Vec<str>
+    pub commands: Vec<str>
+}
+
+pub struct GraphCommand {
+    pub id: str
+    pub layer: str
+    pub command: Command
+    pub attrs: Vec<(str, str)>
+    pub target: Option<opentui.NodeId>
+    pub active: bool
+    pub reachable: bool
+    pub enabled: bool
+    pub inactive_reasons: Vec<InactiveReason>
+}
+
+pub struct GraphBinding {
+    pub id: str
+    pub layer: str
+    /// Its place in the layer's source bindings.
+    pub source: u64
+    /// `None` for a release binding.
+    pub node: Option<str>
+    /// The commands it may run.
+    pub commands: Vec<str>
+    pub binding: ActiveBinding
+    pub active: bool
+    pub reachable: bool
+    pub enabled: bool
+    pub command_resolved: bool
+    /// Whether a binding that goes first takes its keys.
+    pub shadowed: bool
+    pub inactive_reasons: Vec<InactiveReason>
+}
+
+/// A step that some of a layer's sequences share.
+pub struct GraphNode {
+    pub id: str
+    pub layer: str
+    pub parent: Option<str>
+    pub children: Vec<str>
+    /// The bindings that end here, and those that end here or further on.
+    pub bindings: Vec<str>
+    pub reachable_bindings: Vec<str>
+    pub depth: u64
+    pub sequence: Vec<Part>
+    pub display: str
+    pub token: str
+    pub active: bool
+    pub reachable: bool
+    /// Whether the pending sequence stands here, or went through here.
+    pub pending: bool
+    pub pending_path: bool
+}
+
+pub struct Graph {
+    pub focused: Option<opentui.NodeId>
+    pub pending_sequence: Vec<Part>
+    pub active_keys: Vec<ActiveKey>
+    /// In order of precedence, as the others are.
+    pub layers: Vec<GraphLayer>
+    pub commands: Vec<GraphCommand>
+    pub bindings: Vec<GraphBinding>
+    pub nodes: Vec<GraphNode>
+}
+
+pub struct GraphOptions {
+    pub focus: QueryFocus = QueryFocus.Current
+    /// Leaves out which renderables the layers belong to.
+    pub without_targets: bool = false
+}
+
+/// A node of one layer while its tree is being built.
+priv struct Node {
+    parent: u64
+    depth: u64
+    part: Option<Part>
+    plain: Vec<u64> = []
+    patterns: Vec<u64> = []
+    ends: Vec<u64> = []
+    through: Vec<u64> = []
+}
+
+/// The tree of a layer's sequences; the root is first.
+priv fn build_tree(bindings: [Compiled]) -> Vec<Node> {
+    let tree: Vec<Node> = [Node { parent: 0, depth: 0, part: .None }]
+    for b in 0..bindings.len() {
+        if bindings[b].event != BindingEvent.Press { continue }
+        let at: u64 = 0
+        for part in bindings[b].parts {
+            let known = tree.len()
+            let pattern = part.pattern.len() > 0
+            for child in if pattern { tree[at].patterns.clone() } else { tree[at].plain.clone() } {
+                if tree[child].part is .Some(old) && old.matches == part.matches { known = child }
+            }
+            if known == tree.len() {
+                tree.push(Node { parent: at, depth: tree[at].depth + 1, part: .Some(part.clone()) })
+                if pattern { tree[at].patterns.push(known) } else { tree[at].plain.push(known) }
+            }
+            tree[known].through.push(b)
+            at = known
+        }
+        tree[at].ends.push(b)
+    }
+    tree
+}
+
+priv fn children(node: Node) -> Vec<u64> {
+    let out = node.plain.clone()
+    for p in node.patterns { out.push(p) }
+    out
+}
+
+/// The nodes from the root down, each before its children.
+priv fn walk(tree: [Node], at: u64, mut out: Vec<u64>) {
+    out.push(at)
+    for child in children(tree[at]) { walk(tree, child, mut out) }
+}
+
+priv fn prefix_of(short: [Part], long: [Part]) -> bool { starts_with_parts(long, short) }
+
+/// The keymap as it stands: what is active, what hides what, and where a pending sequence is.
+fn Keymap.graph_with<P: Plugin>(mut keymap: Keymap, plug: P, screen: opentui.Ui, options: GraphOptions) -> Graph {
+    keymap.sync(plug, screen)
+    let before = keymap.focused
+    let focused = options.focus.node_or(before)
+    let current = focused == before
+    let pending: Vec<Part> = []
+    if current { pending = keymap.pending_sequence_with(plug, screen) } else { keymap.look_from(screen, focused) }
+    let out = Graph {
+        focused: if options.without_targets { Option<opentui.NodeId>.None } else { focused }, pending_sequence: pending,
+        active_keys: [], layers: [], commands: [], bindings: [], nodes: [],
+    }
+    keymap.refresh(plug)
+    // Sequences that an active command takes, which nothing below can have.
+    let stops: Vec<(BindingEvent, Vec<Part>)> = []
+    for i in 0..keymap.layers.len() { keymap.graph_layer(plug, i, options, current, mut stops, mut out) }
+    if current { out.active_keys = keymap.active_keys_here(plug) } else {
+        let waiting = std.mem.replace(mut keymap.pending, [])
+        out.active_keys = keymap.active_keys_here(plug)
+        keymap.pending = waiting
+        keymap.look_from(screen, before)
+    }
+    out
+}
+
+priv fn Keymap.graph_layer<P: Plugin>(
+    mut keymap: Keymap, plug: P, i: u64, options: GraphOptions, current: bool, mut stops: Vec<(BindingEvent, Vec<Part>)>, mut out: Graph,
+) {
+    let order = keymap.layers[i].order
+    let id = "layer:$order"
+    let target = if options.without_targets { Option<opentui.NodeId>.None } else { keymap.layers[i].target }
+    let in_focus = keymap.in_focus(i)
+    let enabled = keymap.layer_on(plug, i)
+    let reasons: Vec<InactiveReason> = []
+    if !in_focus { reasons.push(.Focus) }
+    if !enabled { reasons.push(.LayerDisabled) }
+    let layer = GraphLayer {
+        id: id.clone(), layer: LayerId { order }, priority: keymap.layers[i].priority, target,
+        target_mode: if keymap.layers[i].target.is_some() { .Some(keymap.layers[i].mode) } else { Option<TargetMode>.None },
+        fields: keymap.layers[i].fields.clone(), attrs: keymap.layers[i].attrs.clone(), active: in_focus && enabled, focus_active: in_focus,
+        enabled, inactive_reasons: reasons.clone(), root_node: "node:$order:0", bindings: [], commands: [],
+    }
+    for k in 0..keymap.layers[i].commands.len() {
+        let command = keymap.layers[i].commands[k].clone()
+        let on = keymap.command_on(plug, i, k)
+        let reachable = keymap.named_command(command.name, true) is .Some((at, place)) && at == i && place == k
+        let why = reasons.clone()
+        if !on { why.push(.CommandDisabled) }
+        if layer.active && on && !reachable { why.push(.Shadowed) }
+        layer.commands.push("command:$order:$k")
+        out.commands.push(GraphCommand {
+            id: "command:$order:$k", layer: id.clone(), attrs: command.all_attrs(), command, target, active: layer.active && on, reachable, enabled: on,
+            inactive_reasons: why,
+        })
+    }
+    let tree = build_tree(keymap.layers[i].bindings)
+    let order_of: Vec<u64> = []
+    walk(tree, 0, mut order_of)
+    let ids: Vec<str> = Vec.filled(tree.len(), "")
+    for n in 0..order_of.len() { ids[order_of[n]] = "node:$order:$n" }
+    let node_of: Vec<Option<str>> = Vec.filled(keymap.layers[i].bindings.len(), Option<str>.None)
+    for n in 0..tree.len() { for b in tree[n].ends { node_of[b] = .Some(ids[n].clone()) } }
+    let states: Vec<(bool, bool)> = []
+    for b in 0..keymap.layers[i].bindings.len() {
+        let binding = keymap.layers[i].bindings[b].clone()
+        let on = keymap.binding_on(plug, i, b)
+        let resolved = binding.is_action || binding.command.len() == 0 || keymap.view.reachable.contains(binding.command)
+            || keymap.resolve(plug, binding.command, [], [], true).0.is_some()
+        let active = layer.active && on && resolved
+        let shadowed = false
+        for (event, parts) in stops { if active && event == binding.event && prefix_of(parts, binding.parts) { shadowed = true } }
+        let why = reasons.clone()
+        if !on { why.push(.BindingDisabled) }
+        if !resolved {
+            why.push(match keymap.why_not(plug, binding.command) {
+                .Some(.Disabled) => InactiveReason.CommandDisabled,
+                .Some(.Inactive) => InactiveReason.CommandInactive,
+                _ => InactiveReason.CommandUnresolved,
+            })
+        }
+        if shadowed { why.push(.Shadowed) }
+        if active && binding.command.len() > 0 && !binding.fallthrough { stops.push((binding.event, binding.parts.clone())) }
+        states.push((active, active && !shadowed))
+        let attrs = keymap.command_attrs(plug, i, b)
+        let commands = if binding.is_action || binding.command.len() == 0 { [] } else { keymap.graph_commands(plug, binding.command) }
+        layer.bindings.push("binding:$order:$b")
+        out.bindings.push(GraphBinding {
+            id: "binding:$order:$b", layer: id.clone(), source: binding.source, node: node_of[b].clone(), commands, binding: report_binding(binding, attrs),
+            active, reachable: active && !shadowed, enabled: on, command_resolved: resolved, shadowed, inactive_reasons: why,
+        })
+    }
+    // Where the pending captures of this layer stand, and the way there.
+    let stands: Vec<bool> = Vec.filled(tree.len(), false)
+    let passed: Vec<bool> = Vec.filled(tree.len(), false)
+    if current {
+        for c in keymap.pending {
+            if c.layer != order { continue }
+            for n in 1..tree.len() {
+                if tree[n].depth != c.index + 1 || !tree[n].through.contains(c.binding) { continue }
+                stands[n] = true
+                let at = n
+                while at != 0 {
+                    passed[at] = true
+                    at = tree[at].parent
+                }
+                passed[0] = true
+            }
+        }
+    }
+    for n in order_of {
+        let node = tree[n].clone()
+        let item = GraphNode {
+            id: ids[n].clone(), layer: id.clone(), parent: if n == 0 { Option<str>.None } else { .Some(ids[node.parent].clone()) }, children: [], bindings: [],
+            reachable_bindings: [], depth: node.depth, sequence: [], display: "", token: "", active: false, reachable: false,
+            pending: stands[n], pending_path: passed[n],
+        }
+        for child in children(node) { item.children.push(ids[child].clone()) }
+        for b in node.ends { item.bindings.push("binding:$order:$b") }
+        for b in node.through {
+            item.reachable_bindings.push("binding:$order:$b")
+            if states[b].0 { item.active = true }
+            if states[b].1 { item.reachable = true }
+        }
+        if node.through.len() > 0 {
+            for p in 0..node.depth { item.sequence.push(keymap.layers[i].bindings[node.through[0]].parts[p].clone()) }
+            item.display = item.sequence[node.depth - 1].display.clone()
+            item.token = item.sequence[node.depth - 1].token.clone()
+        }
+        out.nodes.push(item)
+    }
+    out.layers.push(layer)
+}
+
+/// The ids of every registered command called `name`, and of the one that stands behind it.
+priv fn Keymap.graph_commands<P: Plugin>(mut keymap: Keymap, plug: P, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..keymap.layers.len() {
+        for k in 0..keymap.layers[i].commands.len() {
+            if keymap.layers[i].commands[k].name == name { out.push("command:${keymap.layers[i].order}:$k") }
+        }
+    }
+    if keymap.resolve(plug, name, [], [], true).0 is .Some(c) && keymap.named_command(c.command.name, true) is .Some((i, k)) {
+        // A resolver's own command stands for itself, even under a registered name.
+        let id = "command:${keymap.layers[i].order}:$k"
+        let registered = c.command.scope == "excommands" || c.command.origin == keymap.layers[i].order + 1
+        if registered && !out.contains(id) { out.push(id) }
+    }
+    out
+}

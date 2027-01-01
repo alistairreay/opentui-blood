@@ -1,0 +1,232 @@
+/// The keymap's calls. Each has a generic twin, ending in `_with`, that also takes a `Plugin`; these
+/// pass none, and `Extended` passes its own.
+namespace keymap
+
+/// Adds a layer. Mistakes in it become diagnostics, and the rest of the layer still works.
+pub fn Keymap.register_layer(mut keymap: Keymap, layer: Layer) -> LayerId {
+    let none = NoPlugin {}
+    keymap.register_layer_with(mut none, layer)
+}
+
+/// Removes a layer and clears a pending sequence that uses it.
+pub fn Keymap.unregister_layer(mut keymap: Keymap, id: LayerId) {
+    let none = NoPlugin {}
+    keymap.unregister_layer_with(mut none, id)
+}
+
+/// Names a key, so that bindings can say `<name>`. Returns whether it was registered.
+pub fn Keymap.register_token(mut keymap: Keymap, name: str, key: str) -> bool {
+    let none = NoPlugin {}
+    keymap.register_token_with(mut none, name, key)
+}
+
+/// Forgets a token. Bindings that use it sleep until it is registered again.
+pub fn Keymap.unregister_token(mut keymap: Keymap, name: str) {
+    let none = NoPlugin {}
+    keymap.unregister_token_with(mut none, name)
+}
+
+/// Makes `<leader>` stand for `key`.
+pub fn Keymap.register_leader(mut keymap: Keymap, key: str, name: str = "leader") -> bool {
+    let none = NoPlugin {}
+    keymap.register_leader_with(mut none, key, name)
+}
+
+/// A leader that lets go when no key follows within `timeout_ms`. Needs `tick`.
+pub fn Keymap.register_timed_leader(mut keymap: Keymap, key: str, timeout_ms: u64 = 1500, name: str = "leader") -> bool {
+    let none = NoPlugin {}
+    keymap.register_timed_leader_with(mut none, key, timeout_ms, name)
+}
+
+pub fn Keymap.unregister_leader(mut keymap: Keymap) {
+    let none = NoPlugin {}
+    keymap.unregister_leader_with(mut none)
+}
+
+/// Adds a dynamic step that bindings write as `{name}`. Returns whether it was registered.
+pub fn Keymap.register_sequence_pattern(mut keymap: Keymap, pattern: SequencePattern) -> bool {
+    let none = NoPlugin {}
+    keymap.register_sequence_pattern_with(mut none, pattern)
+}
+
+pub fn Keymap.unregister_sequence_pattern(mut keymap: Keymap, name: str) {
+    let none = NoPlugin {}
+    keymap.unregister_sequence_pattern_with(mut none, name)
+}
+
+/// Reads a key string with this keymap's tokens and patterns; empty if it uses an unknown one.
+pub fn Keymap.parse_key_sequence(mut keymap: Keymap, key: str) -> Vec<Part> fails { Invalid } {
+    keymap.parse_key_sequence_with(NoPlugin {}, key)?
+}
+
+/// A key string for people: `"<leader>s"` as `"space s"`, or as written with `prefer_display`.
+pub fn Keymap.format_key(mut keymap: Keymap, key: str, separator: str = "", prefer_display: bool = false) -> str fails { Invalid } {
+    keymap.format_key_with(NoPlugin {}, key, separator, prefer_display)?
+}
+
+/// A matcher for the single key that `key` names, tokens included, as they stand now.
+pub fn Keymap.create_key_matcher(keymap: Keymap, key: str) -> KeyMatcher fails { Invalid } {
+    keymap.create_key_matcher_with(NoPlugin {}, key)?
+}
+
+/// Whether `event` is the single key `key` names.
+pub fn Keymap.key_matches(keymap: Keymap, key: str, event: opentui.KeyEvent) -> bool {
+    keymap.key_matches_with(NoPlugin {}, key, event)
+}
+
+/// The keys waiting for more.
+pub fn Keymap.pending_sequence(mut keymap: Keymap, screen: opentui.Ui) -> Vec<Part> {
+    keymap.pending_sequence_with(NoPlugin {}, screen)
+}
+
+/// Steps back one key. Returns whether there was one.
+pub fn Keymap.pop_pending_sequence(mut keymap: Keymap, screen: opentui.Ui) -> bool {
+    let none = NoPlugin {}
+    keymap.pop_pending_sequence_with(mut none, screen)
+}
+
+pub fn Keymap.clear_pending_sequence(mut keymap: Keymap) {
+    let none = NoPlugin {}
+    keymap.clear_pending_sequence_with(mut none)
+}
+
+/// Offers a key press to the bindings. `run` is called for each command that a binding runs, and
+/// may use the keymap and the `Ui`, but should not add or remove layers. Pass
+/// `result.action()` back to `opentui.run`, so that a consumed key goes no further.
+pub fn Keymap.handle_key(
+    mut keymap: Keymap, mut screen: opentui.Ui, key: opentui.KeyEvent, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> KeyResult {
+    let none = NoPlugin {}
+    keymap.handle_key_with(mut none, mut screen, key, run)
+}
+
+/// Offers a key release to the `Release` bindings, for hosts that report releases.
+pub fn Keymap.handle_release(
+    mut keymap: Keymap, mut screen: opentui.Ui, key: opentui.KeyEvent, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> KeyResult {
+    let none = NoPlugin {}
+    keymap.handle_release_with(mut none, mut screen, key, run)
+}
+
+/// Moves the timers of `register_timed_leader` and `Disambiguation.Timeout`. Call it on
+/// `Event.Tick`; a timer starts at the first tick after its key. Returns whether one ran out.
+pub fn Keymap.tick(
+    mut keymap: Keymap, mut screen: opentui.Ui, now_ms: u64, run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> bool {
+    let none = NoPlugin {}
+    keymap.tick_with(mut none, mut screen, now_ms, run)
+}
+
+/// `run_command` and `dispatch_command` with all of OpenTUI's options.
+pub fn Keymap.run_command_as(
+    mut keymap: Keymap, mut screen: opentui.Ui, name: str, options: RunCommandOptions,
+    run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> CommandResult {
+    let none = NoPlugin {}
+    keymap.run_command_as_with(mut none, mut screen, name, options, run)
+}
+
+/// Runs a registered command by name, whether or not its layer is active.
+pub fn Keymap.run_command(
+    mut keymap: Keymap, mut screen: opentui.Ui, name: str, args: [str], run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> CommandResult {
+    let none = NoPlugin {}
+    keymap.run_command_with(mut none, mut screen, name, args, run)
+}
+
+/// Runs a command the way a key would: only if it can be reached from the focus.
+pub fn Keymap.dispatch_command(
+    mut keymap: Keymap, mut screen: opentui.Ui, name: str, args: [str], run: (mut Keymap, mut opentui.Ui, Invocation) -> Reply,
+) -> CommandResult {
+    let none = NoPlugin {}
+    keymap.dispatch_command_with(mut none, mut screen, name, args, run)
+}
+
+/// Every key that would do something now: after a pending sequence, the keys that continue it.
+pub fn Keymap.active_keys(mut keymap: Keymap, screen: opentui.Ui) -> Vec<ActiveKey> { keymap.active_keys_with(NoPlugin {}, screen) }
+
+/// `active_keys` as if the focus were elsewhere, from the start of a sequence.
+pub fn Keymap.active_keys_from(mut keymap: Keymap, screen: opentui.Ui, focus: QueryFocus) -> Vec<ActiveKey> {
+    keymap.active_keys_from_with(NoPlugin {}, screen, focus)
+}
+
+/// The commands a palette would list, in order of precedence. `filter` has the last word.
+pub fn Keymap.commands(mut keymap: Keymap, screen: opentui.Ui, query: CommandQuery, filter: (Command) -> bool) -> Vec<Command> {
+    keymap.commands_with(NoPlugin {}, screen, query, filter)
+}
+
+/// The bindings of a command, those that work now unless `visibility` is `Registered`.
+pub fn Keymap.command_bindings(
+    mut keymap: Keymap, screen: opentui.Ui, name: str, visibility: Visibility, focus: QueryFocus = QueryFocus.Current,
+) -> Vec<ActiveBinding> {
+    keymap.command_bindings_with(NoPlugin {}, screen, name, visibility, focus)
+}
+
+/// `commands`, each with its bindings.
+pub fn Keymap.command_entries(
+    mut keymap: Keymap, screen: opentui.Ui, query: CommandQuery, filter: (Command) -> bool,
+) -> Vec<CommandEntry> {
+    keymap.command_entries_with(NoPlugin {}, screen, query, filter)
+}
+
+/// Ends a command that answered `Reply.Pending`. With a `problem` it becomes a diagnostic. Returns
+/// whether it was running.
+pub fn Keymap.settle(mut keymap: Keymap, id: u64, problem: Option<str> = Option<str>.None) -> bool {
+    let none = NoPlugin {}
+    keymap.settle_with(mut none, id, problem)
+}
+
+/// Says that something `Plugin.enabled` goes by has changed: OpenTUI's reactive matchers. It clears a
+/// pending sequence that no longer applies and moves `revision` on.
+pub fn Keymap.conditions_changed(mut keymap: Keymap) {
+    let none = NoPlugin {}
+    keymap.conditions_changed_with(mut none)
+}
+
+/// Runs a text field's editing keys through the keymap while it has focus, `layer`'s bindings
+/// first. Keys you leave unbound do nothing. For every textarea at once, see
+/// `register_managed_textareas`.
+pub fn Keymap.register_managed_textarea(mut keymap: Keymap, field: opentui.NodeId, layer: Layer) -> LayerId {
+    let none = NoPlugin {}
+    keymap.register_managed_textarea_with(mut none, field, layer)
+}
+
+/// The same with other names for the editing commands.
+pub fn Keymap.register_named_textarea(
+    mut keymap: Keymap, field: opentui.NodeId, layer: Layer, options: EditCommandOptions,
+) -> LayerId fails { Invalid } {
+    let none = NoPlugin {}
+    keymap.register_named_textarea_with(mut none, field, layer, options)?
+}
+
+/// Registers the `input.*` commands for whichever text field has the focus. Asking again counts;
+/// `release_edit_commands` takes them away with the last.
+pub fn Keymap.register_edit_commands(mut keymap: Keymap, options: EditCommandOptions = EditCommandOptions {}) fails { Invalid } {
+    let none = NoPlugin {}
+    keymap.register_edit_commands_with(mut none, options)?
+}
+
+pub fn Keymap.release_edit_commands(mut keymap: Keymap) {
+    let none = NoPlugin {}
+    keymap.release_edit_commands_with(mut none)
+}
+
+/// Runs the editing keys of every textarea through the keymap, `layer`'s bindings first: OpenTUI's
+/// `registerManagedTextareaLayer`. The layer's target is ignored. `unregister_layer` undoes it all.
+pub fn Keymap.register_managed_textareas(
+    mut keymap: Keymap, layer: Layer, options: EditCommandOptions = EditCommandOptions {},
+) -> LayerId fails { Invalid } {
+    let none = NoPlugin {}
+    keymap.register_managed_textareas_with(mut none, layer, options)?
+}
+
+/// Takes up a change of focus at once, which the keymap would otherwise notice at its next call.
+pub fn Keymap.follow_focus(mut keymap: Keymap, screen: opentui.Ui) {
+    let none = NoPlugin {}
+    keymap.follow_focus_with(mut none, screen)
+}
+
+/// The keymap as it stands: what is active, what hides what, and where a pending sequence is.
+pub fn Keymap.graph(mut keymap: Keymap, screen: opentui.Ui, options: GraphOptions = GraphOptions {}) -> Graph {
+    keymap.graph_with(NoPlugin {}, screen, options)
+}

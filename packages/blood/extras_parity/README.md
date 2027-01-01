@@ -10,6 +10,10 @@ bun extras_parity/timeline.ts $P /tmp 1 && /tmp/ep timeline /tmp/timeline-script
 bun extras_parity/keymap.ts $P /tmp 1 && /tmp/ep keymap /tmp/keymap-script.txt | cmp - /tmp/keymap-original.txt
 ```
 
+With `plugins` as a last word after the seed, and `/tmp/ep plugins` in place of `/tmp/ep keymap`, every hook of the
+original's keymap has something to do (`probe.blood` is the same as a `keymap.Plugin`), and the graph snapshot, focus
+overrides and failing async commands are compared too. Seeds 1 to 40 matched, about 360,000 lines each.
+
 `qrcode.ts` (every module of 1,280 codes) and `qrview.ts` (every cell of 120 screens) take only the output folder and a
 seed. Run them from a folder where `bun add @opentui/core@0.9.19 @opentui/qrcode@0.9.19` was run.
 

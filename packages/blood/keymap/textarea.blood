@@ -44,39 +44,160 @@ priv fn edit_commands() -> Vec<(str, str, str, str)> {
     ]
 }
 
+/// How the `input.*` commands and bindings are named and described.
+pub struct EditCommandOptions {
+    /// The commands' category and the bindings' group.
+    pub category: str = "Text Editing"
+    pub group: str = "Text Editing"
+    /// Adds `fine_group` to each binding's metadata: `Cursor`, `Selection`, `Delete`, `History`,
+    /// `Insert` or `Submit`.
+    pub fine_group: bool = false
+    /// Other command names, by OpenTUI's action: `("move-left", "editor.left")`.
+    pub command_names: Vec<(str, str)> = []
+    pub descriptions: Vec<(str, str)> = []
+}
+
+/// `input.select.line.home` is the action `select-line-home`.
+priv fn action_of(command: str) -> str { command["input.".len()..].clone().replace(".", "-") }
+
+priv fn fine_group_of(action: str) -> str {
+    if action.starts_with("select") { return "Selection" }
+    if action.starts_with("delete") || action == "backspace" { return "Delete" }
+    match action { "undo" | "redo" => "History", "newline" => "Insert", "submit" => "Submit", _ => "Cursor" }
+}
+
+/// One editing command under the names an app gave it.
+priv struct EditCommand { name: str, desc: str, press: str, keys: str, action: str }
+
+priv fn resolve_edits(options: EditCommandOptions) -> Vec<EditCommand> fails { Invalid } {
+    for (field, value) in [("category", options.category.clone()), ("group", options.group.clone())] {
+        if value.trim().len() == 0 { fail Invalid { message: "Edit buffer metadata field \"$field\" cannot be empty" } }
+    }
+    let out: Vec<EditCommand> = []
+    for (name, desc, press, keys) in edit_commands() {
+        let action = action_of(name)
+        let shown: str = alias_or(options.command_names, action, name).trim().clone()
+        if shown.len() == 0 { fail Invalid { message: "Edit buffer command name for \"$action\" cannot be empty" } }
+        let text: str = alias_or(options.descriptions, action, desc).trim().clone()
+        if text.len() == 0 { fail Invalid { message: "Edit buffer command description for \"$action\" cannot be empty" } }
+        for old in out {
+            if old.name == shown {
+                fail Invalid { message: "Edit buffer command name \"$shown\" is assigned to both \"${old.action}\" and \"$action\"" }
+            }
+        }
+        out.push(EditCommand { name: shown, desc: text, press: press.clone(), keys: keys.clone(), action })
+    }
+    out
+}
+
 /// The `input.*` commands, which the keymap runs itself on the focused text field.
-pub fn textarea_commands() -> Vec<Command> {
+pub fn textarea_commands(options: EditCommandOptions = EditCommandOptions {}) -> Vec<Command> fails { Invalid } {
     let out: Vec<Command> = []
-    for (name, desc, key, _) in edit_commands() {
-        out.push(Command { name: name.clone(), desc: desc.clone(), category: "Text Editing", edit_key: key.clone() })
+    for e in resolve_edits(options)? {
+        out.push(Command { name: e.name.clone(), desc: e.desc.clone(), category: options.category.clone(), edit_key: e.press.clone() })
     }
     out
 }
 
 /// OpenTUI's default text editing bindings.
-pub fn textarea_bindings() -> Vec<Binding> {
+pub fn textarea_bindings(options: EditCommandOptions = EditCommandOptions {}) -> Vec<Binding> fails { Invalid } {
     let out: Vec<Binding> = []
-    for (name, desc, _, keys) in edit_commands() {
-        for key in pieces(keys) {
-            out.push(Binding { key: key.clone(), cmd: name.clone(), desc: desc.clone(), group: "Text Editing" })
+    for e in resolve_edits(options)? {
+        for key in pieces(e.keys) {
+            out.push(Binding {
+                key: key.clone(), cmd: e.name.clone(), desc: e.desc.clone(), group: options.group.clone(),
+                attrs: if options.fine_group { [("fine_group", fine_group_of(e.action))] } else { [] },
+            })
         }
     }
     out
 }
 
-/// Runs a text field's editing keys through the keymap while it has focus, `layer`'s bindings
-/// first: OpenTUI's `registerManagedTextareaLayer`. Keys you leave unbound do nothing.
-pub fn Keymap.register_managed_textarea(mut keymap: Keymap, field: opentui.NodeId, layer: Layer) -> LayerId {
+/// What the keymap does for text fields anywhere on the screen.
+struct EditBuffers {
+    /// Whether a textarea has the focus.
+    editor: bool = false
+    /// How many asked for `suspend_textarea_keys`.
+    suspended: u64 = 0
+    /// The layer of `register_edit_commands`, and how many asked for it.
+    commands: u64 = 0
+    shared: Option<LayerId> = Option<LayerId>.None
+    /// The layers of `register_managed_textareas`.
+    layers: Vec<u64> = []
+}
+
+/// Whether `id` is a textarea; an input is not.
+fn is_textarea(screen: opentui.Ui, id: opentui.NodeId) -> bool {
+    screen.exists(id) && screen.nodes[id.index.to_u64()].widget is .Editor(state) && state.editor.multiline
+}
+
+/// Whether a text field of either kind has the focus.
+fn is_editor(screen: opentui.Ui) -> bool {
+    screen.focused() is .Some(id) && screen.exists(id) && screen.nodes[id.index.to_u64()].widget is .Editor(_)
+}
+
+fn Keymap.register_managed_textarea_with<P: Plugin>(mut keymap: Keymap, mut plug: P, field: opentui.NodeId, layer: Layer) -> LayerId {
+    keymap.register_named_textarea_with(mut plug, field, layer, EditCommandOptions {}) catch {
+        // The default names are good.
+        Invalid { .. } => NO_LAYER
+    }
+}
+
+fn Keymap.register_named_textarea_with<P: Plugin>(mut keymap: Keymap, mut plug: P, field: opentui.NodeId, layer: Layer, options: EditCommandOptions,
+) -> LayerId fails { Invalid } {
     let own = layer.clone()
     own.target = .Some(field)
     own.target_mode = TargetMode.Focus
-    for b in textarea_bindings() { own.bindings.push(b.clone()) }
-    for c in textarea_commands() { own.commands.push(c.clone()) }
-    keymap.add_layer(own, true)
+    for b in textarea_bindings(options)? { own.bindings.push(b.clone()) }
+    for c in textarea_commands(options)? { own.commands.push(c.clone()) }
+    keymap.add_layer(plug, own, true)
 }
 
-/// Whether a managed layer's text field has focus.
+fn Keymap.register_edit_commands_with<P: Plugin>(mut keymap: Keymap, mut plug: P, options: EditCommandOptions = EditCommandOptions {}) fails { Invalid } {
+    let commands = textarea_commands(options)?
+    keymap.edits.commands += 1
+    if keymap.edits.commands == 1 { keymap.edits.shared = .Some(keymap.register_layer_with(mut plug, .{ commands })) }
+}
+
+fn Keymap.release_edit_commands_with<P: Plugin>(mut keymap: Keymap, mut plug: P) { keymap.drop_edit_commands(plug) }
+
+fn Keymap.drop_edit_commands<P: Plugin>(mut keymap: Keymap, plug: P) {
+    if keymap.edits.commands == 0 { return }
+    keymap.edits.commands -= 1
+    if keymap.edits.commands > 0 { return }
+    if std.mem.replace(mut keymap.edits.shared, Option<LayerId>.None) is .Some(id) { keymap.drop_layer(plug, id) }
+}
+
+/// Keeps editing keys from every focused textarea, so that only bindings act on them; typed text still
+/// arrives. Inputs are left alone. Asking again counts, as does `resume_textarea_keys`.
+pub fn Keymap.suspend_textarea_keys(mut keymap: Keymap) { keymap.edits.suspended += 1 }
+
+pub fn Keymap.resume_textarea_keys(mut keymap: Keymap) { keymap.edits.suspended = keymap.edits.suspended.saturating_sub(1) }
+
+fn Keymap.register_managed_textareas_with<P: Plugin>(mut keymap: Keymap, mut plug: P, layer: Layer, options: EditCommandOptions = EditCommandOptions {},
+) -> LayerId fails { Invalid } {
+    let own = layer.clone()
+    own.target = .None
+    own.target_mode = TargetMode.Auto
+    for b in textarea_bindings(options)? { own.bindings.push(b.clone()) }
+    keymap.register_edit_commands_with(mut plug, options)?
+    keymap.suspend_textarea_keys()
+    let id = keymap.add_layer(plug, own, false)
+    keymap.edits.layers.push(id.order)
+    id
+}
+
+/// Undoes what a managed layer brought with it.
+fn Keymap.drop_managed<P: Plugin>(mut keymap: Keymap, plug: P, order: u64) {
+    if !keymap.edits.layers.contains(order) { return }
+    keymap.edits.layers.retain { o => o != order }
+    keymap.resume_textarea_keys()
+    keymap.drop_edit_commands(plug)
+}
+
+/// Whether the keymap has the focused text field's editing keys.
 fn Keymap.manages_focus(keymap: Keymap) -> bool {
+    if keymap.edits.suspended > 0 && keymap.edits.editor { return true }
     for i in 0..keymap.layers.len() {
         if keymap.layers[i].managed && keymap.in_focus(i) { return true }
     }

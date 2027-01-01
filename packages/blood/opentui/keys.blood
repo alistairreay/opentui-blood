@@ -9,6 +9,8 @@ pub struct KeyEvent {
     pub shift: bool = false
     pub meta: bool = false
     pub super_key: bool = false
+    /// Reported under the Kitty keyboard protocol only, like `super_key`.
+    pub hyper: bool = false
     pub text: str = ""
     /// Held down long enough to repeat, where the terminal says so.
     pub repeated: bool = false
@@ -44,15 +46,16 @@ pub fn KeyEvent.from_terminal(code: u32, mods: u8, kind: u8, base_code: Option<u
     let shift = (mods & terminal.MOD_SHIFT) != 0
     let meta = (mods & terminal.MOD_ALT) != 0 || (mods & terminal.MOD_META) != 0
     let super_key = (mods & terminal.MOD_SUPER) != 0
+    let hyper = (mods & terminal.MOD_HYPER) != 0
     if special_name(code) is .Some(name) {
-        return .Some(KeyEvent { name: name.clone(), ctrl, shift, meta, super_key, repeated, base_code })
+        return .Some(KeyEvent { name: name.clone(), ctrl, shift, meta, super_key, hyper, repeated, base_code })
     }
     if code < 0x20 || (code >= 0xd800 && code < 0xe000) || code > 0x10_ffff { return .None }
     let typed = ""
     push_scalar(mut typed, code)
     let name = if code == ' ' { "space" } else { std.text.ascii_lower_str(typed) }
-    let text = if ctrl || meta || super_key { "" } else { typed.clone() }
-    .Some(KeyEvent { name, ctrl, shift: shift || (code >= 'A' && code <= 'Z'), meta, super_key, text, repeated, base_code })
+    let text = if ctrl || meta || super_key || hyper { "" } else { typed.clone() }
+    .Some(KeyEvent { name, ctrl, shift: shift || (code >= 'A' && code <= 'Z'), meta, super_key, hyper, text, repeated, base_code })
 }
 
 /// A key by name, for tests and scripted input: `"a"`, `"return"`, `"ctrl+w"`, `"shift+left"`.
@@ -61,6 +64,7 @@ pub fn KeyEvent.named(spec: str) -> KeyEvent {
     let shift = false
     let meta = false
     let super_key = false
+    let hyper = false
     let rest = spec.clone()
     loop {
         if rest.starts_with("ctrl+") {
@@ -75,11 +79,14 @@ pub fn KeyEvent.named(spec: str) -> KeyEvent {
         } else if rest.starts_with("super+") {
             super_key = true
             rest = rest[6..].clone()
+        } else if rest.starts_with("hyper+") {
+            hyper = true
+            rest = rest[6..].clone()
         } else {
             break
         }
     }
-    let printable = !ctrl && !meta && !super_key && rest.len() == rest.cluster_at(0).end
+    let printable = !ctrl && !meta && !super_key && !hyper && rest.len() == rest.cluster_at(0).end
     let text = if rest == "space" && !ctrl && !meta { " " } else if printable { rest.clone() } else { "" }
-    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, text }
+    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, hyper, text }
 }
