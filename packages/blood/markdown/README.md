@@ -14,7 +14,7 @@ doc.set_streaming(mut ui, false)
 - `conceal` hides the source's markers; `set_conceal` changes it.
 - `streaming`: more text is to come. Only the last block is read again, and a line whose meaning can still change waits.
 - `syntax_style` names colours as the original does (`markup.heading.1`, `markup.strong`, `conceal`, `keyword`, ...).
-  `SyntaxStyle.dark()` is the default; `SyntaxStyle.new()` starts empty.
+  `opentui.SyntaxStyle.dark()` is the default; `opentui.SyntaxStyle.new()` starts empty.
 - `table_options`: a boxed grid or plain columns, and how columns share the width.
 - `hyperlinks`: whether links are clickable or show their URL. By default this follows the terminal: call `follow_caps`
   on `Event.Capabilities`.

@@ -45,7 +45,7 @@ fn strings(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
 fn check_corpus(json: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
     let doc = std.json.Cursor.new(json)
     let theme = doc.field("theme")?
-    let style = markdown.SyntaxStyle.new()
+    let style = opentui.SyntaxStyle.new()
     let scopes = theme.field("scopes")?
     while scopes.next_field()? is .Some(f) {
         let attributes: u16 = 0

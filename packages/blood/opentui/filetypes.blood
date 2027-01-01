@@ -1,0 +1,117 @@
+/// Which language a file, a file extension or a Markdown fence is in (`lib/tree-sitter/resolve-ft.ts`).
+namespace opentui
+
+priv fn filetype_of_extension(name: str) -> str {
+    match name {
+        "astro" => "astro",
+        "bash" | "ksh" | "sh" | "zsh" => "bash",
+        "c" | "h" => "c",
+        "clj" | "cljs" | "cljc" | "edn" => "clojure",
+        "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "h++" | "hh" | "c++" => "cpp",
+        "cs" => "csharp",
+        "css" => "css",
+        "dart" => "dart",
+        "diff" | "patch" => "diff",
+        "exs" | "ex" => "elixir",
+        "elm" => "elm",
+        "hrl" | "erl" => "erlang",
+        "fsharp" | "fs" | "fsx" | "fsscript" | "fsi" => "fsharp",
+        "go" => "go",
+        "groovy" => "groovy",
+        "handlebars" | "hbs" => "handlebars",
+        "hs" => "haskell",
+        "htm" | "html" => "html",
+        "ini" => "ini",
+        "java" => "java",
+        "cjs" | "js" | "mjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "json" => "json",
+        "jl" => "julia",
+        "kt" | "kts" => "kotlin",
+        "latex" | "tex" => "latex",
+        "less" => "less",
+        "lua" => "lua",
+        "markdown" | "md" | "mdown" | "mkd" => "markdown",
+        "ml" | "mli" => "ocaml",
+        "pl" | "pm" => "perl",
+        "php" => "php",
+        "ps1" | "psm1" => "powershell",
+        "py" | "pyi" => "python",
+        "r" => "r",
+        "gemspec" | "rb" | "rake" | "ru" => "ruby",
+        "rs" => "rust",
+        "sass" => "sass",
+        "sc" | "scala" => "scala",
+        "scss" => "scss",
+        "sql" => "sql",
+        "svelte" => "svelte",
+        "swift" => "swift",
+        "toml" => "toml",
+        "cts" | "mts" | "ts" => "typescript",
+        "ctsx" | "mtsx" | "tsx" => "typescriptreact",
+        "vim" => "vim",
+        "vue" => "vue",
+        "xml" => "xml",
+        "xsl" => "xsl",
+        "yaml" | "yml" => "yaml",
+        "zig" | "zon" => "zig",
+        _ => "",
+    }
+}
+
+/// Files known by their whole name, in lower case.
+priv fn filetype_of_basename(name: str) -> str {
+    match name {
+        ".bash_aliases" | ".bash_logout" | ".bash_profile" | ".bashrc" | ".kshrc" | ".profile" | ".zlogin" | ".zlogout" | ".zprofile" | ".zshenv" | ".zshrc" => "bash",
+        "containerfile" | "dockerfile" => "dockerfile",
+        "gnumakefile" | "makefile" => "make",
+        "appfile" | "berksfile" | "brewfile" | "cheffile" | "fastfile" | "gemfile" | "guardfile" | "podfile" | "rakefile" | "thorfile" | "vagrantfile" => "ruby",
+        ".vimrc" | "gvimrc" => "vim",
+        _ => "",
+    }
+}
+
+priv fn found(name: str) -> Option<str> { if name.len() > 0 { .Some(name.clone()) } else { .None } }
+
+/// A name in lower case, without spaces around it or the dot before it.
+priv fn bare_token(value: str) -> str {
+    let name = std.text.ascii_lower_str(value.trim().clone())
+    if name.starts_with(".") { name[1..].clone() } else { name }
+}
+
+/// The language of files that end in `extension`, with or without its dot: `"typescript"` for `".ts"`.
+pub fn ext_to_filetype(extension: str) -> Option<str> { found(filetype_of_extension(bare_token(extension))) }
+
+/// The language of the file at `path`, by its name or its extension.
+pub fn path_to_filetype(path: str) -> Option<str> {
+    let whole = path.trim().replace("\\", "/")
+    let end = whole.len()
+    while end > 0 && whole.byte(end - 1) == '/' { end -= 1 }
+    let from = end
+    while from > 0 && whole.byte(from - 1) != '/' { from -= 1 }
+    let name = std.text.ascii_lower_str(whole[from..end].clone())
+    if name.len() == 0 { return .None }
+    let known = filetype_of_basename(name)
+    if known.len() > 0 { return .Some(known) }
+    let Option.Some(dot) = (try name.rfind(".")).ok() else { return .None }
+    if dot + 1 == name.len() { return .None }
+    ext_to_filetype(name[dot + 1..].clone())
+}
+
+/// The language a Markdown fence names in its first word: a language, an extension or a file. An unknown name
+/// is a language of its own.
+pub fn info_string_to_filetype(info: str) -> Option<str> {
+    let text = info.trim()
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) > ' ' { end += 1 }
+    let token = std.text.ascii_lower_str(text[..end].clone())
+    let whole = filetype_of_basename(token)
+    if whole.len() > 0 { return .Some(whole) }
+    let name = bare_token(token)
+    if name.len() == 0 { return .None }
+    let known = filetype_of_basename(name)
+    if known.len() > 0 { return .Some(known) }
+    if path_to_filetype(name) is .Some(known) { return .Some(known) }
+    if ext_to_filetype(name) is .Some(known) { return .Some(known) }
+    .Some(name)
+}

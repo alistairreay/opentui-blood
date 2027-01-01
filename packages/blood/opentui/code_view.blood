@@ -1,0 +1,706 @@
+/// What a `Code` shows: its text in the styles of its highlights, and how it asks for those
+/// (`renderables/Code.ts`).
+///
+/// Without a highlighter, Blood's lexer colours the text at once. After `Ui.connect_highlighter`, code with a file
+/// type waits for answers instead: whoever highlights takes `Ui.take_highlight_requests` and gives
+/// `Ui.answer_highlight`. When that happens before the next `render`, nothing of the wait shows.
+namespace opentui
+
+/// What `on_highlight` and `on_chunks` know of the code.
+pub struct CodeContext {
+    pub content: str
+    pub filetype: str
+    pub syntax_style: SyntaxStyle
+    /// For `on_chunks`: the highlights the chunks were made from, and the bytes of `content` behind each chunk.
+    pub highlights: Vec<CodeHighlight> = []
+    pub source_ranges: Vec<(u64, u64)> = []
+}
+
+/// Code that waits for highlights.
+pub struct HighlightRequest {
+    pub node: NodeId
+    /// Which of the node's texts this is, for the answer.
+    pub version: u64
+    pub content: str
+    pub filetype: str
+    /// More text is to come, so what the parser learned of this one is worth keeping.
+    pub streaming: bool
+}
+
+/// What a highlighter found.
+pub struct HighlightAnswer {
+    pub highlights: Vec<CodeHighlight> = []
+    /// Without a parser for the file type, Blood's lexer does it.
+    pub has_parser: bool = true
+    /// Why it failed; the text then shows as it is.
+    pub error: str = ""
+}
+
+/// A stretch of one line of code and its look.
+pub struct LineHighlight {
+    /// Columns from the line's start.
+    pub start: i32
+    /// Exclusive.
+    pub end: i32
+    /// Empty colours let those below show.
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+    /// Higher ones lie over lower ones, and later ones over earlier ones.
+    pub priority: i32 = 0
+    /// A number of the app's, to remove it by.
+    pub tag: u32 = 0
+}
+
+/// The functions of one code. They are kept apart from its state, which cannot hold any.
+@derive(Copy)
+struct CodeHooks {
+    on_highlight: Option<fn(move Vec<CodeHighlight>, CodeContext, u64) -> Vec<CodeHighlight>> = .None
+    on_chunks: Option<fn(move Vec<TextChunk>, CodeContext, u64) -> Vec<TextChunk>> = .None
+    context: u64 = 0
+    /// Whether its highlighter is connected.
+    connected: bool = false
+}
+
+fn CodeHooks.any(h: CodeHooks) -> bool { h.on_highlight is .Some(_) || h.on_chunks is .Some(_) }
+
+/// A `Ui`'s highlighters, the code that waits for one, and the functions of those that have some.
+struct Highlighting {
+    connected: Vec<u32> = []
+    waiting: Vec<NodeId> = []
+    hooks: Vec<(NodeId, CodeHooks)> = []
+}
+
+fn Highlighting.has(h: Highlighting, number: u32) -> bool { h.connected.len() > 0 && h.connected.contains(number) }
+
+/// The functions of the code at node `i`, and whether its highlighter is connected.
+fn Ui.code_hooks(ui: Ui, i: u64) -> CodeHooks {
+    let out = CodeHooks {}
+    if ui.highlighting.hooks.len() > 0 {
+        let id = id_of(ui, i)
+        for h in ui.highlighting.hooks { if h.0 == id { out = h.1 } }
+    }
+    if ui.nodes[i].widget is .Code(s) { out.connected = ui.highlighting.has(s.more.highlighter) }
+    out
+}
+
+fn Ui.keep_code_hooks(mut ui: Ui, id: NodeId, hooks: CodeHooks) {
+    let kept: Vec<(NodeId, CodeHooks)> = []
+    for h in ui.highlighting.hooks { if h.0 != id && ui.exists(h.0) { kept.push(h) } }
+    if hooks.any() { kept.push((id, hooks)) }
+    ui.highlighting.hooks = kept
+}
+
+@derive(Copy, Eq)
+enum CodeShown {
+    /// The text as it is.
+    Raw
+    /// `initial_styled_text`.
+    Preview
+    /// Highlights, of this text or of the one before it.
+    Styled
+}
+
+/// What a `CodeState` keeps besides what every code has.
+struct CodeExtras {
+    style: Option<SyntaxStyle> = Option<SyntaxStyle>.None
+    attributes: u16 = 0
+    conceal: bool = true
+    draw_unstyled: bool = true
+    streaming: bool = false
+    initial: Vec<Span> = []
+    base: str = ""
+    /// It has an `on_chunks`.
+    rewritten: bool = false
+    highlighter: u32 = 0
+    align: TextAlign = TextAlign.Left
+    tab_mark: str = ""
+    tab_color: Option<Rgba> = Option<Rgba>.None
+    marks: Vec<(i64, LineHighlight)> = []
+    /// Goes up with every text, so that a late answer for an old one is known.
+    version: u64 = 0
+    waiting: bool = false
+    /// The request was taken.
+    asked: bool = false
+    /// The highlighter has answered for this text.
+    answered: bool = false
+    highlights: Vec<CodeHighlight> = []
+    shown: CodeShown = CodeShown.Raw
+    /// Nothing is drawn until the highlights come.
+    hidden: bool = false
+    /// Where the lexer stopped, while `runs` are its own.
+    mark: Option<LexMark> = Option<LexMark>.None
+    /// The source line of each line that shows, when hidden lines make them differ.
+    sources: Vec<i32> = []
+}
+
+fn new_code_state(o: CodeOptions, hooks: CodeHooks) -> CodeState {
+    let s = CodeState {
+        content: o.content.clone(), filetype: o.filetype.clone(), wrap: o.wrap_mode, line_numbers: o.line_numbers,
+        plain: color_or(o.fg, tone_color(.Plain)), bg: color_or(o.background_color, TRANSPARENT), theme: o.theme.clone(),
+        more: CodeExtras {
+            style: o.syntax_style.clone(), attributes: o.attributes, conceal: o.conceal, draw_unstyled: o.draw_unstyled_text,
+            streaming: o.streaming, initial: o.initial_styled_text.clone(), base: o.base_highlight.clone(),
+            highlighter: o.highlighter,
+            align: o.text_align, tab_mark: o.tab_indicator.clone(), tab_color: color_opt(o.tab_indicator_color),
+        },
+    }
+    let _ = s.restart(hooks)
+    s
+}
+
+/// A run for each line's part of a text, with each newline alone.
+priv fn push_lines(mut runs: Vec<Run>, text: str, fg: Rgba, bg: Rgba, attrs: u16, link: str = "") {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = (try text.find_from("\n", at)).ok() ?? text.len()
+        if end > at { runs.push(Run { text: text[at..end].clone(), fg, bg, attrs, link: link.clone() }) }
+        if end < text.len() { runs.push(Run { text: "\n", fg, bg, attrs }) }
+        at = end + 1
+    }
+}
+
+priv fn CodeState.plain_runs(s: CodeState) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    push_lines(mut runs, s.content, s.plain, TRANSPARENT, s.more.attributes)
+    runs
+}
+
+priv fn CodeState.chunk_runs(s: CodeState, chunks: [TextChunk]) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    for c in chunks { push_lines(mut runs, c.text, c.fg ?? s.plain, c.bg ?? TRANSPARENT, c.attributes | s.more.attributes, c.link) }
+    runs
+}
+
+/// Puts new runs in place, with the app's own marks over them.
+priv fn CodeState.show(mut s: CodeState, move runs: Vec<Run>, shown: CodeShown) {
+    s.runs = if s.more.marks.len() > 0 { marked_runs(runs, s.more.marks) } else { move runs }
+    s.more.shown = shown
+    s.cache = WrapCache { first: s.cache.first }
+}
+
+/// The text with no highlights, or what stands in for it while they come.
+priv fn CodeState.show_raw(mut s: CodeState) {
+    s.more.mark = .None
+    s.more.sources.clear()
+    if s.more.waiting && s.more.initial.len() > 0 && s.more.draw_unstyled {
+        let chunks = span_chunks(s.more.initial)
+        let runs = s.chunk_runs(chunks)
+        s.show(move runs, .Preview)
+        return
+    }
+    let runs = s.plain_runs()
+    s.show(move runs, .Raw)
+}
+
+/// Another text or file type: highlights it, or asks for that. Returns whether it now waits for an answer.
+fn CodeState.restart(mut s: CodeState, hooks: CodeHooks) -> bool {
+    s.more.version += 1
+    s.more.waiting = false
+    s.more.asked = false
+    s.more.answered = false
+    s.more.highlights.clear()
+    if s.content.len() == 0 || s.filetype.len() == 0 {
+        s.more.hidden = false
+        s.show_raw()
+        return false
+    }
+    if !hooks.connected {
+        s.lex(hooks)
+        return false
+    }
+    s.more.waiting = true
+    if s.more.draw_unstyled {
+        s.more.hidden = false
+        s.show_raw()
+    } else if !(s.more.streaming && !s.more.hidden && s.more.shown != CodeShown.Raw) {
+        // Streaming keeps what it paints until the next highlights land.
+        s.more.hidden = true
+        s.show_raw()
+    }
+    true
+}
+
+/// Colours the text with Blood's lexer.
+priv fn CodeState.lex(mut s: CodeState, hooks: CodeHooks) {
+    s.more.hidden = false
+    s.more.sources.clear()
+    if hooks.any() || s.more.base.len() > 0 {
+        s.more.highlights = lexer_highlights(s.content, s.filetype)
+        s.style_text(hooks)
+        return
+    }
+    let mark = s.more.mark ?? LexMark { lexer: syntax.start(lexer_language(s.filetype)) }
+    let runs = if s.more.mark is .Some(_) { std.mem.replace(mut s.runs, []) } else { Vec.new<Run>() }
+    let theme = if s.theme.len() > 0 { s.theme.clone() } else if s.more.style is .Some(style) { style.code_theme() } else { Vec.new<ToneStyle>() }
+    lex_runs(s.content, mut mark, s.plain, theme, mut runs)
+    if s.more.attributes != 0 { for r in mut runs { r.attrs |= s.more.attributes } }
+    let keep = s.more.marks.len() == 0
+    s.show(move runs, .Styled)
+    s.more.mark = if keep { .Some(move mark) } else { .None }
+}
+
+/// Shows the text in the styles of `highlights`.
+priv fn CodeState.style_text(mut s: CodeState, hooks: CodeHooks) {
+    s.more.mark = .None
+    s.more.hidden = false
+    s.more.sources.clear()
+    s.more.rewritten = hooks.on_chunks is .Some(_)
+    let context = CodeContext { content: s.content.clone(), filetype: s.filetype.clone(), syntax_style: s.more.style.clone() ?? SyntaxStyle.dark() }
+    let found = std.mem.replace(mut s.more.highlights, [])
+    if hooks.on_highlight is .Some(f) {
+        let changed = f(found.clone(), context, hooks.context)
+        s.show_styled(changed, context, hooks)
+    } else {
+        s.show_styled(found, context, hooks)
+    }
+    s.more.highlights = move found
+}
+
+priv fn CodeState.show_styled(mut s: CodeState, highlights: [CodeHighlight], context: CodeContext, hooks: CodeHooks) {
+    if highlights.len() == 0 && hooks.on_chunks is .None && s.more.base.len() == 0 {
+        let runs = s.plain_runs()
+        s.show(move runs, .Styled)
+        return
+    }
+    let styled = tree_sitter_to_text_chunks(s.content, highlights, context.syntax_style, s.more.conceal, s.more.base)
+    if hooks.on_chunks is .Some(f) {
+        let known = CodeContext { highlights: highlights.to_vec(), source_ranges: styled.ranges.clone(), ..context.clone() }
+        let changed = f(styled.chunks.clone(), known, hooks.context)
+        let runs = s.chunk_runs(changed)
+        s.show(move runs, .Styled)
+        return
+    }
+    // `on_chunks` may change the text in any way, so only without it is each line's source known.
+    if s.more.conceal { s.more.sources = concealed_line_sources(s.content, highlights) }
+    let runs = s.chunk_runs(styled.chunks)
+    s.show(move runs, .Styled)
+}
+
+/// Gives it another text. Returns whether it now waits for highlights.
+fn CodeState.set_content(mut s: CodeState, content: str, hooks: CodeHooks) -> bool {
+    if content == s.content { return false }
+    let grew = content.len() > s.content.len() && content.starts_with(s.content)
+    let added = if grew { content[s.content.len()..].clone() } else { "" }
+    s.content = content.clone()
+    if !grew { s.more.mark = .None }
+    if grew && hooks.connected && s.more.streaming && s.filetype.len() > 0 && s.can_join() {
+        // The text so far keeps its colours, and what came joins it plain.
+        let runs = std.mem.replace(mut s.runs, [])
+        push_lines(mut runs, added, s.plain, TRANSPARENT, s.more.attributes)
+        s.runs = move runs
+        s.cache = WrapCache { first: s.cache.first }
+        s.more.version += 1
+        s.more.waiting = true
+        s.more.asked = false
+        s.more.answered = false
+        return true
+    }
+    s.restart(hooks)
+}
+
+/// Whether what shows is the text itself in colours, so that more text can follow it.
+priv fn CodeState.can_join(s: CodeState) -> bool {
+    s.more.shown == CodeShown.Styled && !s.more.hidden && s.more.draw_unstyled && !s.more.rewritten && s.more.sources.len() == 0
+        && (!s.more.conceal || s.more.highlights.len() == 0 || !hides_text(s.more.highlights))
+}
+
+priv fn hides_text(highlights: [CodeHighlight]) -> bool {
+    for i in 0..highlights.len() {
+        if highlights[i].meta.conceal is .Some(_) || highlights[i].group == "conceal" || highlights[i].group.starts_with("conceal.") { return true }
+    }
+    false
+}
+
+/// Shows the same text again after a change of its looks.
+fn CodeState.restyle(mut s: CodeState, hooks: CodeHooks) {
+    if s.content.len() == 0 || s.filetype.len() == 0 {
+        s.show_raw()
+    } else if s.more.answered {
+        s.style_text(hooks)
+    } else if s.more.waiting {
+        if s.more.shown != CodeShown.Styled { s.show_raw() }
+    } else {
+        s.more.mark = .None
+        s.lex(hooks)
+    }
+}
+
+/// Wraps the text to a width, as often as it changes.
+fn CodeState.wrap_to(mut s: CodeState, width: i32) {
+    if s.cache.width == width { return }
+    s.cache.wrap(s.runs, width, s.wrap)
+    if s.more.sources.len() == 0 { return }
+    for line in mut s.cache.lines {
+        if line.source >= 0 && line.source.to_u64() < s.more.sources.len() { line.source = s.more.sources[line.source.to_u64()] }
+    }
+}
+
+/// The columns of a code's own line numbers.
+fn code_gutter(s: CodeState) -> i32 {
+    if !s.line_numbers { return 0 }
+    let n = s.more.sources.len()
+    gutter_width(if n > 0 { std.num.max(s.more.sources[n - 1], 0).to_u64() + 1 } else { line_count(s.runs) })
+}
+
+/// Draws the tab mark at a cell that a tab begins on.
+fn mark_tab(mut b: Buffer, x: i32, y: i32, mark: str, color: Option<Rgba>) {
+    if !b.scissor().contains(x, y) { return }
+    let cell = b.get(x.to_u32(), y.to_u32())
+    let _ = b.draw_text(x, y, mark, color ?? cell.fg, TRANSPARENT, cell.attrs)
+}
+
+/// The source line of each line that is left once `highlights` hide whole lines; empty when none goes.
+fn concealed_line_sources(content: str, highlights: [CodeHighlight]) -> Vec<i32> {
+    let ranges: Vec<(u64, u64)> = []
+    for i in 0..highlights.len() {
+        if !highlights[i].meta.conceal_lines { continue }
+        let empty = if highlights[i].meta.conceal is .Some(text) { text.len() == 0 } else { highlights[i].group == "conceal" || highlights[i].group.starts_with("conceal.") }
+        if empty { ranges.push((highlights[i].start, highlights[i].end)) }
+    }
+    if ranges.len() == 0 || content.len() == 0 { return [] }
+    ranges.sort_by { a, b => a.0.cmp(b.0) }
+    let merged: Vec<(u64, u64)> = []
+    for r in ranges {
+        let n = merged.len()
+        if n > 0 && r.0 <= merged[n - 1].1 { merged[n - 1].1 = std.num.max(merged[n - 1].1, r.1) } else { merged.push(r) }
+    }
+
+    let out: Vec<i32> = []
+    let source: i32 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    let inked = false
+    while start <= content.len() {
+        let newline = (try content.find_from("\n", start)).ok()
+        let end = newline ?? content.len()
+        while at < merged.len() && merged[at].1 <= start { at += 1 }
+        let whole = at < merged.len() && end > start && merged[at].0 <= start && merged[at].1 >= end
+        let broken = newline is .Some(_) && at < merged.len() && merged[at].0 <= end && merged[at].1 >= end
+        if !whole || !broken {
+            let ink = end > start && !whole
+            if ink || newline is .Some(_) || !whole {
+                // Until some of its text shows, a line may still stand for a later one.
+                if out.len() == 0 { out.push(source) } else if !inked { out[out.len() - 1] = source }
+                if ink { inked = true }
+            }
+            if newline is .Some(_) && !broken {
+                out.push(source + 1)
+                inked = false
+            }
+        }
+        source += 1
+        let .Some(n) = newline else { break }
+        start = n + 1
+    }
+    for i in 0..out.len() { if out[i] != i.to_i32() { return out } }
+    []
+}
+
+/// Lays line highlights over runs, cutting those they start or end in.
+priv fn marked_runs(runs: [Run], marks: [(i64, LineHighlight)]) -> Vec<Run> {
+    let order: Vec<u64> = []
+    for i in 0..marks.len() { order.push(i) }
+    order.sort_by { a, b => marks[a].1.priority.cmp(marks[b].1.priority) }
+    let out: Vec<Run> = []
+    let line: i64 = 0
+    let col: i32 = 0
+    for r in runs {
+        if r.text == "\n" {
+            out.push(r.clone())
+            line += 1
+            col = 0
+            continue
+        }
+        let at: u64 = 0
+        let text: str = r.text.clone()
+        while at < text.len() {
+            // A piece runs to the next column where a mark starts or ends.
+            let look = Run { text: "", fg: r.fg, bg: r.bg, attrs: r.attrs, link: r.link.clone() }
+            let stop = std.i32.MAX
+            for k in order {
+                let m = marks[k].clone()
+                if m.0 != line || m.1.end <= m.1.start { continue }
+                if m.1.start > col { stop = std.num.min(stop, m.1.start) } else if m.1.end > col {
+                    stop = std.num.min(stop, m.1.end)
+                    look.fg = color_or(m.1.fg, look.fg)
+                    look.bg = color_or(m.1.bg, look.bg)
+                    look.attrs |= m.1.attributes
+                }
+            }
+            let from = at
+            while at < text.len() && col < stop {
+                let end = text.cluster_at(at).end
+                col += text_cluster_width(text[at..end].clone())
+                at = end
+            }
+            look.text = text[from..at].clone()
+            out.push(move look)
+        }
+    }
+    out
+}
+
+/// Has code with this highlighter's number wait for its answers from now on, in place of Blood's lexer. Code that
+/// is there already asks too.
+pub fn Ui.connect_highlighter(mut ui: Ui, number: u32 = 0) {
+    if ui.highlighting.has(number) { return }
+    ui.highlighting.connected.push(number)
+    ui.restart_code(number)
+}
+
+/// Gives the code of a highlighter back to Blood's lexer.
+pub fn Ui.disconnect_highlighter(mut ui: Ui, number: u32 = 0) {
+    if !ui.highlighting.has(number) { return }
+    ui.highlighting.connected.retain { n => n != number }
+    ui.restart_code(number)
+}
+
+/// Asks for all the highlights of a highlighter again, as after it got new parsers.
+pub fn Ui.restart_code(mut ui: Ui, number: u32 = 0) {
+    ui.touch()
+    for i in 0..ui.nodes.len() {
+        if !(ui.nodes[i].widget is .Code(_)) { continue }
+        let hooks = ui.code_hooks(i)
+        let asks = false
+        ui.with_code(i) { s =>
+            if s.more.highlighter == number {
+                s.more.mark = .None
+                asks = s.restart(hooks)
+            }
+        }
+        if asks {
+            let id = id_of(ui, i)
+            ui.highlighting.waiting.push(id)
+        }
+    }
+}
+
+/// Whether any code waits for this highlighter.
+pub fn Ui.has_highlight_requests(ui: Ui) -> bool { ui.highlighting.waiting.len() > 0 }
+
+/// The code that waits for a highlighter, each text once.
+pub fn Ui.take_highlight_requests(mut ui: Ui, number: u32 = 0) -> Vec<HighlightRequest> {
+    let out: Vec<HighlightRequest> = []
+    if ui.highlighting.waiting.len() == 0 { return out }
+    let waiting = std.mem.replace(mut ui.highlighting.waiting, [])
+    for id in waiting {
+        let .Some(i) = ui.slot(id) else { continue }
+        let other = false
+        ui.with_code(i) { s =>
+            if s.more.highlighter != number {
+                other = true
+            } else if s.more.waiting && !s.more.asked {
+                s.more.asked = true
+                out.push(HighlightRequest { node: id, version: s.more.version, content: s.content.clone(), filetype: s.filetype.clone(), streaming: s.more.streaming })
+            }
+        }
+        if other { ui.highlighting.waiting.push(id) }
+    }
+    out
+}
+
+/// Shows what a highlighter found. Returns false, changing nothing, when the code has another text by now.
+pub fn Ui.answer_highlight(mut ui: Ui, node: NodeId, version: u64, answer: HighlightAnswer) -> bool {
+    let .Some(i) = ui.slot(node) else { return false }
+    let taken = false
+    let hooks = ui.code_hooks(i)
+    ui.with_code(i) { s =>
+        if !s.more.waiting || s.more.version != version { return }
+        taken = true
+        s.more.waiting = false
+        s.more.asked = false
+        if !answer.has_parser {
+            s.more.mark = .None
+            s.lex(hooks)
+            return
+        }
+        // Text that `on_chunks` has not seen never shows: a failure keeps what there is.
+        if answer.error.len() > 0 {
+            if hooks.on_chunks is .Some(_) && s.more.shown != CodeShown.Raw { return }
+            if hooks.on_chunks is .None {
+                s.more.hidden = false
+                s.show_raw()
+                return
+            }
+        }
+        s.more.answered = true
+        s.more.highlights = answer.highlights.clone()
+        s.style_text(hooks)
+    }
+    if taken { ui.touch() }
+    taken
+}
+
+/// Whether code waits for its highlights.
+pub fn Ui.is_highlighting(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    if ui.nodes[i].widget is .Code(s) { s.more.waiting } else { false }
+}
+
+/// Changes how code looks, and asks for no new highlights.
+@inline
+priv fn Ui.change_code(mut ui: Ui, id: NodeId, change: (mut CodeState) -> ()) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let hooks = ui.code_hooks(i)
+    ui.with_code(i) { s =>
+        change(mut s)
+        s.restyle(hooks)
+    }
+}
+
+pub fn Ui.set_syntax_style(mut ui: Ui, id: NodeId, style: SyntaxStyle) {
+    ui.change_code(id) { s => { s.more.style = .Some(style.clone()) } }
+}
+
+/// The style a `Code` was given.
+pub fn Ui.syntax_style(ui: Ui, id: NodeId) -> Option<SyntaxStyle> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    if ui.nodes[i].widget is .Code(s) { s.more.style.clone() } else { .None }
+}
+
+/// Shows or hides what a highlighter's `conceal` marks.
+pub fn Ui.set_code_conceal(mut ui: Ui, id: NodeId, conceal: bool) {
+    ui.change_code(id) { s => { s.more.conceal = conceal } }
+}
+
+pub fn Ui.set_base_highlight(mut ui: Ui, id: NodeId, group: str) {
+    ui.change_code(id) { s => { s.more.base = group.clone() } }
+}
+
+pub fn Ui.set_on_highlight(mut ui: Ui, id: NodeId, hook: Option<fn(move Vec<CodeHighlight>, CodeContext, u64) -> Vec<CodeHighlight>>, context: u64 = 0) {
+    let .Some(i) = ui.slot(id) else { return }
+    let hooks = ui.code_hooks(i)
+    hooks.on_highlight = hook
+    hooks.context = context
+    ui.keep_code_hooks(id, hooks)
+    ui.change_code(id) { _ => {} }
+}
+
+pub fn Ui.set_on_chunks(mut ui: Ui, id: NodeId, hook: Option<fn(move Vec<TextChunk>, CodeContext, u64) -> Vec<TextChunk>>, context: u64 = 0) {
+    let .Some(i) = ui.slot(id) else { return }
+    let hooks = ui.code_hooks(i)
+    hooks.on_chunks = hook
+    hooks.context = context
+    ui.keep_code_hooks(id, hooks)
+    ui.change_code(id) { _ => {} }
+}
+
+/// What shows while highlights are on their way.
+pub fn Ui.set_initial_styled_text(mut ui: Ui, id: NodeId, spans: [Span]) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s =>
+        s.more.initial = spans.to_vec()
+        if s.more.waiting && s.more.draw_unstyled && (s.more.shown != CodeShown.Styled || s.more.streaming) { s.show_raw() }
+    }
+}
+
+/// Whether the text shows before its highlights come.
+pub fn Ui.set_draw_unstyled_text(mut ui: Ui, id: NodeId, draw: bool) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s =>
+        if s.more.draw_unstyled == draw { return }
+        s.more.draw_unstyled = draw
+        if !s.more.waiting { return }
+        if draw { s.more.hidden = false } else if s.more.shown != CodeShown.Styled { s.more.hidden = true }
+        if s.more.shown != CodeShown.Styled { s.show_raw() }
+    }
+}
+
+/// Whether more text is to come.
+pub fn Ui.set_code_streaming(mut ui: Ui, id: NodeId, streaming: bool) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s => { s.more.streaming = streaming } }
+}
+
+/// Which highlighter a `Code` asks.
+pub fn Ui.set_highlighter(mut ui: Ui, id: NodeId, number: u32) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let hooks = ui.code_hooks(i)
+    hooks.connected = ui.highlighting.has(number)
+    let asks = false
+    ui.with_code(i) { s =>
+        if s.more.highlighter == number { return }
+        s.more.highlighter = number
+        s.more.mark = .None
+        asks = s.restart(hooks)
+    }
+    if asks { ui.highlighting.waiting.push(id) }
+}
+
+pub fn Ui.set_code_align(mut ui: Ui, id: NodeId, align: TextAlign) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s => { s.more.align = align } }
+}
+
+/// Marks where tabs begin with a character, in the text's colour unless `color` is set.
+pub fn Ui.set_tab_indicator(mut ui: Ui, id: NodeId, mark: str, color: str = "") {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.with_code(i) { s =>
+        s.more.tab_mark = mark.clone()
+        s.more.tab_color = color_opt(color)
+    }
+}
+
+/// A `Code`'s text, with nothing hidden.
+pub fn Ui.code_content(ui: Ui, id: NodeId) -> str {
+    let .Some(i) = ui.slot(id) else { return "" }
+    if ui.nodes[i].widget is .Code(s) { s.content.clone() } else { "" }
+}
+
+/// The styled stretches of a line that shows, counted from 0.
+pub fn Ui.line_highlights(ui: Ui, id: NodeId, line: i64) -> Vec<LineHighlight> {
+    let out: Vec<LineHighlight> = []
+    let .Some(i) = ui.slot(id) else { return out }
+    let .Code(s) = ui.nodes[i].widget else { return out }
+    let at: i64 = 0
+    let col: i32 = 0
+    for r in s.runs {
+        if r.text == "\n" {
+            if at == line { break }
+            at += 1
+            col = 0
+            continue
+        }
+        if at != line { continue }
+        let width: i32 = 0
+        let k: u64 = 0
+        while k < r.text.len() {
+            let end = r.text.cluster_at(k).end
+            width += text_cluster_width(r.text[k..end].clone())
+            k = end
+        }
+        if r.fg != s.plain || r.bg != TRANSPARENT || r.attrs != s.more.attributes {
+            out.push(LineHighlight { start: col, end: col + width, fg: color_text(.Some(r.fg)), bg: if r.bg == TRANSPARENT { "" } else { color_text(.Some(r.bg)) }, attributes: r.attrs })
+        }
+        col += width
+    }
+    out
+}
+
+/// Highlights part of a line that shows, over its syntax, until it is cleared. It stays at its line and columns when
+/// the text changes.
+pub fn Ui.add_line_highlight(mut ui: Ui, id: NodeId, line: i64, highlight: LineHighlight) {
+    ui.change_code(id) { s => s.more.marks.push((line, highlight.clone())) }
+}
+
+/// Clears the highlights that `add_line_highlight` put on a line, or on every line.
+pub fn Ui.clear_line_highlights(mut ui: Ui, id: NodeId, line: Option<i64> = .None) {
+    ui.change_code(id) { s => s.more.marks.retain { m => if line is .Some(n) { m.0 != n } else { false } } }
+}
+
+/// Clears the highlights with a tag.
+pub fn Ui.remove_line_highlights(mut ui: Ui, id: NodeId, tag: u32) {
+    ui.change_code(id) { s => s.more.marks.retain { m => m.1.tag != tag } }
+}
+
+/// `detect_links` as a `Code`'s `on_chunks`.
+pub fn link_chunks(move chunks: Vec<TextChunk>, context: CodeContext, _token: u64) -> Vec<TextChunk> {
+    detect_links(move chunks, context.content, context.highlights, context.source_ranges, .Some(context.syntax_style.clone()))
+}

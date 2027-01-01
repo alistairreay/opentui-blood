@@ -26,7 +26,7 @@ fn print_median(mut out: std.bytes.Bytes, name: str, mut times: Vec<u64>) {
 }
 
 fn bench_view(mut ui: opentui.Ui, streaming: bool) -> markdown.Markdown {
-    let style = markdown.SyntaxStyle.new()
+    let style = opentui.SyntaxStyle.new()
     style.set("markup.strong", .{ attributes: opentui.BOLD })
     style.set("markup.raw", .{ fg: "#f0c674" })
     style.set("conceal", .{ fg: "#808080" })

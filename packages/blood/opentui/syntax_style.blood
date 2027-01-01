@@ -1,0 +1,164 @@
+/// The styles that code, diffs and Markdown draw with, by scope name (`syntax-style.ts`).
+namespace opentui
+
+/// How one scope looks. Empty colours, and attributes in neither set, let the style under it show.
+pub struct ScopeStyle {
+    pub fg: str = ""
+    pub bg: str = ""
+    /// Attributes it turns on, such as `BOLD`.
+    pub attributes: u16 = 0
+    /// Attributes it turns off.
+    pub without: u16 = 0
+}
+
+/// Whether the style says nothing at all.
+pub fn ScopeStyle.is_empty(s: ScopeStyle) -> bool { s.fg.len() == 0 && s.bg.len() == 0 && (s.attributes | s.without) == 0 }
+
+/// Lays `over` on this style: what `over` leaves out stays.
+pub fn ScopeStyle.add(mut under: ScopeStyle, over: ScopeStyle) {
+    if over.fg.len() > 0 { under.fg = over.fg.clone() }
+    if over.bg.len() > 0 { under.bg = over.bg.clone() }
+    under.attributes = (under.attributes & ~over.without) | over.attributes
+    under.without = (under.without & ~over.attributes) | over.without
+}
+
+/// One rule of a theme: a style, and the scopes that get it.
+pub struct ThemeRule {
+    pub scope: Vec<str>
+    pub style: ScopeStyle
+}
+
+/// Named styles such as `"markup.heading.1"`, `"markup.strong"` or `"keyword"`. A name without a style
+/// takes the one of its first part (`"markup"`).
+pub struct SyntaxStyle {
+    styles: Map<str, ScopeStyle> = Map.new<str, ScopeStyle>()
+}
+
+pub fn SyntaxStyle.new() -> SyntaxStyle { SyntaxStyle {} }
+
+/// A style per scope from a theme's rules. Later rules replace earlier ones for the same scope.
+pub fn SyntaxStyle.from_theme(theme: [ThemeRule]) -> SyntaxStyle {
+    let s = SyntaxStyle {}
+    for rule in theme { for scope in rule.scope { s.set(scope, rule.style) } }
+    s
+}
+
+/// Pairs of a scope and its style.
+pub fn SyntaxStyle.from_styles(styles: [(str, ScopeStyle)]) -> SyntaxStyle {
+    let s = SyntaxStyle {}
+    for entry in styles { s.set(entry.0, entry.1) }
+    s
+}
+
+/// The "GitHub Dark" theme of OpenTUI's Markdown demo, for a dark background.
+pub fn SyntaxStyle.dark() -> SyntaxStyle {
+    let s = SyntaxStyle {}
+    for entry in [
+        ("keyword", "#ff7b72", BOLD),
+        ("string", "#a5d6ff", 0u16),
+        ("comment", "#8b949e", ITALIC),
+        ("number", "#79c0ff", 0u16),
+        ("function", "#d2a8ff", 0u16),
+        ("type", "#ffa657", 0u16),
+        ("operator", "#ff7b72", 0u16),
+        ("variable", "#e6edf3", 0u16),
+        ("property", "#79c0ff", 0u16),
+        ("punctuation", "#c9d1d9", 0u16),
+        ("markup.heading", "#58a6ff", BOLD),
+        ("markup.heading.1", "#00ff88", BOLD | ITALIC | UNDERLINE),
+        ("markup.heading.2", "#00d7ff", BOLD),
+        ("markup.heading.3", "#ff69b4", 0u16),
+        ("markup.strong", "#f0f6fc", BOLD),
+        ("markup.italic", "#f0f6fc", ITALIC),
+        ("markup.list", "#ff7b72", 0u16),
+        ("markup.quote", "#8b949e", ITALIC),
+        ("markup.link", "#58a6ff", UNDERLINE),
+        ("markup.link.label", "#a5d6ff", UNDERLINE),
+        ("markup.link.url", "#58a6ff", UNDERLINE),
+        ("diff.plus", "#3fb950", 0u16),
+        ("diff.minus", "#f85149", 0u16),
+        ("conceal", "#6e7681", 0u16),
+        ("default", "#e6edf3", 0u16),
+    ] {
+        s.set(entry.0, ScopeStyle { fg: entry.1.clone(), attributes: entry.2 })
+    }
+    s.set("markup.raw", ScopeStyle { fg: "#a5d6ff", bg: "#161b22" })
+    s
+}
+
+/// Gives scope `name` a style, in place of the one it had.
+pub fn SyntaxStyle.set(mut s: SyntaxStyle, name: str, style: ScopeStyle) { s.styles.insert(name.clone(), style.clone()) }
+
+/// The style of `name`, or of its first part.
+pub fn SyntaxStyle.get(s: SyntaxStyle, name: str) -> Option<ScopeStyle> {
+    let found = s.styles.lookup(name)
+    if found is .None && (try name.find(".")).ok() is .Some(dot) { found = s.styles.lookup(name[0..dot]) }
+    // Struck text is struck through unless its style says otherwise.
+    if name == "markup.strikethrough" {
+        let over: u16 = if found is .Some(f) { f.attributes | f.without } else { 0 }
+        if (over & STRIKETHROUGH) == 0 {
+            let style = found ?? s.styles.lookup("default") ?? ScopeStyle {}
+            style.attributes |= STRIKETHROUGH
+            return .Some(move style)
+        }
+    }
+    found
+}
+
+/// The styles of `names` laid over each other, later ones on top. Names without a style are skipped.
+pub fn SyntaxStyle.merge_styles(s: SyntaxStyle, names: [str]) -> ScopeStyle {
+    let out = ScopeStyle {}
+    for name in names { if s.get(name) is .Some(style) { out.add(style) } }
+    out
+}
+
+/// The names with a style of their own, in the order they were given.
+pub fn SyntaxStyle.names(s: SyntaxStyle) -> Vec<str> { s.styles.keys_view().to_vec() }
+
+/// Every name and its style, in the order they were given.
+pub fn SyntaxStyle.all(s: SyntaxStyle) -> Vec<(str, ScopeStyle)> { s.styles.entries() }
+
+pub fn SyntaxStyle.count(s: SyntaxStyle) -> u64 { s.styles.len() }
+
+/// Whether `name` has a style of its own, not its first part's.
+pub fn SyntaxStyle.has(s: SyntaxStyle, name: str) -> bool { s.styles.contains(name) }
+
+/// The text colour of `name`, or nothing.
+pub fn SyntaxStyle.fg_of(s: SyntaxStyle, name: str) -> str {
+    if s.get(name) is .Some(f) { f.fg.clone() } else { "" }
+}
+
+/// The scope each kind of token of Blood's `syntax` lexer stands for; empty for plain text.
+fn tone_scope(tone: syntax.Tone) -> str {
+    match tone {
+        .Keyword => "keyword",
+        .StringLit => "string",
+        .Comment => "comment",
+        .Number => "number",
+        .Constant => "constant",
+        .Type => "type",
+        .Function => "function",
+        .Property => "property",
+        .Parameter => "variable.parameter",
+        .Variable => "variable",
+        .Operator => "operator",
+        .Punctuation => "punctuation",
+        .Addition => "diff.plus",
+        .Deletion => "diff.minus",
+        .Info | .Plain | .Space => "",
+    }
+}
+
+/// The code scopes as a theme for code that Blood's `syntax` lexer reads.
+pub fn SyntaxStyle.code_theme(s: SyntaxStyle) -> Vec<ToneStyle> {
+    let out: Vec<ToneStyle> = []
+    for tone in [
+        syntax.Tone.Keyword, syntax.Tone.StringLit, syntax.Tone.Comment, syntax.Tone.Number, syntax.Tone.Constant, syntax.Tone.Type,
+        syntax.Tone.Function, syntax.Tone.Property, syntax.Tone.Parameter, syntax.Tone.Variable, syntax.Tone.Operator,
+        syntax.Tone.Punctuation, syntax.Tone.Addition, syntax.Tone.Deletion,
+    ] {
+        let style = s.get(tone_scope(tone)) ?? ScopeStyle {}
+        out.push(ToneStyle { tone, fg: style.fg.clone(), attrs: style.attributes })
+    }
+    out
+}

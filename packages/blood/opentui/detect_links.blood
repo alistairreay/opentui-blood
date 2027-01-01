@@ -1,0 +1,234 @@
+/// Links in highlighted text: Markdown's link targets and labels, and bare URLs (`lib/detect-links.ts`).
+namespace opentui
+
+/// A link target without the backslashes that Markdown lets stand before punctuation.
+pub fn normalize_markdown_link_target(destination: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 1 < destination.len() {
+        let c = destination.byte(at + 1)
+        let mark = (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+        if destination.byte(at) != '\\' || !mark {
+            at += 1
+            continue
+        }
+        out.push(destination[from..at])
+        from = at + 1
+        at += 2
+    }
+    out.push(destination[from..])
+    out
+}
+
+@derive(Copy)
+priv struct Linked {
+    start: u64
+    end: u64
+    /// Where its URL is in `urls`.
+    url: u64
+    label: bool = false
+    bare: bool = false
+}
+
+/// The bytes of the white space at `at`, or 0.
+priv fn space_bytes(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b < 0x80 { return if b == ' ' || (b >= 9 && b <= 13) { 1 } else { 0 } }
+    let d = std.text.decode_char(s, at)
+    let c: u32 = d.c
+    let space = c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+    if space { if c < 0x800 { 2 } else { 3 } } else { 0 }
+}
+
+priv fn is_url_scope(group: str) -> bool { group == "markup.link.url" || group == "string.special.url" }
+
+/// The end of `http://` or `https://` at `at`, in any case, or 0.
+priv fn url_prefix(s: str, at: u64) -> u64 {
+    if s.byte(at) != 'h' && s.byte(at) != 'H' { return 0 }
+    for name in ["https://", "http://"] {
+        if at + name.len() <= s.len() && s.is_char_boundary(at + name.len()) && s[at..at + name.len()].eq_ignore_ascii_case(name) { return at + name.len() }
+    }
+    0
+}
+
+/// The URLs in `s` as they stand, with whatever punctuation follows them.
+priv fn bare_urls(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let from = url_prefix(s, at)
+        let end = from
+        while from > 0 && end < s.len() {
+            let c = s.byte(end)
+            if c == '<' || c == '>' || c == '"' || c == '`' || space_bytes(s, end) > 0 { break }
+            end += 1
+            while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        }
+        if from > 0 && end > from {
+            out.push((at, end))
+            at = end
+        } else {
+            at += 1
+            while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+        }
+    }
+    out
+}
+
+/// The whole markers, such as `**`, that a highlighter hides: where each ends, and where it starts.
+priv fn hidden_markers(content: str, highlights: [CodeHighlight]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..highlights.len() {
+        if highlights[i].group != "conceal" || highlights[i].end <= highlights[i].start || highlights[i].end > content.len() { continue }
+        if !(highlights[i].meta.conceal is .Some(text) && text.len() == 0) { continue }
+        let markers = true
+        for k in highlights[i].start..highlights[i].end { if content.byte(k) != '*' && content.byte(k) != '_' && content.byte(k) != '~' { markers = false } }
+        if markers { out.insert(highlights[i].end, highlights[i].start) }
+    }
+    out
+}
+
+/// A URL without the punctuation that ends the sentence around it: its end.
+priv fn trimmed_url(content: str, start: u64, end: u64, markers: Map<u64, u64>) -> u64 {
+    let opened: u64 = 0
+    let closed: u64 = 0
+    for k in start..end {
+        if content.byte(k) == '(' { opened += 1 }
+        if content.byte(k) == ')' { closed += 1 }
+    }
+    let to = end
+    while to > start {
+        if markers.lookup(to) is .Some(from) && from >= start {
+            to = from
+            continue
+        }
+        let last = content.byte(to - 1)
+        if last == ')' && closed > opened {
+            closed -= 1
+        } else if !(last == '.' || last == ',' || last == '!' || last == '?' || last == ';' || last == ':' || last == ']' || last == '}' || last == '\'') {
+            break
+        }
+        to -= 1
+    }
+    to
+}
+
+priv fn sort_linked(mut ranges: Vec<Linked>) {
+    ranges.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else if a.end != b.end { b.end.cmp(a.end) } else if a.label == b.label { .Equal } else if a.label { .Less } else { .Greater } }
+}
+
+/// Links the chunks of `content` that show a URL, or the label of a Markdown link. Use it as a `Code`'s
+/// `on_chunks`. Without `ranges`, each chunk is looked for in `content` after the one before it. With a `style`,
+/// URLs that no highlight covers look like `markup.link.label`.
+pub fn detect_links(move chunks: Vec<TextChunk>, content: str, highlights: [CodeHighlight], ranges: [(u64, u64)] = [], style: Option<SyntaxStyle> = .None) -> Vec<TextChunk> {
+    let urls: Vec<str> = []
+    let found: Vec<Linked> = []
+    let raw: Vec<(u64, u64)> = []
+    let labels: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..highlights.len() {
+        let start = highlights[i].start
+        let end = std.num.min(highlights[i].end, content.len())
+        if highlights[i].group == "markup.raw" || highlights[i].group.starts_with("markup.raw.") { raw.push((start, highlights[i].end)) }
+        if highlights[i].group == "markup.link.label" {
+            let before = labels.lookup(highlights[i].end)
+            if before is .None || (before is .Some(b) && start < b) { labels.insert(highlights[i].end, start) }
+        }
+        if !is_url_scope(highlights[i].group) || start >= end { continue }
+        urls.push(content[start..end].clone())
+        found.push(Linked { start, end: highlights[i].end, url: urls.len() - 1 })
+    }
+    let bare = bare_urls(content)
+    if bare.len() == 0 && found.len() == 0 { return chunks }
+
+    for i in 0..found.len() {
+        let at = found[i].start
+        if at > 0 && content.byte(at - 1) == '<' { at -= 1 }
+        while at > 0 {
+            let from = at - 1
+            while !content.is_char_boundary(from) { from -= 1 }
+            if space_bytes(content, from) == 0 { break }
+            at = from
+        }
+        if at < 2 || content.byte(at - 1) != '(' || content.byte(at - 2) != ']' { continue }
+        let .Some(label) = labels.lookup(at - 2) else { continue }
+        urls[found[i].url] = normalize_markdown_link_target(urls[found[i].url])
+        found.push(Linked { start: label, end: at - 2, url: found[i].url, label: true })
+    }
+
+    if bare.len() > 0 {
+        let markers = hidden_markers(content, highlights)
+        raw.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+        found.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
+        let r: u64 = 0
+        let f: u64 = 0
+        for (start, stop) in bare {
+            let end = trimmed_url(content, start, stop, markers)
+            if end == start { continue }
+            while r < raw.len() && raw[r].1 <= start { r += 1 }
+            if r < raw.len() && raw[r].0 < end { continue }
+            while f < found.len() && found[f].end <= start { f += 1 }
+            if f < found.len() && found[f].start < end { continue }
+            urls.push(content[start..end].clone())
+            found.push(Linked { start, end, url: urls.len() - 1, bare: true })
+        }
+    }
+    if found.len() == 0 { return chunks }
+    sort_linked(mut found)
+
+    let look: Option<Look> = if style is .Some(s) { .Some(look_of(s.merge_styles(["markup.link.label"]))) } else { .None }
+    let out: Vec<TextChunk> = []
+    let position: u64 = 0
+    let next: u64 = 0
+    for index in 0..chunks.len() {
+        let chunk = chunks[index].clone()
+        if chunk.text.len() == 0 || chunk.link.len() > 0 {
+            out.push(move chunk)
+            continue
+        }
+        let start: u64 = 0
+        let end: u64 = 0
+        if index < ranges.len() {
+            start = ranges[index].0
+            end = ranges[index].1
+        } else if (try content.find_from(chunk.text, position)).ok() is .Some(at) {
+            start = at
+            end = at + chunk.text.len()
+        } else {
+            out.push(move chunk)
+            continue
+        }
+        position = std.num.min(end, content.len())
+        while next < found.len() && found[next].end <= start { next += 1 }
+        // Text that stands for other text is linked as a whole, as a label.
+        if start > position || content[start..position] != chunk.text {
+            if next < found.len() && found[next].label && found[next].start < end { chunk.link = urls[found[next].url].clone() }
+            out.push(move chunk)
+            continue
+        }
+        let at = start
+        while next < found.len() {
+            let range = found[next]
+            if range.end <= at {
+                next += 1
+                continue
+            }
+            if range.start >= end { break }
+            let from = std.num.max(at, range.start)
+            let to = std.num.min(end, range.end)
+            if from > at { out.push(TextChunk { text: chunk.text[at - start..from - start].clone(), ..chunk.clone() }) }
+            let linked = TextChunk { text: chunk.text[from - start..to - start].clone(), link: urls[range.url].clone(), ..chunk.clone() }
+            if range.bare && look is .Some(l) {
+                if l.fg is .Some(_) { linked.fg = l.fg }
+                if l.bg is .Some(_) { linked.bg = l.bg }
+                linked.attributes |= l.attributes
+            }
+            out.push(move linked)
+            at = to
+            if at == end { break }
+            next += 1
+        }
+        if at == start { out.push(move chunk) } else if at < end { out.push(TextChunk { text: chunk.text[at - start..].clone(), ..chunk.clone() }) }
+    }
+    out
+}

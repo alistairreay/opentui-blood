@@ -413,7 +413,7 @@ fn Ui.settle_lines(mut ui: Ui) -> bool {
     let relayout = false
     for i in panes {
         let r = ui.nodes[i].rect
-        ui.with_code(i) { s => s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap) }
+        ui.with_code(i) { s => s.wrap_to(text_columns(s, r.w)) }
     }
     for i in panes {
         let pair: Option<NodeId> = match ui.nodes[i].widget {
@@ -459,7 +459,7 @@ priv fn Ui.wrap_text(mut ui: Ui, i: u64) {
 
 /// The columns `total` leaves for text beside a code's own line numbers. Without any, nothing wraps.
 fn text_columns(s: CodeState, total: i32) -> i32 {
-    std.num.max(total - (if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }), 0)
+    std.num.max(total - code_gutter(s), 0)
 }
 
 /// Visual rows per source line.
@@ -491,7 +491,7 @@ priv fn pad_after(mut out: Vec<Line>, n: u64, own: [i32], other: [i32]) {
 }
 
 @inline
-priv fn Ui.with_code(mut ui: Ui, i: u64, change: (mut CodeState) -> ()) {
+fn Ui.with_code(mut ui: Ui, i: u64, change: (mut CodeState) -> ()) {
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Code(state) => {
@@ -517,7 +517,7 @@ priv fn Ui.recount(mut ui: Ui, i: u64) -> Vec<i32> {
     let counts: Vec<i32> = []
     ui.with_code(i) { s =>
         if s.cache.partner >= 0 { s.cache.width = -2 }
-        s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap)
+        s.wrap_to(text_columns(s, r.w))
         counts = row_counts(s.cache.lines)
     }
     counts
@@ -554,6 +554,8 @@ priv fn Ui.edit_code(mut ui: Ui, id: NodeId, change: (mut CodeState) -> ()) {
 pub fn Ui.set_code(mut ui: Ui, id: NodeId, filetype: Option<str> = .None, wrap_mode: Option<WrapMode> = .None, fg: Option<str> = .None) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
+    let hooks = ui.code_hooks(i)
+    let asks = false
     ui.with_code(i) { s =>
         if wrap_mode is .Some(mode) && mode != s.wrap {
             s.wrap = mode
@@ -563,11 +565,16 @@ pub fn Ui.set_code(mut ui: Ui, id: NodeId, filetype: Option<str> = .None, wrap_m
         let name: str = if filetype is .Some(f) { f.clone() } else { s.filetype.clone() }
         let plain = if fg is .Some(c) { color_or(c, tone_color(.Plain)) } else { s.plain }
         if name == s.filetype && plain == s.plain { return }
-        s.filetype = name
         s.plain = plain
-        s.runs = highlight(s.content, s.filetype, s.plain)
-        s.cache = WrapCache {}
+        if name == s.filetype {
+            s.restyle(hooks)
+            return
+        }
+        s.filetype = name
+        s.more.mark = .None
+        asks = s.restart(hooks)
     }
+    if asks { ui.highlighting.waiting.push(id) }
 }
 
 /// Shows two `Code`s side by side: a line that wraps in one gets blank rows in the other, and with

@@ -266,9 +266,6 @@ priv fn map_editor(e: Editor, width: i32, wrap: WrapMode) -> TextMap {
     m
 }
 
-/// The columns of line numbers beside a `Code`'s text.
-priv fn code_gutter(s: CodeState) -> i32 { if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 } }
-
 /// Where a node's text sits: inside a `Text`'s padding, and moved by a `Code`'s scrolling.
 priv fn Ui.text_area(ui: Ui, i: u64) -> Rect {
     let r = ui.nodes[i].rect
@@ -304,8 +301,8 @@ priv fn Ui.text_map(mut ui: Ui, i: u64) -> Option<TextMap> {
         .Code(state) => {
             let s = move state
             let room = text_columns(s, width)
-            s.cache.wrap(s.runs, room, s.wrap)
-            found = .Some(map_runs(s.runs, s.cache.lines, room, .Left, false))
+            s.wrap_to(room)
+            found = .Some(map_runs(s.runs, s.cache.lines, room, s.more.align, false))
             Widget.Code(move s)
         },
         .Editor(state) => {

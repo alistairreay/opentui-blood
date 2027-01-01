@@ -122,12 +122,12 @@ test "math is read when asked for" {
 }
 
 test "styles layer by scope" {
-    let style = SyntaxStyle.new()
+    let style = opentui.SyntaxStyle.new()
     style.set("markup.strong", .{ fg: "#ff0000", attributes: opentui.BOLD })
     style.set("markup.italic", .{ attributes: opentui.ITALIC })
-    let both = style.resolve(STRONG | EMPHASIS)
+    let both = resolve_scope(style, STRONG | EMPHASIS)
     assert both.fg == "#ff0000" && both.attributes == opentui.BOLD | opentui.ITALIC
-    assert style.resolve(STRUCK).attributes == opentui.STRIKETHROUGH
+    assert resolve_scope(style, STRUCK).attributes == opentui.STRIKETHROUGH
     style.set("markup", .{ fg: "#00ff00" })
-    assert style.resolve(RAW).fg == "#00ff00"
+    assert resolve_scope(style, RAW).fg == "#00ff00"
 }

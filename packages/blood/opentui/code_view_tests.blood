@@ -1,0 +1,216 @@
+namespace opentui
+
+priv fn hl(start: u64, end: u64, group: str) -> CodeHighlight { CodeHighlight { start, end, group: group.clone() } }
+
+priv fn hidden(start: u64, end: u64, shown: str = "", lines: bool = false) -> CodeHighlight {
+    CodeHighlight { start, end, group: "conceal", meta: .{ conceal: .Some(shown.clone()), conceal_lines: lines } }
+}
+
+priv fn shown(chunks: [TextChunk]) -> str {
+    let out = ""
+    for c in chunks { out.push("[${c.text}|${color_text(c.fg)}|${c.attributes}|${c.link}]") }
+    out
+}
+
+priv fn demo_style() -> SyntaxStyle {
+    SyntaxStyle.from_styles([
+        ("default", ScopeStyle { fg: "#ffffff" }), ("keyword", ScopeStyle { fg: "#ff0000", attributes: BOLD }),
+        ("keyword.soft", ScopeStyle { without: BOLD }), ("markup.link.label", ScopeStyle { fg: "#00ffff", attributes: UNDERLINE }),
+    ])
+}
+
+test "styles fall back to their first part, and merge" {
+    let s = SyntaxStyle.from_theme([
+        ThemeRule { scope: ["a", "b.c"], style: .{ fg: "red", attributes: BOLD } }, ThemeRule { scope: ["d"], style: .{ bg: "blue", without: BOLD } },
+    ])
+    assert s.names() == ["a", "b.c", "d"] && s.count() == 3 && s.has("b.c") && !s.has("b")
+    assert s.get("b") is .None && s.fg_of("a.x.y") == "red"
+    let m = s.merge_styles(["a", "nope", "d"])
+    assert m.fg == "red" && m.bg == "blue" && m.attributes == 0 && m.without == BOLD
+    assert (s.get("markup.strikethrough") ?? ScopeStyle {}).attributes == STRIKETHROUGH
+}
+
+test "the more specific highlight lies over the less specific one" {
+    let out = tree_sitter_to_text_chunks("let x y", [hl(0, 3, "keyword"), hl(0, 5, "keyword.soft"), hl(1, 2, "nothing")], demo_style())
+    assert shown(out.chunks) == "[l|#ff0000|0|][e|#ff0000|0|][t|#ff0000|0|][ x||0|][ y|#ffffff|0|]"
+    assert out.ranges == [(0, 1), (1, 2), (2, 3), (3, 5), (5, 7)]
+}
+
+test "hidden text goes, with the space or the line that went with it" {
+    let style = demo_style()
+    assert shown(tree_sitter_to_text_chunks("# T", [hidden(0, 1)], style).chunks) == "[T|#ffffff|0|]"
+    assert shown(tree_sitter_to_text_chunks("# T", [hidden(0, 1)], style, false).chunks) == "[#|#ffffff|0|][ T|#ffffff|0|]"
+    assert shown(tree_sitter_to_text_chunks("a](b", [hidden(1, 3, " ")], style).chunks) == "[a|#ffffff|0|][ |#ffffff|0|][b|#ffffff|0|]"
+    assert shown(tree_sitter_to_text_chunks("```\nx", [hidden(0, 3, "", true)], style).chunks) == "[x|#ffffff|0|]"
+}
+
+test "elements style the text in them" {
+    let tree = HastNode.Element { tag_name: "span", class_name: "keyword keyword.soft", children: [
+        HastNode.Text { value: "if" }, HastNode.Element { tag_name: "b", class_name: "", children: [HastNode.Text { value: "!" }] },
+    ] }
+    let spans = hast_to_styled_text(tree, demo_style())
+    assert spans.len() == 2 && spans[0].text == "if" && spans[0].fg == "#ff0000" && spans[0].attrs == 0 && spans[1].text == "!"
+    assert hast_to_styled_text(HastNode.Text { value: "x" }, demo_style())[0].fg == "#ffffff"
+}
+
+test "links are found in targets, labels and bare text" {
+    assert normalize_markdown_link_target("a\\_b\\\\c\\d") == "a_b\\c\\d"
+    let bare = "see https://e.x/a_(b)). or HTTP://f.g, `https://raw.x`"
+    let raw = (try bare.find("`")).ok() ?? 0
+    let chunks = detect_links([TextChunk { text: bare.clone() }], bare, [hl(raw, bare.len(), "markup.raw")], [], .Some(demo_style()))
+    assert shown(chunks) == "[see ||0|][https://e.x/a_(b)|#00ffff|8|https://e.x/a_(b)][). or ||0|][HTTP://f.g|#00ffff|8|HTTP://f.g][, `https://raw.x`||0|]"
+    let md = "[docs](/a\\_b)"
+    let linked = detect_links([TextChunk { text: "docs" }, TextChunk { text: " (" }, TextChunk { text: "/a\\_b" }], md, [hl(1, 5, "markup.link.label"), hl(7, 12, "markup.link.url")], [(1, 5), (5, 7), (7, 12)])
+    assert shown(linked) == "[docs||0|/a_b][ (||0|][/a\\_b||0|/a_b]"
+}
+
+priv fn code_rows(mut ui: Ui) -> str {
+    let out = ""
+    let lines = ui.capture_char_frame().split("\n")
+    for k in 0..lines.len() - 1 { out.push("${lines[k].trim_end()}|") }
+    out
+}
+
+test "code waits for its highlighter, and shows what it found" {
+    let ui = Ui.new(12, 3)
+    ui.connect_highlighter()
+    let id = ui.code(ui.root(), .{ content: "let x\n", filetype: "demo", syntax_style: .Some(demo_style()) })
+    assert ui.is_highlighting(id)
+    assert code_rows(mut ui) == "let x|||"
+    let asked = ui.take_highlight_requests()
+    assert asked.len() == 1 && asked[0].content == "let x\n" && asked[0].filetype == "demo"
+    assert ui.take_highlight_requests().len() == 0
+    ui.set_text(id, "let y")
+    assert !ui.answer_highlight(id, asked[0].version, .{ highlights: [hl(0, 3, "keyword")] })
+    let again = ui.take_highlight_requests()
+    assert ui.answer_highlight(id, again[0].version, .{ highlights: [hl(0, 3, "keyword")] })
+    ui.render()
+    assert !ui.is_highlighting(id) && ui.buffer.get(0, 0).fg == parse_color("#ff0000") && ui.buffer.get(0, 0).attrs == BOLD
+    assert ui.line_highlights(id, 0).len() == 2
+    // A new style needs no new answer.
+    ui.set_syntax_style(id, SyntaxStyle.from_styles([("keyword", ScopeStyle { fg: "#0000ff" })]))
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == parse_color("#0000ff") && !ui.has_highlight_requests()
+}
+
+test "a file type without a parser goes to the lexer" {
+    let ui = Ui.new(12, 1)
+    ui.connect_highlighter()
+    let id = ui.code(ui.root(), .{ content: "let x", filetype: "blood" })
+    let asked = ui.take_highlight_requests()
+    assert ui.answer_highlight(id, asked[0].version, .{ has_parser: false })
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == tone_color(.Keyword)
+    ui.disconnect_highlighter()
+    ui.set_text(id, "fn x")
+    ui.render()
+    assert !ui.is_highlighting(id) && ui.buffer.get(0, 0).fg == tone_color(.Keyword)
+}
+
+test "unstyled text can stay hidden, or a preview stand in for it" {
+    let ui = Ui.new(12, 2)
+    ui.connect_highlighter()
+    let id = ui.code(ui.root(), .{ content: "abc", filetype: "demo", draw_unstyled_text: false, streaming: true })
+    assert code_rows(mut ui) == "||"
+    let first = ui.take_highlight_requests()
+    let _ = ui.answer_highlight(id, first[0].version, .{ highlights: [hl(0, 1, "keyword")] })
+    assert code_rows(mut ui) == "abc||"
+    // While streaming, the old highlight stays until the next.
+    ui.set_text(id, "abcdef")
+    assert code_rows(mut ui) == "abc||"
+    ui.set_draw_unstyled_text(id, true)
+    let other = ui.code(ui.root(), .{ content: "x", filetype: "demo", initial_styled_text: [Span { text: "soon" }] })
+    assert code_rows(mut ui).contains("soon")
+    let asked = ui.take_highlight_requests()
+    for r in asked { let _ = ui.answer_highlight(r.node, r.version, .{ error: "broken" }) }
+    assert code_rows(mut ui) == "abcdef|x|"
+    assert !ui.is_highlighting(other)
+}
+
+test "text added while streaming joins the colours that are there" {
+    let ui = Ui.new(12, 1)
+    ui.connect_highlighter()
+    let id = ui.code(ui.root(), .{ content: "let", filetype: "demo", streaming: true, syntax_style: .Some(demo_style()) })
+    let first = ui.take_highlight_requests()
+    let _ = ui.answer_highlight(id, first[0].version, .{ highlights: [hl(0, 3, "keyword")] })
+    ui.set_text(id, "let it")
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == parse_color("#ff0000") && ui.buffer.get(4, 0).ch == 'i' && ui.is_highlighting(id)
+}
+
+test "the lexer reads only the lines that are new" {
+    let whole = Ui.new(30, 8)
+    let pieces = Ui.new(30, 8)
+    let text = "let a = \"x\"\r\n// note\nlet b = `t\nu` + 1\nfn f() {}"
+    let _ = whole.code(whole.root(), .{ content: text.clone(), filetype: "ts" })
+    let id = pieces.code(pieces.root(), .{ filetype: "ts" })
+    for n in 1..text.len() + 1 { pieces.set_text(id, text[..n].clone()) }
+    whole.render()
+    pieces.render()
+    for y in 0..8u32 { for x in 0..30u32 { assert whole.buffer.get(x, y) == pieces.buffer.get(x, y) } }
+}
+
+test "hidden lines keep the numbers of the others" {
+    let text = "```\na\n\n```\nb"
+    assert concealed_line_sources(text, [hidden(0, 3, "", true), hidden(7, 10, "", true)]) == [1, 2, 4]
+    assert concealed_line_sources("a\nb", [hidden(0, 1)]) == []
+    let ui = Ui.new(12, 5)
+    ui.connect_highlighter()
+    let side = ui.line_numbers(ui.root(), .{})
+    let id = ui.code(side, .{ content: text, filetype: "demo" })
+    let asked = ui.take_highlight_requests()
+    let _ = ui.answer_highlight(id, asked[0].version, .{ highlights: [hidden(0, 3, "", true), hidden(7, 10, "", true)] })
+    assert code_rows(mut ui) == " 2 a| 3| 5 b|||"
+    assert ui.line_sources(id) == [1, 2, 4]
+    ui.set_code_conceal(id, false)
+    assert code_rows(mut ui) == " 1 ```| 2 a| 3| 4 ```| 5 b|"
+}
+
+priv fn loud(move found: Vec<CodeHighlight>, context: CodeContext, token: u64) -> Vec<CodeHighlight> {
+    let out = found.clone()
+    out.push(CodeHighlight { start: 0, end: std.num.min(token, context.content.len()), group: "keyword" })
+    out
+}
+
+priv fn upper(move chunks: Vec<TextChunk>, context: CodeContext, _token: u64) -> Vec<TextChunk> {
+    let out: Vec<TextChunk> = []
+    for c in chunks { out.push(TextChunk { text: std.text.ascii_upper_str(c.text), ..c.clone() }) }
+    if context.source_ranges.len() != chunks.len() { out.push(TextChunk { text: "?" }) }
+    out
+}
+
+test "hooks change highlights and chunks, with the lexer too" {
+    let ui = Ui.new(12, 2)
+    let id = ui.code(ui.root(), .{ content: "ab cd", filetype: "text", on_highlight: .Some(loud), hook_context: 2, syntax_style: .Some(demo_style()) })
+    ui.render()
+    assert ui.buffer.get(1, 0).fg == parse_color("#ff0000") && ui.buffer.get(3, 0).fg == WHITE
+    ui.set_on_chunks(id, .Some(upper), 1)
+    assert code_rows(mut ui) == "AB CD||"
+    ui.set_on_chunks(id, .None)
+    ui.set_on_highlight(id, .None)
+    ui.set_base_highlight(id, "keyword")
+    ui.render()
+    assert ui.buffer.get(4, 0).fg == parse_color("#ff0000")
+    let linked = ui.code(ui.root(), .{ content: "https://e.x", filetype: "text", on_chunks: .Some(link_chunks) })
+    ui.render()
+    assert ui.buffer.link_of(ui.buffer.get(3, 1)) == "https://e.x" && ui.code_content(linked) == "https://e.x"
+}
+
+test "alignment, tab marks and line highlights" {
+    let ui = Ui.new(8, 2)
+    let id = ui.code(ui.root(), .{ content: "\tab\nc", text_align: .Right, tab_indicator: "\u{2192}", tab_indicator_color: "#00ff00", layout: .{ width: percent(100.0) } })
+    assert code_rows(mut ui) == "    \u{2192} ab|       c|"
+    assert ui.buffer.get(4, 0).fg == parse_color("#00ff00")
+    ui.set_code_align(id, .Left)
+    ui.set_tab_indicator(id, "")
+    ui.add_line_highlight(id, 0, .{ start: 2, end: 3, bg: "#111111", tag: 7 })
+    ui.add_line_highlight(id, 0, .{ start: 0, end: 4, bg: "#222222", fg: "#333333", priority: -1, tag: 8 })
+    ui.render()
+    assert ui.buffer.get(2, 0).bg == parse_color("#111111") && ui.buffer.get(3, 0).bg == parse_color("#222222") && ui.buffer.get(2, 0).fg == parse_color("#333333")
+    ui.remove_line_highlights(id, 8)
+    ui.render()
+    assert ui.buffer.get(3, 0).bg.a == 0 && ui.buffer.get(2, 0).bg == parse_color("#111111")
+    ui.clear_line_highlights(id)
+    ui.render()
+    assert ui.buffer.get(2, 0).bg.a == 0
+}

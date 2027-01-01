@@ -124,7 +124,7 @@ priv struct FontState {
     bg: Rgba = TRANSPARENT
 }
 
-priv struct CodeState {
+struct CodeState {
     content: str = ""
     filetype: str = ""
     wrap: WrapMode = WrapMode.None
@@ -139,6 +139,7 @@ priv struct CodeState {
     sync_scroll: bool = false
     /// The highlighted content, one run per token.
     runs: Vec<Run> = []
+    more: CodeExtras = CodeExtras {}
     cache: WrapCache = WrapCache {}
 }
 

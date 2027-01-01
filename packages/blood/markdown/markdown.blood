@@ -42,7 +42,7 @@ pub struct MarkdownOptions {
     pub id: str = ""
     pub layout: opentui.Layout = opentui.Layout {}
     pub content: str = ""
-    pub syntax_style: SyntaxStyle = SyntaxStyle.dark()
+    pub syntax_style: opentui.SyntaxStyle = opentui.SyntaxStyle.dark()
     pub fg: str = ""
     pub bg: str = ""
     /// Hides the source's markers.
@@ -151,7 +151,7 @@ pub fn Markdown.set_conceal(mut m: Markdown, mut ui: opentui.Ui, conceal: bool) 
     m.rebuild(mut ui)
 }
 
-pub fn Markdown.set_syntax_style(mut m: Markdown, mut ui: opentui.Ui, style: SyntaxStyle) {
+pub fn Markdown.set_syntax_style(mut m: Markdown, mut ui: opentui.Ui, style: opentui.SyntaxStyle) {
     m.options.syntax_style = style.clone()
     m.theme = style.code_theme()
     m.rebuild(mut ui)
@@ -241,8 +241,8 @@ priv fn Markdown.show_from(mut m: Markdown, mut ui: opentui.Ui, first: u64, befo
 }
 
 /// The colours and attributes of a block's text: the default style under that of each quote around it.
-priv fn Markdown.base_style(m: Markdown, index: u64) -> ScopeStyle {
-    let base = m.options.syntax_style.get("default") ?? ScopeStyle {}
+priv fn Markdown.base_style(m: Markdown, index: u64) -> opentui.ScopeStyle {
+    let base = m.options.syntax_style.get("default") ?? opentui.ScopeStyle {}
     if m.options.fg.len() > 0 { base.fg = m.options.fg.clone() }
     if m.options.bg.len() > 0 { base.bg = m.options.bg.clone() }
     let at = m.doc.blocks[index].parent
@@ -336,11 +336,11 @@ priv fn Markdown.fill(m: Markdown, mut ui: opentui.Ui, index: u64) {
 }
 
 priv fn Markdown.spans(m: Markdown, chunks: [Chunk], header: bool, cell: bool, hooked: bool) -> Vec<opentui.Span> {
-    let heading = if header { m.options.syntax_style.get("markup.heading") } else { Option<ScopeStyle>.None }
+    let heading = if header { m.options.syntax_style.get("markup.heading") } else { Option<opentui.ScopeStyle>.None }
     if header && heading is .None { heading = m.options.syntax_style.get("default") }
     let spans: Vec<InlineSpan> = []
     for c in chunks {
-        let style = if c.scope == 0 { ScopeStyle {} } else { m.options.syntax_style.resolve(c.scope) }
+        let style = if c.scope == 0 { opentui.ScopeStyle {} } else { resolve_scope(m.options.syntax_style, c.scope) }
         if heading is .Some(h) {
             if h.fg.len() > 0 { style.fg = h.fg.clone() }
             if h.bg.len() > 0 { style.bg = h.bg.clone() }
@@ -422,7 +422,7 @@ priv fn Markdown.fill_lists(m: Markdown, mut ui: opentui.Ui, first: u64) {
         }
         label.push(" ")
         let base = m.base_style(list)
-        let own = if list_style is .Some(s) { s.clone() } else { ScopeStyle {} }
+        let own = if list_style is .Some(s) { s.clone() } else { opentui.ScopeStyle {} }
         ui.set_spans(m.shown[i].marker, [opentui.Span {
             text: move label, fg: first_color([own.fg, base.fg]), bg: first_color([own.bg, base.bg]),
             attrs: if list_style is .Some(s) { s.attributes } else { base.attributes },
