@@ -30,6 +30,8 @@ pub struct ParticleOptions {
     pub scale_over_life: Option<math.Vec2> = .None
     /// Fades over the last 30% of a life.
     pub fade_out: bool = false
+    /// A material of your own, as in `SpriteDefinition`.
+    pub material: Option<Material> = .None
 }
 
 @derive(Copy)
@@ -55,10 +57,8 @@ pub struct SpriteParticleGenerator {
 
 /// Adds a generator to the scene. Nothing appears until `spawn` or `set_auto_spawn`.
 pub fn SpriteParticleGenerator.new(mut scene: Scene, move options: ParticleOptions, seed: u64 = 1) -> SpriteParticleGenerator {
-    let material = Material {
-        shading: Shading.Basic, map: .Some(options.sheet.texture), transparent: true, alpha_test: 0.01, side: Side.Double,
-        depth_write: options.depth_write,
-    }
+    let material = options.material ?? Material { shading: Shading.Basic, transparent: true, alpha_test: 0.01, side: Side.Double, depth_write: options.depth_write }
+    material.map = .Some(options.sheet.texture)
     let object = scene.add(Object { kind: Kind.Quads, material, render_order: options.render_order })
     SpriteParticleGenerator {
         options: move options, object, particles: [], random: std.rand.seeded(seed), now: 0.0, next_origin: 0, rate: 0.0, owed: 0.0,
@@ -176,6 +176,8 @@ pub struct ExplosionOptions {
     pub angular_velocity_max: math.Vec3 = math.Vec3 { x: 3.1415927, y: 3.1415927, z: 3.1415927 }
     pub initial_velocity_y_boost: f32 = 1.0
     pub z_variation_strength: f32 = 0.3
+    /// A material of your own, as in `SpriteDefinition`.
+    pub material: Option<Material> = .None
 }
 
 @derive(Copy)
@@ -263,7 +265,8 @@ pub fn ExplosionManager.explode(mut m: ExplosionManager, mut scene: Scene, mut a
     let (uv_offset, uv_repeat) = sheet_part(sheet, frame, false, false)
     let scale = math.Vec3.new(sprite.scale.y * sheet.aspect, sprite.scale.y, sprite.scale.z)
     let world = math.Transform.from_scale_rotation_translation(scale, sprite.rotation, sprite.position)
-    let material = Material { shading: Shading.Basic, map: .Some(sheet.texture), transparent: true, alpha_test: 0.01, side: Side.Double }
+    let material = options.material ?? Material { shading: Shading.Basic, transparent: true, alpha_test: 0.01, side: Side.Double }
+    material.map = .Some(sheet.texture)
     let object = scene.add(Object { kind: Kind.Quads, material, position: sprite.position, rotation: sprite.rotation, scale })
     m.last += 1
     let pieces = make_pieces(mut m.random, options, world, uv_offset, uv_repeat)

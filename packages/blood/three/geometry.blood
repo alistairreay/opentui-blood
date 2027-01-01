@@ -12,6 +12,18 @@ pub struct Vertex {
 pub struct Geometry {
     pub vertices: Vec<Vertex>
     pub indices: Vec<u32>
+    /// A colour for each vertex, or none; see `Material.vertex_colors`.
+    pub colors: Vec<math.Vec3> = []
+    /// Parts with materials of their own, from `Object.materials`.
+    pub groups: Vec<GeometryGroup> = []
+}
+
+/// `count` indices from `start` that use one of an object's `materials`.
+@derive(Copy, Eq, Show)
+pub struct GeometryGroup {
+    pub start: u32
+    pub count: u32
+    pub material: u32
 }
 
 /// A shape from your own points. Without `indices`, every three points are a triangle. Normals

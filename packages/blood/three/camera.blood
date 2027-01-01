@@ -93,3 +93,23 @@ pub fn cell_aspect(width: u32, height: u32) -> f32 {
     if width == 0 || height == 0 { return 1.0 }
     width.to_f32() / (height.to_f32() * 2.0)
 }
+
+/// How many pixels one unit covers each way at clip depth `w`, on a picture of this size.
+fn Camera.pixels_per_unit(c: Camera, width: u32, height: u32, w: f32) -> (f32, f32) {
+    let (x, y) = match c.projection {
+        .Perspective { fov, aspect } => {
+            let f = c.zoom / std.f32.tan(fov * std.f32.PI / 360.0) / std.f32.max(w, 0.000001)
+            (f / aspect, f)
+        },
+        .Orthographic { left, right, top, bottom } => (2.0 * c.zoom / (right - left), 2.0 * c.zoom / (top - bottom)),
+    }
+    (x.abs() * width.to_f32() * 0.5, y.abs() * height.to_f32() * 0.5)
+}
+
+/// Moves along the camera's own axes: right, up and backward (`translateX` and so on).
+pub fn Camera.translate(mut c: Camera, by: math.Vec3) { c.position = c.position.add(c.rotation.mul_vec3(by)) }
+
+/// Turns about the camera's own axis, in radians (`rotateY` for `math.Vec3.Y`).
+pub fn Camera.rotate(mut c: Camera, axis: math.Vec3, angle: f32) {
+    c.rotation = c.rotation.mul(math.Quat.from_axis_angle(axis, angle)).normalize_or_identity()
+}

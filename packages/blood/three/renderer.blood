@@ -12,10 +12,14 @@ pub struct RendererOptions {
 @derive(Copy)
 struct Draw {
     object: u32
+    /// Which of the shape's groups, or `WHOLE`.
+    group: u32
     transparent: bool
     order: i32
     depth: f32
 }
+
+priv const WHOLE: u32 = 0xffffffff
 
 /// Draws scenes at a size in cells. Reuse one: it keeps its memory between frames.
 pub struct Renderer {
@@ -27,6 +31,7 @@ pub struct Renderer {
     height: u32
     target: Target
     corners: Vec<Corner>
+    shadows: Vec<ShadowMap>
     render_ns: u64
     cells_ns: u64
 }
@@ -34,7 +39,7 @@ pub struct Renderer {
 pub fn Renderer.new(width: u32, height: u32, options: RendererOptions = RendererOptions {}) -> Renderer {
     let r = Renderer {
         background_color: options.background_color, super_sample: options.super_sample, algorithm: options.algorithm, alpha: options.alpha,
-        width: 0, height: 0, target: Target { width: 0, height: 0, pixels: [], depth: [] }, corners: [], render_ns: 0, cells_ns: 0,
+        width: 0, height: 0, target: Target { width: 0, height: 0, pixels: [], depth: [] }, corners: [], shadows: [], render_ns: 0, cells_ns: 0,
     }
     r.set_size(width, height)
     r
@@ -73,25 +78,115 @@ fn Renderer.clear(mut r: Renderer) {
     for i in 0..r.target.depth.len() { r.target.depth[i] = 1.0 }
 }
 
-fn gather_lights(scene: Scene) -> Lights {
-    let lights = Lights { ambient: math.Vec3.ZERO, lamps: [] }
+/// Finds the lights, and takes the pictures for their shadows with the memory of `spare`.
+fn gather_lights(scene: Scene, move spare: Vec<ShadowMap>) -> Lights {
+    let lights = Lights { ambient: math.Vec3.ZERO, lamps: [], glows: [], shadows: move spare, filter: scene.shadow_filter, plain: true }
+    let used: u64 = 0
     for i in 0..scene.objects.len() {
         let kind = scene.objects[i].kind
-        if kind is .Group | .Mesh { .. } | .Sprite { .. } | .Quads { continue }
+        if !(kind is .AmbientLight { .. } | .DirectionalLight { .. } | .PointLight { .. } | .SpotLight { .. } | .HemisphereLight { .. }) { continue }
         let .Some(world) = scene.world_of(i) else { continue }
+        let group = scene.objects[i].light_group
+        if group != 1 { lights.plain = false }
+        let place = world.translation
+        let lamp = Lamp {
+            kind: LampKind.Point, at: place, color: math.Vec3.ZERO, distance: 0.0, decay: 0.0,
+            axis: math.Vec3.ZERO, edge: 0.0, full: 0.0, group, shadow: .None,
+        }
+        // What a shadow is taken with: where it looks, and how wide for a spot.
+        let aim = place
+        let spread: Option<f32> = .None
         match kind {
-            .AmbientLight { color, intensity } => { lights.ambient = lights.ambient.add(color.scale(intensity)) },
+            .AmbientLight { color, intensity } => {
+                let c = color.scale(intensity)
+                lights.ambient = lights.ambient.add(c)
+                lights.glows.push(Glow { sky: c, ground: c, up: math.Vec3.Y, group })
+                continue
+            },
+            .HemisphereLight { sky, ground, intensity } => {
+                lights.plain = false
+                lights.glows.push(Glow { sky: sky.scale(intensity), ground: ground.scale(intensity), up: place.normalize_or_zero(), group })
+                continue
+            },
             .DirectionalLight { color, intensity, target } => {
-                let at = world.translation.sub(target).normalize_or_zero()
-                lights.lamps.push(Lamp { point: false, at, color: color.scale(intensity), distance: 0.0, decay: 0.0 })
+                lamp.kind = LampKind.Sun
+                lamp.at = place.sub(target).normalize_or_zero()
+                lamp.color = color.scale(intensity)
+                aim = target
             },
             .PointLight { color, intensity, distance, decay } => {
-                lights.lamps.push(Lamp { point: true, at: world.translation, color: color.scale(intensity), distance, decay })
+                lamp.color = color.scale(intensity)
+                lamp.distance = distance
+                lamp.decay = decay
+            },
+            .SpotLight { color, intensity, distance, decay, angle, penumbra, target } => {
+                lights.plain = false
+                lamp.kind = LampKind.Spot
+                lamp.color = color.scale(intensity)
+                lamp.distance = distance
+                lamp.decay = decay
+                lamp.axis = place.sub(target).normalize_or_zero()
+                lamp.edge = std.f32.cos(angle)
+                lamp.full = std.f32.cos(angle * (1.0 - penumbra))
+                aim = target
+                spread = .Some(angle)
             },
             _ => {},
         }
+        if scene.objects[i].cast_shadow && scene.objects[i].shadow.near < scene.objects[i].shadow.far {
+            if used == lights.shadows.len() { lights.shadows.push(blank_shadow()) }
+            let settings = scene.objects[i].shadow
+            lights.shadows[used].at = place
+            if lamp.kind != LampKind.Point { lights.shadows[used].view = shadow_camera(settings, place, aim, spread, lamp.distance) }
+            lights.shadows[used].reset(settings, if lamp.kind == LampKind.Point { 6 } else { 1 })
+            cast_shadows(scene, mut lights.shadows[used])
+            lamp.shadow = .Some(used.to_u32())
+            used += 1
+        }
+        lights.lamps.push(lamp)
     }
+    if lights.shadows.len() > used { lights.shadows.truncate(used) }
     lights
+}
+
+/// Draws everything that stands in the light into a light's picture.
+fn cast_shadows(scene: Scene, mut map: ShadowMap) {
+    for i in 0..scene.objects.len() {
+        let o = scene.objects.get_view(i) ?? continue
+        if !o.cast_shadow { continue }
+        let .Some(world) = scene.world_of(i) else { continue }
+        match o.kind {
+            .Mesh { geometry } => cast_shape(scene, mut map, geometry, o, world),
+            .Instanced { geometry } => for one in o.instances { cast_shape(scene, mut map, geometry, o, world.mul(one.transform)) },
+            _ => {},
+        }
+    }
+}
+
+fn cast_shape(scene: Scene, mut map: ShadowMap, geometry: GeometryId, o: Object, world: math.Transform) {
+    let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+    let turn = world.matrix3().determinant()
+    if turn == 0.0 { return }
+    let points: Vec<math.Vec3> = Vec.with_capacity(g.vertices.len())
+    for v in g.vertices { points.push(world.transform_point3(v.position)) }
+    let grouped = g.groups.len() > 0 && o.materials.len() > 0
+    for k in 0..(if grouped { g.groups.len() } else { 1 }) {
+        let m = if grouped { o.materials.get(g.groups[k].material.to_u64()) ?? continue } else { o.material }
+        let side = m.shadow_side ?? match m.side { .Front => Side.Back, .Back => Side.Front, .Double => Side.Double }
+        let (first, last) = g.span(if grouped { k.to_u32() } else { WHOLE })
+        for t in first..last {
+            map.add(side, turn < 0.0, points[g.indices[t * 3].to_u64()], points[g.indices[t * 3 + 1].to_u64()], points[g.indices[t * 3 + 2].to_u64()])
+        }
+    }
+}
+
+/// The triangles of one group, or of the whole shape, as a range.
+fn Geometry.span(g: Geometry, group: u32) -> (u64, u64) {
+    let count = g.indices.len() / 3
+    if group == WHOLE { return (0, count) }
+    let own = g.groups[group.to_u64()]
+    let first = std.num.min((own.start / 3).to_u64(), count)
+    (first, std.num.min(first + (own.count / 3).to_u64(), count))
 }
 
 fn compare_draws(a: Draw, b: Draw) -> Ordering {
@@ -99,79 +194,164 @@ fn compare_draws(a: Draw, b: Draw) -> Ordering {
     if a.order != b.order { return a.order.cmp(b.order) }
     // Near to far where the depth buffer can then skip work, far to near where colours mix.
     let (x, y) = if a.transparent { (b.depth, a.depth) } else { (a.depth, b.depth) }
-    if x < y { .Less } else if x > y { .Greater } else { a.object.cmp(b.object) }
+    if x < y { .Less } else if x > y { .Greater } else { if a.object != b.object { a.object.cmp(b.object) } else { a.group.cmp(b.group) } }
 }
 
 fn list_draws(scene: Scene, view: math.Mat4) -> Vec<Draw> {
     let draws: Vec<Draw> = []
     for i in 0..scene.objects.len() {
         let o = scene.objects.get_view(i) ?? continue
-        if !(o.kind is .Mesh { .. } | .Sprite { .. } | .Quads) { continue }
+        if !(o.kind is .Mesh { .. } | .Sprite { .. } | .Quads | .Instanced { .. } | .Lines { .. } | .Points { .. }) { continue }
         let .Some(world) = scene.world_of(i) else { continue }
         let p = view.mul_vec4(world.translation.extend(1.0))
         let depth = if p.w != 0.0 { p.z / p.w } else { 0.0 }
-        draws.push(Draw { object: i.to_u32(), transparent: o.material.transparent, order: o.render_order, depth })
+        if o.materials.len() > 0 && o.kind is .Mesh { geometry } | .Instanced { geometry } && scene.groups_of(geometry) > 0 {
+            for k in 0..scene.groups_of(geometry) {
+                let m = o.materials.get(scene.geometries[geometry.index.to_u64()].groups[k].material.to_u64()) ?? continue
+                draws.push(Draw { object: i.to_u32(), group: k.to_u32(), transparent: m.transparent, order: o.render_order, depth })
+            }
+            continue
+        }
+        draws.push(Draw { object: i.to_u32(), group: WHOLE, transparent: o.material.transparent, order: o.render_order, depth })
     }
     draws.sort_by { (a: Draw, b: Draw) -> Ordering => compare_draws(a, b) }
     draws
 }
 
-@inline
-fn corner(view: math.Mat4, world: math.Vec3, normal: math.Vec3, uv: math.Vec2) -> Corner {
-    Corner { clip: view.mul_vec4(world.extend(1.0)), world, normal, uv }
+fn Scene.groups_of(s: Scene, id: GeometryId) -> u64 {
+    let g = s.geometries.get_view(id.index.to_u64()) ?? return 0
+    g.groups.len()
 }
 
-fn Renderer.quad(mut r: Renderer, scene: Scene, m: Material, lights: Lights, eye: Eye, view: math.Mat4, flipped: bool, center: math.Vec3, right: math.Vec3, up: math.Vec3) {
+@inline
+fn corner(view: math.Mat4, world: math.Vec3, normal: math.Vec3, uv: math.Vec2) -> Corner {
+    Corner { clip: view.mul_vec4(world.extend(1.0)), world, normal, uv, tint: math.Vec3.ONE }
+}
+
+fn Renderer.quad(mut r: Renderer, scene: Scene, job: Job, lights: Lights, view: math.Mat4, flipped: bool, center: math.Vec3, right: math.Vec3, up: math.Vec3) {
     let normal = right.cross(up).normalize_or_zero()
     let low = center.sub(right.scale(0.5)).sub(up.scale(0.5))
     let a = corner(view, low, normal, math.Vec2.ZERO)
     let b = corner(view, low.add(right), normal, math.Vec2.X)
     let c = corner(view, low.add(right).add(up), normal, math.Vec2.ONE)
     let d = corner(view, low.add(up), normal, math.Vec2.Y)
-    r.target.triangle(scene.textures, m, lights, eye, flipped, a, b, c)
-    r.target.triangle(scene.textures, m, lights, eye, flipped, a, c, d)
+    r.target.triangle(scene, job, lights, flipped, a, b, c)
+    r.target.triangle(scene, job, lights, flipped, a, c, d)
 }
 
-fn Renderer.object(mut r: Renderer, scene: Scene, i: u64, lights: Lights, eye: Eye, camera: Camera, view: math.Mat4) {
+/// Fills `r.corners` with a geometry's points in the world. `tint` multiplies their colours.
+fn Renderer.place(mut r: Renderer, scene: Scene, g: Geometry, job: Job, view: math.Mat4, world: math.Transform, tint: math.Vec3) {
+    let shape = world.matrix3()
+    let normals = match shape.try_inverse() { .Some(inverse) => inverse.transpose(), .None => shape }
+    let colored = job.m.vertex_colors && g.colors.len() == g.vertices.len()
+    let mover: Option<fn(Corner3, Vec<math.Vec4>) -> math.Vec3> = .None
+    if job.m.shader is .Some(id) { mover = scene.shaders[id.index.to_u64()].position }
+    r.corners.clear()
+    for v in g.vertices {
+        r.corners.push(corner(view, world.transform_point3(v.position), normals.mul_vec3(v.normal), v.uv))
+    }
+    if mover is .Some(f) {
+        let uniforms = scene.shaders[(job.m.shader ?? ShaderId { index: 0 }).index.to_u64()].uniforms.clone()
+        for i in 0..g.vertices.len() {
+            let v = g.vertices[i]
+            let p = world.transform_point3(f(Corner3 { position: v.position, normal: v.normal, uv: v.uv, index: i.to_u32(), instance: job.instance }, uniforms))
+            r.corners[i].world = p
+            r.corners[i].clip = view.mul_vec4(p.extend(1.0))
+        }
+    }
+    if colored || tint != math.Vec3.ONE {
+        for i in 0..r.corners.len() { r.corners[i].tint = if colored { tint.mul(g.colors[i]) } else { tint } }
+    }
+}
+
+fn Renderer.shape(mut r: Renderer, scene: Scene, geometry: GeometryId, group: u32, job: Job, lights: Lights, view: math.Mat4, world: math.Transform, tint: math.Vec3) {
+    let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+    r.place(scene, g, job, view, world, tint)
+    let flipped = world.matrix3().determinant() < 0.0
+    let (first, last) = g.span(group)
+    for t in first..last {
+        let a = r.corners[g.indices[t * 3].to_u64()]
+        let b = r.corners[g.indices[t * 3 + 1].to_u64()]
+        let c = r.corners[g.indices[t * 3 + 2].to_u64()]
+        r.target.triangle(scene, job, lights, flipped, a, b, c)
+    }
+}
+
+fn Renderer.object(mut r: Renderer, scene: Scene, i: u64, group: u32, lights: Lights, eye: Eye, camera: Camera, view: math.Mat4) {
     let .Some(world) = scene.world_of(i) else { return }
     let kind = scene.objects[i].kind
     let m = scene.objects[i].material
-    if m.map is .Some(id) && id.index.to_u64() >= scene.textures.len() { m.map = .None }
-    let shape = world.matrix3()
-    let flipped = shape.determinant() < 0.0
+    if group != WHOLE && kind is .Mesh { geometry } | .Instanced { geometry } {
+        m = scene.objects[i].materials[scene.geometries[geometry.index.to_u64()].groups[group.to_u64()].material.to_u64()]
+    }
+    let job = Job.new(scene, m, lights, eye, scene.objects[i].receive_shadow)
+    if job.m.shader.is_some() { job.inverse = world.try_inverse() ?? math.Transform.IDENTITY }
     match kind {
-        .Mesh { geometry } => {
-            if geometry.index.to_u64() >= scene.geometries.len() { return }
-            let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
-            let normals = match shape.try_inverse() { .Some(inverse) => inverse.transpose(), .None => shape }
-            r.corners.clear()
-            for v in g.vertices {
-                r.corners.push(corner(view, world.transform_point3(v.position), normals.mul_vec3(v.normal), v.uv))
-            }
-            for t in 0..g.indices.len() / 3 {
-                let a = r.corners[g.indices[t * 3].to_u64()]
-                let b = r.corners[g.indices[t * 3 + 1].to_u64()]
-                let c = r.corners[g.indices[t * 3 + 2].to_u64()]
-                r.target.triangle(scene.textures, m, lights, eye, flipped, a, b, c)
+        .Mesh { geometry } => r.shape(scene, geometry, group, job, lights, view, world, math.Vec3.ONE),
+        .Instanced { geometry } => {
+            // An instance's own colour needs the fuller loop.
+            for one in scene.objects[i].instances { if one.color != math.Vec3.ONE { job.rich = true } }
+            if job.rich { job.m = Job.new(scene, Material { vertex_colors: true, ..m }, lights, eye, false).m }
+            if job.rich { job.m.vertex_colors = m.vertex_colors }
+            for k in 0..scene.objects[i].instances.len() {
+                let one = scene.objects[i].instances[k]
+                let place = world.mul(one.transform)
+                // A scale of nothing is how three.js hides an instance.
+                if place.matrix3().determinant() == 0.0 { continue }
+                job.instance = k.to_u32()
+                if job.m.shader.is_some() { job.inverse = place.try_inverse() ?? math.Transform.IDENTITY }
+                r.shape(scene, geometry, group, job, lights, view, place, one.color)
             }
         },
         .Sprite { center, rotation, aspect } => {
+            let shape = world.matrix3()
             let width = shape.x_axis.length() * aspect
             let height = shape.y_axis.length()
             let (s, c) = std.f32.sin_cos(rotation)
             let x = camera.rotation.mul_vec3(math.Vec3.new(c, s, 0.0)).scale(width)
             let y = camera.rotation.mul_vec3(math.Vec3.new(-s, c, 0.0)).scale(height)
             let middle = world.translation.add(x.scale(0.5 - center.x)).add(y.scale(0.5 - center.y))
-            r.quad(scene, m, lights, eye, view, false, middle, x, y)
+            r.quad(scene, job, lights, view, false, middle, x, y)
         },
         .Quads => {
+            let flipped = world.matrix3().determinant() < 0.0
+            let n: u32 = 0
             for q in scene.objects[i].quads {
                 if q.opacity <= 0.0 { continue }
-                let own = m
-                own.uv_offset = q.uv_offset
-                own.uv_repeat = q.uv_repeat
-                own.opacity = m.opacity * q.opacity
-                r.quad(scene, own, lights, eye, view, flipped, world.transform_point3(q.center), world.transform_vector3(q.right), world.transform_vector3(q.up))
+                let own = job
+                own.m.uv_offset = q.uv_offset
+                own.m.uv_repeat = q.uv_repeat
+                own.m.opacity = m.opacity * q.opacity
+                if !job.rich { own.m = own.m.folded(scene) }
+                own.instance = n
+                n += 1
+                r.quad(scene, own, lights, view, flipped, world.transform_point3(q.center), world.transform_vector3(q.right), world.transform_vector3(q.up))
+            }
+        },
+        .Lines { geometry, mode } => {
+            let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+            r.place(scene, g, job, view, world, math.Vec3.ONE)
+            let order: Vec<u32> = if g.indices.len() > 0 { g.indices.clone() } else { [k.to_u32() for k in 0..g.vertices.len()] }
+            let n = order.len()
+            if n < 2 { return }
+            let travelled: f32 = 0.0
+            let step: u64 = if mode == LineMode.Segments { 2 } else { 1 }
+            let k: u64 = 0
+            while k + 1 < n || (mode == LineMode.Loop && k + 1 == n) {
+                let a = r.corners[order[k].to_u64()]
+                let b = r.corners[order[(k + 1) % n].to_u64()]
+                // Dashes start anew with each segment, but run on along a strip.
+                r.target.line(scene, job, lights, a, b, travelled, mode == LineMode.Segments || k + 2 == n)
+                if mode != LineMode.Segments { travelled += a.world.distance(b.world) }
+                k += step
+            }
+        },
+        .Points { geometry } => {
+            let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+            r.place(scene, g, job, view, world, math.Vec3.ONE)
+            for c in r.corners.clone() {
+                let (w, h) = if m.size_attenuation { camera.pixels_per_unit(r.target.width, r.target.height, c.clip.w) } else { (1.0f32, 1.0f32) }
+                r.target.point(scene, job, lights, c, m.size * w, m.size * h)
             }
         },
         _ => {},
@@ -186,9 +366,11 @@ pub fn Renderer.render(mut r: Renderer, scene: Scene, camera: Camera) {
     let eye = Eye {
         position: camera.position, back: camera.rotation.mul_vec3(math.Vec3.Z),
         parallel: camera.projection is .Orthographic { .. },
+        across: camera.rotation.mul_vec3(math.Vec3.X), upward: camera.rotation.mul_vec3(math.Vec3.Y),
     }
-    let lights = gather_lights(scene)
-    for d in list_draws(scene, view) { r.object(scene, d.object.to_u64(), lights, eye, camera, view) }
+    let lights = gather_lights(scene, std.mem.take(mut r.shadows))
+    for d in list_draws(scene, view) { r.object(scene, d.object.to_u64(), d.group, lights, eye, camera, view) }
+    std.mem.swap(mut r.shadows, mut lights.shadows)
     r.render_ns = std.perf.now_ns() - start
 }
 

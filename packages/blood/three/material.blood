@@ -1,0 +1,150 @@
+/// Custom shading: functions in place of three.js's TSL nodes.
+namespace three
+
+/// What a shader function knows about one pixel.
+@derive(Copy)
+pub struct Fragment {
+    /// The surface's texture coordinates, before any repeat or offset.
+    pub uv: math.Vec2
+    /// Where it is, in the object's space and in the world.
+    pub local: math.Vec3
+    pub world: math.Vec3
+    /// Which way the surface faces, and toward the camera; both in the world and one long.
+    pub normal: math.Vec3
+    pub view: math.Vec3
+    /// The pixel's middle from the top left (TSL's `screenCoordinate`), and the picture's size. There
+    /// are two pixels each way per cell, unless supersampling is off.
+    pub screen: math.Vec2
+    pub resolution: math.Vec2
+    /// How far in front of the camera.
+    pub depth: f32
+    pub front: bool
+    /// The colour so far: for `color`, the material's with its textures; for `output`, the lit one.
+    pub color: math.Vec4
+    pub instance: u32
+}
+
+/// What a shader's `position` function knows about one corner, in the object's space.
+@derive(Copy)
+pub struct Corner3 {
+    pub position: math.Vec3
+    pub normal: math.Vec3
+    pub uv: math.Vec2
+    pub index: u32
+    pub instance: u32
+}
+
+/// Functions called for each pixel, or for `position` each corner, of a material. Blood functions
+/// cannot hold values of their own, so each is given `uniforms`, which `Scene.set_uniform`
+/// changes, and the scene's textures, to read with `three.texture`.
+///
+/// Any may be left out: `color` is TSL's `colorNode`, and so on.
+pub struct Shader {
+    /// The surface's own colour and opacity, before light.
+    pub color: Option<fn(Fragment, Vec<math.Vec4>, Vec<Texture>) -> math.Vec4> = .None
+    /// Which way it faces, in the world.
+    pub normal: Option<fn(Fragment, Vec<math.Vec4>, Vec<Texture>) -> math.Vec3> = .None
+    /// The highlight's colour, for `Phong`.
+    pub specular: Option<fn(Fragment, Vec<math.Vec4>, Vec<Texture>) -> math.Vec3> = .None
+    /// Light of its own.
+    pub emissive: Option<fn(Fragment, Vec<math.Vec4>, Vec<Texture>) -> math.Vec3> = .None
+    /// The last word, after light and before fog.
+    pub output: Option<fn(Fragment, Vec<math.Vec4>, Vec<Texture>) -> math.Vec4> = .None
+    /// Moves corners. Shadows and raycasts use the shape as it was.
+    pub position: Option<fn(Corner3, Vec<math.Vec4>) -> math.Vec3> = .None
+    pub uniforms: Vec<math.Vec4> = []
+}
+
+/// The colour of texture `id` at `uv`, with the texture's own repeat, offset and rotation.
+pub fn texture(textures: Vec<Texture>, id: TextureId, uv: math.Vec2) -> math.Vec4 {
+    let t = textures.get_view(id.index.to_u64()) ?? return math.Vec4.ONE
+    let at = t.place(uv)
+    t.sample(at.x, at.y)
+}
+
+/// A uniform that names a texture, and the texture it names.
+pub fn TextureId.uniform(id: TextureId) -> math.Vec4 { math.Vec4.new(id.index.to_f32(), 0.0, 0.0, 0.0) }
+pub fn uniform_texture(v: math.Vec4) -> TextureId { TextureId { index: v.x.to_u32() } }
+
+/// TSL's `checker`: 0 and 1 in squares of half a unit.
+pub fn checker(uv: math.Vec2) -> f32 {
+    let x = std.f32.floor(uv.x * 2.0)
+    let y = std.f32.floor(uv.y * 2.0)
+    let sum = x + y
+    if sum - 2.0 * std.f32.floor(sum / 2.0) == 0.0 { 0.0 } else { 1.0 }
+}
+
+/// Everything that stays the same over one object's pixels.
+@derive(Copy)
+struct Job {
+    m: Material
+    eye: Eye
+    /// Whether the plain loop of `Target.fill` cannot draw it.
+    rich: bool
+    /// Whether the pixel needs to know how the surface changes from one pixel to the next.
+    slopes: bool
+    receive: bool
+    instance: u32
+    /// World to object, for shaders.
+    inverse: math.Transform
+    /// The camera's turn, for `Standard`.
+    across: math.Vec3
+    upward: math.Vec3
+}
+
+fn usable(id: Option<TextureId>, count: u64) -> Option<TextureId> {
+    if id is .Some(t) && t.index.to_u64() < count { id } else { .None }
+}
+
+/// Leaves out the maps and shaders that the scene doesn't have.
+fn Material.checked(m: Material, scene: Scene) -> Material {
+    let n = scene.textures.len()
+    let c = m
+    c.map = usable(m.map, n)
+    c.emissive_map = usable(m.emissive_map, n)
+    c.specular_map = usable(m.specular_map, n)
+    c.normal_map = usable(m.normal_map, n)
+    c.bump_map = usable(m.bump_map, n)
+    c.ao_map = usable(m.ao_map, n)
+    c.roughness_map = usable(m.roughness_map, n)
+    c.metalness_map = usable(m.metalness_map, n)
+    c.alpha_map = usable(m.alpha_map, n)
+    c.gradient_map = usable(m.gradient_map, n)
+    if m.shader is .Some(s) && s.index.to_u64() >= scene.shaders.len() { c.shader = .None }
+    c
+}
+
+fn shrinks(scene: Scene, id: Option<TextureId>) -> bool {
+    if id is .Some(t) { scene.textures[t.index.to_u64()].shrinks() } else { false }
+}
+
+/// Puts an unturned map's own repeat and offset into the material's, so that pixels need only one.
+fn Material.folded(m: Material, scene: Scene) -> Material {
+    let .Some(id) = m.map else { return m }
+    let t = scene.textures.get_view(id.index.to_u64()) ?? return m
+    let c = m
+    c.uv_offset = m.uv_offset.sub(t.center).mul(t.repeat).add(t.center).add(t.offset)
+    c.uv_repeat = m.uv_repeat.mul(t.repeat)
+    c
+}
+
+/// Decides how an object is drawn.
+fn Job.new(scene: Scene, material: Material, lights: Lights, eye: Eye, receive: bool) -> Job {
+    let m = material.checked(scene)
+    m.emissive = m.emissive.scale(m.emissive_intensity)
+    m.emissive_intensity = 1.0
+    let lit = m.shading != Shading.Basic && m.shading != Shading.Normal
+    let turned = if m.map is .Some(id) { scene.textures[id.index.to_u64()].rotation != 0.0 } else { false }
+    let maps = m.normal_map.is_some() || m.bump_map.is_some()
+    let tiny = shrinks(scene, m.map) || shrinks(scene, m.alpha_map) || shrinks(scene, m.emissive_map) || shrinks(scene, m.specular_map) ||
+        shrinks(scene, m.normal_map) || shrinks(scene, m.ao_map) || shrinks(scene, m.roughness_map) || shrinks(scene, m.metalness_map)
+    let rich = turned || maps || tiny || m.emissive_map.is_some() || m.specular_map.is_some() || m.ao_map.is_some() || m.alpha_map.is_some() ||
+        m.vertex_colors || m.blending != Blending.Normal || m.shader.is_some() || (m.fog && scene.fog.is_some()) ||
+        m.shading == Shading.Standard || m.shading == Shading.Toon || m.shading == Shading.Normal ||
+        (lit && (!lights.plain || m.light_groups != ALL_LIGHTS || (receive && lights.shadows.len() > 0)))
+    if !rich { m = m.folded(scene) }
+    Job {
+        m, eye, rich, slopes: maps || tiny || (m.shading == Shading.Standard && !m.flat_shading), receive: receive && lights.shadows.len() > 0,
+        instance: 0, inverse: math.Transform.IDENTITY, across: eye.across, upward: eye.upward,
+    }
+}

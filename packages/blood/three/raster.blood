@@ -17,28 +17,54 @@ struct Corner {
     world: math.Vec3
     normal: math.Vec3
     uv: math.Vec2
+    tint: math.Vec3
 }
 
 fn Corner.lerp(a: Corner, b: Corner, t: f32) -> Corner {
     Corner {
         clip: a.clip.lerp(b.clip, t), world: a.world.lerp(b.world, t),
-        normal: a.normal.lerp(b.normal, t), uv: a.uv.lerp(b.uv, t),
+        normal: a.normal.lerp(b.normal, t), uv: a.uv.lerp(b.uv, t), tint: a.tint.lerp(b.tint, t),
     }
 }
 
-/// A light in world space. `at` points toward a directional light.
+@derive(Copy, Eq)
+enum LampKind { Sun, Point, Spot }
+
+/// A light in world space. `at` points toward a sun.
 @derive(Copy)
 struct Lamp {
-    point: bool
+    kind: LampKind
     at: math.Vec3
     color: math.Vec3
     distance: f32
     decay: f32
+    /// For a spot, back along its middle, and the cosines of where it ends and begins to fade.
+    axis: math.Vec3
+    edge: f32
+    full: f32
+    group: u32
+    /// Its place in `Lights.shadows`.
+    shadow: Option<u32>
+}
+
+/// Light from everywhere: `sky` from `up`, `ground` from below.
+@derive(Copy)
+struct Glow {
+    sky: math.Vec3
+    ground: math.Vec3
+    up: math.Vec3
+    group: u32
 }
 
 struct Lights {
+    /// The sum of the ambient lights, for when `plain`.
     ambient: math.Vec3
     lamps: Vec<Lamp>
+    glows: Vec<Glow>
+    shadows: Vec<ShadowMap>
+    filter: ShadowFilter
+    /// Whether there are no spots or hemispheres.
+    plain: bool
 }
 
 /// Where the viewer is, or which way it looks if `parallel`.
@@ -47,6 +73,8 @@ struct Eye {
     position: math.Vec3
     back: math.Vec3
     parallel: bool
+    across: math.Vec3
+    upward: math.Vec3
 }
 
 /// How far outside the screen corners may lie, in screens; beyond it triangles are cut.
@@ -74,13 +102,20 @@ fn fits(c: math.Vec4) -> bool {
 }
 
 /// Cuts and draws one triangle. `flipped` is set when the object is mirrored.
-fn Target.triangle(mut t: Target, textures: Vec<Texture>, m: Material, lights: Lights, eye: Eye, flipped: bool, a: Corner, b: Corner, c: Corner) {
+fn Target.triangle(mut t: Target, scene: Scene, job: Job, lights: Lights, flipped: bool, a: Corner, b: Corner, c: Corner) {
     if outside(a.clip, b.clip, c.clip) { return }
     if fits(a.clip) && fits(b.clip) && fits(c.clip) {
-        t.fill(textures, m, lights, eye, flipped, a, b, c)
+        t.fill(scene, job, lights, flipped, a, b, c)
         return
     }
-    let poly: Vec<Corner> = [a, b, c]
+    let poly = cut_polygon([a, b, c])
+    if poly.len() < 3 { return }
+    for i in 1..poly.len() - 1 { t.fill(scene, job, lights, flipped, poly[0], poly[i], poly[i + 1]) }
+}
+
+/// What is left of a shape within the clip planes.
+fn cut_polygon(move shape: Vec<Corner>) -> Vec<Corner> {
+    let poly = move shape
     for k in 0..5u32 {
         let next: Vec<Corner> = Vec.with_capacity(poly.len() + 1)
         for i in 0..poly.len() {
@@ -92,9 +127,9 @@ fn Target.triangle(mut t: Target, textures: Vec<Texture>, m: Material, lights: L
             if (d0 >= 0.0) != (d1 >= 0.0) { next.push(from.lerp(to, d0 / (d0 - d1))) }
         }
         poly = move next
-        if poly.len() < 3 { return }
+        if poly.len() < 3 { return poly }
     }
-    for i in 1..poly.len() - 1 { t.fill(textures, m, lights, eye, flipped, poly[0], poly[i], poly[i + 1]) }
+    poly
 }
 
 /// A screen position in 1/256ths of a pixel, so that triangles sharing an edge meet exactly.
@@ -105,11 +140,35 @@ fn snap(v: f32) -> i64 { std.f32.floor(v * 256.0 + 0.5).to_i64() }
 @inline
 fn edge_bias(dx: i64, dy: i64) -> i64 { if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 } }
 
+/// A triangle ready to fill: its corners clockwise on screen, and how its edges run.
+@derive(Copy)
+struct Patch {
+    b: Corner
+    c: Corner
+    front: bool
+    ax: i64
+    ay: i64
+    bx: i64
+    by: i64
+    cx: i64
+    cy: i64
+    ia: f32
+    ib: f32
+    ic: f32
+    inv_area: f32
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+}
+
+/// Places a triangle on a screen of `width` by `height`, unless it faces the wrong way or misses it.
 @overflow(wrap)
-fn Target.fill(mut t: Target, textures: Vec<Texture>, m: Material, lights: Lights, eye: Eye, flipped: bool, a: Corner, b0: Corner, c0: Corner) {
-    if a.clip.w <= 0.0 || b0.clip.w <= 0.0 || c0.clip.w <= 0.0 { return }
-    let half_w = t.width.to_f32() * 0.5
-    let half_h = t.height.to_f32() * 0.5
+@inline
+fn patch(width: u32, height: u32, side: Side, flipped: bool, a: Corner, b0: Corner, c0: Corner) -> Option<Patch> {
+    if a.clip.w <= 0.0 || b0.clip.w <= 0.0 || c0.clip.w <= 0.0 { return .None }
+    let half_w = width.to_f32() * 0.5
+    let half_h = height.to_f32() * 0.5
     let ia = 1.0 / a.clip.w
     let ax = snap((a.clip.x * ia + 1.0) * half_w)
     let ay = snap((1.0 - a.clip.y * ia) * half_h)
@@ -120,10 +179,10 @@ fn Target.fill(mut t: Target, textures: Vec<Texture>, m: Material, lights: Light
     let cx = snap((c0.clip.x * ic + 1.0) * half_w)
     let cy = snap((1.0 - c0.clip.y * ic) * half_h)
     let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    if area == 0 { return }
+    if area == 0 { return .None }
     // Screen y points down, so a counter-clockwise triangle has a negative area.
     let front = (area < 0) != flipped
-    if (m.side == Side.Front && !front) || (m.side == Side.Back && front) { return }
+    if (side == Side.Front && !front) || (side == Side.Back && front) { return .None }
     // From here on the corners run clockwise on screen, whatever they were.
     let b = b0
     let c = c0
@@ -136,19 +195,32 @@ fn Target.fill(mut t: Target, textures: Vec<Texture>, m: Material, lights: Light
     }
     let x0 = std.num.max((std.num.min(ax, std.num.min(bx, cx)) - 128) >> 8, 0)
     let y0 = std.num.max((std.num.min(ay, std.num.min(by, cy)) - 128) >> 8, 0)
-    let x1 = std.num.min((std.num.max(ax, std.num.max(bx, cx)) + 128) >> 8, t.width.to_i64() - 1)
-    let y1 = std.num.min((std.num.max(ay, std.num.max(by, cy)) + 128) >> 8, t.height.to_i64() - 1)
-    if x1 < x0 || y1 < y0 { return }
+    let x1 = std.num.min((std.num.max(ax, std.num.max(bx, cx)) + 128) >> 8, width.to_i64() - 1)
+    let y1 = std.num.min((std.num.max(ay, std.num.max(by, cy)) + 128) >> 8, height.to_i64() - 1)
+    if x1 < x0 || y1 < y0 { return .None }
 
-    let flat = if m.flat_shading && m.shading != Shading.Basic {
-        let n = b.world.sub(a.world).cross(c.world.sub(a.world)).normalize_or_zero()
-        let toward = if eye.parallel { eye.back } else { eye.position.sub(a.world) }
-        if n.dot(toward) < 0.0 { n.neg() } else { n }
-    } else {
-        math.Vec3.ZERO
+    .Some(Patch { b, c, front, ax, ay, bx, by, cx, cy, ia, ib, ic, inv_area: 1.0 / area.to_f32(), x0, y0, x1, y1 })
+}
+
+/// The normal of a whole triangle, toward the viewer.
+fn flat_normal(eye: Eye, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Vec3 {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let toward = if eye.parallel { eye.back } else { eye.position.sub(a) }
+    if n.dot(toward) < 0.0 { n.neg() } else { n }
+}
+
+@overflow(wrap)
+fn Target.fill(mut t: Target, scene: Scene, job: Job, lights: Lights, flipped: bool, a: Corner, b0: Corner, c0: Corner) {
+    if job.rich {
+        t.fill_rich(scene, job, lights, flipped, a, b0, c0)
+        return
     }
+    let m = job.m
+    let eye = job.eye
+    let .Some(p) = patch(t.width, t.height, m.side, flipped, a, b0, c0) else { return }
+    let Patch { b, c, front, ax, ay, bx, by, cx, cy, ia, ib, ic, inv_area, x0, y0, x1, y1 } = p
+    let flat = if m.flat_shading && m.shading != Shading.Basic { flat_normal(eye, a.world, b.world, c.world) } else { math.Vec3.ZERO }
     let turn: f32 = if front { 1.0 } else { -1.0 }
-    let inv_area = 1.0 / area.to_f32()
     let za = a.clip.z * ia
     let zb = b.clip.z * ib - za
     let zc = c.clip.z * ic - za
@@ -186,7 +258,7 @@ fn Target.fill(mut t: Target, textures: Vec<Texture>, m: Material, lights: Light
             if m.map is .Some(id) {
                 let u = (a.uv.x * pa + b.uv.x * pb + c.uv.x * pc) * m.uv_repeat.x + m.uv_offset.x
                 let v = (a.uv.y * pa + b.uv.y * pb + c.uv.y * pc) * m.uv_repeat.y + m.uv_offset.y
-                base = base.mul(textures[id.index.to_u64()].sample(u, v))
+                base = base.mul(scene.textures[id.index.to_u64()].sample(u, v))
             }
             if m.alpha_test > 0.0 && base.w <= m.alpha_test { continue }
             let rgb = base.truncate()
@@ -235,7 +307,7 @@ fn light(base: math.Vec3, m: Material, lights: Lights, eye: Eye, world: math.Vec
     for lamp in lights.lamps {
         let toward = lamp.at
         let color = lamp.color
-        if lamp.point {
+        if lamp.kind == LampKind.Point {
             let to = lamp.at.sub(world)
             let far = std.f32.sqrt(to.length_sq())
             if far <= 0.0 { continue }

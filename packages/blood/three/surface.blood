@@ -1,0 +1,464 @@
+/// The pixels that `Target.fill`'s own loop cannot do: maps, shadows, fog, physically based light,
+/// shader functions, lines and points. Follows three.js's node materials, which OpenTUI draws with.
+namespace three
+
+/// A point of a surface behind one pixel. The `d` fields are how things change from this pixel to
+/// the next one right (`x`) and up (`y`).
+@derive(Copy)
+struct Sample {
+    uv: math.Vec2
+    world: math.Vec3
+    /// One long, and toward the viewer if `front` is false and both sides show.
+    normal: math.Vec3
+    tint: math.Vec3
+    front: bool
+    uv_dx: math.Vec2
+    uv_dy: math.Vec2
+    world_dx: math.Vec3
+    world_dy: math.Vec3
+    normal_dx: math.Vec3
+    normal_dy: math.Vec3
+}
+
+/// What light needs to know about a pixel.
+@derive(Copy)
+struct Face {
+    base: math.Vec3
+    normal: math.Vec3
+    /// The shape's own normal, before maps.
+    plain: math.Vec3
+    view: math.Vec3
+    world: math.Vec3
+    specular: math.Vec3
+    strength: f32
+    roughness: f32
+    ao: f32
+    /// Half the width of a step of `Toon`'s edge.
+    step: f32
+}
+
+@inline
+fn mix3(a: math.Vec3, b: math.Vec3, c: math.Vec3, x: f32, y: f32, z: f32) -> math.Vec3 { a.scale(x).add(b.scale(y)).add(c.scale(z)) }
+
+@inline
+fn mix2(a: math.Vec2, b: math.Vec2, c: math.Vec2, x: f32, y: f32, z: f32) -> math.Vec2 { a.scale(x).add(b.scale(y)).add(c.scale(z)) }
+
+@overflow(wrap)
+fn Target.fill_rich(mut t: Target, scene: Scene, job: Job, lights: Lights, flipped: bool, a: Corner, b0: Corner, c0: Corner) {
+    let m = job.m
+    let .Some(p) = patch(t.width, t.height, m.side, flipped, a, b0, c0) else { return }
+    let b = p.b
+    let c = p.c
+    let lit = m.shading != Shading.Basic
+    let flat = if m.flat_shading && lit { flat_normal(job.eye, a.world, b.world, c.world) } else { math.Vec3.ZERO }
+    let turn: f32 = if p.front { 1.0 } else { -1.0 }
+    let za = a.clip.z * p.ia
+    let zb = b.clip.z * p.ib - za
+    let zc = c.clip.z * p.ic - za
+    let sx_a = -(p.cy - p.by) * 256
+    let sx_b = -(p.ay - p.cy) * 256
+    let sx_c = -(p.by - p.ay) * 256
+    let bias_a = edge_bias(p.cx - p.bx, p.cy - p.by)
+    let bias_b = edge_bias(p.ax - p.cx, p.ay - p.cy)
+    let bias_c = edge_bias(p.bx - p.ax, p.by - p.ay)
+    // How each corner's share, over its depth, changes per pixel right and up.
+    let xb = sx_b.to_f32() * p.inv_area
+    let xc = sx_c.to_f32() * p.inv_area
+    let yb = -((p.ax - p.cx) * 256).to_f32() * p.inv_area
+    let yc = -((p.bx - p.ax) * 256).to_f32() * p.inv_area
+    let rx = math.Vec3.new(-(xb + xc) * p.ia, xb * p.ib, xc * p.ic)
+    let ry = math.Vec3.new(-(yb + yc) * p.ia, yb * p.ib, yc * p.ic)
+    let px = p.x0 * 256 + 128
+    for y in p.y0..=p.y1 {
+        let py = y * 256 + 128
+        let ea = (p.cx - p.bx) * (py - p.by) - (p.cy - p.by) * (px - p.bx)
+        let eb = (p.ax - p.cx) * (py - p.cy) - (p.ay - p.cy) * (px - p.cx)
+        let ec = (p.bx - p.ax) * (py - p.ay) - (p.by - p.ay) * (px - p.ax)
+        let row = (y * t.width.to_i64()).to_u64()
+        for x in p.x0..=p.x1 {
+            let hit = ((ea + bias_a) | (eb + bias_b) | (ec + bias_c)) >= 0
+            let lb = eb.to_f32() * p.inv_area
+            let lc = ec.to_f32() * p.inv_area
+            ea += sx_a
+            eb += sx_b
+            ec += sx_c
+            if !hit { continue }
+            let z = za + lb * zb + lc * zc
+            let at = row + x.to_u64()
+            if z > 1.0 || (m.depth_test && z > t.depth[at]) { continue }
+            let w = 1.0 / ((1.0 - lb - lc) * p.ia + lb * p.ib + lc * p.ic)
+            let pb = lb * p.ib * w
+            let pc = lc * p.ic * w
+            let pa = 1.0 - pb - pc
+            let normal = math.Vec3.ZERO
+            let steep: f32 = 1.0
+            if lit {
+                normal = if m.flat_shading { flat } else {
+                    let n = mix3(a.normal, b.normal, c.normal, pa, pb, pc)
+                    steep = std.f32.max(n.length(), 0.000001)
+                    n.scale(turn / steep)
+                }
+            }
+            let s = Sample {
+                uv: mix2(a.uv, b.uv, c.uv, pa, pb, pc), world: mix3(a.world, b.world, c.world, pa, pb, pc), normal,
+                tint: mix3(a.tint, b.tint, c.tint, pa, pb, pc), front: p.front,
+                uv_dx: math.Vec2.ZERO, uv_dy: math.Vec2.ZERO, world_dx: math.Vec3.ZERO, world_dy: math.Vec3.ZERO,
+                normal_dx: math.Vec3.ZERO, normal_dy: math.Vec3.ZERO,
+            }
+            if job.slopes {
+                let sum_x = rx.x + rx.y + rx.z
+                let sum_y = ry.x + ry.y + ry.z
+                // The quotient rule, with each corner's own part folded in.
+                let qx = math.Vec3.new((rx.x - pa * sum_x) * w, (rx.y - pb * sum_x) * w, (rx.z - pc * sum_x) * w)
+                let qy = math.Vec3.new((ry.x - pa * sum_y) * w, (ry.y - pb * sum_y) * w, (ry.z - pc * sum_y) * w)
+                s.uv_dx = mix2(a.uv, b.uv, c.uv, qx.x, qx.y, qx.z)
+                s.uv_dy = mix2(a.uv, b.uv, c.uv, qy.x, qy.y, qy.z)
+                s.world_dx = mix3(a.world, b.world, c.world, qx.x, qx.y, qx.z)
+                s.world_dy = mix3(a.world, b.world, c.world, qy.x, qy.y, qy.z)
+                if lit && !m.flat_shading {
+                    let nx = mix3(a.normal, b.normal, c.normal, qx.x, qx.y, qx.z).scale(turn / steep)
+                    let ny = mix3(a.normal, b.normal, c.normal, qy.x, qy.y, qy.z).scale(turn / steep)
+                    s.normal_dx = nx.sub(normal.scale(normal.dot(nx)))
+                    s.normal_dy = ny.sub(normal.scale(normal.dot(ny)))
+                }
+            }
+            t.plot(scene, job, lights, at, x.to_f32() + 0.5, y.to_f32() + 0.5, z, s)
+        }
+    }
+}
+
+/// Reads a map at a sample.
+@inline
+fn map_at(scene: Scene, id: TextureId, m: Material, s: Sample) -> math.Vec4 {
+    let t = scene.textures.get_view(id.index.to_u64()) ?? return math.Vec4.ONE
+    let at = t.place(s.uv.mul(m.uv_repeat).add(m.uv_offset))
+    if !t.shrinks() { return t.sample(at.x, at.y) }
+    t.sample_wide(at, t.turn(s.uv_dx.mul(m.uv_repeat)), t.turn(s.uv_dy.mul(m.uv_repeat)))
+}
+
+/// Colours one pixel that has passed the depth test.
+fn Target.plot(mut t: Target, scene: Scene, job: Job, lights: Lights, at: u64, sx: f32, sy: f32, z: f32, s: Sample) {
+    let m = job.m
+    let base = math.Vec4.new(m.color.x * s.tint.x, m.color.y * s.tint.y, m.color.z * s.tint.z, m.opacity)
+    if m.map is .Some(id) { base = base.mul(map_at(scene, id, m, s)) }
+    if m.alpha_map is .Some(id) { base.w *= map_at(scene, id, m, s).y }
+    let to_eye = job.eye.position.sub(s.world)
+    let depth = to_eye.dot(job.eye.back)
+    let view = if job.eye.parallel { job.eye.back } else { unit(to_eye) }
+    let fragment = Fragment {
+        uv: s.uv, local: math.Vec3.ZERO, world: s.world, normal: s.normal, view, screen: math.Vec2.new(sx, sy),
+        resolution: math.Vec2.new(t.width.to_f32(), t.height.to_f32()), depth, front: s.front, color: base, instance: job.instance,
+    }
+    let shader = scene.shaders.get_view((m.shader ?? ShaderId { index: 0xffffffff }).index.to_u64())
+    if shader is .Some(own) {
+        fragment.local = job.inverse.transform_point3(s.world)
+        if own.color is .Some(f) {
+            base = f(fragment, own.uniforms, scene.textures)
+            fragment.color = base
+        }
+    }
+    if m.alpha_test > 0.0 && base.w <= m.alpha_test { return }
+
+    let normal = s.normal
+    if m.shading != Shading.Basic {
+        if m.normal_map is .Some(id) {
+            let n = map_at(scene, id, m, s)
+            normal = bend(scene, id, m, s, math.Vec3.new((n.x * 2.0 - 1.0) * m.normal_scale.x, (n.y * 2.0 - 1.0) * m.normal_scale.y, n.z * 2.0 - 1.0))
+        } else if m.bump_map is .Some(id) {
+            normal = bump(scene, id, m, s)
+        }
+        if shader is .Some(own) && own.normal is .Some(f) { normal = unit(f(fragment, own.uniforms, scene.textures)) }
+        fragment.normal = normal
+    }
+    let ao: f32 = if m.ao_map is .Some(id) { (map_at(scene, id, m, s).x - 1.0) * m.ao_intensity + 1.0 } else { 1.0 }
+    let rgb = base.truncate()
+    match m.shading {
+        .Basic => { rgb = rgb.scale(ao) },
+        .Normal => {
+            let n = math.Vec3.new(normal.dot(job.across), normal.dot(job.upward), normal.dot(job.eye.back))
+            rgb = math.Vec3.new(linear(n.x * 0.5 + 0.5), linear(n.y * 0.5 + 0.5), linear(n.z * 0.5 + 0.5))
+        },
+        _ => {
+            let face = Face {
+                base: rgb, normal, plain: s.normal, view, world: s.world, specular: m.specular, strength: 1.0, roughness: 1.0, ao, step: 0.0,
+            }
+            if m.specular_map is .Some(id) { face.strength = map_at(scene, id, m, s).x }
+            if shader is .Some(own) && own.specular is .Some(f) { face.specular = f(fragment, own.uniforms, scene.textures) }
+            if m.shading == Shading.Standard {
+                let metal = m.metalness
+                if m.metalness_map is .Some(id) { metal *= map_at(scene, id, m, s).z }
+                let rough = m.roughness
+                if m.roughness_map is .Some(id) { rough *= map_at(scene, id, m, s).y }
+                face.specular = math.Vec3.splat(0.04).lerp(rgb, metal)
+                face.base = rgb.scale(1.0 - metal)
+                face.roughness = std.f32.min(std.f32.max(rough, 0.0525) + job.ripple(s), 1.0)
+            }
+            rgb = shine(scene, job, lights, face)
+        },
+    }
+    if m.shading != Shading.Basic && m.shading != Shading.Normal {
+        let glow = m.emissive.scale(m.emissive_intensity)
+        if m.emissive_map is .Some(id) { glow = glow.mul(map_at(scene, id, m, s).truncate()) }
+        if shader is .Some(own) && own.emissive is .Some(f) { glow = f(fragment, own.uniforms, scene.textures) }
+        rgb = rgb.add(glow)
+    }
+    if shader is .Some(own) && own.output is .Some(f) {
+        fragment.color = rgb.extend(base.w)
+        let last = f(fragment, own.uniforms, scene.textures)
+        rgb = last.truncate()
+        base.w = last.w
+    }
+    if m.fog && scene.fog is .Some(fog) { rgb = fog.over(rgb, depth) }
+    if m.depth_write { t.depth[at] = z }
+    let below = t.pixels[at]
+    t.pixels[at] = match m.blending {
+        .Normal => if m.transparent { over(rgb, base.w, below) } else { opentui.rgb(pack(rgb.x), pack(rgb.y), pack(rgb.z)) },
+        other => blend_with(other, rgb, if m.transparent { base.w } else { 1.0 }, below),
+    }
+}
+
+fn linear(c: f32) -> f32 { if c < 0.04045 { c * 0.0773993808 } else { std.f32.pow(c * 0.9478672986 + 0.0521327014, 2.4) } }
+
+/// Mixes the fog into `rgb`, `depth` in front of the camera.
+fn Fog.over(fog: Fog, rgb: math.Vec3, depth: f32) -> math.Vec3 {
+    match fog {
+        .Linear { color, near, far } => rgb.lerp(color, smooth(near, far, depth)),
+        .Exp2 { color, density } => rgb.lerp(color, 1.0 - std.f32.exp(-density * density * depth * depth)),
+    }
+}
+
+/// `smoothstep`, a plain step where the two edges are one.
+@inline
+fn smooth(low: f32, high: f32, v: f32) -> f32 {
+    if high == low { return if v >= high { 1.0 } else { 0.0 } }
+    let t = std.f32.clamp((v - low) / (high - low), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn blend_with(blending: Blending, rgb: math.Vec3, alpha: f32, below: opentui.Rgba) -> opentui.Rgba {
+    let d = unpack(below)
+    let c = math.Vec3.new(std.f32.clamp(rgb.x, 0.0, 1.0), std.f32.clamp(rgb.y, 0.0, 1.0), std.f32.clamp(rgb.z, 0.0, 1.0))
+    let b = d.truncate()
+    let mixed = match blending {
+        .Additive => b.add(c.scale(alpha)),
+        .Subtractive => b.mul(math.Vec3.ONE.sub(c)),
+        _ => b.mul(c),
+    }
+    let a = if blending == Blending.Additive { std.f32.max(d.w, alpha) } else { d.w }
+    opentui.rgba(pack(mixed.x), pack(mixed.y), pack(mixed.z), pack(a))
+}
+
+/// How much the surface turns within a pixel: it makes `Standard` rougher, which hides sparkle.
+fn Job.ripple(job: Job, s: Sample) -> f32 {
+    let most: f32 = 0.0
+    for axis in [job.across, job.upward, job.eye.back] {
+        most = std.f32.max(most, std.f32.max(s.normal_dx.dot(axis).abs(), s.normal_dy.dot(axis).abs()))
+    }
+    most
+}
+
+/// Turns a normal map's direction from the texture's axes to the world's, finding those axes from
+/// how the texture runs across the screen (`perturbNormal2Arb`).
+fn bend(scene: Scene, id: TextureId, m: Material, s: Sample, n: math.Vec3) -> math.Vec3 {
+    let t = scene.textures.get_view(id.index.to_u64()) ?? return s.normal
+    let du = t.turn(s.uv_dx.mul(m.uv_repeat))
+    let dv = t.turn(s.uv_dy.mul(m.uv_repeat))
+    let across = s.world_dy.cross(s.normal)
+    let along = s.normal.cross(s.world_dx)
+    let tangent = across.scale(du.x).add(along.scale(dv.x))
+    let other = across.scale(du.y).add(along.scale(dv.y))
+    let most = std.f32.max(tangent.length_sq(), other.length_sq())
+    if most <= 0.0 { return s.normal }
+    let scale = (if s.front { 1.0 } else { -1.0f32 }) / std.f32.sqrt(most)
+    unit(tangent.scale(n.x * scale).add(other.scale(n.y * scale)).add(s.normal.scale(n.z)))
+}
+
+/// Tilts the normal by how a height map rises (`perturbNormalArb`).
+fn bump(scene: Scene, id: TextureId, m: Material, s: Sample) -> math.Vec3 {
+    let here = map_at(scene, id, m, s).x
+    let next = s
+    next.uv = s.uv.add(s.uv_dx)
+    let rise_x = (map_at(scene, id, m, next).x - here) * m.bump_scale
+    next.uv = s.uv.add(s.uv_dy)
+    let rise_y = (map_at(scene, id, m, next).x - here) * m.bump_scale
+    let x = unit(s.world_dx)
+    let y = unit(s.world_dy)
+    let r1 = y.cross(s.normal)
+    let r2 = s.normal.cross(x)
+    let det = x.dot(r1) * (if s.front { 1.0 } else { -1.0f32 })
+    let slope = r1.scale(rise_x).add(r2.scale(rise_y)).scale(if det > 0.0 { 1.0 } else if det < 0.0 { -1.0 } else { 0.0f32 })
+    let n = s.normal.scale(det.abs()).sub(slope)
+    if n.length_sq() > 0.0 { unit(n) } else { s.normal }
+}
+
+/// All the light a pixel sends to the viewer, but its own.
+fn shine(scene: Scene, job: Job, lights: Lights, f: Face) -> math.Vec3 {
+    let m = job.m
+    let indirect = math.Vec3.ZERO
+    for g in lights.glows {
+        if g.group & m.light_groups == 0 { continue }
+        indirect = indirect.add(g.ground.lerp(g.sky, 0.5 * f.normal.dot(g.up) + 0.5))
+    }
+    let diffuse = math.Vec3.ZERO
+    let gloss = math.Vec3.ZERO
+    for lamp in lights.lamps {
+        if lamp.group & m.light_groups == 0 { continue }
+        let toward = lamp.at
+        let color = lamp.color
+        if lamp.kind != LampKind.Sun {
+            let to = lamp.at.sub(f.world)
+            let far = std.f32.sqrt(to.length_sq())
+            if far <= 0.0 { continue }
+            toward = to.scale(1.0 / far)
+            color = color.scale(fade_with(far, lamp.distance, lamp.decay))
+            if lamp.kind == LampKind.Spot {
+                let cone = smooth(lamp.edge, lamp.full, toward.dot(lamp.axis))
+                if cone <= 0.0 { continue }
+                color = color.scale(cone)
+            }
+        }
+        let facing = f.normal.dot(toward)
+        if facing <= 0.0 && m.shading != Shading.Toon { continue }
+        if job.receive && lamp.shadow is .Some(at) {
+            let open = lights.shadows[at.to_u64()].lit(lights.filter, f.world, f.normal)
+            if open <= 0.0 { continue }
+            color = color.scale(open)
+        }
+        if m.shading == Shading.Toon {
+            diffuse = diffuse.add(color.mul(toon_step(scene, m, f.plain.dot(toward))))
+            continue
+        }
+        let arriving = color.scale(facing)
+        diffuse = diffuse.add(arriving)
+        if m.shading == Shading.Phong {
+            let half = unit(toward.add(f.view))
+            let nh = std.f32.clamp(f.normal.dot(half), 0.0, 1.0)
+            let vh = std.f32.clamp(f.view.dot(half), 0.0, 1.0)
+            let lobe = 0.25 * INV_PI * (m.shininess * 0.5 + 1.0) * std.f32.pow(nh, m.shininess)
+            gloss = gloss.add(arriving.mul(schlick(f.specular, vh)).scale(lobe * f.strength))
+        } else if m.shading == Shading.Standard {
+            gloss = gloss.add(arriving.mul(ggx(f, toward)))
+        }
+    }
+    f.base.mul(diffuse.add(indirect.scale(f.ao))).scale(INV_PI).add(gloss)
+}
+
+@inline
+fn schlick(f0: math.Vec3, vh: f32) -> math.Vec3 {
+    let fresnel = std.f32.exp2((-5.55473 * vh - 6.98316) * vh)
+    f0.scale(1.0 - fresnel).add(math.Vec3.splat(fresnel))
+}
+
+/// `BRDF_GGX`: the highlight of a surface made of tiny mirrors.
+fn ggx(f: Face, toward: math.Vec3) -> math.Vec3 {
+    let half = unit(toward.add(f.view))
+    let nl = std.f32.clamp(f.normal.dot(toward), 0.0, 1.0)
+    let nv = std.f32.clamp(f.normal.dot(f.view), 0.0, 1.0)
+    let nh = std.f32.clamp(f.normal.dot(half), 0.0, 1.0)
+    let vh = std.f32.clamp(f.view.dot(half), 0.0, 1.0)
+    let alpha = f.roughness * f.roughness
+    let a2 = alpha * alpha
+    let gv = nl * std.f32.sqrt(a2 + (1.0 - a2) * nv * nv)
+    let gl = nv * std.f32.sqrt(a2 + (1.0 - a2) * nl * nl)
+    let hidden = 0.5 / std.f32.max(gv + gl, 0.000001)
+    let spread = 1.0 - nh * nh * (1.0 - a2)
+    schlick(f.specular, vh).scale(hidden * a2 * INV_PI / (spread * spread))
+}
+
+/// `getGradientIrradiance`: the step of a `gradient_map`, or 0.7 and 1.
+fn toon_step(scene: Scene, m: Material, facing: f32) -> math.Vec3 {
+    let at = facing * 0.5 + 0.5
+    if m.gradient_map is .Some(id) { return math.Vec3.splat(scene.textures[id.index.to_u64()].sample(at, 0.0).x) }
+    math.Vec3.splat(if at >= 0.7 { 1.0 } else { 0.7 })
+}
+
+/// Cuts a line to what `Target.triangle` can place: in front of the camera and not far outside.
+fn cut_line(a: Corner, b: Corner) -> Option<(Corner, Corner)> {
+    let from = a
+    let to = b
+    for k in 0..5u32 {
+        let d0 = inside(k, from.clip)
+        let d1 = inside(k, to.clip)
+        if d0 < 0.0 && d1 < 0.0 { return .None }
+        if d0 < 0.0 { from = from.lerp(to, d0 / (d0 - d1)) } else if d1 < 0.0 { to = from.lerp(to, d0 / (d0 - d1)) }
+    }
+    if from.clip.w <= 0.0 || to.clip.w <= 0.0 { .None } else { .Some((from, to)) }
+}
+
+/// Draws a line one pixel wide. `travelled` is its length so far, for dashes.
+fn Target.line(mut t: Target, scene: Scene, job: Job, lights: Lights, a0: Corner, b0: Corner, travelled: f32, last: bool) {
+    let .Some((a, b)) = cut_line(a0, b0) else { return }
+    let m = job.m
+    let ia = 1.0 / a.clip.w
+    let ib = 1.0 / b.clip.w
+    let half_w = t.width.to_f32() * 0.5
+    let half_h = t.height.to_f32() * 0.5
+    let ax = (a.clip.x * ia + 1.0) * half_w
+    let ay = (1.0 - a.clip.y * ia) * half_h
+    let bx = (b.clip.x * ib + 1.0) * half_w
+    let by = (1.0 - b.clip.y * ib) * half_h
+    let dx = bx - ax
+    let dy = by - ay
+    let wide = dx.abs() >= dy.abs()
+    let length = if wide { dx.abs() } else { dy.abs() }
+    let begin = a0.world.distance(a.world) + travelled
+    let reach = a.world.distance(b.world)
+    // Pixels whose middles the line passes along its longer side.
+    let start = if wide { ax } else { ay }
+    let sign: f32 = if (if wide { dx } else { dy }) < 0.0 { -1.0 } else { 1.0 }
+    let first = if sign > 0.0 { std.f32.ceil(start - 0.5) } else { std.f32.floor(start - 0.5) }
+    let n = std.f32.min(length + 1.0, 40_000.0).to_u32()
+    for i in 0..=n {
+        let major = first + sign * i.to_f32() + 0.5
+        let share = if length > 0.0 { (major - start) * sign / length } else { 0.0 }
+        if share > 1.0 || (share == 1.0 && !last) { if i > 0 || length >= 1.0 { break } else { share = 0.0 } }
+        if length > 0.0 && share < 0.0 { continue }
+        let px = if wide && length > 0.0 { major } else { ax + dx * share }
+        let py = if wide || length == 0.0 { ay + dy * share } else { major }
+        let x = std.f32.floor(px).to_i32_sat()
+        let y = std.f32.floor(py).to_i32_sat()
+        if x < 0 || y < 0 || x >= t.width.to_i32() || y >= t.height.to_i32() { continue }
+        let z = a.clip.z * ia + (b.clip.z * ib - a.clip.z * ia) * share
+        let at = y.to_u64() * t.width.to_u64() + x.to_u64()
+        if z > 1.0 || z < 0.0 || (m.depth_test && z > t.depth[at]) { continue }
+        let real = share * ib / ((1.0 - share) * ia + share * ib)
+        if m.dash_size > 0.0 {
+            let period = m.dash_size + m.gap_size
+            let along = begin + reach * real
+            if along - period * std.f32.floor(along / period) > m.dash_size { continue }
+        }
+        let c = a.lerp(b, real)
+        t.plot(scene, job, lights, at, x.to_f32() + 0.5, y.to_f32() + 0.5, z, still(c.uv, c.world, c.tint))
+    }
+}
+
+fn still(uv: math.Vec2, world: math.Vec3, tint: math.Vec3) -> Sample {
+    Sample {
+        uv, world, normal: math.Vec3.ZERO, tint, front: true, uv_dx: math.Vec2.ZERO, uv_dy: math.Vec2.ZERO,
+        world_dx: math.Vec3.ZERO, world_dy: math.Vec3.ZERO, normal_dx: math.Vec3.ZERO, normal_dy: math.Vec3.ZERO,
+    }
+}
+
+/// Draws a rectangle of `width` by `height` pixels, at least one, around a point.
+fn Target.point(mut t: Target, scene: Scene, job: Job, lights: Lights, c: Corner, width: f32, height: f32) {
+    if c.clip.w <= 0.0 || c.clip.z < 0.0 || c.clip.z > c.clip.w { return }
+    let m = job.m
+    let i = 1.0 / c.clip.w
+    let z = c.clip.z * i
+    let w = std.f32.clamp(width, 1.0, 4096.0)
+    let h = std.f32.clamp(height, 1.0, 4096.0)
+    let left = (c.clip.x * i + 1.0) * t.width.to_f32() * 0.5 - w * 0.5
+    let top = (1.0 - c.clip.y * i) * t.height.to_f32() * 0.5 - h * 0.5
+    let x0 = std.num.max(std.f32.ceil(left - 0.5).to_i32_sat(), 0)
+    let y0 = std.num.max(std.f32.ceil(top - 0.5).to_i32_sat(), 0)
+    let x1 = std.num.min(std.f32.ceil(left + w - 0.5).to_i32_sat(), t.width.to_i32())
+    let y1 = std.num.min(std.f32.ceil(top + h - 0.5).to_i32_sat(), t.height.to_i32())
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = y.to_u64() * t.width.to_u64() + x.to_u64()
+            if m.depth_test && z > t.depth[at] { continue }
+            let uv = math.Vec2.new((x.to_f32() + 0.5 - left) / w, 1.0 - (y.to_f32() + 0.5 - top) / h)
+            t.plot(scene, job, lights, at, x.to_f32() + 0.5, y.to_f32() + 0.5, z, still(uv, c.world, c.tint))
+        }
+    }
+}
