@@ -47,18 +47,20 @@ priv fn hex(c: opentui.Rgba) -> str {
     out
 }
 
-fn dump(ui: opentui.Ui, mut out: std.bytes.Bytes) {
-    for y in 0..ui.height() {
+fn dump(ui: opentui.Ui, mut out: std.bytes.Bytes) { dump_cells(ui.buffer, ui.width(), ui.height(), mut out) }
+
+fn dump_cells(b: opentui.Buffer, width: u32, height: u32, mut out: std.bytes.Bytes) {
+    for y in 0..height {
         let first = true
-        for x in 0..ui.width() {
-            let cell = ui.buffer.get(x, y)
+        for x in 0..width {
+            let cell = b.get(x, y)
             if cell.ch == opentui.CH_CONT { continue }
             if !first { out.push_byte('\t') }
             first = false
             if cell.ch == ' ' {
                 out.push_str(" |-|${hex(cell.bg)}|${cell.attrs & 255}")
             } else {
-                out.push_str("${ui.buffer.cell_text(cell)}|${hex(cell.fg)}|${hex(cell.bg)}|${cell.attrs & 255}")
+                out.push_str("${b.cell_text(cell)}|${hex(cell.fg)}|${hex(cell.bg)}|${cell.attrs & 255}")
             }
         }
         out.push_byte('\n')
@@ -73,6 +75,7 @@ pub fn main() -> u8 {
         let out = std.bytes.Bytes.new()
         match args[0] {
             "scroll" => scroll_script(script, mut out),
+            "text" => text_script(script, mut out),
             "editor" => editor_script(script, mut out),
             _ => return 2,
         }

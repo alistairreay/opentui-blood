@@ -1,0 +1,137 @@
+/// Short ways to write styled text (`lib/styled-text.ts`): `bold("hi")`, `fg("#ff8800", underline("there"))`, and a whole
+/// line with `styled("Hello {}, {}", [bold("you"), red("now")])`. Each takes text, a number, a bool or a `Span`, and gives
+/// a `Span`; a style given later adds to those before it, and its colour takes the place of an earlier one.
+namespace opentui
+
+/// What the style functions take.
+pub trait Stylable {
+    fn as_span(x: Self) -> Span;
+}
+
+impl Stylable for str { fn as_span(x: str) -> Span { Span { text: x.clone() } } }
+
+impl Stylable for u64 { fn as_span(x: u64) -> Span { Span { text: "$x" } } }
+
+impl Stylable for i64 { fn as_span(x: i64) -> Span { Span { text: "$x" } } }
+
+impl Stylable for i32 { fn as_span(x: i32) -> Span { Span { text: "$x" } } }
+
+impl Stylable for f64 { fn as_span(x: f64) -> Span { Span { text: "$x" } } }
+
+impl Stylable for bool { fn as_span(x: bool) -> Span { Span { text: "$x" } } }
+
+impl Stylable for Span {
+    fn as_span(x: Span) -> Span { Span { text: x.text.clone(), fg: x.fg.clone(), bg: x.bg.clone(), attrs: x.attrs, link: x.link.clone() } }
+}
+
+/// Text without a style.
+pub fn plain<T: Stylable>(x: T) -> Span { x.as_span() }
+
+pub fn with_attributes<T: Stylable>(attributes: u16, x: T) -> Span {
+    let s = x.as_span()
+    s.attrs |= attributes
+    s
+}
+
+pub fn bold<T: Stylable>(x: T) -> Span { with_attributes(BOLD, x) }
+
+pub fn dim<T: Stylable>(x: T) -> Span { with_attributes(DIM, x) }
+
+pub fn italic<T: Stylable>(x: T) -> Span { with_attributes(ITALIC, x) }
+
+pub fn underline<T: Stylable>(x: T) -> Span { with_attributes(UNDERLINE, x) }
+
+pub fn blink<T: Stylable>(x: T) -> Span { with_attributes(BLINK, x) }
+
+pub fn reverse<T: Stylable>(x: T) -> Span { with_attributes(INVERSE, x) }
+
+pub fn strikethrough<T: Stylable>(x: T) -> Span { with_attributes(STRIKETHROUGH, x) }
+
+/// Text in a colour: a CSS name or hex.
+pub fn fg<T: Stylable>(color: str, x: T) -> Span {
+    let s = x.as_span()
+    s.fg = color.clone()
+    s
+}
+
+/// Text on a colour.
+pub fn bg<T: Stylable>(color: str, x: T) -> Span {
+    let s = x.as_span()
+    s.bg = color.clone()
+    s
+}
+
+/// Text that links to `url`, in terminals that can.
+pub fn link<T: Stylable>(url: str, x: T) -> Span {
+    let s = x.as_span()
+    s.link = url.clone()
+    s
+}
+
+pub fn black<T: Stylable>(x: T) -> Span { fg("black", x) }
+
+pub fn red<T: Stylable>(x: T) -> Span { fg("red", x) }
+
+pub fn green<T: Stylable>(x: T) -> Span { fg("green", x) }
+
+pub fn yellow<T: Stylable>(x: T) -> Span { fg("yellow", x) }
+
+pub fn blue<T: Stylable>(x: T) -> Span { fg("blue", x) }
+
+pub fn magenta<T: Stylable>(x: T) -> Span { fg("magenta", x) }
+
+pub fn cyan<T: Stylable>(x: T) -> Span { fg("cyan", x) }
+
+pub fn white<T: Stylable>(x: T) -> Span { fg("white", x) }
+
+pub fn bright_black<T: Stylable>(x: T) -> Span { fg("brightblack", x) }
+
+pub fn bright_red<T: Stylable>(x: T) -> Span { fg("brightred", x) }
+
+pub fn bright_green<T: Stylable>(x: T) -> Span { fg("brightgreen", x) }
+
+pub fn bright_yellow<T: Stylable>(x: T) -> Span { fg("brightyellow", x) }
+
+pub fn bright_blue<T: Stylable>(x: T) -> Span { fg("brightblue", x) }
+
+pub fn bright_magenta<T: Stylable>(x: T) -> Span { fg("brightmagenta", x) }
+
+pub fn bright_cyan<T: Stylable>(x: T) -> Span { fg("brightcyan", x) }
+
+pub fn bright_white<T: Stylable>(x: T) -> Span { fg("brightwhite", x) }
+
+pub fn bg_black<T: Stylable>(x: T) -> Span { bg("black", x) }
+
+pub fn bg_red<T: Stylable>(x: T) -> Span { bg("red", x) }
+
+pub fn bg_green<T: Stylable>(x: T) -> Span { bg("green", x) }
+
+pub fn bg_yellow<T: Stylable>(x: T) -> Span { bg("yellow", x) }
+
+pub fn bg_blue<T: Stylable>(x: T) -> Span { bg("blue", x) }
+
+pub fn bg_magenta<T: Stylable>(x: T) -> Span { bg("magenta", x) }
+
+pub fn bg_cyan<T: Stylable>(x: T) -> Span { bg("cyan", x) }
+
+pub fn bg_white<T: Stylable>(x: T) -> Span { bg("white", x) }
+
+/// `template` with a part in place of each `{}`, in order. A `{}` past the last part stays as it is, and parts past the
+/// last `{}` go at the end.
+pub fn styled(template: str, parts: [Span]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let pieces = template.split("{}")
+    for k in 0..pieces.len() {
+        if pieces[k].len() > 0 { out.push(Span { text: pieces[k].clone() }) }
+        if k < parts.len() { out.push(parts[k].as_span()) } else if k + 1 < pieces.len() { out.push(Span { text: "{}" }) }
+    }
+    for k in pieces.len()..parts.len() { out.push(parts[k].as_span()) }
+    out
+}
+
+/// The text of `spans` without their styles.
+pub fn spans_text(spans: [Span]) -> str {
+    let out = ""
+    for s in spans { out.push(s.text) }
+    out
+}

@@ -40,6 +40,9 @@ priv struct TextState {
     tab_width: i32 = 2
     tab_indicator: str = ""
     tab_color: Option<Rgba> = Option<Rgba>.None
+    /// What each run has of its own; empty when none has.
+    own: Vec<OwnStyle> = []
+    tree: Option<TextTree> = Option<TextTree>.None
     cache: WrapCache = WrapCache {}
 }
 

@@ -123,9 +123,9 @@ pub fn Ui.set_wrap_mode(mut ui: Ui, id: NodeId, mode: WrapMode) {
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
+            if s.wrap != mode && mode != WrapMode.None { s.scroll_x = 0 }
             s.wrap = mode
             s.cache = WrapCache { tab: s.cache.tab }
-            if mode != WrapMode.None { s.scroll_x = 0 }
             Widget.Text(move s)
         },
         .Code(state) => {

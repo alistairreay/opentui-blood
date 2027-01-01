@@ -8,6 +8,7 @@ blood build widgets_parity.main -o /tmp/wp                # from packages/blood
 mkdir /tmp/parity && cp widgets_parity/*.ts /tmp/parity/
 cd /tmp/parity && bun add @opentui/core@0.9.19
 bun scroll.ts /tmp 1 200 && /tmp/wp scroll /tmp/scroll-script.txt | diff /tmp/scroll-original.txt -
+bun text.ts /tmp 1 100 && /tmp/wp text /tmp/text-script.txt | diff /tmp/text-original.txt -
 bun editor.ts /tmp 1 150 && /tmp/wp editor /tmp/editor-script.txt | diff /tmp/editor-original.txt -
 ```
 
@@ -20,4 +21,6 @@ Where they differ:
   left; a wrap mode that changed after a wheel turn. The scripts leave out what the original does by accident: a cursor in the
   middle of a tab, a placeholder that can be selected, an app's range that stays over text that is gone, text that wraps
   while still scrolled sideways, and text inserted from code after a click, which can leave the view.
+- `text` leaves out styles that the original keeps for the wrong text: those of a cleared buffer, and of one whose tab width
+  changes. Apart from those, about one scene in 300 differs.
 - The port tells of a cursor that the mouse, or going up and down, moved. The original does not.

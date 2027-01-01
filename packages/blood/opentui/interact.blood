@@ -292,9 +292,10 @@ fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32, top: Option<NodeId>) {
         match ui.nodes[i].widget {
             .Code(_) => { if ui.wheel_code(i, dx, dy) { return } },
             .Editor(_) => { if ui.wheel_editor(i, dx, dy) { return } },
-            .Text(_) => {
+            .Text(s) => {
+                let aside = if s.wrap == WrapMode.None && !s.truncate { dx } else { 0 }
                 let (x, y) = ui.text_scroll(id_of(ui, i))
-                if ui.set_text_scroll(id_of(ui, i), x + dx, y + dy) { return }
+                if ui.scroll_text(id_of(ui, i), if aside != 0 { .Some(x + aside) } else { .None }, if dy != 0 { .Some(y + dy) } else { .None }) { return }
             },
             .ScrollBox(_) => { if ui.wheel_scroll_box(i, dx, dy) { return } },
             _ => {},

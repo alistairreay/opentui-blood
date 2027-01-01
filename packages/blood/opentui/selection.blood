@@ -211,6 +211,13 @@ priv fn TextMap.range(m: TextMap, a: i32, b: i32, behavior: SelectionBehavior) -
     }
 }
 
+/// The offset at a cell of a laid out text, and what a selection between two offsets takes in, for other files.
+fn text_offset_at(m: TextMap, x: i32, y: i32) -> i32 { m.offset_at(x, y) }
+
+fn picked_range(m: TextMap, a: i32, b: i32, behavior: SelectionBehavior) -> Option<(i32, i32)> { m.range(a, b, behavior) }
+
+fn cell_range(m: TextMap, a: i32, b: i32) -> (i32, i32) { m.cells(a, b) }
+
 /// The columns before and after the ellipsis of a line cut to `width`.
 priv fn truncated(line: Line, width: i32) -> (str, str) {
     let whole = ""
@@ -225,7 +232,7 @@ priv fn truncated(line: Line, width: i32) -> (str, str) {
     (head, tail)
 }
 
-priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, truncate: bool) -> TextMap {
+fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, truncate: bool, tab: i32 = 2) -> TextMap {
     let m = TextMap {}
     for line in lines {
         let row = TextRow { offset: line.offset, width: line.width, wrapped: line.wrapped, pad: align_offset(align, width, line.width) }
@@ -245,7 +252,7 @@ priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, trunc
         while at < text.len() {
             let end = text.cluster_at(at).end
             let c: str = text[at..end].clone()
-            m.push(c, text_cluster_width(c))
+            m.push(c, text_cluster_width(c, tab))
             at = end
         }
     }
@@ -296,7 +303,7 @@ priv fn Ui.text_map(mut ui: Ui, i: u64) -> Option<TextMap> {
         .Text(state) => {
             let s = move state
             s.cache.wrap(s.runs, width, s.wrap)
-            found = .Some(map_runs(s.runs, s.cache.lines, width, s.align, s.truncate))
+            found = .Some(map_runs(s.runs, s.cache.lines, width, s.align, s.truncate, s.tab_width))
             Widget.Text(move s)
         },
         .Code(state) => {
@@ -685,7 +692,7 @@ pub fn Ui.cursor_offset(ui: Ui, id: NodeId) -> Option<i32> {
 }
 
 /// The part of `runs` between two columns, as written: a tab stays a tab.
-priv fn text_between(runs: [Run], start: i32, end: i32) -> str {
+fn text_between(runs: [Run], start: i32, end: i32, tab: i32 = 2) -> str {
     let out = ""
     let col: i32 = 0
     for run in runs {
@@ -697,7 +704,7 @@ priv fn text_between(runs: [Run], start: i32, end: i32) -> str {
             let c: str = text[at..next].clone()
             let newline = break_kind(c) == BREAK
             if col >= start { out.push(if newline { "\n" } else { c.clone() }) }
-            col += if newline { 1 } else { text_cluster_width(c) }
+            col += if newline { 1 } else { text_cluster_width(c, tab) }
             at = next
         }
     }
@@ -712,7 +719,7 @@ pub fn Ui.selected_text_of(ui: Ui, id: NodeId) -> str {
     let .Some((start, end)) = ui.selection_of(id) else { return "" }
     if ui.kind_of(i).selected_text is .Some(f) { return f(ui, id, start, end, ui.context_of(i)).clone() }
     match ui.nodes[i].widget {
-        .Text(s) => text_between(s.runs, start, end),
+        .Text(s) => text_between(s.runs, start, end, s.tab_width),
         .Code(s) => text_between(s.runs, start, end),
         .Font(s) => {
             let out = ""

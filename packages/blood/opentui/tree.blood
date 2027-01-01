@@ -358,7 +358,7 @@ priv fn box_state(o: BoxOptions) -> BoxState {
     }
 }
 
-priv fn text_runs(content: str, spans: [Span], fg: Rgba, bg: Rgba, attrs: u16) -> Vec<Run> {
+fn text_runs(content: str, spans: [Span], fg: Rgba, bg: Rgba, attrs: u16) -> Vec<Run> {
     let runs: Vec<Run> = []
     if content.len() > 0 { runs.push(Run { text: content.clone(), fg, bg, attrs }) }
     for s in spans {
@@ -391,10 +391,13 @@ pub fn Ui.box(mut ui: Ui, parent: NodeId, options: BoxOptions) -> NodeId {
 priv fn text_state(options: TextOptions) -> TextState {
     let fg = color_or(options.fg, WHITE)
     let bg = color_or(options.bg, TRANSPARENT)
-    TextState {
-        runs: text_runs(options.content, options.spans, fg, bg, options.attributes),
+    let tab = tab_columns(options.tab_width)
+    let s = TextState {
         fg, bg, attrs: options.attributes, wrap: options.wrap_mode, align: options.text_align, truncate: options.truncate,
+        tab_width: tab, tab_indicator: options.tab_indicator.clone(), tab_color: color_opt(options.tab_indicator_color), cache: WrapCache { tab },
     }
+    s.runs = fill_text(mut s, options.content, options.spans)
+    s
 }
 
 /// Gives a box new options and keeps its children, for views redrawn from state.
@@ -617,12 +620,12 @@ fn take_widget(mut ui: Ui, i: u64) -> Widget { std.mem.replace(mut ui.nodes[i].w
 
 /// Gives text node `i` new runs. If it measures the same at every width layout asked about, layout
 /// stands and only its rows are repainted.
-priv fn Ui.replace_runs(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run>) {
+fn Ui.replace_runs(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run>) {
     let same = ui.stale != STALE_LAYOUT && !ui.has_selection() && s.cache.measures_the_same(runs, s.wrap)
     s.runs = move runs
     let node = i.to_u32()
     if !same {
-        s.cache = WrapCache {}
+        s.cache = WrapCache { tab: s.tab_width }
         if ui.stale != STALE_LAYOUT {
             ui.stale = STALE_SIZES
             ui.resized.push(node)
@@ -694,7 +697,7 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
-            let runs = text_runs(value, [], s.fg, s.bg, s.attrs)
+            let runs = fill_text(mut s, value, [])
             ui.replace_runs(i, mut s, move runs)
             Widget.Text(move s)
         },
@@ -736,7 +739,7 @@ pub fn Ui.set_spans(mut ui: Ui, id: NodeId, spans: [Span]) {
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
-            let runs = text_runs("", spans, s.fg, s.bg, s.attrs)
+            let runs = fill_text(mut s, "", spans)
             ui.replace_runs(i, mut s, move runs)
             Widget.Text(move s)
         },

@@ -1,0 +1,184 @@
+/// Replays `text.ts`.
+namespace widgets_parity
+
+priv struct Sheet {
+    view: opentui.Ui
+    text: opentui.NodeId
+    nodes: Vec<opentui.TextNodeId> = []
+    buffer: opentui.TextBuffer
+    pane: opentui.TextBufferView
+    width: u32 = 0
+    height: u32 = 0
+    loose: bool = false
+}
+
+priv fn alignment(text: str) -> opentui.TextAlign { match text { "center" => .Center, "right" => .Right, _ => .Left } }
+
+priv fn unpack(text: str) -> Vec<opentui.Span> {
+    let out: Vec<opentui.Span> = []
+    for part in unescape(text).split("~~") {
+        let p = part.split(",")
+        if p.len() < 4 { continue }
+        out.push(opentui.Span { text: p[3].clone(), fg: p[0].clone(), bg: p[1].clone(), attrs: number(p[2]).to_u16() })
+    }
+    out
+}
+
+priv fn listed_info(info: opentui.LineInfo) -> str { "lines ${listed(info.starts)} ${listed(info.widths)} ${listed(info.sources)} ${listed(info.wraps)} ${info.widest}\n" }
+
+priv fn show_text(mut p: Sheet, mut out: std.bytes.Bytes) {
+    p.view.render()
+    let id = p.text
+    out.push_str("text ${escape(p.view.plain_text(id))} ${p.view.text_length(id)} lines ${p.view.line_count(id)} ${p.view.virtual_line_count(id)}\n")
+    out.push_str(listed_info(p.view.line_info(id)))
+    let at = p.view.text_scroll(id)
+    let size = p.view.text_scroll_size(id)
+    let most = p.view.text_scroll_range(id)
+    out.push_str("scroll ${at.0},${at.1} of ${size.0},${size.1} to ${most.0},${most.1}\n")
+    dump(p.view, mut out)
+}
+
+priv fn show_buffer(mut p: Sheet, mut out: std.bytes.Bytes) {
+    out.push_str("text ${escape(p.buffer.plain_text())} ${p.buffer.length()} ${p.buffer.byte_size()} lines ${p.buffer.line_count()} ${p.pane.virtual_line_count(p.buffer)} tab ${p.buffer.tab_width()}\n")
+    out.push_str(listed_info(p.pane.line_info(p.buffer)))
+    out.push_str(listed_info(p.pane.all_line_info(p.buffer)))
+    out.push_str(if p.pane.selection() is .Some((a, z)) { "selected $a-$z ${escape(p.pane.selected_text(p.buffer))}\n" } else { "selected none\n" })
+    let target = opentui.Buffer.new(p.width, p.height)
+    target.clear(opentui.rgb(0, 0, 0))
+    p.pane.draw(p.buffer, mut target, 1, 0)
+    dump_cells(target, p.width, p.height, mut out)
+}
+
+priv fn child_of(p: Sheet, node: i32, text: str) -> opentui.TextChild { if node >= 0 { .Node(p.nodes[node.to_u64()]) } else { .Text(unescape(text)) } }
+
+fn text_script(script: str, mut out: std.bytes.Bytes) {
+    let nowhere = opentui.Ui.new(1, 1)
+    let p = Sheet { text: nowhere.root(), view: nowhere, buffer: opentui.TextBuffer.new(), pane: opentui.TextBufferView.new() }
+    let scene: u64 = 0
+    let last = ""
+    let started = false
+    for text in script.split("\n") {
+        if text.len() == 0 { continue }
+        let w = text.split("|")
+        let n: Vec<i32> = []
+        for k in 0..8u64 { n.push(if k < w.len() { number(w[k]) } else { 0 }) }
+        let (a, b) = (n[1], n[2])
+        let id = p.text
+        let up = if a < 0 || a.to_u64() >= p.nodes.len() { opentui.TEXT_ROOT } else { p.nodes[a.to_u64()] }
+        if w[0] == "scene" {
+            let view = opentui.Ui.new(a.to_u32(), b.to_u32())
+            view.clock = .Some(1000)
+            p = Sheet { text: view.root(), view, buffer: opentui.TextBuffer.new(), pane: opentui.TextBufferView.new() }
+            out.push_str("## scene $scene\n")
+            scene += 1
+            started = false
+        } else if w[0] == "buffer" {
+            p.loose = true
+            p.width = a.to_u32()
+            p.height = b.to_u32()
+            started = true
+            let styles = opentui.StyleSet.new()
+            let _ = styles.register("red", .{ fg: "#ff2200" })
+            let _ = styles.register("blue", .{ bg: "#0000aa" })
+            let _ = styles.register("loud", .{ fg: "#ffff00", bg: "#550055", attributes: opentui.BOLD })
+            p.buffer.set_styles(styles)
+            out.push_str("## scene buffer\n")
+        } else if w[0] == "show" {
+            if started { out.push_str("# $last\n") }
+            if p.loose { show_buffer(mut p, mut out) } else { show_text(mut p, mut out) }
+            started = true
+        } else if p.loose {
+            loose_step(mut p, w, n, mut out)
+        } else {
+            match w[0] {
+                "text" => {
+                    let o = w[1].split(",")
+                    let pad = number(o[10])
+                    p.text = p.view.text(p.view.root(), .{
+                        content: unescape(w[2]), wrap_mode: wrap_mode(o[2]), text_align: alignment(o[3]), truncate: o[4] == "true", fg: o[5].clone(), bg: o[6].clone(),
+                        attributes: number(o[7]).to_u16(), tab_indicator: o[8].clone(), tab_indicator_color: o[9].clone(),
+                        layout: .{ width: if o[0] == "auto" { .Auto } else { size(o[0]) }, height: if o[1] == "auto" { .Auto } else { size(o[1]) }, flex_shrink: 0.0, padding: pad },
+                    })
+                },
+                "set" => p.view.set_text(id, unescape(w[1])),
+                "styled" => p.view.set_spans(id, unpack(w[1])),
+                "fg" => p.view.set_text_style(id, .Some(w[1].clone())),
+                "bg" => p.view.set_text_style(id, .None, .Some(w[1].clone())),
+                "attrs" => p.view.set_text_style(id, .None, .None, .Some(a.to_u16())),
+                "wrap" => p.view.set_wrap_mode(id, wrap_mode(w[1])),
+                "align" => p.view.set_text_align(id, alignment(w[1])),
+                "truncate" => p.view.set_truncate(id, w[1] == "1"),
+                "tab" => p.view.set_tab_indicator(id, w[1], w[2]),
+                "scroll" => { let _ = p.view.set_text_scroll(id, a, b) },
+                "wheel" => p.view.mouse(match w[3] { "up" => .ScrollUp, "down" => .ScrollDown, "left" => .ScrollLeft, _ => .ScrollRight }, 0, a, b),
+                "size" => {
+                    let layout = p.view.layout_of(id)
+                    layout.width = size(w[1])
+                    layout.height = size(w[2])
+                    p.view.set_layout(id, layout)
+                },
+                _ => tree_step(mut p, w, n, up),
+            }
+        }
+        if w[0] != "scene" && w[0] != "show" { last = text.clone() }
+    }
+}
+
+priv fn tree_step(mut p: Sheet, w: [str], n: [i32], up: opentui.TextNodeId) {
+    let t = p.view.lend_text_tree(p.text)
+    match w[0] {
+        "node" => {
+            let s = unpack(w[1])
+            let node = t.text_node(s[0].text, .{ fg: s[0].fg.clone(), bg: s[0].bg.clone(), attributes: s[0].attrs })
+            p.nodes.push(node)
+            if n[2] != -2 { let _ = t.add(if n[2] < 0 { opentui.TEXT_ROOT } else { p.nodes[n[2].to_u64()] }, node) }
+        },
+        "add-text" => { let _ = t.add_text(up, unescape(w[2]), .Some(n[3].to_u64())) },
+        "add-spans" => { let _ = t.add_spans(up, unpack(w[2]), .Some(n[3].to_u64())) },
+        "add" => { let _ = t.add(up, p.nodes[n[2].to_u64()], .Some(n[3].to_u64())) },
+        "remove" => { let _ = t.remove(up, p.nodes[n[2].to_u64()]) },
+        "replace" => { let _ = t.replace(up, child_of(p, n[2], w[3]), n[4].to_u64()) },
+        "before" => { let _ = t.insert_before(up, child_of(p, n[2], w[3]), p.nodes[n[4].to_u64()]) },
+        "clear" => t.clear(up),
+        "style" => t.set_style(up, .Some(w[2].clone()), .Some(w[3].clone()), .Some(n[4].to_u16())),
+        _ => {},
+    }
+    p.view.return_text_tree(p.text, t)
+}
+
+priv fn loose_step(mut p: Sheet, w: [str], n: [i32], mut out: std.bytes.Bytes) {
+    match w[0] {
+        "set" => p.buffer.set_text(unescape(w[1])),
+        "append" => p.buffer.append(unescape(w[1])),
+        "styled" => p.buffer.set_spans(unpack(w[1])),
+        "defaults" => p.buffer.set_defaults(.Some(w[1].clone()), .Some(w[2].clone()), .Some(n[3].to_u16())),
+        "hl" | "hl-range" => {
+            let h = opentui.TextHighlight { start: n[2], end: n[3], style_id: n[4].to_u32(), priority: n[5].to_u32(), tag: n[6].to_u32() }
+            if w[0] == "hl" { p.buffer.add_highlight(n[1].to_u64(), h) } else { p.buffer.add_highlight_range(h) }
+        },
+        "hl-remove" => p.buffer.remove_highlights(n[1].to_u32()),
+        "hl-clear" => p.buffer.clear_line_highlights(n[1].to_u64()),
+        "hl-none" => p.buffer.clear_highlights(),
+        "tab-width" => p.buffer.set_tab_width(n[1]),
+        "clear" => p.buffer.clear(),
+        "reset" => p.buffer.reset(),
+        "wrap" => p.pane.set_wrap_mode(wrap_mode(w[1])),
+        "wrap-width" => p.pane.set_wrap_width(if n[1] > 0 { .Some(n[1]) } else { .None }),
+        "align" => p.pane.set_text_align(alignment(w[1])),
+        "truncate" => p.pane.set_truncate(w[1] == "1"),
+        "viewport" => p.pane.set_viewport(n[1], n[2], n[3], n[4]),
+        "tab" => p.pane.set_tab_indicator(w[1], w[2]),
+        "select" => p.pane.set_selection(n[1], n[2], "#3366ff", "#101010"),
+        "cells" => {
+            p.pane.set_selection_colors("", "")
+            let _ = p.pane.select_cells(p.buffer, (n[1], n[2]), (n[3], n[4]), match w[5] { "word" => .Word, "line" => .Line, _ => .Cell })
+        },
+        "extend" => { let _ = p.pane.extend_cells(p.buffer, (n[1], n[2])) },
+        "unselect" => p.pane.reset_selection(),
+        "measure" => {
+            let m = p.pane.measure(p.buffer, n[1])
+            out.push_str("measured ${m.0} ${m.1}\n")
+        },
+        _ => {},
+    }
+}

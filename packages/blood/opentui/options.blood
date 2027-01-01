@@ -102,6 +102,10 @@ pub struct TextOptions {
     pub wrap_mode: WrapMode = WrapMode.Word
     pub text_align: TextAlign = TextAlign.Left
     pub truncate: bool = false
+    /// Columns of a tab, an even number, and what to show at the start of each.
+    pub tab_width: i32 = 2
+    pub tab_indicator: str = ""
+    pub tab_indicator_color: str = ""
     /// Whether the mouse can select its text. Empty selection colours take the `Ui`'s, or swap the
     /// text's own.
     pub selectable: bool = true

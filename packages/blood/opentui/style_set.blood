@@ -132,3 +132,9 @@ fn Highlights.top(h: Highlights, line: u64, col: i32) -> Option<TextHighlight> {
     }
     found
 }
+
+fn copy_styles(s: StyleSet) -> StyleSet {
+    let out = StyleSet {}
+    for e in s.entries { out.entries.push(StyleEntry { name: e.name.clone(), fg: e.fg, bg: e.bg, attributes: e.attributes }) }
+    out
+}

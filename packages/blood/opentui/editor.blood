@@ -413,13 +413,14 @@ pub fn Editor.insert(mut e: Editor, s: str) -> bool {
 
 // ---- Places ----
 
-fn Editor.line_start(e: Editor, at: u64) -> u64 {
+/// Where the line of cluster `at` starts, and where its newline or the end of the text is.
+pub fn Editor.line_start(e: Editor, at: u64) -> u64 {
     let i = at
     while i > 0 && e.text[i - 1] != "\n" { i -= 1 }
     i
 }
 
-fn Editor.line_end(e: Editor, at: u64) -> u64 {
+pub fn Editor.line_end(e: Editor, at: u64) -> u64 {
     let i = at
     while i < e.text.len() && e.text[i] != "\n" { i += 1 }
     i
@@ -432,10 +433,10 @@ pub fn Editor.line_count(e: Editor) -> u64 {
 }
 
 /// The columns a cluster of this text takes.
-fn Editor.width_of(e: Editor, k: u64) -> i32 { edit_width(e.text[k], e.tab_width) }
+pub fn Editor.width_of(e: Editor, k: u64) -> i32 { edit_width(e.text[k], e.tab_width) }
 
 /// The columns of each line.
-fn Editor.line_widths(e: Editor) -> Vec<i32> {
+pub fn Editor.line_widths(e: Editor) -> Vec<i32> {
     let out: Vec<i32> = []
     let w: i32 = 0
     for k in 0..e.text.len() {
@@ -602,7 +603,7 @@ pub fn Editor.rows(e: Editor, width: i32, wrap: WrapMode) -> Vec<(u64, u64)> {
 }
 
 /// The columns of the clusters `from..to`.
-fn Editor.columns(e: Editor, from: u64, to: u64) -> i32 {
+pub fn Editor.columns(e: Editor, from: u64, to: u64) -> i32 {
     let col: i32 = 0
     for i in from..to { col += e.width_of(i) }
     col
@@ -657,7 +658,8 @@ priv fn Editor.hold(mut e: Editor) {
     if e.selection() is .None { e.anchor = .Some(e.cursor) }
 }
 
-fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
+/// Moves the cursor to cluster `at`, and with `select` the end of the selection along with it.
+pub fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
     if select { e.hold() } else { e.unselect() }
     let to = std.num.min(at, e.text.len())
     if to != e.cursor { e.affinity = .None }

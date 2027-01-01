@@ -14,8 +14,8 @@ bun console.ts /tmp 1 60 && /tmp/sp /tmp/console-script.txt | diff /tmp/console-
 
 The number after the folder is the seed.
 
-Over seeds 1 to 8, 1,600 screens of `selection.ts` match to the last cell except one: a selection with Shift+Home from a cursor
-that was out of view. The sessions of `console.ts` all match.
+Over seeds 1 to 12, 2,400 screens of `selection.ts` match to the last cell except two: a selection with Shift+Home from a cursor
+that was out of view. The 1,200 sessions of `console.ts` over seeds 1 to 20 all matched on 31 December 2026.
 
 Where they differ:
 
