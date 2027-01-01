@@ -157,6 +157,7 @@ pub fn Ui.line_numbers(mut ui: Ui, parent: NodeId, options: LineNumberOptions) -
     id
 }
 
+@inline
 priv fn Ui.edit_lines(mut ui: Ui, id: NodeId, change: (mut LinesState) -> ()) {
     let .Some(i) = ui.slot(id) else { return }
     let w = take_widget(mut ui, i)
@@ -489,6 +490,7 @@ priv fn pad_after(mut out: Vec<Line>, n: u64, own: [i32], other: [i32]) {
     if n < other.len() { for _ in own[n]..other[n] { out.push(Line { source: NO_LINE }) } }
 }
 
+@inline
 priv fn Ui.with_code(mut ui: Ui, i: u64, change: (mut CodeState) -> ()) {
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
@@ -539,6 +541,7 @@ priv fn Ui.align_panes(mut ui: Ui, a: u64, b: u64) -> bool {
     true
 }
 
+@inline
 priv fn Ui.edit_code(mut ui: Ui, id: NodeId, change: (mut CodeState) -> ()) {
     let .Some(i) = ui.slot(id) else { return }
     ui.with_code(i) { s =>

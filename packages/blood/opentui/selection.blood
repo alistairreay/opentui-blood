@@ -345,6 +345,12 @@ priv fn Ui.pick(mut ui: Ui, i: u64, s: Selection, fresh: bool) -> Option<Pick> {
     let top = ui.text_area(i).y
     let anchor = (s.anchor.0 - left, s.anchor.1 - top)
     let focus = (s.focus.0 - left, s.focus.1 - top)
+    if ui.nodes[i].widget is .Custom(_) {
+        let .Some(f) = ui.kind_of(i).select else { return .None }
+        let span = SelectionSpan { anchor_x: s.anchor.0 - rect.x, anchor_y: s.anchor.1 - rect.y, focus_x: s.focus.0 - rect.x, focus_y: s.focus.1 - rect.y }
+        let .Some((start, end)) = f(ui, id, span, ui.context_of(i)) else { return .None }
+        return .Some(Pick { node: id, anchor: 0, focus: 0, start, end })
+    }
     if ui.nodes[i].widget is .Font(state) {
         let (start, end) = font_pick(state, rect, anchor, focus)
         return .Some(Pick { node: id, anchor: 0, focus: 0, start, end })
@@ -674,6 +680,7 @@ pub fn Ui.selected_text_of(ui: Ui, id: NodeId) -> str {
     let .Some(i) = ui.slot(id) else { return "" }
     if ui.nodes[i].widget is .Editor(s) { return s.editor.selected_text() }
     let .Some((start, end)) = ui.selection_of(id) else { return "" }
+    if ui.kind_of(i).selected_text is .Some(f) { return f(ui, id, start, end, ui.context_of(i)).clone() }
     match ui.nodes[i].widget {
         .Text(s) => text_between(s.runs, start, end),
         .Code(s) => text_between(s.runs, start, end),

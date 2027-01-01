@@ -250,8 +250,9 @@ pub fn Server.serve<S: std.Storable + ?Discard>(
             }
         }
 
-        let open = std.mem.replace(mut live, [])
-        for c in move open {
+        // One turn for each: those that go on join the end of the line.
+        for _ in 0..live.len() {
+            let .Some(c) = (try live.remove(0)).ok() else { break }
             let turn = c.step(now, tick_ns, on)
             if turn == Turn.Running {
                 let idle = idle_ns > 0 && now >= c.last_input + idle_ns

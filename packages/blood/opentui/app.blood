@@ -179,12 +179,26 @@ priv const KITTY_GRAPHICS_QUERY: [u8] = b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAA
 
 /// Decodes what was read from a terminal and dispatches it, for `run` and for callers with their
 /// own transport, such as an SSH channel.
+@inline
 pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut Ui, Event) -> Action) -> Action {
     view.feed_at(mut screen, input, std.perf.now_ns(), on)
 }
 
+/// Offers what was just read to the app's raw handlers, unless it is the mouse's or a paste.
+priv fn Ui.hear_raw(mut view: Ui, screen: terminal.Screen, heard: Heard) -> bool {
+    if heard.key is .Some(key) { return view.offer_raw(key.raw) }
+    match heard.ev {
+        .None | .Mouse { .. } | .Paste { .. } | .Key { .. } => false,
+        _ => {
+            let span = screen.keys.last_span
+            view.offer_raw(std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()]))
+        },
+    }
+}
+
 /// `Ui.feed` at a time of the caller's, in nanoseconds: an Escape that begins no sequence counts as the key
 /// once its time has passed, which takes another call.
+@inline
 pub fn Ui.feed_at(mut view: Ui, mut screen: terminal.Screen, input: [u8], now: u64, on: (mut Ui, Event) -> Action) -> Action {
     prepare_decoder(mut screen.keys)
     if view.palette_due() > 0 {
@@ -195,7 +209,12 @@ pub fn Ui.feed_at(mut view: Ui, mut screen: terminal.Screen, input: [u8], now: u
         let heard = next_heard(mut screen, input, now)
         let ev = heard.ev
         let quit = false
-        if heard.before is .Some(key) && view.dispatch_key(key, on) == Action.Quit { return .Quit }
+        if heard.before is .Some(key) && !(view.raw_handlers.len() > 0 && view.offer_raw(key.raw)) && view.dispatch_key(key, on) == Action.Quit { return .Quit }
+        if view.raw_handlers.len() > 0 && view.hear_raw(screen, heard) {
+            if view.drain(on) == Action.Quit { return .Quit }
+            // What the terminal says of itself still counts.
+            if heard.key is .Some(_) { continue }
+        }
         match ev {
             .None => break,
             .Key { .. } => {
@@ -224,8 +243,8 @@ pub fn Ui.feed_at(mut view: Ui, mut screen: terminal.Screen, input: [u8], now: u
                 let kept = std.num.min(span.len.to_u64(), PASTE_BYTES_MAX - view.pasting.len())
                 view.pasting.push_bytes(screen.rx.view_of()[from..from + kept])
                 if (screen.keys.paste_flags & terminal.PASTE_END) != 0 {
-                    let _ = view.paste(decode_paste_bytes(std.mem.replace(mut view.pasting, std.bytes.Bytes.new()).view_of()))
-                    if view.drain(on) == Action.Quit { quit = true }
+                    let event = PasteEvent { bytes: std.mem.replace(mut view.pasting, std.bytes.Bytes.new()) }
+                    if view.dispatch_paste(mut event, on) == Action.Quit { quit = true }
                 }
             },
             _ => {},

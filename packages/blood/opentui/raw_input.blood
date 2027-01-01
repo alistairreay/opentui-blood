@@ -1,0 +1,75 @@
+/// Functions that see what the terminal sends before it is made into events: OpenTUI's `addInputHandler` and
+/// `subscribeOsc`.
+namespace opentui
+
+@derive(Copy)
+priv struct RawHandler {
+    id: u64
+    /// Returns whether it dealt with the sequence, which then goes no further.
+    run: fn(mut Ui, str, u64) -> bool
+    context: u64
+    /// Only hears OSC replies, and never keeps them.
+    osc: bool = false
+}
+
+priv fn Ui.next_handler(ui: Ui) -> u64 {
+    let id: u64 = 1
+    for h in ui.raw_handlers { id = std.num.max(id, h.id + 1) }
+    id
+}
+
+/// Has `run` see each key's sequence and each reply of the terminal, after the handlers added before. It returns
+/// whether it dealt with it: then nobody else sees it. Answers a number for `remove_input_handler`.
+pub fn Ui.add_input_handler(mut ui: Ui, run: fn(mut Ui, str, u64) -> bool, context: u64 = 0) -> u64 {
+    let id = ui.next_handler()
+    ui.raw_handlers.push(RawHandler { id, run, context })
+    id
+}
+
+/// `add_input_handler`, before all the others.
+pub fn Ui.prepend_input_handler(mut ui: Ui, run: fn(mut Ui, str, u64) -> bool, context: u64 = 0) -> u64 {
+    let id = ui.next_handler()
+    ui.raw_handlers.push(RawHandler { id, run, context })
+    let at = ui.raw_handlers.len() - 1
+    while at > 0 {
+        ui.raw_handlers[at] = ui.raw_handlers[at - 1]
+        at -= 1
+    }
+    ui.raw_handlers[0] = RawHandler { id, run, context }
+    id
+}
+
+/// Has `run` see each OSC reply of the terminal, which goes on to everyone else whatever it returns.
+pub fn Ui.subscribe_osc(mut ui: Ui, run: fn(mut Ui, str, u64) -> bool, context: u64 = 0) -> u64 {
+    let id = ui.next_handler()
+    ui.raw_handlers.push(RawHandler { id, run, context, osc: true })
+    id
+}
+
+/// Removes a handler or an OSC subscriber.
+pub fn Ui.remove_input_handler(mut ui: Ui, id: u64) { ui.raw_handlers.retain { h => h.id != id } }
+
+/// Offers a sequence to the handlers. Returns whether one dealt with it.
+fn Ui.offer_raw(mut ui: Ui, sequence: str) -> bool {
+    let osc = sequence.starts_with("\x1b]")
+    // The handlers may add and remove others.
+    let order: Vec<(u64, fn(mut Ui, str, u64) -> bool, u64)> = []
+    for round in 0..2u64 {
+        for h in ui.raw_handlers {
+            if h.osc == (round == 0) && (osc || !h.osc) { order.push((h.id, h.run, h.context)) }
+        }
+    }
+    for entry in order {
+        let (id, run, context) = entry
+        let there = false
+        let listens = false
+        for h in ui.raw_handlers {
+            if h.id == id {
+                there = true
+                listens = h.osc
+            }
+        }
+        if there && run(mut ui, sequence, context) && !listens { return true }
+    }
+    false
+}

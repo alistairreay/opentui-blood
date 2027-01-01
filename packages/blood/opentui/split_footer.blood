@@ -487,6 +487,7 @@ priv fn Buffer.adopt(mut b: Buffer, from: Buffer, cell: Cell) -> Cell {
 
 /// Draws renderables once and sends them above the footer: `build` adds them to the node it is given.
 /// Returns false, drawing nothing, outside `ScreenMode.SplitFooter`.
+@inline
 pub fn Ui.write_to_scrollback(mut ui: Ui, options: ScrollbackOptions, build: (mut Ui, NodeId) -> ()) -> bool {
     ui.touch()
     if !ui.split.takes_output() { return false }

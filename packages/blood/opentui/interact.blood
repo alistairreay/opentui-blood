@@ -10,8 +10,22 @@ pub fn Ui.blur(mut ui: Ui) {
     ui.repaint()
     let .Some(id) = ui.focused else { return }
     ui.let_go(id)
-    ui.events.push(Event.FocusedRenderable { current: .None, previous: .Some(id) })
+    ui.tell_focus(.Some(id), .None)
 }
+
+priv fn Ui.editor_or_none(ui: Ui, id: Option<NodeId>) -> Option<NodeId> {
+    if id is .Some(f) && ui.exists(f) && ui.nodes[f.index.to_u64()].widget is .Editor(_) { id } else { .None }
+}
+
+priv fn Ui.tell_focus(mut ui: Ui, previous: Option<NodeId>, current: Option<NodeId>) {
+    let from = ui.editor_or_none(previous)
+    let to = ui.editor_or_none(current)
+    if from != to { ui.events.push(Event.FocusedEditor { current: to, previous: from }) }
+    ui.events.push(Event.FocusedRenderable { current, previous })
+}
+
+/// The text field that has the focus, if one does.
+pub fn Ui.focused_editor(ui: Ui) -> Option<NodeId> { ui.editor_or_none(ui.focused) }
 
 priv fn Ui.let_go(mut ui: Ui, id: NodeId) {
     ui.focused = .None
@@ -43,7 +57,7 @@ pub fn Ui.focus(mut ui: Ui, id: NodeId) {
     let previous = ui.focused
     if previous is .Some(old) { ui.let_go(old) }
     ui.focused = .Some(id)
-    ui.events.push(Event.FocusedRenderable { current: .Some(id), previous })
+    ui.tell_focus(previous, .Some(id))
 }
 
 /// The focusable nodes in tree order.
@@ -147,6 +161,22 @@ priv fn scroll_state_by(mut s: ScrollState, delta: i32) {
 
 /// Offers a key to the focused renderable. Returns whether it used it.
 pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
+    if ui.focused is .Some(id) && ui.hooks_of(id).on_key_down is .Some(f) {
+        let own = key.clone()
+        f(mut ui, id, mut own, ui.hooks_of(id).context)
+        // The handler may have removed the node, or moved the focus: the key is not for the new one.
+        if own.is_default_prevented() || !ui.is_focused(id) { return true }
+        return ui.press_default(own)
+    }
+    ui.press_default(key)
+}
+
+/// What the focused renderable itself does with a key.
+priv fn Ui.press_default(mut ui: Ui, key: KeyEvent) -> bool {
+    if ui.focused is .Some(id) && ui.slot(id) is .Some(i) && ui.nodes[i].widget is .Custom(_) {
+        if ui.kind_of(i).key is .Some(f) { return f(mut ui, id, key, ui.context_of(i)) }
+        return false
+    }
     if ui.press_named(key) { return true }
     // A text field looks at both names itself, before it types the key.
     if ui.focused is .Some(id) && ui.exists(id) && !(ui.nodes[id.index.to_u64()].widget is .Editor(_)) && key.on_base_layout() is .Some(other) {
@@ -217,10 +247,25 @@ priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
 /// Pastes text into the focused text field, or hands it to the app as `Event.Paste` for a focused
 /// frame buffer. Returns whether either took it.
 pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
+    let event = PasteEvent.from_text(text)
+    ui.paste_event(mut event)
+}
+
+/// `Ui.paste` with everything known of the paste, which the focused renderable's `on_paste` sees first.
+pub fn Ui.paste_event(mut ui: Ui, mut event: PasteEvent) -> bool {
     ui.touch()
     let .Some(id) = ui.focused else { return false }
     if !ui.exists(id) { return false }
+    if ui.hooks_of(id).on_paste is .Some(f) {
+        f(mut ui, id, mut event, ui.hooks_of(id).context)
+        if event.is_default_prevented() || !ui.is_focused(id) { return true }
+    }
     let i = id.index.to_u64()
+    if ui.nodes[i].widget is .Custom(_) {
+        if ui.kind_of(i).paste is .Some(f) { return f(mut ui, id, event, ui.context_of(i)) }
+        return false
+    }
+    let text = event.text()
     let used = false
     let replaces = false
     let w = take_widget(mut ui, i)
@@ -254,7 +299,7 @@ pub fn Ui.hit(ui: Ui, x: i32, y: i32) -> Option<NodeId> {
 }
 
 /// The nearest of `id` and its ancestors that passes `want`.
-priv fn ancestor(ui: Ui, id: NodeId, want: (u64) -> bool) -> Option<NodeId> {
+fn ancestor(ui: Ui, id: NodeId, want: (u64) -> bool) -> Option<NodeId> {
     let i = id.index.to_u64()
     loop {
         if want(i) { return .Some(id_of(ui, i)) }
@@ -268,7 +313,7 @@ priv fn ancestor(ui: Ui, id: NodeId, want: (u64) -> bool) -> Option<NodeId> {
 /// Moves a slider to the pointer. A press on the track puts the value there; a press on the thumb
 /// holds it where it is, and later moves carry it along. A release counts as a move only on the slider or
 /// after a drag.
-priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32, kind: MouseKind) {
+fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32, kind: MouseKind) {
     let press = kind == MouseKind.Press
     let outside = ui.hit(x, y) != Option<NodeId>.Some(id)
     let i = id.index.to_u64()
@@ -305,8 +350,9 @@ priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32, kind: MouseKind) {
     }
 }
 
-/// Scrolls the innermost text, text field, code or scroll box around `id` that can still move that way.
-priv fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32) {
+/// Scrolls the innermost text, text field, code or scroll box around `id` that can still move that way, looking no
+/// further up than `top`.
+fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32, top: Option<NodeId>) {
     let i = id.index.to_u64()
     loop {
         match ui.nodes[i].widget {
@@ -325,56 +371,8 @@ priv fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32) {
             if ui.scroll_top(node) != before { return }
         }
         let p = ui.nodes[i].parent
-        if p == NO_NODE { return }
+        if p == NO_NODE || top == Option<NodeId>.Some(id_of(ui, i)) { return }
         i = p.to_u64()
-    }
-}
-
-/// Delivers a mouse event: clicking focuses, dragging over text selects it, the wheel scrolls and
-/// sliders follow the pointer.
-pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {}) {
-    // A pointer that only moves changes nothing here; an app's handlers say what they change.
-    if kind != MouseKind.Move { ui.touch() }
-    let press = kind == MouseKind.Press && button == 0
-    ui.selecting.pointer_x = x
-    ui.selecting.pointer_y = y
-    if (kind == MouseKind.Drag || kind == MouseKind.Release) && ui.dragging is .Some(d) && ui.exists(d) {
-        slider_drag(mut ui, d, x, y, kind)
-        if kind == MouseKind.Drag { return }
-    }
-    if kind == MouseKind.Release { ui.dragging = .None }
-    let under = ui.hit(x, y)
-    if under is .Some(id) && ui.nodes[id.index.to_u64()].overlay {
-        ui.events.push(Event.Mouse { node: id, kind, button, x, y, modifiers })
-        return
-    }
-    let selects = ui.select_with_mouse(kind, button, x, y, modifiers.ctrl, under)
-    if under is .Some(id) && !(selects && press && modifiers.ctrl) {
-        ui.events.push(Event.Mouse { node: id, kind, button, x, y, modifiers })
-        if press { ui.press_on(id, x, y) }
-    }
-    if selects {
-        if kind == MouseKind.Release { ui.finish_selection() }
-        return
-    }
-    if press { ui.clear_selection() }
-    let .Some(id) = under else { return }
-    match kind {
-        .ScrollUp => wheel(mut ui, id, 0, -1),
-        .ScrollDown => wheel(mut ui, id, 0, 1),
-        .ScrollLeft => wheel(mut ui, id, -1, 0),
-        .ScrollRight => wheel(mut ui, id, 1, 0),
-        _ => {},
-    }
-}
-
-/// A left press on `id`: focus goes to it or the nearest ancestor that takes it, and a slider starts
-/// following the mouse.
-priv fn Ui.press_on(mut ui: Ui, id: NodeId, x: i32, y: i32) {
-    if ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
-    if ui.nodes[id.index.to_u64()].widget is .Slider(_) {
-        ui.dragging = .Some(id)
-        slider_drag(mut ui, id, x, y, MouseKind.Press)
     }
 }
 
@@ -387,6 +385,7 @@ pub fn Ui.resize(mut ui: Ui, width: u32, height: u32) {
 
 /// Sends a key through the app first, then to the focused renderable, then hands the app what
 /// came of it. Ctrl-C quits unless the app handles it or `exit_on_ctrl_c` is off.
+@inline
 pub fn Ui.dispatch_key(mut ui: Ui, key: KeyEvent, on: (mut Ui, Event) -> Action) -> Action {
     ui.touch()
     let first = on(mut ui, Event.Key(key.clone()))
@@ -398,7 +397,18 @@ pub fn Ui.dispatch_key(mut ui: Ui, key: KeyEvent, on: (mut Ui, Event) -> Action)
     ui.drain(on)
 }
 
+/// Sends a paste through the app first, then to the focused renderable, then hands the app what came of it.
+@inline
+pub fn Ui.dispatch_paste(mut ui: Ui, mut event: PasteEvent, on: (mut Ui, Event) -> Action) -> Action {
+    let copy = PasteEvent { bytes: event.bytes.clone(), kind: event.kind, mime_type: event.mime_type.clone() }
+    let first = on(mut ui, Event.PasteStart(move copy))
+    if first == Action.Quit { return .Quit }
+    if first == Action.Continue { let _ = ui.paste_event(mut event) }
+    ui.drain(on)
+}
+
 /// Hands every queued event to the app.
+@inline
 pub fn Ui.drain(mut ui: Ui, on: (mut Ui, Event) -> Action) -> Action {
     loop {
         let events = ui.take_events()

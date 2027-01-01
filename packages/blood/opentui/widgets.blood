@@ -165,4 +165,5 @@ priv enum Widget {
     /// The gutter of the `Lines` node `owner`.
     Gutter { owner: u64 }
     FirstDraw { state: FirstDrawState }
+    Custom { own: CustomWidget }
 }

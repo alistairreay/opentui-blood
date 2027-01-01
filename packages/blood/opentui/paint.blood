@@ -27,7 +27,11 @@ priv fn whole_cells(v: f32) -> i32 {
 }
 
 /// The content size of a leaf that may be `width` wide.
-fn Ui.measure_leaf(mut ui: Ui, i: u64, width: f32, mode: MeasureMode) -> (f32, f32) {
+fn Ui.measure_leaf(mut ui: Ui, i: u64, width: f32, mode: MeasureMode, height: f32 = std.f32.NAN, height_mode: MeasureMode = MeasureMode.Undefined) -> (f32, f32) {
+    if ui.nodes[i].widget is .Custom(_) {
+        let .Some(f) = ui.kind_of(i).measure else { return (0.0, 0.0) }
+        return f(ui, id_of(ui, i), MeasureRoom { width, width_mode: mode, height, height_mode }, ui.context_of(i))
+    }
     // No room at all counts as no limit, as in the original.
     let most = if mode == MeasureMode.Undefined { -1 } else { whole_cells(width) }
     if most == 0 { most = -1 }
@@ -186,6 +190,7 @@ fn Ui.repaint(mut ui: Ui) { if ui.stale < STALE_PAINT { ui.stale = STALE_PAINT }
 pub fn Ui.render(mut ui: Ui) {
     if ui.drag_scrolling() { ui.touch() }
     ui.scroll_drag()
+    if ui.hooked.len() > 0 { ui.run_updates() }
     if ui.frame.width != ui.buffer.width || ui.frame.height != ui.buffer.height { ui.touch() }
     // Writing to `buffer` or `background` directly also calls for a new painting.
     let recolor = ui.background != ui.painted_background || ui.buffer.scribbled
@@ -227,6 +232,9 @@ pub fn Ui.render(mut ui: Ui) {
     ui.buffer.scribbled = false
     ui.unshown_from = 0
     ui.unshown_to = ui.buffer.height
+    // What these change shows in the next frame.
+    if ui.hooked.len() > 0 { ui.tell_sizes() }
+    if ui.pointer.seen { ui.recheck_hover() }
 }
 
 /// Repaints rows `from..to`, leaving the rest of the buffer as it is.
@@ -267,10 +275,10 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     let visible_part = Rect.intersect(clipped, r)
     // A repair keeps the hits of the whole frame, and only nodes on its rows have anything to draw.
     if !ui.repairing {
-        if !visible_part.is_empty() { ui.hits.push(Hit { rect: visible_part, node: i.to_u32() }) }
-        ui.paint_self(i, r, focused)
+        if i != 0 && !visible_part.is_empty() { ui.hits.push(Hit { rect: visible_part, node: i.to_u32() }) }
+        if ui.nodes[i].hooks == NO_HOOKS && !ui.nodes[i].buffered { ui.paint_self(i, r, focused) } else { ui.paint_own(i, r, focused) }
     } else if r.y < clipped.y + clipped.h && r.y + r.h > clipped.y {
-        ui.paint_self(i, r, focused)
+        if ui.nodes[i].hooks == NO_HOOKS && !ui.nodes[i].buffered { ui.paint_self(i, r, focused) } else { ui.paint_own(i, r, focused) }
     }
 
     let clip = ui.nodes[i].layout.overflow != Overflow.Visible
@@ -345,7 +353,7 @@ priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
         rgb(0x25, 0x25, 0x27), rgb(0x9a, 0x9e, 0xa3))
 }
 
-priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
+fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
     if ui.nodes[i].widget is .Group { return }
     let padding = ui.nodes[i].padding
     let chosen = ui.highlight_of(i)
@@ -398,7 +406,7 @@ priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
 
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     match w {
-        .Group | .Text(_) | .Code(_) | .Table(_) | .Editor(_) | .Font(_) | .FirstDraw(_) => {},
+        .Group | .Text(_) | .Code(_) | .Table(_) | .Editor(_) | .Font(_) | .FirstDraw(_) | .Custom(_) => {},
         .Lines(s) => ui.paint_line_colors(r, s),
         .Gutter(owner) => ui.paint_gutter(r, owner),
         .Canvas(s) => {

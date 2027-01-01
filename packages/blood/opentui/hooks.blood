@@ -1,0 +1,352 @@
+/// Functions of an app's that run for one node: its mouse, key and paste handlers, its paint hooks and the rest of
+/// what OpenTUI's `RenderableOptions` takes as `on...` and `render...`, and renderables that are an app's own.
+///
+/// Each is a plain function with a `context`, a number of the app's that tells it what it is for. Events also still
+/// reach the app's own handler, after the nodes'.
+namespace opentui
+
+/// A mouse event on its way from the topmost node under the pointer, its `target`, up to the root.
+@derive(Copy, Show)
+pub struct MouseEvent {
+    pub kind: MouseKind
+    /// 0 is the left button, 1 the middle one and 2 the right one.
+    pub button: u8 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub modifiers: MouseModifiers = MouseModifiers {}
+    pub target: NodeId
+    /// The node whose handler is running.
+    pub current_target: NodeId
+    /// The node that is being dragged, for `Over` and `Drop`.
+    pub source: Option<NodeId> = Option<NodeId>.None
+    /// Whether it belongs to a drag that selects text.
+    pub is_dragging: bool = false
+    default_prevented: bool = false
+    propagation_stopped: bool = false
+}
+
+/// Keeps a press from moving the focus and from clearing the selection.
+pub fn MouseEvent.prevent_default(mut e: MouseEvent) { e.default_prevented = true }
+
+/// Keeps the event from the nodes further up, and their scrolling.
+pub fn MouseEvent.stop_propagation(mut e: MouseEvent) { e.propagation_stopped = true }
+
+pub fn MouseEvent.is_default_prevented(e: MouseEvent) -> bool { e.default_prevented }
+
+pub fn MouseEvent.is_propagation_stopped(e: MouseEvent) -> bool { e.propagation_stopped }
+
+/// What a paint function gets beside the cells to draw on.
+@derive(Copy, Show)
+pub struct PaintInfo {
+    pub node: NodeId
+    /// Where the node is among those cells.
+    pub rect: Rect
+    /// The time since the frame before.
+    pub delta_ms: f64 = 0.0
+    pub focused: bool = false
+    /// The part of a custom renderable that is selected, as its `select` counts.
+    pub selection: Option<(i32, i32)> = Option<(i32, i32)>.None
+    pub context: u64 = 0
+}
+
+/// One node's functions. All are optional.
+@derive(Copy)
+pub struct Hooks {
+    pub context: u64 = 0
+    /// Every mouse event on the node or inside it, before the one for its kind.
+    pub on_mouse: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_down: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_up: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_move: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_drag: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_drag_end: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_drop: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_over: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_out: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    pub on_mouse_scroll: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    /// A key or a paste while the node has the focus, before the node's own handling, which
+    /// `prevent_default` skips.
+    pub on_key_down: Option<fn(mut Ui, NodeId, mut KeyEvent, u64) -> ()> = .None
+    pub on_paste: Option<fn(mut Ui, NodeId, mut PasteEvent, u64) -> ()> = .None
+    /// After a frame that gave the node another size.
+    pub on_size_change: Option<fn(mut Ui, NodeId, u64) -> ()> = .None
+    /// Before the layout of each frame, for a node in the tree: first every node's lifecycle pass, then the updates
+    /// of those that show, with the milliseconds since the frame before.
+    pub on_lifecycle_pass: Option<fn(mut Ui, NodeId, u64) -> ()> = .None
+    pub on_update: Option<fn(mut Ui, NodeId, f64, u64) -> ()> = .None
+    /// Draw under and over the node, before its children.
+    pub render_before: Option<fn(Ui, mut Buffer, PaintInfo) -> ()> = .None
+    pub render_after: Option<fn(Ui, mut Buffer, PaintInfo) -> ()> = .None
+    /// The node is being removed for good. It still exists.
+    pub on_destroy: Option<fn(mut Ui, NodeId, u64) -> ()> = .None
+}
+
+/// How much a custom renderable may take: see `MeasureMode`.
+@derive(Copy, Show)
+pub struct MeasureRoom {
+    pub width: f32
+    pub width_mode: MeasureMode
+    pub height: f32
+    pub height_mode: MeasureMode
+}
+
+/// A selection as it crosses a custom renderable: both ends from the renderable's corner.
+@derive(Copy, Show)
+pub struct SelectionSpan {
+    pub anchor_x: i32
+    pub anchor_y: i32
+    pub focus_x: i32
+    pub focus_y: i32
+}
+
+/// What a renderable of an app's own does. Each gets the `context` of its options last, or in its `PaintInfo`.
+@derive(Copy)
+pub struct CustomKind {
+    /// Its size in cells where layout does not set one. Call `Ui.invalidate_intrinsic_size` when it changes.
+    pub measure: Option<fn(Ui, NodeId, MeasureRoom, u64) -> (f32, f32)> = .None
+    pub paint: Option<fn(Ui, mut Buffer, PaintInfo) -> ()> = .None
+    /// A key or paste while it has the focus. Returns whether it used it.
+    pub key: Option<fn(mut Ui, NodeId, KeyEvent, u64) -> bool> = .None
+    pub paste: Option<fn(mut Ui, NodeId, PasteEvent, u64) -> bool> = .None
+    pub mouse: Option<fn(mut Ui, mut MouseEvent, u64) -> ()> = .None
+    /// Which part a selection takes, as a range in units of its own, and the text of such a range.
+    pub select: Option<fn(Ui, NodeId, SelectionSpan, u64) -> Option<(i32, i32)>> = .None
+    pub selected_text: Option<fn(Ui, NodeId, i32, i32, u64) -> str> = .None
+    pub destroy: Option<fn(mut Ui, NodeId, u64) -> ()> = .None
+}
+
+/// What a custom renderable remembers, for its functions to read and write.
+pub struct CustomState {
+    pub numbers: Vec<f64> = []
+    pub text: str = ""
+}
+
+pub struct CustomOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    pub kind: CustomKind = CustomKind {}
+    pub context: u64 = 0
+    pub state: CustomState = CustomState {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    pub z_index: i32 = 0
+    pub buffered: bool = false
+    pub focusable: bool = false
+    /// Whether the mouse can select in it.
+    pub selectable: bool = false
+}
+
+priv struct CustomWidget {
+    context: u64
+    measured: bool
+    state: CustomState
+}
+
+priv struct Hooked {
+    node: u32 = NO_NODE
+    hooks: Hooks = Hooks {}
+    /// What a custom renderable does.
+    kind: CustomKind = CustomKind {}
+    width: i32 = 0
+    height: i32 = 0
+}
+
+priv const NO_HOOKS: u32 = 0xffff_ffff
+
+/// A renderable of the app's own.
+pub fn Ui.custom(mut ui: Ui, parent: NodeId, options: CustomOptions) -> NodeId {
+    ui.touch()
+    let state = CustomState { numbers: options.state.numbers.clone(), text: options.state.text.clone() }
+    let id = ui.attach(parent, Node {
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, selectable: options.selectable, layout: options.layout, parent: 0,
+        widget: Widget.Custom(CustomWidget { context: options.context, measured: options.kind.measure is .Some(_), state }),
+    })
+    let at = ui.hooked_at(id.index.to_u64())
+    ui.hooked[at].kind = options.kind
+    id
+}
+
+/// The numbers and the text a custom renderable keeps.
+pub fn Ui.custom_numbers(ui: Ui, id: NodeId) -> Vec<f64> {
+    let .Some(i) = ui.slot(id) else { return [] }
+    if ui.nodes[i].widget is .Custom(c) { c.state.numbers.clone() } else { [] }
+}
+
+pub fn Ui.custom_text(ui: Ui, id: NodeId) -> str {
+    let .Some(i) = ui.slot(id) else { return "" }
+    if ui.nodes[i].widget is .Custom(c) { c.state.text.clone() } else { "" }
+}
+
+/// Changes what a custom renderable keeps, and paints it again.
+@inline
+pub fn Ui.edit_custom(mut ui: Ui, id: NodeId, change: (mut CustomState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.repaint()
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Custom(own) => {
+            let c = move own
+            change(mut c.state)
+            Widget.Custom(move c)
+        },
+        other => move other,
+    }
+}
+
+/// Has layout measure a node again, because its content changed.
+pub fn Ui.invalidate_intrinsic_size(mut ui: Ui, id: NodeId) {
+    let .Some(i) = ui.slot(id) else { return }
+    if ui.stale == STALE_LAYOUT { return }
+    ui.stale = STALE_SIZES
+    ui.resized.push(i.to_u32())
+}
+
+/// Asks for another painting, keeping every size and place.
+pub fn Ui.request_render(mut ui: Ui) { ui.repaint() }
+
+/// The functions of a node.
+pub fn Ui.hooks_of(ui: Ui, id: NodeId) -> Hooks {
+    let .Some(i) = ui.slot(id) else { return Hooks {} }
+    let at = ui.nodes[i].hooks
+    if at == NO_HOOKS { Hooks {} } else { ui.hooked[at.to_u64()].hooks }
+}
+
+/// Gives a node its functions, in place of those it had.
+pub fn Ui.set_hooks(mut ui: Ui, id: NodeId, hooks: Hooks) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.repaint()
+    let at = ui.hooked_at(i)
+    ui.hooked[at].hooks = hooks
+}
+
+/// What a custom renderable does; nothing for other nodes.
+fn Ui.kind_of(ui: Ui, i: u64) -> CustomKind {
+    let at = ui.nodes[i].hooks
+    if at == NO_HOOKS { CustomKind {} } else { ui.hooked[at.to_u64()].kind }
+}
+
+/// The number a custom renderable was made with.
+fn Ui.context_of(ui: Ui, i: u64) -> u64 { if ui.nodes[i].widget is .Custom(c) { c.context } else { 0 } }
+
+/// The entry of a node in `hooked`, a new one if it has none.
+priv fn Ui.hooked_at(mut ui: Ui, i: u64) -> u64 {
+    if ui.nodes[i].hooks == NO_HOOKS {
+        let at = ui.hooked.len()
+        for k in 0..ui.hooked.len() { if ui.hooked[k].node == NO_NODE { at = k } }
+        if at == ui.hooked.len() { ui.hooked.push(Hooked {}) }
+        let r = ui.nodes[i].laid
+        ui.hooked[at] = Hooked { node: i.to_u32(), width: r.w, height: r.h }
+        ui.nodes[i].hooks = at.to_u32()
+    }
+    ui.nodes[i].hooks.to_u64()
+}
+
+/// Tells `i` and everything under it that it goes, children first.
+fn Ui.tell_destroyed(mut ui: Ui, i: u64) {
+    let order: Vec<u64> = []
+    let pending: Vec<u64> = []
+    pending.push(i)
+    while (try pending.pop()).ok() is .Some(k) {
+        if ui.nodes[k].hooks != NO_HOOKS { order.push(k) }
+        for c in ui.nodes[k].children { pending.push(c.to_u64()) }
+    }
+    while (try order.pop()).ok() is .Some(k) {
+        if !ui.nodes[k].alive { continue }
+        let id = id_of(ui, k)
+        if ui.kind_of(k).destroy is .Some(f) { f(mut ui, id, ui.context_of(k)) }
+        if !ui.exists(id) || ui.nodes[k].hooks == NO_HOOKS { continue }
+        let at = ui.nodes[k].hooks.to_u64()
+        let hooks = ui.hooked[at].hooks
+        if hooks.on_destroy is .Some(f) { f(mut ui, id, hooks.context) }
+        ui.hooked[at] = Hooked {}
+        if ui.exists(id) { ui.nodes[k].hooks = NO_HOOKS }
+    }
+}
+
+/// Whether `i` is in the tree, and whether it shows.
+priv fn Ui.presence(ui: Ui, i: u64) -> (bool, bool) {
+    let shown = true
+    let at = i
+    loop {
+        if !ui.nodes[at].visible { shown = false }
+        if at == 0 { return (true, shown) }
+        if ui.nodes[at].parent == NO_NODE { return (false, false) }
+        at = ui.nodes[at].parent.to_u64()
+    }
+    (false, false)
+}
+
+/// Runs the lifecycle passes and updates of a frame.
+fn Ui.run_updates(mut ui: Ui) {
+    let now = std.perf.now_ns()
+    ui.delta_ms = if ui.last_frame == 0 { 0.0 } else { (now - ui.last_frame).to_f64() / 1_000_000.0 }
+    ui.last_frame = now
+    for round in 0..2u64 {
+        for k in 0..ui.hooked.len() {
+            if ui.hooked[k].node == NO_NODE { continue }
+            let i = ui.hooked[k].node.to_u64()
+            let hooks = ui.hooked[k].hooks
+            let (there, shown) = ui.presence(i)
+            if round == 0 {
+                if there && hooks.on_lifecycle_pass is .Some(f) { f(mut ui, id_of(ui, i), hooks.context) }
+            } else if shown && hooks.on_update is .Some(f) {
+                f(mut ui, id_of(ui, i), ui.delta_ms, hooks.context)
+            }
+        }
+    }
+}
+
+/// Tells nodes whose size changed in the frame just painted.
+fn Ui.tell_sizes(mut ui: Ui) {
+    for k in 0..ui.hooked.len() {
+        if ui.hooked[k].node == NO_NODE { continue }
+        let i = ui.hooked[k].node.to_u64()
+        let r = ui.nodes[i].laid
+        if r.w == ui.hooked[k].width && r.h == ui.hooked[k].height { continue }
+        ui.hooked[k].width = r.w
+        ui.hooked[k].height = r.h
+        let hooks = ui.hooked[k].hooks
+        if hooks.on_size_change is .Some(f) { f(mut ui, id_of(ui, i), hooks.context) }
+    }
+}
+
+/// Lets a function draw on the cells that are being painted.
+priv fn Ui.draw_with(mut ui: Ui, f: fn(Ui, mut Buffer, PaintInfo) -> (), info: PaintInfo) {
+    let cells = std.mem.replace(mut ui.buffer, Buffer.new(0, 0))
+    f(ui, mut cells, info)
+    ui.buffer = move cells
+}
+
+/// Paints what is the node's own: its hooks around its widget, in cells of their own if it is buffered.
+fn Ui.paint_own(mut ui: Ui, i: u64, r: Rect, focused: bool) {
+    let hooks = if ui.nodes[i].hooks == NO_HOOKS { Hooks {} } else { ui.hooked[ui.nodes[i].hooks.to_u64()].hooks }
+    let info = PaintInfo { node: id_of(ui, i), rect: r, delta_ms: ui.delta_ms, focused, context: hooks.context }
+    let buffered = ui.nodes[i].buffered
+    let screen: Option<Buffer> = .None
+    let before = ui.cursor
+    if buffered {
+        if r.w <= 0 || r.h <= 0 { return }
+        info.rect = Rect { x: 0, y: 0, w: r.w, h: r.h }
+        screen = .Some(std.mem.replace(mut ui.buffer, Buffer.new(r.w.to_u32(), r.h.to_u32())))
+        ui.cursor = .None
+    }
+    if hooks.render_before is .Some(f) { ui.draw_with(f, info) }
+    if ui.nodes[i].widget is .Custom(_) {
+        if ui.kind_of(i).paint is .Some(f) {
+            let own = info
+            own.context = ui.context_of(i)
+            own.selection = ui.selection_of(info.node)
+            ui.draw_with(f, own)
+        }
+    } else {
+        ui.paint_self(i, info.rect, focused)
+    }
+    if hooks.render_after is .Some(f) { ui.draw_with(f, info) }
+    if move screen is .Some(cells) {
+        let layer = std.mem.replace(mut ui.buffer, move cells)
+        paint_canvas(mut ui.buffer, r, layer)
+        ui.cursor = if ui.cursor is .Some((x, y)) { .Some((x + r.x, y + r.y)) } else { before }
+    }
+}

@@ -106,7 +106,9 @@ test "a timed leader and a timeout run out" {
     let ran: Vec<str> = []
     assert press_all(mut map, mut screen, ["g", "g"]) == ["two"]
     assert press_all(mut map, mut screen, ["g"]).len() == 0
-    for now in [1000u64, 1200, 1300] {
+    let now: u64 = 0
+    for at in [1000u64, 1200, 1300] {
+        now = at
         let _ = map.tick(mut screen, now) { _, _, call =>
             ran.push("${call.command} at $now")
             .Handled

@@ -1,0 +1,328 @@
+namespace opentui
+
+/// Writes down that something happened, in the node named `log`: the functions of nodes keep nothing themselves.
+priv fn note(mut ui: Ui, text: str) {
+    if ui.find("log") is .Some(id) { ui.edit_custom(id) { mut s => s.text.push("$text ") } }
+}
+
+priv fn noted(mut ui: Ui) -> str {
+    let .Some(id) = ui.find("log") else { return "" }
+    let out = ui.custom_text(id)
+    ui.edit_custom(id) { mut s => s.text = "" }
+    out.trim_end().clone()
+}
+
+priv fn logged(width: u32, height: u32) -> Ui {
+    let ui = Ui.new(width, height)
+    let _ = ui.custom(ui.root(), CustomOptions { id: "log", visible: false })
+    ui
+}
+
+priv fn kind_name(kind: MouseKind) -> str {
+    match kind {
+        .Press => "down", .Release => "up", .Drag => "drag", .Move => "move", .DragEnd => "drag-end", .Drop => "drop", .Over => "over", .Out => "out",
+        .Leave => "leave", _ => "scroll",
+    }
+}
+
+/// Notes the event, the node that heard it and, for a drag over it, what is dragged. Context 1 stops it there, 2 keeps
+/// the press from doing anything.
+priv fn hear_mouse(mut ui: Ui, mut e: MouseEvent, context: u64) {
+    let from = if e.source is .Some(s) { "<${ui.name_of(s)}" } else { "" }
+    let selecting = if e.is_dragging { "*" } else { "" }
+    let kind = kind_name(e.kind)
+    let who = ui.name_of(e.current_target)
+    note(mut ui, "$who:$kind$from$selecting")
+    if context == 1 { e.stop_propagation() }
+    if context == 2 { e.prevent_default() }
+}
+
+priv fn pane(mut ui: Ui, parent: NodeId, name: str, x: i32, w: i32, context: u64 = 0) -> NodeId {
+    let id = ui.box(parent, BoxOptions { id: name.clone(), layout: Layout { position: .Absolute, left: cells(x), top: cells(0), width: cells(w), height: cells(2) } })
+    ui.set_hooks(id, Hooks { on_mouse: .Some(hear_mouse), context })
+    id
+}
+
+test "a mouse event goes up the tree until it is stopped" {
+    let ui = logged(20, 4)
+    let outer = pane(mut ui, ui.root(), "outer", 0, 10)
+    let middle = pane(mut ui, outer, "middle", 0, 8)
+    let inner = pane(mut ui, middle, "inner", 0, 4)
+    ui.render()
+    ui.mouse(.Press, 0, 1, 1)
+    assert noted(mut ui) == "inner:down middle:down outer:down"
+    ui.mouse(.Release, 0, 1, 1)
+    let _ = noted(mut ui)
+    ui.set_hooks(middle, Hooks { on_mouse: .Some(hear_mouse), context: 1 })
+    ui.mouse(.Press, 0, 1, 1)
+    assert noted(mut ui) == "inner:down middle:down"
+    // A handler for the kind comes after the one for all.
+    ui.set_hooks(inner, Hooks { on_mouse: .Some(hear_mouse), on_mouse_up: .Some({ mut ui, mut e, _ => note(mut ui, "own") }), context: 1 })
+    ui.mouse(.Release, 0, 1, 1)
+    assert noted(mut ui) == "inner:up own"
+    // The app hears of it too, from the target.
+    let heard: u64 = 0
+    for ev in ui.take_events() { if ev is .Mouse { node, kind: .Release, .. } && node == inner { heard += 1 } }
+    assert heard == 2
+}
+
+test "prevent_default keeps the focus and the selection" {
+    let ui = logged(20, 4)
+    let field = ui.input(ui.root(), InputOptions { id: "field" })
+    ui.render()
+    ui.set_hooks(field, Hooks { on_mouse_down: .Some(hear_mouse), context: 2 })
+    ui.click(0, 0)
+    assert !ui.is_focused(field)
+    ui.set_hooks(field, Hooks {})
+    ui.auto_focus = false
+    ui.click(0, 0)
+    assert !ui.is_focused(field)
+    ui.auto_focus = true
+    ui.click(0, 0)
+    assert ui.is_focused(field)
+}
+
+test "dragging holds the node and drops it on another" {
+    let ui = logged(20, 4)
+    let a = pane(mut ui, ui.root(), "a", 0, 4)
+    let _ = pane(mut ui, ui.root(), "b", 5, 4)
+    ui.render()
+    let _ = noted(mut ui)
+    ui.mouse(.Press, 0, 1, 1)
+    ui.mouse(.Drag, 0, 2, 1)
+    assert noted(mut ui) == "a:down a:over a:drag"
+    assert ui.dragged() == .Some(a)
+    ui.mouse(.Drag, 0, 6, 1)
+    assert noted(mut ui) == "b:over<a a:drag"
+    ui.mouse(.Drag, 0, 12, 1)
+    assert noted(mut ui) == "b:out a:drag"
+    ui.mouse(.Drag, 0, 6, 1)
+    ui.mouse(.Release, 0, 6, 1)
+    assert noted(mut ui) == "b:over<a a:drag a:drag-end a:up b:drop<a b:up"
+    assert ui.dragged() is .None
+    // A fast drag still belongs to the node that was pressed.
+    ui.mouse(.Press, 0, 1, 1)
+    ui.mouse(.Drag, 0, 12, 1)
+    ui.mouse(.Release, 0, 1, 1)
+    assert noted(mut ui).ends_with("a:drag a:drag-end a:up")
+    // A release that never came.
+    ui.mouse(.Press, 0, 1, 1)
+    ui.mouse(.Drag, 0, 2, 1)
+    let _ = noted(mut ui)
+    ui.mouse(.Press, 0, 6, 1)
+    assert noted(mut ui) == "a:drag-end a:up b:down"
+}
+
+test "the pointer comes over nodes that move under it" {
+    let ui = logged(20, 4)
+    let a = pane(mut ui, ui.root(), "a", 0, 4)
+    let b = pane(mut ui, ui.root(), "b", 5, 4)
+    ui.render()
+    ui.mouse(.Move, 0, 1, 1)
+    assert noted(mut ui) == "a:over a:move"
+    ui.mouse(.Move, 0, 2, 1)
+    assert noted(mut ui) == "a:move"
+    assert ui.hovered() == .Some(a)
+    ui.set_visible(a, false)
+    ui.set_layout(b, Layout { position: .Absolute, left: cells(0), top: cells(0), width: cells(4), height: cells(2) })
+    ui.render()
+    assert noted(mut ui) == "a:out b:over"
+    ui.render()
+    assert noted(mut ui) == ""
+    ui.mouse(.Leave, 0, 0, 0)
+    assert noted(mut ui) == "b:out"
+}
+
+test "a selecting drag says so" {
+    let ui = logged(20, 4)
+    let t = ui.text(ui.root(), TextOptions { id: "t", content: "some words" })
+    ui.set_hooks(t, Hooks { on_mouse: .Some(hear_mouse) })
+    ui.render()
+    ui.mouse(.Press, 0, 0, 0)
+    ui.mouse(.Drag, 0, 3, 0)
+    ui.mouse(.Release, 0, 3, 0)
+    assert noted(mut ui) == "t:down t:drag* t:up*"
+}
+
+test "the wheel over nothing goes to the focus, and shift turns it" {
+    let ui = logged(20, 8)
+    let scroll = ui.scroll_box(ui.root(), ScrollBoxOptions { id: "s", layout: Layout { width: cells(10), height: cells(4) } })
+    let _ = ui.box(scroll, BoxOptions { layout: Layout { width: cells(5), height: cells(40), flex_shrink: 0.0 } })
+    ui.set_hooks(scroll, Hooks { on_mouse_scroll: .Some(hear_mouse) })
+    ui.render()
+    ui.focus(scroll)
+    ui.mouse(.ScrollDown, 0, 15, 6)
+    assert noted(mut ui) == "s:scroll"
+    assert ui.scroll_top(scroll) > 0
+    let t = ui.text(ui.root(), TextOptions { content: "0123456789 0123456789 0123456789", wrap_mode: .None, layout: Layout { width: cells(10) } })
+    ui.render()
+    ui.mouse(.ScrollDown, 0, 2, 4, MouseModifiers { shift: true })
+    assert ui.text_scroll(t) == (1, 0)
+}
+
+test "a key and a paste meet the node's own functions first" {
+    let ui = logged(20, 3)
+    let field = ui.input(ui.root(), InputOptions { id: "field" })
+    ui.set_hooks(field, Hooks {
+        on_key_down: .Some({ mut ui, id, mut key, context =>
+            note(mut ui, "${ui.name_of(id)}:${key.name}:$context")
+            if key.name == "x" { key.prevent_default() }
+        }),
+        on_paste: .Some({ mut ui, _, mut paste, _ =>
+            note(mut ui, "paste:${paste.bytes.len()}")
+            if paste.text().starts_with("no") { paste.prevent_default() }
+        }),
+        context: 7,
+    })
+    ui.focus(field)
+    ui.type_text("axb")
+    assert ui.value(field) == "ab"
+    assert noted(mut ui) == "field:a:7 field:x:7 field:b:7"
+    let _ = ui.dispatch_paste(mut PasteEvent.from_text("yes")) { _, _ => .Continue }
+    let _ = ui.dispatch_paste(mut PasteEvent.from_text("no")) { _, _ => .Continue }
+    assert ui.value(field) == "abyes"
+    assert noted(mut ui) == "paste:3 paste:2"
+    // The app can keep a paste before any node sees it.
+    let _ = ui.dispatch_paste(mut PasteEvent.from_text("all")) { _, ev => if ev is .PasteStart { paste } && paste.text() == "all" { .Handled } else { .Continue } }
+    assert ui.value(field) == "abyes"
+    assert noted(mut ui) == ""
+}
+
+test "updates, sizes, lifecycle passes and removal" {
+    let ui = logged(20, 4)
+    let b = ui.box(ui.root(), BoxOptions { id: "b", layout: Layout { width: cells(4), height: cells(2) } })
+    let under = ui.box(b, BoxOptions { id: "under" })
+    let hooks = Hooks {
+        on_lifecycle_pass: .Some({ mut ui, id, _ => note(mut ui, "pass:${ui.name_of(id)}") }),
+        on_update: .Some({ mut ui, id, _, _ => note(mut ui, "update:${ui.name_of(id)}") }),
+        on_size_change: .Some({ mut ui, id, _ => note(mut ui, "size:${ui.name_of(id)}:${ui.rect_of(id).w}") }),
+        on_destroy: .Some({ mut ui, id, _ => note(mut ui, "gone:${ui.name_of(id)}") }),
+    }
+    ui.set_hooks(b, hooks)
+    ui.set_hooks(under, hooks)
+    ui.render()
+    assert noted(mut ui) == "pass:b pass:under update:b update:under size:b:4 size:under:4"
+    ui.request_render()
+    ui.render()
+    assert noted(mut ui) == "pass:b pass:under update:b update:under"
+    ui.set_visible(b, false)
+    ui.render()
+    assert noted(mut ui).starts_with("pass:b pass:under")
+    ui.remove(b)
+    assert noted(mut ui) == "gone:under gone:b"
+    assert !ui.exists(under)
+}
+
+test "drawing under and over a node" {
+    let ui = logged(6, 3)
+    let b = ui.text(ui.root(), TextOptions { content: "abc" })
+    ui.set_hooks(b, Hooks {
+        render_before: .Some({ _, mut cells, at => let _ = cells.draw_text(at.rect.x, at.rect.y, "-----", WHITE, TRANSPARENT, 0) }),
+        render_after: .Some({ _, mut cells, at => let _ = cells.draw_text(at.rect.x + 1, at.rect.y, "${at.context}", WHITE, TRANSPARENT, 0) }),
+        context: 5,
+    })
+    assert ui.capture_char_frame().starts_with("a5c")
+}
+
+/// A row of stars, as many as its first number says.
+priv fn stars() -> CustomKind {
+    CustomKind {
+        measure: .Some({ ui, id, _, _ => (ui.custom_numbers(id)[0].to_f32(), 1.0f32) }),
+        paint: .Some({ ui, mut cells, at =>
+            let n = ui.custom_numbers(at.node)[0].to_i32()
+            for k in 0..n {
+                let picked = at.selection is .Some((from, to)) && k >= from && k < to
+                let _ = cells.draw_text(at.rect.x + k, at.rect.y, if picked { "#" } else { "*" }, WHITE, TRANSPARENT, 0)
+            }
+        }),
+        key: .Some({ mut ui, id, key, context =>
+            if key.name != "up" { return false }
+            ui.edit_custom(id) { mut s => s.numbers[0] += context.to_f64() }
+            ui.invalidate_intrinsic_size(id)
+            true
+        }),
+        paste: .Some({ mut ui, id, paste, _ =>
+            ui.edit_custom(id) { mut s => s.numbers[0] = paste.bytes.len().to_f64() }
+            ui.invalidate_intrinsic_size(id)
+            true
+        }),
+        mouse: .Some({ mut ui, mut e, _ => if e.kind == MouseKind.Press { note(mut ui, "pressed") } }),
+        select: .Some({ _, _, span, _ => .Some((std.num.min(span.anchor_x, span.focus_x), std.num.max(span.anchor_x, span.focus_x) + 1)) }),
+        selected_text: .Some({ _, _, from, to, _ => "*".repeat((to - from).to_u64()) }),
+        destroy: .Some({ mut ui, _, _ => note(mut ui, "destroyed") }),
+    }
+}
+
+test "a renderable of the app's own" {
+    let ui = logged(12, 3)
+    let row = ui.group(ui.root(), Layout { flex_direction: .Row })
+    let s = ui.custom(row, CustomOptions { kind: stars(), context: 2, state: CustomState { numbers: [3.0] }, focusable: true, selectable: true })
+    let _ = ui.text(row, TextOptions { content: "|" })
+    assert ui.capture_char_frame().starts_with("***|  ")
+    ui.focus(s)
+    assert ui.press_key("up")
+    assert ui.capture_char_frame().starts_with("*****|  ")
+    assert !ui.press_key("down")
+    let _ = ui.dispatch_paste(mut PasteEvent.from_text("four")) { _, _ => .Continue }
+    assert ui.capture_char_frame().starts_with("****|  ")
+    ui.mouse(.Press, 0, 1, 0)
+    ui.mouse(.Drag, 0, 2, 0)
+    assert ui.capture_char_frame().starts_with("*##*|  ")
+    ui.mouse(.Release, 0, 2, 0)
+    let copied = ""
+    for ev in ui.take_events() { if ev is .Selection { text } { copied = text.clone() } }
+    assert copied == "**"
+    assert noted(mut ui) == "pressed"
+    ui.remove(s)
+    assert noted(mut ui) == "destroyed"
+}
+
+test "raw input handlers and OSC subscribers" {
+    let view = logged(20, 2)
+    let field = view.input(view.root(), InputOptions {})
+    view.focus(field)
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), ui.tokens.Theme.Dark, 20, 2)
+    let _ = view.add_input_handler({ mut ui, sequence, context => 
+        note(mut ui, "$context:${sequence.len()}")
+        false
+    }, 1)
+    let second = view.prepend_input_handler({ mut ui, sequence, context =>
+        note(mut ui, "$context:${sequence.len()}")
+        sequence == "x"
+    }, 2)
+    let osc = view.subscribe_osc({ mut ui, sequence, _ =>
+        note(mut ui, "osc:${sequence.len()}")
+        true
+    })
+    screen.keys_from_start()
+    let _ = view.feed(mut screen, b"ax") { _, _ => .Continue }
+    assert view.value(field) == "a"
+    assert noted(mut view) == "2:1 1:1 2:1"
+    view.remove_input_handler(second)
+    screen.keys_from_start()
+    let _ = view.feed(mut screen, b"x\x1b]10;rgb:0000/0000/0000\x07") { _, _ => .Continue }
+    assert view.value(field) == "ax"
+    assert noted(mut view) == "1:1 osc:24 1:24"
+    view.remove_input_handler(osc)
+    screen.keys_from_start()
+    let _ = view.feed(mut screen, b"\x1b]10;rgb:0000/0000/0000\x07") { _, _ => .Continue }
+    assert noted(mut view) == "1:24"
+}
+
+test "the focus tells of text fields first" {
+    let ui = Ui.new(20, 4)
+    let a = ui.input(ui.root(), InputOptions {})
+    let b = ui.box(ui.root(), BoxOptions { focusable: true })
+    let _ = ui.take_events()
+    ui.focus(a)
+    ui.focus(b)
+    let seen = ""
+    for ev in ui.take_events() {
+        match ev {
+            .FocusedEditor { current, previous } => seen.push("editor:${current is .Some(_)}:${previous is .Some(_)} "),
+            .FocusedRenderable { .. } => seen.push("any "),
+            _ => {},
+        }
+    }
+    assert seen == "editor:true:false any editor:false:true any "
+}

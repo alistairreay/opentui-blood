@@ -79,7 +79,8 @@ priv fn YogaTree.still_measures(mut t: YogaTree, i: u64, measure: (YogaRef, f32,
 priv fn Ui.sync(mut ui: Ui, i: u64, mut frame: Frame) -> u32 {
     let source = BoxSource {
         node: i.to_u32(), layout: ui.nodes[i].layout, border: ui.border_of(i),
-        leaf: ui.nodes[i].widget is .Text(_) | .Editor(_) | .Code(_) | .Table(_) | .Gutter(_),
+        leaf: ui.nodes[i].widget is .Text(_) | .Editor(_) | .Code(_) | .Table(_) | .Gutter(_)
+            || (ui.nodes[i].widget is .Custom(c) && c.measured && ui.nodes[i].children.len() == 0),
         bar: ui.nodes[i].widget is .ScrollBox(s) && s.bar, seen: frame.round,
     }
     let scrolls = ui.nodes[i].widget is .ScrollBox(_)
@@ -105,7 +106,7 @@ priv fn Ui.sync(mut ui: Ui, i: u64, mut frame: Frame) -> u32 {
             frame.yoga.nodes[k] = box
         }
     } else if source.leaf && !frame.yoga.nodes[index.to_u64()].dirty {
-        if !frame.yoga.still_measures(index.to_u64(), { _, width, mode, _, _ => ui.measure_leaf(i, width, mode) }) { frame.yoga.soil(index.to_u64()) }
+        if !frame.yoga.still_measures(index.to_u64(), { _, width, mode, height, height_mode => ui.measure_leaf(i, width, mode, height, height_mode) }) { frame.yoga.soil(index.to_u64()) }
     }
     let b = index.to_u64()
     frame.boxes[b] = source
@@ -180,8 +181,8 @@ priv fn cell_of(v: f32) -> i32 { if std.f32.is_nan(v) { 0 } else { std.f32.clamp
 priv fn Ui.solve(mut ui: Ui) {
     let frame = std.mem.replace(mut ui.frame, Frame {})
     let boxes = std.mem.replace(mut frame.boxes, [])
-    yoga_layout(mut frame.yoga, 0, ui.buffer.width.to_f32(), ui.buffer.height.to_f32(), false, { id, width, mode, _, _ =>
-        ui.measure_leaf(boxes[id.index.to_u64()].node.to_u64(), width, mode)
+    yoga_layout(mut frame.yoga, 0, ui.buffer.width.to_f32(), ui.buffer.height.to_f32(), false, { id, width, mode, height, height_mode =>
+        ui.measure_leaf(boxes[id.index.to_u64()].node.to_u64(), width, mode, height, height_mode)
     })
     for i in 0..ui.nodes.len() {
         ui.nodes[i].rect = Rect { x: 0, y: 0, w: 0, h: 0 }

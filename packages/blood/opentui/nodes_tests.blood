@@ -1,0 +1,153 @@
+namespace opentui
+
+/// A screen's text without the spaces at the end of its rows.
+priv fn trimmed(mut ui: Ui) -> str {
+    let out = ""
+    for line in ui.capture_char_frame().split("\n") { out.push("${line.trim_end()}\n") }
+    out.trim_end().clone()
+}
+
+/// One letter for the text colour of each cell, `?` for one that has none in `palette`.
+priv fn foreground(ui: Ui, palette: [(str, str)]) -> str {
+    let out = ""
+    for y in 0..ui.buffer.height {
+        for x in 0..ui.buffer.width {
+            let fg = ui.buffer.get(x, y).fg
+            let letter = "?"
+            for p in palette { if fg == parse_color(p.1) { letter = p.0.clone() } }
+            out.push(letter)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// The rows of OpenTUI's `box-sides.conformance.json`.
+test "each side of a border has its own style and colour" {
+    let palette = [("G", "#808080"), ("R", "#ff0000"), ("B", "#0000ff"), ("V", "#00ff00")]
+    let ui = Ui.new(12, 4)
+    let _ = ui.box(ui.root(), BoxOptions {
+        layout: Layout { width: cells(12), height: cells(4) }, border: true, border_style: .Rounded, border_color: "#808080", title: "ab",
+        bottom_title: "cd", border_top_style: .Double, border_top_color: "#ff0000", border_left_style: .Heavy, border_bottom_color: "#0000ff",
+    })
+    assert trimmed(mut ui) == "╔═ab═══════╕\n┃          │\n┃          │\n┖─cd───────╯"
+    let colors = foreground(ui, palette)
+    assert colors.starts_with("RRRRRRRRRRRR\nG")
+    assert colors.ends_with("G\nBBBBBBBBBBBB\n")
+
+    let ui = Ui.new(8, 3)
+    let _ = ui.box(ui.root(), BoxOptions {
+        layout: Layout { width: cells(8), height: cells(3) }, border_top: true, border_left: true, border_style: .Single, border_color: "#808080",
+        border_top_style: .Heavy, border_left_style: .Double, border_left_color: "#00ff00",
+    })
+    assert trimmed(mut ui) == "┏━━━━━━━\n║\n║"
+    let colors = foreground(ui, palette)
+    assert colors.starts_with("GGGGGGGG\nV")
+}
+
+test "a border of an app's own characters" {
+    let ui = Ui.new(6, 3)
+    let own = border_characters(.Single)
+    own.top_left = "*"
+    own.horizontal = "="
+    let b = ui.box(ui.root(), BoxOptions { layout: Layout { width: cells(6), height: cells(3) }, border: true, custom_border_chars: .Some(own) })
+    assert trimmed(mut ui) == "*====┐\n│    │\n└====┘"
+    ui.set_border_characters(b, .None)
+    ui.set_border_side(b, .Top, .Double)
+    assert trimmed(mut ui) == "╒════╕\n│    │\n└────┘"
+}
+
+test "percentages, a list and overflow in a screen" {
+    let ui = Ui.new(20, 10)
+    let pane = ui.box(ui.root(), BoxOptions { layout: Layout { width: cells(20), height: cells(4), padding: pct(10.0), overflow: .Scroll } })
+    let inner = ui.box(pane, BoxOptions { layout: Layout { width: percent(50.0), height: cells(9), flex_shrink: 0.0 }, background_color: "#ff0000" })
+    ui.render()
+    assert ui.rect_of(inner) == Rect { x: 2, y: 2, w: 8, h: 9 }
+    // What overflows is clipped, so it is not there for the mouse either.
+    assert ui.hit(3, 3) == .Some(inner)
+    assert ui.hit(3, 5) != Option<NodeId>.Some(inner)
+}
+
+test "every widget takes visible, opacity, z index and focusable" {
+    let ui = Ui.new(20, 6)
+    let top = ui.text(ui.root(), TextOptions { content: "a", visible: false, opacity: 0.5, z_index: 3, focusable: true })
+    let field = ui.input(ui.root(), InputOptions { value: "b", focusable: false })
+    assert !ui.is_visible(top)
+    assert ui.opacity_of(top) == 0.5
+    assert ui.z_index_of(top) == 3
+    assert ui.is_focusable(top)
+    ui.focus(field)
+    assert !ui.is_focused(field)
+    ui.focus(top)
+    assert ui.is_focused(top)
+    ui.set_focusable(top, false)
+    assert !ui.is_focused(top)
+    assert trimmed(mut ui) == "b"
+}
+
+test "moving nodes around the tree" {
+    let ui = Ui.new(10, 6)
+    let root = ui.root()
+    let left = ui.group(root, Layout {})
+    let right = ui.group(root, Layout {})
+    let a = ui.text(left, TextOptions { id: "a", content: "a" })
+    let b = ui.text(left, TextOptions { id: "b", content: "b" })
+    let c = ui.text(right, TextOptions { id: "c", content: "c" })
+    assert trimmed(mut ui) == "a\nb\nc"
+    assert ui.insert_before(b, a)
+    assert trimmed(mut ui) == "b\na\nc"
+    assert ui.insert_before(a, c)
+    assert trimmed(mut ui) == "b\na\nc"
+    assert ui.parent_of(a) == .Some(right)
+    assert ui.add(left, c, .Some(0))
+    assert trimmed(mut ui) == "c\nb\na"
+    // Not into itself.
+    assert !ui.add(left, left)
+    assert !ui.add(a, root)
+    assert ui.find_under(left, "b") == .Some(b)
+    assert ui.find_under(right, "b") is .None
+    assert ui.child_named(root, "b") is .None
+    ui.set_name(b, "z")
+    assert ui.find("b") is .None
+    assert ui.child_named(left, "z") == .Some(b)
+    ui.detach(left)
+    assert trimmed(mut ui) == "a"
+    assert ui.exists(c)
+    assert ui.parent_of(left) is .None
+    assert ui.add(right, left)
+    assert trimmed(mut ui) == "a\nc\nb"
+}
+
+test "a detached node loses the focus and a scroll box hides its content node" {
+    let ui = Ui.new(10, 4)
+    let scroll = ui.scroll_box(ui.root(), ScrollBoxOptions { layout: Layout { width: cells(10), height: cells(4) } })
+    let holder = ui.group(scroll, Layout {})
+    let field = ui.input(holder, InputOptions {})
+    assert ui.parent_of(holder) == .Some(scroll)
+    ui.focus(field)
+    assert ui.has_focused_descendant(scroll)
+    assert !ui.has_focused_descendant(field)
+    ui.detach(holder)
+    assert !ui.is_focused(field)
+}
+
+test "a buffered node cannot draw outside its box" {
+    for buffered in [false, true] {
+        let ui = Ui.new(8, 3)
+        let b = ui.box(ui.root(), BoxOptions { border: true, buffered, layout: Layout { width: cells(4), height: cells(3) } })
+        ui.set_hooks(b, Hooks { render_after: .Some({ _, mut cells, at => let _ = cells.draw_text(at.rect.x + 1, at.rect.y + 1, "wide text", WHITE, TRANSPARENT, 0) }) })
+        assert trimmed(mut ui) == if buffered { "┌──┐\n│wid\n└──┘" } else { "┌──┐\n│wide te\n└──┘" }
+    }
+}
+
+test "the tree and the hit grid as text" {
+    let ui = Ui.new(6, 3)
+    let pane = ui.box(ui.root(), BoxOptions { id: "pane", layout: Layout { width: cells(3), height: cells(2) } })
+    let _ = ui.text(pane, TextOptions { id: "hi", content: "hi" })
+    let _ = ui.group(pane, Layout {})
+    let _ = ui.text(ui.root(), TextOptions { id: "last", content: "last" })
+    ui.render()
+    assert ui.tree_text(ui.root()) == "Renderable Tree:\nroot\n    ├── pane\n    │   ├── hi\n    │   └── group-3\n    └── last\n"
+    assert ui.tree_text(pane, 1) == "Renderable Tree:\npane\n    ├── hi ... (max depth reached)\n    └── group-3 ... (max depth reached)\n"
+    assert ui.hit_grid_text() == "AAA...\nBBB...\nCCCCCC\nA hi\nB pane\nC last\n"
+}

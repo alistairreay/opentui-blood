@@ -2,7 +2,7 @@
 namespace opentui
 
 /// Whether `above` is `i` or one of its ancestors.
-priv fn Ui.holds(ui: Ui, above: u64, i: u64) -> bool {
+fn Ui.holds(ui: Ui, above: u64, i: u64) -> bool {
     let at = i
     loop {
         if at == above { return true }
@@ -142,7 +142,7 @@ priv fn Ui.label_of(ui: Ui, i: u64) -> str {
     let kind = match ui.nodes[i].widget {
         .Canvas(_) => "frame_buffer", .Group => "group", .Box(_) => "box", .Text(_) => "text", .Editor(s) => if s.editor.multiline { "textarea" } else { "input" },
         .Select(_) => "select", .Tabs(_) => "tab_select", .Slider(_) => "slider", .ScrollBox(_) => "scroll_box", .Font(_) => "ascii_font",
-        .Code(_) => "code", .Table(_) => "text_table", .Lines(_) => "line_numbers", .Gutter(_) => "gutter", .FirstDraw(_) => "time_to_first_draw",
+        .Code(_) => "code", .Table(_) => "text_table", .Lines(_) => "line_numbers", .Gutter(_) => "gutter", .FirstDraw(_) => "time_to_first_draw", .Custom(_) => "custom",
     }
     "$kind-$i"
 }

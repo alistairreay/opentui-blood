@@ -1,0 +1,230 @@
+/// How a mouse event finds its node and travels up the tree: dragging, hovering, and dropping.
+namespace opentui
+
+/// What is known of the pointer between events.
+priv struct Pointer {
+    /// Whether it has been over the app.
+    seen: bool = false
+    x: i32 = 0
+    y: i32 = 0
+    modifiers: MouseModifiers = MouseModifiers {}
+    over: Option<NodeId> = Option<NodeId>.None
+    /// The node that got the left press, and the one being dragged.
+    pressed: Option<NodeId> = Option<NodeId>.None
+    captured: Option<NodeId> = Option<NodeId>.None
+    drag_x: i32 = 0
+    drag_y: i32 = 0
+    drag_modifiers: MouseModifiers = MouseModifiers {}
+}
+
+priv fn Ui.kept(ui: Ui, id: Option<NodeId>) -> Option<NodeId> { if id is .Some(n) && ui.exists(n) { id } else { .None } }
+
+/// The topmost node at `(x, y)` but for `except`.
+priv fn Ui.hit_beside(ui: Ui, x: i32, y: i32, except: Option<NodeId>) -> Option<NodeId> {
+    let n = ui.hits.len()
+    for k in 0..n {
+        let h = ui.hits[n - 1 - k]
+        if !h.rect.contains(x, y) || !ui.nodes[h.node.to_u64()].alive { continue }
+        let id = id_of(ui, h.node.to_u64())
+        if except != Option<NodeId>.Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn hook_for(h: Hooks, kind: MouseKind) -> Option<fn(mut Ui, mut MouseEvent, u64) -> ()> {
+    match kind {
+        .Press => h.on_mouse_down,
+        .Release => h.on_mouse_up,
+        .Move => h.on_mouse_move,
+        .Drag => h.on_mouse_drag,
+        .DragEnd => h.on_mouse_drag_end,
+        .Drop => h.on_mouse_drop,
+        .Over => h.on_mouse_over,
+        .Out | .Leave => h.on_mouse_out,
+        _ => h.on_mouse_scroll,
+    }
+}
+
+/// Runs the handlers of the target and the nodes above it, and tells the app. Returns the last node it came to, if
+/// one stopped it.
+priv fn Ui.send(mut ui: Ui, mut event: MouseEvent) -> Option<NodeId> {
+    if !ui.exists(event.target) { return .None }
+    ui.events.push(Event.Mouse {
+        node: event.target, kind: event.kind, button: event.button, x: event.x, y: event.y, modifiers: event.modifiers, source: event.source,
+    })
+    let at = event.target
+    loop {
+        let i = at.index.to_u64()
+        let above = ui.nodes[i].parent
+        if ui.nodes[i].hooks != NO_HOOKS {
+            event.current_target = at
+            let hooks = ui.hooks_of(at)
+            if hooks.on_mouse is .Some(f) {
+                f(mut ui, mut event, hooks.context)
+                if !ui.exists(at) { return .Some(at) }
+            }
+            if hook_for(ui.hooks_of(at), event.kind) is .Some(f) {
+                f(mut ui, mut event, hooks.context)
+                if !ui.exists(at) { return .Some(at) }
+            }
+            if ui.kind_of(i).mouse is .Some(f) {
+                f(mut ui, mut event, ui.context_of(i))
+                if !ui.exists(at) { return .Some(at) }
+            }
+            if event.propagation_stopped { return .Some(at) }
+            above = ui.nodes[i].parent
+        }
+        if above == NO_NODE { return .None }
+        at = id_of(ui, above.to_u64())
+    }
+    .None
+}
+
+/// Sends `event` as another kind, from another node.
+priv fn Ui.send_as(mut ui: Ui, event: MouseEvent, kind: MouseKind, target: NodeId, source: Option<NodeId> = .None) {
+    let own = MouseEvent { kind, button: event.button, x: event.x, y: event.y, modifiers: event.modifiers, target, current_target: target, source }
+    let _ = ui.send(mut own)
+}
+
+/// Tells the app alone of an event where no node is, as one on the root.
+priv fn Ui.tell_empty(mut ui: Ui, e: MouseEvent) {
+    ui.events.push(Event.Mouse { node: ui.root(), kind: e.kind, button: e.button, x: e.x, y: e.y, modifiers: e.modifiers })
+}
+
+/// Delivers a mouse event: a click focuses, a drag over text selects it, the wheel scrolls and sliders follow the
+/// pointer. Nodes' own handlers come before all of that but the selection.
+pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {}) {
+    // A pointer that only moves changes nothing here; an app's handlers say what they change.
+    if kind != MouseKind.Move { ui.touch() }
+    let base = MouseEvent { kind, button, x, y, modifiers, target: ui.root(), current_target: ui.root() }
+    let left = button == 0
+    let press = kind == MouseKind.Press && left
+    let drag = kind == MouseKind.Drag && left
+    let release = kind == MouseKind.Release
+    ui.selecting.pointer_x = x
+    ui.selecting.pointer_y = y
+
+    // A left drag belongs to the node that got the press: the first move can already be past it.
+    let pressed = ui.kept(ui.pointer.pressed)
+    if press || (release && left) { ui.pointer.pressed = .None }
+    if press && ui.pointer.captured is .Some(lost) {
+        // The release of the drag before never came.
+        ui.pointer.captured = .None
+        let end = MouseEvent {
+            kind: .Drag, button, x: ui.pointer.drag_x, y: ui.pointer.drag_y, modifiers: ui.pointer.drag_modifiers, target: lost, current_target: lost,
+        }
+        ui.send_as(end, .DragEnd, lost)
+        ui.send_as(end, .Release, lost)
+    }
+    if drag {
+        ui.pointer.drag_x = x
+        ui.pointer.drag_y = y
+        ui.pointer.drag_modifiers = modifiers
+    }
+    ui.pointer.x = x
+    ui.pointer.y = y
+    ui.pointer.modifiers = modifiers
+    ui.pointer.seen = kind != MouseKind.Leave
+    ui.pointer.captured = ui.kept(ui.pointer.captured)
+
+    if (kind == MouseKind.Drag || release) && ui.dragging is .Some(d) && ui.exists(d) { slider_drag(mut ui, d, x, y, kind) }
+    if release { ui.dragging = .None }
+
+    let (dx, dy): (i32, i32) = match kind { .ScrollUp => (0, -1), .ScrollDown => (0, 1), .ScrollLeft => (-1, 0), .ScrollRight => (1, 0), _ => (0, 0) }
+    if dx != 0 || dy != 0 {
+        let .Some(id) = ui.kept(if ui.hit(x, y) is .Some(h) { .Some(h) } else { ui.focused }) else {
+            ui.tell_empty(base)
+            return
+        }
+        base.target = id
+        let top = ui.send(mut base)
+        if !ui.exists(id) { return }
+        // Shift turns the wheel sideways, and a sideways one upright.
+        if modifiers.shift { wheel(mut ui, id, dy, dx, top) } else { wheel(mut ui, id, dx, dy, top) }
+        return
+    }
+
+    // A drag looks past what is dragged, to what is under it.
+    let captured = ui.pointer.captured
+    let under = ui.hit_beside(x, y, captured)
+    if kind == MouseKind.Leave {
+        if ui.kept(ui.pointer.over) is .Some(o) { ui.send_as(base, .Out, o) }
+        ui.pointer.over = .None
+        return
+    }
+    let overlay = under is .Some(id) && ui.nodes[id.index.to_u64()].overlay
+    let selects = !overlay && captured is .None && ui.select_with_mouse(kind, button, x, y, modifiers.ctrl, under)
+    if selects {
+        if under is .Some(id) && !(press && modifiers.ctrl) {
+            base.target = id
+            base.is_dragging = !press
+            let _ = ui.send(mut base)
+            if press && !base.default_prevented { ui.press_on(id, x, y) }
+        }
+        if release { ui.finish_selection() }
+        return
+    }
+
+    if (kind == MouseKind.Drag || kind == MouseKind.Move) && under != ui.pointer.over {
+        let old = ui.kept(ui.pointer.over)
+        if old is .Some(o) && old != captured { ui.send_as(base, .Out, o) }
+        ui.pointer.over = ui.kept(under)
+        if ui.pointer.over is .Some(o) { ui.send_as(base, .Over, o, captured) }
+    }
+    if captured is .Some(source) {
+        if !release {
+            if ui.exists(source) { ui.send_as(base, kind, source) }
+            return
+        }
+        ui.pointer.captured = .None
+        ui.send_as(base, .DragEnd, source)
+        ui.send_as(base, .Release, source)
+        ui.pointer.over = .Some(source)
+        let .Some(onto) = ui.kept(under) else { return }
+        if ui.exists(source) && ui.holds(source.index.to_u64(), onto.index.to_u64()) { return }
+        ui.send_as(base, .Drop, onto, .Some(source))
+    }
+
+    let target = ui.kept(if drag && pressed is .Some(_) { pressed } else { under })
+    let prevented = false
+    if target is .Some(id) {
+        if drag { ui.pointer.captured = target } else if press { ui.pointer.pressed = target }
+        base.target = id
+        let _ = ui.send(mut base)
+        prevented = base.default_prevented
+        if press && !prevented && !overlay && ui.exists(id) { ui.press_on(id, x, y) }
+    } else {
+        ui.pointer.over = .None
+        ui.tell_empty(base)
+    }
+    if press && !prevented && !overlay { ui.clear_selection() }
+}
+
+/// A left press on `id`: focus goes to it or the nearest ancestor that takes it, and a slider starts
+/// following the mouse.
+priv fn Ui.press_on(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    if ui.auto_focus && ancestor(ui, id, { i => ui.nodes[i].focusable }) is .Some(f) { ui.focus(f) }
+    if ui.slot(id) is .Some(i) && ui.nodes[i].widget is .Slider(_) {
+        ui.dragging = .Some(id)
+        slider_drag(mut ui, id, x, y, MouseKind.Press)
+    }
+}
+
+/// Tells nodes that the last frame moved from under the pointer, or to it.
+fn Ui.recheck_hover(mut ui: Ui) {
+    if ui.kept(ui.pointer.captured) is .Some(_) { return }
+    let under = ui.hit(ui.pointer.x, ui.pointer.y)
+    let old = ui.pointer.over
+    if under == old { return }
+    let base = MouseEvent { kind: .Move, x: ui.pointer.x, y: ui.pointer.y, modifiers: ui.pointer.modifiers, target: ui.root(), current_target: ui.root() }
+    if ui.kept(old) is .Some(o) { ui.send_as(base, .Out, o) }
+    if ui.pointer.over != old || ui.pointer.captured is .Some(_) { return }
+    ui.pointer.over = ui.kept(under)
+    if ui.pointer.over is .Some(o) { ui.send_as(base, .Over, o) }
+}
+
+/// The node under the pointer as its handlers know it.
+pub fn Ui.hovered(ui: Ui) -> Option<NodeId> { ui.kept(ui.pointer.over) }
+
+/// The node being dragged.
+pub fn Ui.dragged(ui: Ui) -> Option<NodeId> { ui.kept(ui.pointer.captured) }

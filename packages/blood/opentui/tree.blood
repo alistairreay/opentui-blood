@@ -17,6 +17,8 @@ priv struct Node {
     layout: Layout
     parent: u32
     children: Vec<u32> = []
+    /// What a removed node was, for the event about its focus.
+    was_editor: bool = false
     generation: u32 = 0
     alive: bool = true
     visible: bool = true
@@ -26,6 +28,8 @@ priv struct Node {
     translate_x: i32 = 0
     translate_y: i32 = 0
     buffered: bool = false
+    /// Its entry in `Ui.hooked`, or `NO_HOOKS`.
+    hooks: u32 = NO_HOOKS
     selectable: bool = false
     selection_bg: Option<Rgba> = Option<Rgba>.None
     selection_fg: Option<Rgba> = Option<Rgba>.None
@@ -41,7 +45,25 @@ priv struct Node {
 }
 
 @derive(Copy, Eq, Show)
-pub enum MouseKind { Press, Release, Drag, Move, ScrollUp, ScrollDown, ScrollLeft, ScrollRight, Leave }
+pub enum MouseKind {
+    Press
+    Release
+    Drag
+    Move
+    ScrollUp
+    ScrollDown
+    ScrollLeft
+    ScrollRight
+    /// The pointer left the terminal.
+    Leave
+    /// The pointer came onto a node, or left it.
+    Over
+    Out
+    /// The button came up after the node was dragged.
+    DragEnd
+    /// Another node was dragged here and let go.
+    Drop
+}
 
 /// The keys held during a mouse event, as far as the terminal reports them.
 @derive(Copy, Eq, Show)
@@ -61,6 +83,8 @@ pub enum Event {
     Change { node: NodeId, value: str }
     /// Enter in an `Input`, or meta+return in a `Textarea`.
     Submit { node: NodeId, value: str }
+    /// A paste, offered to the app before the focused renderable gets it: `Handled` keeps it.
+    PasteStart { paste: PasteEvent }
     /// Text pasted while a focusable frame buffer has focus.
     Paste { node: NodeId, text: str }
     SelectionChanged { node: NodeId, index: u64 }
@@ -68,12 +92,15 @@ pub enum Event {
     SliderChange { node: NodeId, value: f64 }
     /// A key came up, with `RunOptions.key_releases`.
     KeyRelease { key: KeyEvent }
-    /// A mouse event on the topmost renderable under the pointer; `button` 0 is the left one.
-    Mouse { node: NodeId, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {} }
+    /// A mouse event on the topmost renderable under the pointer, or on the one being dragged, or the root where
+    /// there is none; `button` 0 is the left one. `source` is what is being dragged, for `Over` and `Drop`.
+    Mouse { node: NodeId, kind: MouseKind, button: u8, x: i32, y: i32, modifiers: MouseModifiers = MouseModifiers {}, source: Option<NodeId> = Option<NodeId>.None }
     /// The mouse button came up after a press on selectable text; `text` is what it selected, empty
     /// for a plain click.
     Selection { text: str }
     Resize { width: u32, height: u32 }
+    /// The focus moved to another text field, or from one to something else. It comes before `FocusedRenderable`.
+    FocusedEditor { current: Option<NodeId>, previous: Option<NodeId> }
     /// The focus moved to another renderable, or to none.
     FocusedRenderable { current: Option<NodeId>, previous: Option<NodeId> }
     /// The terminal window got or lost the keyboard.
@@ -116,6 +143,8 @@ pub struct Ui {
     pub buffer: Buffer
     pub background: Rgba = TRANSPARENT
     pub exit_on_ctrl_c: bool = true
+    /// Whether a left press focuses the nearest focusable renderable.
+    pub auto_focus: bool = true
     nodes: Vec<Node> = []
     free: Vec<u32> = []
     focused: Option<NodeId> = Option<NodeId>.None
@@ -124,6 +153,13 @@ pub struct Ui {
     /// Where the terminal cursor belongs, when a text field has focus.
     cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
     dragging: Option<NodeId> = Option<NodeId>.None
+    pointer: Pointer = Pointer {}
+    /// The functions of nodes that have some.
+    hooked: Vec<Hooked> = []
+    raw_handlers: Vec<RawHandler> = []
+    /// When hooks last ran, and how long before that frame the one before was.
+    last_frame: u64 = 0
+    delta_ms: f64 = 0.0
     raw: str = ""
     /// The part of a bracketed paste that has come so far.
     pasting: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -205,7 +241,7 @@ fn id_of(ui: Ui, i: u64) -> NodeId { NodeId { index: i.to_u32(), generation: ui.
 
 /// Adds `node` as the last child of `parent`, or of the root if `parent` is gone.
 fn Ui.attach(mut ui: Ui, parent: NodeId, move node: Node) -> NodeId {
-    let p = ui.slot(parent) ?? 0
+    let p = ui.slot(ui.host_of(parent)) ?? 0
     node.parent = p.to_u32()
     let index: u64 = 0
     if (try ui.free.pop()).ok() is .Some(reuse) {
@@ -225,6 +261,8 @@ pub fn Ui.remove(mut ui: Ui, id: NodeId) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if i == 0 { return }
+    ui.tell_destroyed(i)
+    if !ui.exists(id) { return }
     if ui.nodes[i].parent != NO_NODE { ui.nodes[ui.nodes[i].parent.to_u64()].children.retain { c => c.to_u64() != i } }
     let pending: Vec<u64> = []
     pending.push(i)
@@ -232,11 +270,14 @@ pub fn Ui.remove(mut ui: Ui, id: NodeId) {
         for c in ui.nodes[n].children { pending.push(c.to_u64()) }
         ui.nodes[n].children.clear()
         ui.nodes[n].alive = false
+        ui.nodes[n].was_editor = ui.nodes[n].widget is .Editor(_)
         ui.nodes[n].widget = Widget.Group
         ui.free.push(n.to_u32())
     }
     if ui.focused is .Some(f) && !ui.exists(f) {
+        let editor = ui.nodes[f.index.to_u64()].was_editor
         ui.focused = .None
+        if editor { ui.events.push(Event.FocusedEditor { current: .None, previous: .Some(f) }) }
         ui.events.push(Event.FocusedRenderable { current: .None, previous: .Some(f) })
     }
 }
@@ -686,6 +727,7 @@ priv fn Ui.replace_text(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run
     if ui.damaged.len() < 4 { ui.damaged.push(node) } else { ui.repaint() }
 }
 
+@inline
 priv fn Ui.edit_box(mut ui: Ui, i: u64, change: (mut BoxState) -> ()) {
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {

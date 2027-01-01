@@ -37,6 +37,7 @@ pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) 
 
 /// Draws into a frame buffer. It keeps what was drawn until it is drawn over or resized, and
 /// takes its size from layout, so draw after the first `render` or give it a size.
+@inline
 pub fn Ui.draw(mut ui: Ui, id: NodeId, paint: (mut Buffer) -> ()) {
     ui.repaint()
     let .Some(i) = ui.slot(id) else { return }
@@ -106,7 +107,7 @@ pub fn copy_cell(from: Buffer, x: u32, y: u32, mut to: Buffer, dx: i32, dy: i32)
     to.set_cell(dx, dy, Cell { ch, fg: cell.fg, bg: cell.bg, attrs: cell.attrs, link: to.link_slot(from.link_of(cell)) })
 }
 
-priv fn paint_canvas(mut b: Buffer, r: Rect, pixels: Buffer) {
+fn paint_canvas(mut b: Buffer, r: Rect, pixels: Buffer) {
     b.push_scissor(r)
     let rows = std.num.min(pixels.height, std.num.max(r.h, 0).to_u32())
     let cols = std.num.min(pixels.width, std.num.max(r.w, 0).to_u32())

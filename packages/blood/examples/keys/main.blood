@@ -105,7 +105,9 @@ fn App.handle(mut app: App, mut ui: opentui.Ui, event: opentui.Event) -> opentui
         },
         _ => {},
     }
-    for call in calls { let _ = app.run(mut ui, call) }
+    // A copy: `ui` cannot be used after something is moved that a closure given along with it caught.
+    let due = calls.clone()
+    for call in due { let _ = app.run(mut ui, call) }
     app.show_help(mut ui)
     if app.quit { .Quit } else { action }
 }

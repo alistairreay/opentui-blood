@@ -847,6 +847,7 @@ priv fn input_events(row: (str, str, str, str), split: bool) -> str {
                         .ScrollUp | .ScrollRight => ("scroll", 0u8),
                         .ScrollDown => ("scroll", 1u8),
                         .ScrollLeft => ("scroll", 2u8),
+                        _ => ("?", 0u8),
                     }
                     let text = "mouse($name $col,$line b$b"
                     flag(mut text, (mods & terminal.MOD_SHIFT) != 0, "shift")
