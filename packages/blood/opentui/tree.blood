@@ -85,6 +85,10 @@ pub enum Event {
     Submit { node: NodeId, value: str }
     /// A paste, offered to the app before the focused renderable gets it: `Handled` keeps it.
     PasteStart { paste: PasteEvent }
+    /// A text field's cursor is on another line or column, both from 0; the column counts cells.
+    CursorChange { node: NodeId, line: i32, column: i32 }
+    /// `Ui.traits` has something new to say of a text field.
+    TraitsChanged { node: NodeId }
     /// Text pasted while a focusable frame buffer has focus.
     Paste { node: NodeId, text: str }
     SelectionChanged { node: NodeId, index: u64 }
@@ -168,6 +172,8 @@ pub struct Ui {
     media: Media = Media {}
     selecting: Selecting = Selecting {}
     scrolling: Scrolling = Scrolling {}
+    /// The app's own look of the cursor, while a field's stands in for it.
+    app_cursor: Option<CursorLook> = Option<CursorLook>.None
     /// The time in milliseconds that multiple clicks and scrolling go by; `None` asks the system.
     pub clock: Option<u64> = Option<u64>.None
     /// Whether key releases reach the app as `Event.KeyRelease`.
@@ -433,54 +439,6 @@ pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
     })
 }
 
-pub fn Ui.input(mut ui: Ui, parent: NodeId, options: InputOptions) -> NodeId {
-    ui.touch()
-    let editor = Editor.new(options.value, false, options.max_length)
-    let committed = editor.value()
-    let state = EditorState {
-        editor,
-        placeholder: options.placeholder.clone(),
-        bg: color_or(options.background_color, TRANSPARENT),
-        fg: color_or(options.text_color, WHITE),
-        focused_bg: color_or(options.focused_background_color, color_or(options.background_color, TRANSPARENT)),
-        focused_fg: color_or(options.focused_text_color, color_or(options.text_color, WHITE)),
-        placeholder_color: color_or(options.placeholder_color, rgb(102, 102, 102)),
-        committed,
-    }
-    let layout = options.layout
-    layout.height = Size.Cells(1.0)
-    ui.attach(parent, Node {
-        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
-        buffered: options.buffered, focusable: options.focusable, layout, parent: 0,
-        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
-        widget: Widget.Editor(move state),
-    })
-}
-
-pub fn Ui.textarea(mut ui: Ui, parent: NodeId, options: TextareaOptions) -> NodeId {
-    ui.touch()
-    let editor = Editor.new(options.initial_value, true, 1_000_000)
-    editor.cursor = 0
-    let committed = editor.value()
-    let state = EditorState {
-        editor,
-        placeholder: options.placeholder.clone(),
-        wrap: options.wrap_mode,
-        bg: color_or(options.background_color, TRANSPARENT),
-        fg: color_or(options.text_color, WHITE),
-        focused_bg: color_or(options.focused_background_color, color_or(options.background_color, TRANSPARENT)),
-        focused_fg: color_or(options.focused_text_color, color_or(options.text_color, WHITE)),
-        placeholder_color: color_or(options.placeholder_color, rgb(102, 102, 102)),
-        committed,
-    }
-    ui.attach(parent, Node {
-        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
-        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
-        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
-        widget: Widget.Editor(move state),
-    })
-}
-
 priv fn select_state(o: SelectOptions) -> SelectState {
     let last = o.options.len().saturating_sub(1)
     SelectState {
@@ -659,7 +617,7 @@ fn take_widget(mut ui: Ui, i: u64) -> Widget { std.mem.replace(mut ui.nodes[i].w
 
 /// Gives text node `i` new runs. If it measures the same at every width layout asked about, layout
 /// stands and only its rows are repainted.
-priv fn Ui.replace_text(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run>) {
+priv fn Ui.replace_runs(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run>) {
     let same = ui.stale != STALE_LAYOUT && !ui.has_selection() && s.cache.measures_the_same(runs, s.wrap)
     s.runs = move runs
     let node = i.to_u32()
@@ -731,12 +689,13 @@ pub fn Ui.set_border_characters(mut ui: Ui, id: NodeId, characters: Option<Borde
 /// Replaces the text of a `Text`, `Code`, `Input`, `Textarea` or `AsciiFont`.
 pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
     let .Some(i) = ui.slot(id) else { return }
+    let moved = false
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
             let runs = text_runs(value, [], s.fg, s.bg, s.attrs)
-            ui.replace_text(i, mut s, move runs)
+            ui.replace_runs(i, mut s, move runs)
             Widget.Text(move s)
         },
         .Code(state) => {
@@ -751,7 +710,9 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
             ui.touch()
             let s = move state
             s.editor.set_value(value)
+            if s.editor.multiline { s.editor.cursor = 0 }
             ui.drop_pick(id)
+            moved = true
             Widget.Editor(move s)
         },
         .Font(state) => {
@@ -765,6 +726,7 @@ pub fn Ui.set_text(mut ui: Ui, id: NodeId, value: str) {
         },
         other => move other,
     }
+    if moved { ui.tell_cursor(id) }
 }
 
 /// Replaces a `Text`'s content with styled spans.
@@ -775,7 +737,7 @@ pub fn Ui.set_spans(mut ui: Ui, id: NodeId, spans: [Span]) {
         .Text(state) => {
             let s = move state
             let runs = text_runs("", spans, s.fg, s.bg, s.attrs)
-            ui.replace_text(i, mut s, move runs)
+            ui.replace_runs(i, mut s, move runs)
             Widget.Text(move s)
         },
         other => move other,

@@ -77,24 +77,6 @@ fn Ui.measure_leaf(mut ui: Ui, i: u64, width: f32, mode: MeasureMode, height: f3
     (w, h)
 }
 
-priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
-    if !s.editor.multiline {
-        let w: i32 = 0
-        for c in s.editor.text { w += edit_width(c) }
-        let p: i32 = 0
-        for c in split_clusters(s.placeholder) { p += cluster_width(c) }
-        return (std.num.max(w + 1, p).to_f64(), 1.0)
-    }
-    let rows = s.editor.rows(most, s.wrap)
-    let widest: i32 = 0
-    for row in rows {
-        let w: i32 = 0
-        for k in row.0..row.1 { w += edit_width(s.editor.text[k]) }
-        widest = std.num.max(widest, w)
-    }
-    ((widest + 1).to_f64(), rows.len().to_f64())
-}
-
 /// Fits scroll offsets and list windows to the sizes layout gave. Returns whether a scrollbar
 /// appeared or vanished, which changes the layout.
 priv fn Ui.settle(mut ui: Ui) -> bool {
@@ -135,14 +117,7 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
             },
             .Editor(state) => {
                 let s = move state
-                let rows = s.editor.rows(rect.w, s.wrap)
-                let (row, col) = s.editor.position(rows)
-                let tall = s.editor.multiline
-                if s.editor.follow { s.editor.scroll_y = follow_cursor(s.editor.scroll_y, row, rect.h, if tall { rows.len().to_i32() } else { 1 }) }
-                s.editor.scroll_y = std.num.clamp(s.editor.scroll_y, 0, std.num.max(rows.len().to_i32() - rect.h, 0))
-                // Wrapped text has nothing to its right.
-                if tall && s.wrap != WrapMode.None { s.editor.scroll_x = 0 }
-                else if s.editor.follow { s.editor.scroll_x = follow_cursor(s.editor.scroll_x, col, rect.w, 1_000_000) }
+                fit_field(mut s, rect)
                 Widget.Editor(move s)
             },
             other => move other,
@@ -150,15 +125,6 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
     }
     if ui.settle_lines() { relayout = true }
     relayout
-}
-
-/// The scroll offset that keeps `at` a fifth of the view away from its edges, where `length` allows.
-priv fn follow_cursor(scroll: i32, at: i32, view: i32, length: i32) -> i32 {
-    if view <= 0 { return scroll }
-    let margin = std.num.min(std.num.max(view / 5, 1), (view - 1) / 2)
-    if at < scroll + margin { return std.num.max(at - margin, 0) }
-    if at >= scroll + view - margin { return std.num.min(at + margin - view + 1, std.num.max(length - view, 0)) }
-    scroll
 }
 
 priv fn select_item_rows(s: SelectState) -> i32 {
@@ -209,6 +175,7 @@ pub fn Ui.render(mut ui: Ui) {
     ui.hits.clear()
     ui.cursor = .None
     ui.paint(0, 0, 0)
+    if ui.app_cursor is .Some(_) && ui.focused_editor() is .None { ui.use_cursor_look(.None) }
     ui.stale = STALE_NOTHING
     ui.damaged.clear()
     ui.painted_background = ui.background
@@ -364,7 +331,10 @@ fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
             let s = move state
             let h = if s.editor.selection() is .Some(_) { Option<Highlight>.Some(ui.highlight_colors(i, 0, 0)) } else { Option<Highlight>.None }
             let cursor = paint_editor(mut ui.buffer, r, s, focused, h)
-            if focused { ui.cursor = cursor }
+            if focused {
+                ui.cursor = cursor
+                if s.look is .Some(_) || ui.app_cursor is .Some(_) { ui.use_cursor_look(s.look) }
+            }
             Widget.Editor(move s)
         },
         .Font(state) => {
@@ -684,55 +654,6 @@ priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState, chosen: Option<High
     }
     b.pop_scissor()
     b.pop_scissor()
-}
-
-priv fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chosen: Option<Highlight>) -> Option<(i32, i32)> {
-    if r.w <= 0 || r.h <= 0 { return .None }
-    let bg = if focused { s.focused_bg } else { s.bg }
-    let fg = if focused { s.focused_fg } else { s.fg }
-    b.fill_rect(r, bg)
-    b.push_scissor(r)
-    let rows = s.editor.rows(r.w, s.wrap)
-    let (cursor_row, cursor_col) = s.editor.position(rows)
-    if s.editor.text.len() == 0 {
-        let lines = s.placeholder.split("\n")
-        for k in 0..lines.len() {
-            let _ = b.draw_text(r.x, r.y + k.to_i32(), lines[k], s.placeholder_color, TRANSPARENT, 0)
-        }
-    } else {
-        let selection = s.editor.selection()
-        let marked = s.editor.has_marks()
-        for row in s.editor.scroll_y..s.editor.scroll_y + r.h {
-            if row < 0 || row.to_u64() >= rows.len() { break }
-            let (from, to) = rows[row.to_u64()]
-            let x = r.x - s.editor.scroll_x
-            for k in from..to {
-                let c: str = s.editor.text[k].clone()
-                let w = edit_width(c)
-                if x + w > r.x && x < r.x + r.w {
-                    let front = fg
-                    let back = TRANSPARENT
-                    let attrs: u16 = 0
-                    if marked && s.editor.mark_style(k) is .Some(look) {
-                        front = look.0 ?? fg
-                        back = look.1 ?? TRANSPARENT
-                        attrs = look.2
-                    }
-                    if chosen is .Some(h) && selection is .Some((a, z)) && k >= a && k < z {
-                        let swapped = h.colors(front, if back.a == 0 { bg } else { back })
-                        front = swapped.0
-                        back = swapped.1
-                    }
-                    let _ = b.draw_text(x, r.y + row - s.editor.scroll_y, edit_glyphs(c), front, back, attrs)
-                }
-                x += w
-            }
-        }
-    }
-    b.pop_scissor()
-    let cx = r.x + (if !s.editor.multiline || s.wrap == WrapMode.None { cursor_col } else { std.num.min(cursor_col, r.w - 1) }) - s.editor.scroll_x
-    let cy = r.y + cursor_row - s.editor.scroll_y
-    if focused && r.contains(cx, cy) && b.scissor().contains(cx, cy) { .Some((cx, cy)) } else { .None }
 }
 
 /// Text that stops before column `end`.

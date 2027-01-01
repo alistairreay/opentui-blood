@@ -37,20 +37,10 @@ priv struct TextState {
     truncate: bool = false
     scroll_x: i32 = 0
     scroll_y: i32 = 0
+    tab_width: i32 = 2
+    tab_indicator: str = ""
+    tab_color: Option<Rgba> = Option<Rgba>.None
     cache: WrapCache = WrapCache {}
-}
-
-priv struct EditorState {
-    editor: Editor
-    placeholder: str = ""
-    wrap: WrapMode = WrapMode.None
-    bg: Rgba = TRANSPARENT
-    fg: Rgba = WHITE
-    focused_bg: Rgba = TRANSPARENT
-    focused_fg: Rgba = WHITE
-    placeholder_color: Rgba = WHITE
-    /// The value at the last change event.
-    committed: str = ""
 }
 
 priv struct SelectState {

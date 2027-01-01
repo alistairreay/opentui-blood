@@ -1,0 +1,191 @@
+/// How a text falls into rows: `lineInfo` of OpenTUI's text renderables.
+namespace opentui
+
+/// One entry for each row that the text wraps into.
+pub struct LineInfo {
+    /// The offset where each row starts, in columns of text with one for each newline.
+    pub starts: Vec<i32> = []
+    pub widths: Vec<i32> = []
+    /// Which line of the text each row is a part of, and its place among the rows of that line, both from 0.
+    pub sources: Vec<i32> = []
+    pub wraps: Vec<i32> = []
+    /// The columns of the widest line before wrapping.
+    pub widest: i32 = 0
+}
+
+priv fn LineInfo.add(mut info: LineInfo, start: i32, width: i32, source: i32) {
+    let n = info.sources.len()
+    let wrap = if n > 0 && info.sources[n - 1] == source { info.wraps[n - 1] + 1 } else { 0 }
+    info.starts.push(start)
+    info.widths.push(width)
+    info.sources.push(source)
+    info.wraps.push(wrap)
+}
+
+/// The columns of the widest line of `runs`, which are not wrapped.
+fn widest_line(runs: [Run], tab: i32 = 2) -> i32 {
+    let widest: i32 = 0
+    let w: i32 = 0
+    for run in runs {
+        for c in split_clusters(run.text) {
+            if break_kind(c) == BREAK {
+                widest = std.num.max(widest, w)
+                w = 0
+            } else {
+                w += text_cluster_width(c, tab)
+            }
+        }
+    }
+    std.num.max(widest, w)
+}
+
+/// What wrapped lines say of themselves.
+fn lines_info(lines: [Line], widest: i32) -> LineInfo {
+    let info = LineInfo { widest }
+    for line in lines { info.add(line.offset, line.width, line.source) }
+    info
+}
+
+/// How an editor's text falls into rows.
+pub fn Editor.line_info(e: Editor, width: i32, wrap: WrapMode) -> LineInfo {
+    let info = LineInfo {}
+    for w in e.line_widths() { info.widest = std.num.max(info.widest, w) }
+    let source: i32 = 0
+    let start: i32 = 0
+    let seen: u64 = 0
+    for row in e.rows(width, wrap) {
+        while seen < row.0 {
+            let newline = e.text[seen] == "\n"
+            if newline { source += 1 }
+            start += if newline { 1 } else { e.width_of(seen) }
+            seen += 1
+        }
+        info.add(start, e.columns(row.0, row.1), source)
+    }
+    info
+}
+
+/// The rows of a `Text`, `Code`, `Input` or `Textarea`, at the width the last frame gave it.
+pub fn Ui.line_info(mut ui: Ui, id: NodeId) -> LineInfo {
+    let .Some(i) = ui.slot(id) else { return LineInfo {} }
+    let r = ui.nodes[i].rect
+    let width = content_rect(ui.nodes[i].padding, r).w
+    let info = LineInfo {}
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.cache.wrap(s.runs, width, s.wrap)
+            info = lines_info(s.cache.lines, widest_line(s.runs, s.tab_width))
+            Widget.Text(move s)
+        },
+        .Code(state) => {
+            let s = move state
+            s.cache.wrap(s.runs, text_columns(s, r.w), s.wrap)
+            info = lines_info(s.cache.lines, widest_line(s.runs))
+            Widget.Code(move s)
+        },
+        .Editor(state) => {
+            let s = move state
+            info = s.editor.line_info(r.w, s.wrap)
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+    info
+}
+
+/// The lines of a text before wrapping.
+pub fn Ui.line_count(ui: Ui, id: NodeId) -> i32 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    match ui.nodes[i].widget {
+        .Editor(s) => s.editor.line_count().to_i32(),
+        .Text(s) => break_count(s.runs) + 1,
+        .Code(s) => break_count(s.runs) + 1,
+        _ => 0,
+    }
+}
+
+/// The rows a text wraps into.
+pub fn Ui.virtual_line_count(mut ui: Ui, id: NodeId) -> i32 { ui.line_info(id).starts.len().to_i32() }
+
+priv fn break_count(runs: [Run]) -> i32 {
+    let n: i32 = 0
+    for run in runs { for c in split_clusters(run.text) { if break_kind(c) == BREAK { n += 1 } } }
+    n
+}
+
+/// Changes how a `Text`, `Code` or `Textarea` breaks its lines. An `Input` has one line.
+pub fn Ui.set_wrap_mode(mut ui: Ui, id: NodeId, mode: WrapMode) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.wrap = mode
+            s.cache = WrapCache { tab: s.cache.tab }
+            if mode != WrapMode.None { s.scroll_x = 0 }
+            Widget.Text(move s)
+        },
+        .Code(state) => {
+            let s = move state
+            s.wrap = mode
+            s.cache = WrapCache {}
+            Widget.Code(move s)
+        },
+        .Editor(state) => {
+            let s = move state
+            if s.editor.multiline { s.wrap = mode }
+            s.editor.affinity = .None
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Sets the columns of a tab in a `Text`, `Input` or `Textarea`: an even number from 2 to 254.
+pub fn Ui.set_tab_width(mut ui: Ui, id: NodeId, width: i32) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let tab = tab_columns(width)
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.tab_width = tab
+            s.cache = WrapCache { tab }
+            Widget.Text(move s)
+        },
+        .Editor(state) => {
+            let s = move state
+            s.editor.tab_width = tab
+            s.editor.affinity = .None
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Shows `sign` at the start of each tab of a `Text`, `Input` or `Textarea`, or nothing for an empty one. Without a
+/// colour it takes the text's.
+pub fn Ui.set_tab_indicator(mut ui: Ui, id: NodeId, sign: str, color: str = "") {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.tab_indicator = sign.clone()
+            s.tab_color = color_opt(color)
+            Widget.Text(move s)
+        },
+        .Editor(state) => {
+            let s = move state
+            s.tab_indicator = sign.clone()
+            s.tab_color = color_opt(color)
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}

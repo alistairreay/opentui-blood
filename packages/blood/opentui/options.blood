@@ -109,58 +109,6 @@ pub struct TextOptions {
     pub selection_fg: str = ""
 }
 
-pub struct InputOptions {
-    pub id: str = ""
-    pub layout: Layout = Layout {}
-    /// Hidden nodes take no room.
-    pub visible: bool = true
-    pub opacity: f64 = 1.0
-    /// Siblings with a higher one paint later and get the mouse first.
-    pub z_index: i32 = 0
-    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
-    /// leaves its box.
-    pub buffered: bool = false
-    /// Whether it can take focus.
-    pub focusable: bool = true
-    pub value: str = ""
-    pub placeholder: str = ""
-    pub max_length: u64 = 1000
-    pub background_color: str = ""
-    pub text_color: str = ""
-    pub focused_background_color: str = ""
-    pub focused_text_color: str = ""
-    pub placeholder_color: str = ""
-    pub selectable: bool = true
-    pub selection_bg: str = ""
-    pub selection_fg: str = ""
-}
-
-pub struct TextareaOptions {
-    pub id: str = ""
-    pub layout: Layout = Layout {}
-    /// Hidden nodes take no room.
-    pub visible: bool = true
-    pub opacity: f64 = 1.0
-    /// Siblings with a higher one paint later and get the mouse first.
-    pub z_index: i32 = 0
-    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
-    /// leaves its box.
-    pub buffered: bool = false
-    /// Whether it can take focus.
-    pub focusable: bool = true
-    pub initial_value: str = ""
-    pub placeholder: str = ""
-    pub wrap_mode: WrapMode = WrapMode.Word
-    pub background_color: str = ""
-    pub text_color: str = ""
-    pub focused_background_color: str = ""
-    pub focused_text_color: str = ""
-    pub placeholder_color: str = ""
-    pub selectable: bool = true
-    pub selection_bg: str = ""
-    pub selection_fg: str = ""
-}
-
 /// One entry of a `Select` or `TabSelect`.
 pub struct Choice {
     pub name: str

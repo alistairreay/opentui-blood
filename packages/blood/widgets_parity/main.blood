@@ -73,6 +73,7 @@ pub fn main() -> u8 {
         let out = std.bytes.Bytes.new()
         match args[0] {
             "scroll" => scroll_script(script, mut out),
+            "editor" => editor_script(script, mut out),
             _ => return 2,
         }
         std.sys.Stdio.write_out(out.view_of()) catch { _ => return 4 }

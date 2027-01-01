@@ -108,34 +108,6 @@ priv fn move_selection(mut selected: u64, delta: i64, count: u64, wrap: bool) ->
     true
 }
 
-priv fn editor_key(mut ui: Ui, id: NodeId, mut s: EditorState, key: KeyEvent, mut moved: KeySelection) -> bool {
-    let width = std.num.max(ui.nodes[id.index.to_u64()].rect.w, 1)
-    let changed = false
-    let action = edit_action(key)
-    if action is .Some(a) {
-        let submit = a == EditAction.Submit || (a == EditAction.Newline && !s.editor.multiline)
-        if submit {
-            let value = s.editor.value()
-            if value != s.committed {
-                s.committed = value.clone()
-                ui.events.push(Event.Change { node: id, value: value.clone() })
-            }
-            ui.events.push(Event.Submit { node: id, value })
-            return true
-        }
-        moved = if !a.selects() { .Clears } else if a != EditAction.SelectAll && s.editor.selection() is .Some(_) { .Extends } else { .Starts }
-        if a == EditAction.SelectAll { ui.clear_selection() }
-        changed = s.editor.apply(a, width, s.wrap)
-    } else if key.text.len() > 0 {
-        if s.editor.selection() is .Some(_) { moved = .Clears }
-        changed = s.editor.insert(key.text)
-    } else {
-        return false
-    }
-    if changed { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
-    true
-}
-
 /// Offers a key to the focused renderable. Returns whether it used it.
 pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
     if ui.focused is .Some(id) && ui.hooks_of(id).on_key_down is .Some(f) {
@@ -170,15 +142,10 @@ priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
     let name: str = key.name.clone()
     let plain = !key.ctrl && !key.meta && !key.super_key
     let used = false
-    let moved = KeySelection.Keeps
     if ui.nodes[i].widget is .ScrollBox(_) { return ui.scroll_key(id, name) }
+    if ui.nodes[i].widget is .Editor(_) { return ui.field_key(id, key) }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
-        .Editor(state) => {
-            let s = move state
-            used = editor_key(mut ui, id, mut s, key, mut moved)
-            Widget.Editor(move s)
-        },
         .Select(state) => {
             let s = move state
             let step: i64 = if name == "up" { if key.shift { 0 - s.fast_step.to_i64() } else { -1 } }
@@ -213,7 +180,6 @@ priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
         },
         other => move other,
     }
-    ui.follow_editor(id, moved)
     used
 }
 
@@ -239,17 +205,13 @@ pub fn Ui.paste_event(mut ui: Ui, mut event: PasteEvent) -> bool {
         return false
     }
     let text = event.text()
+    if ui.nodes[i].widget is .Editor(_) {
+        let _ = ui.insert_text(id, clean_paste(text))
+        return true
+    }
     let used = false
-    let replaces = false
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
-        .Editor(state) => {
-            let s = move state
-            replaces = s.editor.selection() is .Some(_)
-            if s.editor.insert(clean_paste(text)) { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
-            used = true
-            Widget.Editor(move s)
-        },
         .Canvas(state) => {
             ui.events.push(Event.Paste { node: id, text: text.clone() })
             used = true
@@ -257,7 +219,6 @@ pub fn Ui.paste_event(mut ui: Ui, mut event: PasteEvent) -> bool {
         },
         other => move other,
     }
-    if replaces { ui.clear_selection() }
     used
 }
 

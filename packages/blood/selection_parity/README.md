@@ -14,13 +14,10 @@ bun console.ts /tmp 1 60 && /tmp/sp /tmp/console-script.txt | diff /tmp/console-
 
 The number after the folder is the seed.
 
-On 31 December 2026, over seeds 1 to 20: 4,000 screens of `selection.ts` (62,590 steps) matched to the last cell except 38,
-which differ as listed below; 1,200 sessions of `console.ts` all matched.
+Over seeds 1 to 8, 1,600 screens of `selection.ts` match to the last cell except one: a selection with Shift+Home from a cursor
+that was out of view. The sessions of `console.ts` all match.
 
 Where they differ:
 
-- Extending a selection with Shift while a text field's cursor is out of view: the original takes the cursor's place on
-  screen, so it can select text in the neighbouring renderables, or miss part of the field. The port stays inside the field.
-- Twice in those runs, typing over a selection scrolled a text field one row further than the original does.
 - Flexbox sizes of some nested rows.
 - The scripts leave out see-through text colours for a selected ASCII font.
