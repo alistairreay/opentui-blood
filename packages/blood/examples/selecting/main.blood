@@ -4,12 +4,14 @@ namespace selecting
 
 struct App {
     log: opentui.console.Console
+    /// What gets written past the app, such as `std.dbg`'s lines, goes to the console too.
+    out: opentui.console.Outputs
     status: opentui.NodeId
 }
 
 const SAMPLE: str = "fn greet(name: str) -> str {\n\t\"Hello, $$name\"\n}\n"
 
-fn build(mut ui: opentui.Ui) -> App {
+fn build(mut ui: opentui.Ui, move out: opentui.console.Outputs) -> App needs { std.sys.Env } {
     let root = ui.root()
     let _ = ui.text(root, .{ content: "Drag over the text to copy it. ` opens the console, q quits.", fg: "#7aa2f7", selectable: false })
     let row = ui.group(root, .{ flex_direction: .Row, gap: 2, margin_top: 1 })
@@ -20,7 +22,7 @@ fn build(mut ui: opentui.Ui) -> App {
     let _ = ui.textarea(root, .{ initial_value: "A text field: shift and the arrows select here too.", layout: .{ height: .Cells(3.0) } })
     let status = ui.text(root, .{ content: "", selectable: false })
     ui.set_selection_colors("#3d59a1", "#ffffff")
-    App { log: opentui.console.Console.new(mut ui, .{ size_percent: 40 }), status }
+    App { log: opentui.console.Console.start(mut ui, .{ size_percent: 40 }), out, status }
 }
 
 fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
@@ -31,7 +33,7 @@ fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { std.sys.Pro
     if result.host is .Failed { message } { app.log.error("this machine's clipboard: $message") }
 }
 
-fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, opentui.CaptureSys } {
     let action: opentui.Action = match app.log.handle(mut ui, ev) {
         .Handled => .Handled,
         .Copied { text } => {
@@ -60,23 +62,26 @@ fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Ac
             _ => .Continue,
         },
     }
+    app.out.handle(mut app.log, mut ui, ev)
     app.log.sync(mut ui)
     action
 }
 
 pub fn main() -> u8 {
     let ui = opentui.Ui.new(80, 24)
-    let app = build(mut ui)
     let status = provide { opentui.Live } {
-        opentui.run(mut ui, .{}) { mut ui, ev => app.handle(mut ui, ev) }
+        let app = build(mut ui, move opentui.console.Outputs.open())
+        let done = opentui.run(mut ui, .{ output_fd: app.out.output_fd() }) { mut ui, ev => app.handle(mut ui, ev) }
+        app.out.close(mut app.log)
+        done
     }
     if status == 0 { 0 } else { 1 }
 }
 
 test "a double click copies a word and the console says so" {
-    provide { std.sys.Host } {
+    provide { opentui.Live } {
         let ui = opentui.Ui.new(70, 20)
-        let app = build(mut ui)
+        let app = build(mut ui, move opentui.console.Outputs {})
         ui.clock = .Some(1000)
         ui.click(2, 3)
         ui.click(2, 3)

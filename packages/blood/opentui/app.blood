@@ -22,6 +22,9 @@ pub struct RunOptions {
     /// Waits this long at the start for the terminal to say whether it is dark or light, so that the
     /// first frame can go by `Ui.theme_mode`.
     pub theme_wait_ms: u64 = 0
+    /// The terminal's descriptor to draw on, where the program has put something else in standard
+    /// output's place, as `OutputPipe` does.
+    pub output_fd: i32 = 1
 }
 
 fn terminal_color(c: Rgba) -> terminal.Color {
@@ -297,8 +300,8 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
     needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys, MediaSys }
 {
     let split = view.split.mode != ScreenMode.AlternateScreen
-    let capture = if options.capture_stdout && view.split.takes_output() { Capture.open() } else { Option<Capture>.None }
-    let out_fd: i32 = if capture is .Some(c) { c.tty } else { 1 }
+    let capture = if options.capture_stdout && options.output_fd == 1 && view.split.takes_output() { Capture.open() } else { Option<Capture>.None }
+    let out_fd: i32 = if capture is .Some(c) { c.tty } else { options.output_fd }
     // One inline row keeps the host off the alternate screen; the rows are this package's own.
     let host = terminal.host_open_fds(0, out_fd, terminal.HostOptions { mouse: options.mouse, inline: if split { 1 } else { 0 } })
     if !host.is_tty() {

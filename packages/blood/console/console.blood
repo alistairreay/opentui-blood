@@ -1,5 +1,5 @@
 /// The console: a log the app writes to, shown as a panel over everything else. Blood has no
-/// `console.log` to listen in on, so lines come through `log`, `info`, `warn`, `error` and `debug`.
+/// `console.log` to listen in on, so lines come through `log`, `info`, `warn`, `error`, `debug`, `log_value`, and `Outputs`.
 namespace opentui.console
 
 /// One thing logged.

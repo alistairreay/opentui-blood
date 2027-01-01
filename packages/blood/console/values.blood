@@ -1,0 +1,100 @@
+/// Logging any value, errors, and the environment variables that open the console.
+namespace opentui.console
+
+/// The longest value shown on one line, as in Node's `util.inspect`.
+priv const ONE_LINE: u64 = 72
+
+/// Any value as text, through the `std.Show` that `@derive(Show)` writes. One too long for a line is
+/// broken over several at its braces and commas.
+pub fn inspect<T: std.Show + ?Discard>(value: T) -> str { lay_out(std.text.show(value)) }
+
+fn lay_out(text: str) -> str {
+    if text.len() <= ONE_LINE || text.contains("\n") { return text.clone() }
+    let out = ""
+    let rest: str = text.clone()
+    let depth: u64 = 0
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '{' || b == '[' {
+            let end = closing(text, at)
+            // One that fits stays whole, as does one that never closes.
+            if end is .Some(e) && e > at + 1 && e + 1 - at > ONE_LINE - std.num.min(depth * 2, ONE_LINE) {
+                out.push(text[from..at + 1])
+                depth += 1
+                new_line(mut out, depth)
+                at += 1
+                while at < text.len() && text.byte(at) == ' ' { at += 1 }
+                from = at
+                continue
+            }
+            at = if end is .Some(e) { e + 1 } else { at + 1 }
+            continue
+        }
+        if (b == '}' || b == ']') && depth > 0 {
+            out.push(text[from..at].trim_end())
+            depth -= 1
+            new_line(mut out, depth)
+            from = at
+        } else if b == ',' && depth > 0 && at + 1 < text.len() && text.byte(at + 1) == ' ' {
+            out.push(text[from..at + 1])
+            new_line(mut out, depth)
+            from = at + 2
+            at += 1
+        }
+        at += 1
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn new_line(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+/// Where the brace at `at` closes.
+priv fn closing(text: str, at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in at..text.len() {
+        let b = text.byte(i)
+        if b == '{' || b == '[' { depth += 1 }
+        if b == '}' || b == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Logs any value that has `std.Show`, after `label` if there is one.
+pub fn Console.log_value<T: std.Show + ?Discard>(mut c: Console, value: T, label: str = "", level: Level = Level.Log, caller: str = "")
+    needs { std.sys.Clock }
+{
+    let shown = inspect(value)
+    c.add(level, time_now(), if label.len() > 0 { "$label $shown" } else { shown }, caller)
+}
+
+/// Logs an error with everything it carries, causes inside it included, and shows the console unless
+/// `open_on_error` is off. What the original does for an uncaught error:
+/// `try { load()? } catch { e => log.report(e, "loading") }`.
+pub fn Console.report<E: std.Show + ?Discard>(mut c: Console, error: E, doing: str = "", caller: str = "") needs { std.sys.Clock } {
+    let shown = inspect(error)
+    c.add(.Error, time_now(), if doing.len() > 0 { "$doing: $shown" } else { shown }, caller)
+    if c.options.open_on_error { c.show() }
+}
+
+/// Whether an environment variable is on, by OpenTUI's reading: `true`, `1`, `on` or `yes`.
+fn is_on(value: Option<str>, otherwise: bool) -> bool {
+    let .Some(text) = value else { return otherwise }
+    let low = std.text.ascii_lower_str(text)
+    low == "true" || low == "1" || low == "on" || low == "yes"
+}
+
+/// `Console.new`, shown from the start where `SHOW_CONSOLE` is on.
+pub fn Console.start(mut ui: opentui.Ui, options: ConsoleOptions) -> Console needs { std.sys.Env } {
+    let c = Console.new(mut ui, options)
+    if is_on(std.sys.Env.var("SHOW_CONSOLE"), false) { c.show() }
+    c
+}

@@ -80,3 +80,64 @@ test "a drag held at the top edge scrolls line by line" {
     let _ = c.handle(mut ui, .Tick(100))
     assert ui.capture_char_frame().contains("Line 13") && !ui.capture_char_frame().contains("Line 18")
 }
+
+@derive(Show)
+priv enum Cause { Missing { path: str }, Refused(u32) }
+
+@derive(Show)
+priv struct LoadFailed { file: str, cause: Cause, tried: Vec<str> }
+
+test "any value is logged, a long one over several lines" {
+    provide { std.sys.Host } {
+        let ui = opentui.Ui.new(60, 12)
+        let c = opened(mut ui, .{ size_percent: 100 })
+        c.log_value((1i32, "two"), "pair:")
+        c.log_value(Option<u32>.Some(4), "", .Warn, "app.blood:3")
+        c.sync(mut ui)
+        let frame = ui.capture_char_frame()
+        assert frame.contains("[LOG] pair: (1, two)") && frame.contains("[WARN] Option.Some { value: 4 }")
+        let e = LoadFailed { file: "settings.json", cause: .Missing { path: "/home/someone/.config/app" }, tried: ["/etc/app", "/usr/share/app"] }
+        assert inspect(e) == "LoadFailed {\n  file: settings.json,\n  cause: Cause.Missing { path: /home/someone/.config/app },\n  tried: [/etc/app, /usr/share/app]\n}"
+        assert inspect("}{".repeat(50)) == "}{".repeat(50)
+    }
+}
+
+test "a reported error opens the console with its causes" {
+    provide { std.sys.Host } {
+        let ui = opentui.Ui.new(80, 12)
+        let c = Console.new(mut ui, .{})
+        c.error("only logged")
+        assert !c.is_visible()
+        c.report(LoadFailed { file: "a", cause: .Refused(13), tried: [] }, "loading")
+        assert c.is_visible() && c.logs().ends_with("[ERROR] loading: LoadFailed { file: a, cause: Cause.Refused { 0: 13 }, tried: [] }")
+        let quiet = Console.new(mut ui, .{ open_on_error: false })
+        quiet.report("no")
+        assert !quiet.is_visible()
+    }
+}
+
+test "environment variables read as OpenTUI's do" {
+    assert is_on(.Some("TRUE"), false) && is_on(.Some("yes"), false) && is_on(.None, true)
+    assert !is_on(.Some("false"), true) && !is_on(.Some(""), true) && !is_on(.None, false)
+}
+
+test "keypad and aliased keys work" {
+    let b = merge_bindings([ConsoleBinding { name: "enter", action: .SaveLogs }, ConsoleBinding { name: "ok", action: .CopySelection }])
+    assert action_of(b, [], opentui.KeyEvent.named("kpplus")) is .Some(x) && x == ConsoleAction.SizeIncrease
+    assert action_of(b, [], opentui.KeyEvent.named("return")) is .Some(y) && y == ConsoleAction.SaveLogs
+    assert action_of(b, [("ok", "f2"), ("enter", "f3")], opentui.KeyEvent.named("f2")) is .Some(z) && z == ConsoleAction.CopySelection
+    assert action_of(b, [("enter", "f3")], opentui.KeyEvent.named("return")) is .None
+}
+
+test "caught output becomes lines, with std.dbg's place as the caller" {
+    provide { std.sys.Host } {
+        let ui = opentui.Ui.new(40, 10)
+        let c = Console.new(mut ui, .{ start_in_debug_mode: true })
+        log_lines(mut c, .Stdout, "\x1b[31mred\x1b[0m \x1b]8;;x\x07link\n\nlast\r\n")
+        log_lines(mut c, .Stderr, "oops\nsrc/deep/app.blood:12: Point { x: 1 }\n")
+        let lines = c.logs().split("\n")
+        assert lines.len() == 5
+        assert lines[0].ends_with("[LOG] [stdout] red link") && lines[2].ends_with("] last")
+        assert lines[3].ends_with("[ERROR] [stderr] oops") && lines[4].ends_with("[DEBUG] [app.blood:12] Point { x: 1 }")
+    }
+}
