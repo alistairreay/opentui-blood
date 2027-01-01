@@ -36,7 +36,7 @@ test "editing keys move by word and delete" {
     let _ = ui.press_key("ctrl+a")
     let _ = ui.press_key("meta+f")
     let _ = ui.press_key("ctrl+k")
-    assert ui.value(field) == "one"
+    assert ui.value(field) == "one "
     let _ = ui.press_key("ctrl+-")
     assert ui.value(field) == "one two "
 }
@@ -247,7 +247,8 @@ test "an input and unwrapped text scroll sideways" {
     ui.render()
     ui.mouse(.ScrollRight, 0, 1, 0)
     ui.mouse(.ScrollRight, 0, 1, 1)
-    assert ui.capture_char_frame() == "123456\nbcdefg\n"
+    // A field goes back to its cursor.
+    assert ui.capture_char_frame() == "012345\nbcdefg\n"
     for _ in 0..9u64 { ui.mouse(.ScrollRight, 0, 1, 1) }
     assert ui.text_scroll(t) == (4, 0)
 }

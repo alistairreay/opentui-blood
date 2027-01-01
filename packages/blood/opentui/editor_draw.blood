@@ -1,0 +1,51 @@
+/// An `Editor` without a `Ui`: its tab width, highlights and drawing (`edit-buffer.ts`, `editor-view.ts`).
+namespace opentui
+
+/// Sets the columns of a tab: an even number from 2 to 254.
+pub fn Editor.set_tab_width(mut e: Editor, width: i32) {
+    e.tab_width = tab_columns(width)
+    e.affinity = .None
+}
+
+/// Adds a highlight over columns of a line.
+pub fn Editor.add_highlight(mut e: Editor, line: u64, highlight: TextHighlight) { e.highlights.add(line, highlight) }
+
+/// Adds a highlight whose columns count from the start of the text, newlines left out.
+pub fn Editor.add_highlight_range(mut e: Editor, highlight: TextHighlight) { e.highlights.add_range(e.line_widths(), highlight) }
+
+pub fn Editor.remove_highlights(mut e: Editor, tag: u32) { e.highlights.remove_tag(tag) }
+
+pub fn Editor.clear_line_highlights(mut e: Editor, line: u64) { e.highlights.clear_line(line) }
+
+pub fn Editor.clear_highlights(mut e: Editor) { e.highlights.lines.clear() }
+
+/// How `Editor.draw` paints.
+pub struct EditorLook {
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+    pub selection_bg: str = ""
+    pub selection_fg: str = ""
+    pub wrap: WrapMode = WrapMode.Word
+    pub scroll_margin: f64 = 0.2
+    pub tab_indicator: str = ""
+    pub tab_indicator_color: str = ""
+    /// The styles that highlights name by number.
+    pub styles: StyleSet = StyleSet {}
+}
+
+/// Scrolls the editor so that its cursor shows in `area` and paints it there. Returns the cell of the cursor, if it shows.
+pub fn Editor.draw(mut e: Editor, mut target: Buffer, area: Rect, look: EditorLook) -> Option<(i32, i32)> {
+    let fg = color_or(look.fg, WHITE)
+    let bg = color_or(look.bg, TRANSPARENT)
+    let s = EditorState {
+        editor: Editor { text: [] }, wrap: look.wrap, fg, bg, focused_fg: fg, focused_bg: bg, attrs: look.attributes, scroll_margin: look.scroll_margin,
+        tab_indicator: look.tab_indicator.clone(), tab_color: color_opt(look.tab_indicator_color), styles: copy_styles(look.styles), width: area.w, height: area.h,
+    }
+    std.mem.swap(mut s.editor, mut e)
+    fit_field(mut s, area)
+    let chosen = Highlight { start: 0, end: 0, bg: color_opt(look.selection_bg), fg: color_opt(look.selection_fg) }
+    let cursor = paint_editor(mut target, area, s, true, .Some(chosen))
+    std.mem.swap(mut s.editor, mut e)
+    cursor
+}

@@ -1,0 +1,75 @@
+/// Which key does what in a renderable, and other names for keys (`lib/keybinding.internal.ts`).
+namespace opentui
+
+/// A key with exactly these modifiers, and what it does.
+pub struct KeyBinding<A> {
+    pub name: str
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+    pub super_key: bool = false
+    pub action: A
+}
+
+/// A binding for the key `name` also answers to the key `means`.
+pub struct KeyAlias {
+    pub name: str
+    pub means: str
+}
+
+/// The aliases every renderable starts from.
+pub fn default_key_aliases() -> Vec<KeyAlias> {
+    let pairs = [
+        ("enter", "return"), ("esc", "escape"), ("kp0", "0"), ("kp1", "1"), ("kp2", "2"), ("kp3", "3"), ("kp4", "4"), ("kp5", "5"),
+        ("kp6", "6"), ("kp7", "7"), ("kp8", "8"), ("kp9", "9"), ("kpdecimal", "."), ("kpdivide", "/"), ("kpmultiply", "*"),
+        ("kpminus", "-"), ("kpplus", "+"), ("kpenter", "enter"), ("kpequal", "="), ("kpseparator", ","), ("kpleft", "left"),
+        ("kpright", "right"), ("kpup", "up"), ("kpdown", "down"), ("kppageup", "pageup"), ("kppagedown", "pagedown"),
+        ("kphome", "home"), ("kpend", "end"), ("kpinsert", "insert"), ("kpdelete", "delete"),
+    ]
+    let out: Vec<KeyAlias> = []
+    for p in pairs { out.push(KeyAlias { name: p.0.clone(), means: p.1.clone() }) }
+    out
+}
+
+fn KeyBinding.same_key<A>(b: KeyBinding<A>, name: str, ctrl: bool, shift: bool, meta: bool, super_key: bool) -> bool {
+    b.name == name && b.ctrl == ctrl && b.shift == shift && b.meta == meta && b.super_key == super_key
+}
+
+/// The bindings of `own` over those of `defaults`, with the ones that aliases add last.
+fn merge_bindings<A: Copy>(defaults: [KeyBinding<A>], own: [KeyBinding<A>], aliases: [KeyAlias]) -> Vec<KeyBinding<A>> {
+    let out: Vec<KeyBinding<A>> = []
+    for pass in 0..2u64 {
+        for b in if pass == 0 { defaults } else { own } {
+            let at = out.len()
+            for k in 0..out.len() { if out[k].same_key(b.name, b.ctrl, b.shift, b.meta, b.super_key) { at = k } }
+            let made = KeyBinding<A> { name: b.name.clone(), ctrl: b.ctrl, shift: b.shift, meta: b.meta, super_key: b.super_key, action: b.action }
+            if at < out.len() { out[at] = made } else { out.push(made) }
+        }
+    }
+    let count = out.len()
+    let known = default_key_aliases()
+    for k in 0..count {
+        let means = ""
+        for a in known { if a.name == out[k].name { means = a.means.clone() } }
+        for a in aliases { if a.name == out[k].name { means = a.means.clone() } }
+        if means.len() == 0 || means == out[k].name { continue }
+        out.push(KeyBinding<A> { name: means, ctrl: out[k].ctrl, shift: out[k].shift, meta: out[k].meta, super_key: out[k].super_key, action: out[k].action })
+    }
+    out
+}
+
+/// What `key` is bound to, by its name or else by its place on the base layout.
+fn bound_to<A: Copy>(bindings: [KeyBinding<A>], key: KeyEvent) -> Option<A> {
+    let n = bindings.len()
+    for k in 0..n {
+        let b = bindings[n - 1 - k]
+        if b.same_key(key.name, key.ctrl, key.shift, key.meta, key.super_key) { return .Some(b.action) }
+    }
+    if key.on_base_layout() is .Some(other) {
+        for k in 0..n {
+            let b = bindings[n - 1 - k]
+            if b.same_key(other.name, other.ctrl, other.shift, other.meta, other.super_key) { return .Some(b.action) }
+        }
+    }
+    .None
+}

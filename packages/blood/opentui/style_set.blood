@@ -1,0 +1,140 @@
+/// Named text styles with numbers, which highlights and extmarks refer to (`syntax-style.ts`).
+namespace opentui
+
+/// How a stretch of text looks. Empty colours leave the text's own.
+pub struct TextStyle {
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+}
+
+priv struct StyleEntry {
+    name: str
+    fg: Option<Rgba>
+    bg: Option<Rgba>
+    attributes: u16
+}
+
+/// Styles by name and number. Numbers start at 1, and 0 is no style.
+pub struct StyleSet {
+    entries: Vec<StyleEntry> = []
+}
+
+pub fn StyleSet.new() -> StyleSet { StyleSet {} }
+
+/// Gives `name` a style, in place of the one it had, and returns its number.
+pub fn StyleSet.register(mut s: StyleSet, name: str, style: TextStyle) -> u32 {
+    let entry = StyleEntry { name: name.clone(), fg: color_opt(style.fg), bg: color_opt(style.bg), attributes: style.attributes }
+    for k in 0..s.entries.len() {
+        if s.entries[k].name != name { continue }
+        s.entries[k] = entry
+        return k.to_u32() + 1
+    }
+    s.entries.push(entry)
+    s.entries.len().to_u32()
+}
+
+/// The number of `name`, or else of what comes before its first dot, as `keyword` for `keyword.control`.
+pub fn StyleSet.id_of(s: StyleSet, name: str) -> Option<u32> {
+    for k in 0..s.entries.len() { if s.entries[k].name == name { return .Some(k.to_u32() + 1) } }
+    let parts = name.split(".")
+    if parts.len() > 1 {
+        for k in 0..s.entries.len() { if s.entries[k].name == parts[0] { return .Some(k.to_u32() + 1) } }
+    }
+    .None
+}
+
+pub fn StyleSet.len(s: StyleSet) -> u64 { s.entries.len() }
+
+pub fn StyleSet.names(s: StyleSet) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.entries { out.push(e.name.clone()) }
+    out
+}
+
+/// The colours and attributes of style `id`; nothing for one that is not there.
+pub fn StyleSet.look(s: StyleSet, id: u32) -> (Option<Rgba>, Option<Rgba>, u16) {
+    let k = id.to_u64()
+    if k == 0 || k > s.entries.len() { return (.None, .None, 0) }
+    (s.entries[k - 1].fg, s.entries[k - 1].bg, s.entries[k - 1].attributes)
+}
+
+/// Several styles as one: later ones win each colour, and their attributes add up.
+pub fn StyleSet.merge(s: StyleSet, names: [str]) -> (Option<Rgba>, Option<Rgba>, u16) {
+    let fg: Option<Rgba> = .None
+    let bg: Option<Rgba> = .None
+    let attributes: u16 = 0
+    for name in names {
+        let .Some(id) = s.id_of(name) else { continue }
+        let look = s.look(id)
+        if look.0 is .Some(_) { fg = look.0 }
+        if look.1 is .Some(_) { bg = look.1 }
+        attributes |= look.2
+    }
+    (fg, bg, attributes)
+}
+
+/// A highlight over part of a line, in columns. `Ui.add_highlight_range` takes them from the start of the text.
+@derive(Copy, Eq, Show)
+pub struct TextHighlight {
+    pub start: i32
+    /// Exclusive.
+    pub end: i32
+    /// A number of the field's `StyleSet`.
+    pub style_id: u32
+    /// The highest one shows, and the latest of equals.
+    pub priority: u32 = 0
+    /// For removing highlights together.
+    pub tag: u32 = 0
+}
+
+/// The highlights of each line.
+struct Highlights {
+    lines: Vec<Vec<TextHighlight>> = []
+}
+
+fn Highlights.add(mut h: Highlights, line: u64, one: TextHighlight) {
+    if one.start >= one.end { return }
+    while h.lines.len() <= line { h.lines.push([]) }
+    h.lines[line].push(one)
+}
+
+/// Adds a highlight over columns that count from the start of the text, newlines left out. `widths` are the lines'.
+fn Highlights.add_range(mut h: Highlights, widths: [i32], one: TextHighlight) {
+    let from: i32 = 0
+    for line in 0..widths.len() {
+        if from >= one.end { break }
+        let part = one
+        part.start = std.num.max(one.start - from, 0)
+        part.end = std.num.min(one.end - from, widths[line])
+        h.add(line, part)
+        from += widths[line]
+    }
+}
+
+fn Highlights.remove_tag(mut h: Highlights, tag: u32) {
+    for k in 0..h.lines.len() { h.lines[k].retain { one => one.tag != tag } }
+}
+
+fn Highlights.clear_line(mut h: Highlights, line: u64) { if line < h.lines.len() { h.lines[line].clear() } }
+
+/// Drops the highlights of lines the text no longer has.
+fn Highlights.keep_lines(mut h: Highlights, count: u64) { if h.lines.len() > count { h.lines.truncate(count) } }
+
+/// The highlight that shows at a column of a line.
+fn Highlights.top(h: Highlights, line: u64, col: i32) -> Option<TextHighlight> {
+    if line >= h.lines.len() { return .None }
+    let found: Option<TextHighlight> = .None
+    for one in h.lines[line] {
+        if col < one.start || col >= one.end { continue }
+        if found is .Some(f) && f.priority > one.priority { continue }
+        found = .Some(one)
+    }
+    found
+}
+
+fn copy_styles(s: StyleSet) -> StyleSet {
+    let out = StyleSet {}
+    for e in s.entries { out.entries.push(StyleEntry { name: e.name.clone(), fg: e.fg, bg: e.bg, attributes: e.attributes }) }
+    out
+}

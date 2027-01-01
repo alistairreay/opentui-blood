@@ -1,0 +1,61 @@
+/// How far a wheel step scrolls (`lib/scroll-acceleration.ts`).
+namespace opentui
+
+/// What turns quick wheel steps into longer ones.
+@derive(Copy)
+pub enum ScrollAcceleration {
+    /// Every step is one row.
+    Linear
+    /// Steps grow while they come fast, as on macOS: `a` is how strongly, `tau` how late, and no step is more
+    /// than `max_multiplier` rows. See `macos_acceleration`.
+    MacOs { a: f64, tau: f64, max_multiplier: f64 }
+    /// A function of the app's, from the time of the step in milliseconds to the rows of it.
+    Custom { rows: fn(u64) -> f64 }
+}
+
+/// OpenTUI's `MacOSScrollAccel`.
+pub fn macos_acceleration(a: f64 = 0.8, tau: f64 = 3.0, max_multiplier: f64 = 6.0) -> ScrollAcceleration {
+    .MacOs { a, tau, max_multiplier }
+}
+
+/// A pause this long ends a streak of steps.
+priv const STREAK_MS: u64 = 150
+/// Some terminals send two or more steps for one notch of the wheel, a few milliseconds apart.
+priv const SAME_NOTCH_MS: u64 = 6
+
+/// An acceleration and the steps it has seen.
+pub struct Accelerator {
+    pub kind: ScrollAcceleration = ScrollAcceleration.Linear
+    last: Option<u64> = Option<u64>.None
+    /// The times between the latest three steps.
+    intervals: Vec<f64> = []
+}
+
+/// The rows of a step that comes at `now`, in milliseconds.
+pub fn Accelerator.tick(mut s: Accelerator, now: u64) -> f64 {
+    let (a, tau, most) = match s.kind {
+        .Linear => return 1.0,
+        .Custom(rows) => return rows(now),
+        .MacOs { a, tau, max_multiplier } => (a, tau, max_multiplier),
+    }
+    let since = if s.last is .Some(t) { now.saturating_sub(t) } else { STREAK_MS + 1 }
+    if since > STREAK_MS {
+        s.last = .Some(now)
+        s.intervals.clear()
+        return 1.0
+    }
+    if since < SAME_NOTCH_MS { return 1.0 }
+    s.last = .Some(now)
+    s.intervals.push(since.to_f64())
+    if s.intervals.len() > 3 { let _ = try s.intervals.remove(0) }
+    let sum = 0.0
+    for v in s.intervals { sum += v }
+    let velocity = 100.0 / (sum / s.intervals.len().to_f64())
+    std.num.min(1.0 + a * (std.f64.exp(velocity / tau) - 1.0), most)
+}
+
+/// Forgets the steps so far.
+pub fn Accelerator.reset(mut s: Accelerator) {
+    s.last = .None
+    s.intervals.clear()
+}

@@ -17,6 +17,7 @@ fn Ui.wheel_editor(mut ui: Ui, i: u64, dx: i32, dy: i32) -> bool {
         },
         other => move other,
     }
+    ui.tell_cursor(id_of(ui, i))
     moved
 }
 
@@ -28,29 +29,35 @@ priv fn scroll_editor(mut s: EditorState, r: Rect, dx: i32, dy: i32) -> bool {
         if !flat { return false }
         let widest: i32 = 0
         for row in rows {
-            let w: i32 = 0
-            for k in row.0..row.1 { w += edit_width(s.editor.text[k]) }
-            widest = std.num.max(widest, w)
+            widest = std.num.max(widest, s.editor.columns(row.0, row.1))
         }
         let most = std.num.max(widest - r.w, s.editor.scroll_x)
         let next = std.num.clamp(s.editor.scroll_x + dx, 0, most)
-        if next == s.editor.scroll_x { return false }
+        let moved = next != s.editor.scroll_x
         s.editor.scroll_x = next
-        s.editor.follow = false
-        return true
+        keep_in_view(mut s, r, rows, dx)
+        return moved
     }
     let next = std.num.clamp(s.editor.scroll_y + dy, 0, std.num.max(rows.len().to_i32() - r.h, 0))
-    if next == s.editor.scroll_y { return false }
+    let moved = next != s.editor.scroll_y
     s.editor.scroll_y = next
-    // A selection ends at the cursor, so the cursor stays out of view rather than change it.
-    if s.editor.selection() is .None {
-        let margin = std.num.min(std.num.max(r.h / 5, 1), r.h - 1)
-        let (row, col) = s.editor.position(rows)
-        let to = if row < next + margin { next + margin } else if row >= next + r.h - margin { next + r.h - margin - 1 } else { row }
-        if to != row && to >= 0 && to < rows.len().to_i32() { s.editor.cursor = s.editor.index_at(rows, to, s.editor.goal ?? col) }
+    keep_in_view(mut s, r, rows, dy)
+    moved
+}
+
+/// Moves the cursor off the rows near the edges, as every turn of the wheel does in the original, also one that
+/// scrolled nothing. What is selected stays selected.
+priv fn keep_in_view(mut s: EditorState, r: Rect, rows: [(u64, u64)], toward: i32) {
+    if r.h <= 0 || r.w <= 0 { return }
+    let margin = std.num.min(field_margin(s, r.h), r.h - 1)
+    let top = s.editor.scroll_y
+    let (row, col) = s.editor.position(rows)
+    let to = if row < top + margin { top + margin } else if row >= top + r.h - margin { top + r.h - margin - 1 } else { row }
+    if to != row && to >= 0 && to < rows.len().to_i32() {
+        s.editor.part_selection()
+        s.editor.go_to_row(rows, to.to_u64(), s.editor.goal ?? col)
     }
-    s.editor.follow = false
-    true
+    if s.editor.has_virtual() && s.editor.selection() is .None { s.editor.keep_outside(toward) }
 }
 
 /// The columns and rows a `Text`'s content is scrolled by, when it does not fit its box.
@@ -62,9 +69,12 @@ pub fn Ui.text_scroll(ui: Ui, id: NodeId) -> (i32, i32) {
     }
 }
 
-/// Scrolls a `Text`'s content, as far as it goes. Only text that does not wrap scrolls sideways. Returns
-/// whether it moved.
-pub fn Ui.set_text_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) -> bool {
+/// Scrolls a `Text`'s content, as far as its widest line before wrapping and its last row go. The wheel scrolls only
+/// text that does not wrap sideways. Returns whether it moved.
+pub fn Ui.set_text_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) -> bool { ui.scroll_text(id, .Some(x), .Some(y)) }
+
+/// `set_text_scroll` for one direction or both.
+fn Ui.scroll_text(mut ui: Ui, id: NodeId, x: Option<i32>, y: Option<i32>) -> bool {
     let .Some(i) = ui.slot(id) else { return false }
     let area = content_rect(ui.nodes[i].padding, ui.nodes[i].rect)
     let moved = false
@@ -74,8 +84,11 @@ pub fn Ui.set_text_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) -> bool {
             let s = move state
             s.cache.wrap(s.runs, area.w, s.wrap)
             let before = (s.scroll_x, s.scroll_y)
-            s.scroll_y = std.num.clamp(y, 0, std.num.max(s.cache.lines.len().to_i32() - area.h, 0))
-            s.scroll_x = if s.wrap == WrapMode.None && !s.truncate { std.num.clamp(x, 0, std.num.max(s.cache.widest - area.w, 0)) } else { 0 }
+            if y is .Some(to) { s.scroll_y = std.num.clamp(to, 0, std.num.max(s.cache.lines.len().to_i32() - area.h, 0)) }
+            if x is .Some(to) {
+                let widest = if s.wrap == WrapMode.None { s.cache.widest } else { widest_line(s.runs, s.tab_width) }
+                s.scroll_x = std.num.clamp(to, 0, std.num.max(widest - area.w, 0))
+            }
             moved = before.0 != s.scroll_x || before.1 != s.scroll_y
             Widget.Text(move s)
         },

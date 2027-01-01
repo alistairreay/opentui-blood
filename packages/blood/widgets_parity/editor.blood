@@ -1,0 +1,183 @@
+/// Replays `editor.ts`.
+namespace widgets_parity
+
+priv struct Page {
+    view: opentui.Ui
+    field: opentui.NodeId
+    marks: Vec<u32> = []
+    known: str = ""
+    mouse: bool = false
+}
+
+fn action_named(name: str) -> opentui.EditAction {
+    match name {
+        "left" => .MoveLeft, "right" => .MoveRight, "up" => .MoveUp, "down" => .MoveDown, "line-home" => .LineHome, "line-end" => .LineEnd,
+        "visual-line-home" => .VisualLineHome, "visual-line-end" => .VisualLineEnd, "buffer-home" => .BufferHome, "buffer-end" => .BufferEnd,
+        "word-forward" => .WordForward, "word-backward" => .WordBackward, "delete-line" => .DeleteLine, "delete-to-line-end" => .DeleteToLineEnd,
+        "delete-to-line-start" => .DeleteToLineStart, "backspace" => .Backspace, "delete" => .Delete, "newline" => .Newline, "undo" => .Undo,
+        "redo" => .Redo, "delete-word-forward" => .DeleteWordForward, "delete-word-backward" => .DeleteWordBackward, "select-all" => .SelectAll,
+        "select-left" => .SelectLeft, "select-right" => .SelectRight, "select-up" => .SelectUp, "select-down" => .SelectDown,
+        "select-line-home" => .SelectLineHome, "select-line-end" => .SelectLineEnd, "select-visual-line-home" => .SelectVisualLineHome,
+        "select-visual-line-end" => .SelectVisualLineEnd, "select-buffer-home" => .SelectBufferHome, "select-buffer-end" => .SelectBufferEnd,
+        "select-word-forward" => .SelectWordForward, _ => .SelectWordBackward,
+    }
+}
+
+priv fn occupancy(text: str) -> opentui.SelectionOccupancy { if text == "boundary" { .Boundary } else { .Cell } }
+
+priv fn add_field(mut p: Page, w: [str]) {
+    let o = w[2].split(",")
+    let layout: opentui.Layout = .{ width: size(o[0]), height: size(o[1]), flex_shrink: 0.0 }
+    let value = unescape(w[3])
+    let placeholder = unescape(w[4])
+    p.field = if w[1] == "input" {
+        p.view.input(p.view.root(), .{
+            value, placeholder, layout, scroll_margin: decimal(o[3]), selection_occupancy: occupancy(o[4]), background_color: o[5].clone(), text_color: o[6].clone(),
+            focused_background_color: o[7].clone(), focused_text_color: o[8].clone(), attributes: number(o[9]).to_u16(), tab_indicator: o[10].clone(), tab_indicator_color: o[11].clone(),
+            selection_bg: o[12].clone(), selection_fg: o[13].clone(), show_cursor: o[14] == "1", max_length: number(o[15]).to_u64(),
+        })
+    } else {
+        let spans: Vec<opentui.Span> = []
+        if w[5] == "1" {
+            // JavaScript cuts at the third code unit, which these words have nowhere but between characters.
+            let cut: u64 = 0
+            let units: u64 = 0
+            while cut < placeholder.len() && units < 3 {
+                let b = placeholder.byte(cut)
+                units += if b >= 0xf0 { 2 } else { 1 }
+                cut += if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+            }
+            spans = [opentui.Span { text: placeholder[0..cut].clone(), fg: "#00ff88" }, opentui.Span { text: placeholder[cut..].clone(), bg: "#333333", attrs: opentui.BOLD }]
+        }
+        p.view.textarea(p.view.root(), .{
+            initial_value: value, placeholder, placeholder_spans: spans, layout, wrap_mode: wrap_mode(o[2]), scroll_margin: decimal(o[3]), selection_occupancy: occupancy(o[4]),
+            background_color: o[5].clone(), text_color: o[6].clone(), focused_background_color: o[7].clone(), focused_text_color: o[8].clone(), attributes: number(o[9]).to_u16(),
+            tab_indicator: o[10].clone(), tab_indicator_color: o[11].clone(), selection_bg: o[12].clone(), selection_fg: o[13].clone(), show_cursor: o[14] == "1",
+        })
+    }
+    let _ = p.view.text(p.view.root(), .{ content: "below the field", selectable: false, layout: .{ flex_shrink: 0.0 } })
+    let styles = opentui.StyleSet.new()
+    let _ = styles.register("red", .{ fg: "#ff2200" })
+    let _ = styles.register("blue", .{ bg: "#0000aa" })
+    let _ = styles.register("loud", .{ fg: "#ffff00", bg: "#550055", attributes: opentui.BOLD })
+    let _ = styles.register("lined", .{ attributes: opentui.UNDERLINE })
+    p.view.set_text_styles(p.field, styles)
+}
+
+priv fn spot(c: Option<opentui.TextCursor>) -> str { if c is .Some(p) { "${p.line}:${p.column}:${p.offset}" } else { "?" } }
+
+priv fn listed(v: Vec<i32>) -> str {
+    let out = ""
+    for k in 0..v.len() { out.push("${if k > 0 { "," } else { "" }}${v[k]}") }
+    out
+}
+
+priv fn show_field(mut p: Page, mut out: std.bytes.Bytes) {
+    p.view.render()
+    let last = ""
+    for ev in p.view.take_events() { if ev is .CursorChange { line, column, .. } { last = "cursor $line $column\n" } }
+    let id = p.field
+    if last != p.known && !p.mouse { out.push_str(last) }
+    if p.view.logical_cursor(id) is .Some(c) { p.known = "cursor ${c.line} ${c.column}\n" }
+    out.push_str("text ${escape(p.view.value(id))}\n")
+    let v = p.view.visual_cursor(id) ?? opentui.VisualCursor { row: -1, column: -1, place: .{} }
+    let sel = if p.view.selected_range(id) is .Some((a, b)) { "$a-$b ${escape(p.view.selected_text_of(id))}" } else { "none" }
+    out.push_str("at ${spot(p.view.logical_cursor(id))} ${v.row}:${v.column} sel $sel\n")
+    out.push_str("undo ${p.view.can_undo(id)} ${p.view.can_redo(id)} words ${spot(p.view.next_word_boundary(id))} ${spot(p.view.previous_word_boundary(id))} eol ${spot(p.view.line_end(id))}\n")
+    if p.view.value(id) == "" {
+        dump(p.view, mut out)
+        return
+    }
+    let info = p.view.line_info(id)
+    out.push_str("lines ${p.view.line_count(id)} ${listed(info.starts)} ${listed(info.widths)} ${listed(info.sources)} ${listed(info.wraps)} ${info.widest}\n")
+    dump(p.view, mut out)
+}
+
+fn editor_script(script: str, mut out: std.bytes.Bytes) {
+    let nowhere = opentui.Ui.new(1, 1)
+    let p = Page { field: nowhere.root(), view: nowhere }
+    let scene: u64 = 0
+    let last = ""
+    let started = false
+    for text in script.split("\n") {
+        if text.len() == 0 { continue }
+        let w = text.split("|")
+        let a = if w.len() > 1 { number(w[1]) } else { 0 }
+        let b = if w.len() > 2 { number(w[2]) } else { 0 }
+        let id = p.field
+        match w[0] {
+            "scene" => {
+                let view = opentui.Ui.new(a.to_u32(), b.to_u32())
+                view.clock = .Some(1000)
+                p = Page { field: view.root(), view }
+                out.push_str("## scene $scene\n")
+                scene += 1
+                started = false
+            },
+            "show" => {
+                if started { out.push_str("# $last\n") }
+                show_field(mut p, mut out)
+                if started && p.marks.len() > 0 {
+                    let parts: Vec<str> = []
+                    for m in p.view.extmarks(id) { for k in 0..p.marks.len() { if p.marks[k] == m.id { parts.push("$k:${m.start}-${m.end}") } } }
+                    parts.sort_by { x, y => x.cmp(y) }
+                    let all = ""
+                    for k in 0..parts.len() { all.push("${if k > 0 { " " } else { "" }}${parts[k]}") }
+                    out.push_str("marks $all\n")
+                }
+                started = true
+            },
+            "field" => {
+                add_field(mut p, w)
+                if p.view.logical_cursor(p.field) is .Some(c) { p.known = "cursor ${c.line} ${c.column}\n" }
+            },
+            "act" => { let _ = p.view.edit(id, action_named(w[1])) },
+            "insert" => { let _ = p.view.insert_text(id, unescape(w[1])) },
+            "cursor" => p.view.set_cursor(id, a, b),
+            "offset" => p.view.set_cursor_offset(id, a.to_u32()),
+            "goto" => p.view.goto_line(id, a),
+            "choose" => p.view.select_range(id, a, b),
+            "choose-inclusive" => p.view.select_range_inclusive(id, a, b),
+            "unselect" => { let _ = p.view.clear_field_selection(id) },
+            "delete-selection" => { let _ = p.view.delete_selection(id) },
+            "delete-range" => { let _ = p.view.delete_range(id, a, b, number(w[3]), number(w[4])) },
+            "replace" => p.view.replace_text(id, unescape(w[1])),
+            "set" => p.view.set_text(id, unescape(w[1])),
+            "clear" => p.view.clear_text(id),
+            "range" => out.push_str("range ${escape(p.view.text_range(id, a, b))}\n"),
+            "hl" | "hl-range" => {
+                let h = opentui.TextHighlight { start: b, end: number(w[3]), style_id: number(w[4]).to_u32(), priority: number(w[5]).to_u32(), tag: number(w[6]).to_u32() }
+                if w[0] == "hl" { p.view.add_highlight(id, a.to_u64(), h) } else { p.view.add_highlight_range(id, h) }
+            },
+            "hl-remove" => p.view.remove_highlights(id, a.to_u32()),
+            "hl-clear" => p.view.clear_line_highlights(id, a.to_u64()),
+            "mark" => p.marks.push(p.view.create_extmark(id, .{ start: a.to_u32(), end: b.to_u32(), virtual: w[3] == "1", style_id: number(w[4]).to_u32(), priority: number(w[5]).to_u32() })),
+            "occupancy" => p.view.set_selection_occupancy(id, occupancy(w[1])),
+            "wrap" => p.view.set_wrap_mode(id, wrap_mode(w[1])),
+            "margin" => p.view.set_scroll_margin(id, decimal(w[1])),
+            "focus" => p.view.focus(id),
+            "blur" => p.view.blur(),
+            "size" => {
+                let layout = p.view.layout_of(id)
+                layout.width = size(w[1])
+                layout.height = size(w[2])
+                p.view.set_layout(id, layout)
+            },
+            "wheel" => p.view.mouse(match w[3] { "up" => .ScrollUp, "down" => .ScrollDown, "left" => .ScrollLeft, _ => .ScrollRight }, 0, a, b),
+            "color" => p.view.set_field_colors(id, .Some(w[1].clone())),
+            "press" => {
+                p.view.clock = .Some((p.view.clock ?? 0) + 600)
+                p.view.render()
+                p.view.mouse(.Press, 0, a, b)
+            },
+            "drag" => p.view.mouse(.Drag, 0, a, b),
+            "release" => p.view.mouse(.Release, 0, a, b),
+            _ => {},
+        }
+        if w[0] != "scene" && w[0] != "show" {
+            last = text.clone()
+            p.mouse = w[0] == "press" || w[0] == "drag" || w[0] == "release" || w[0] == "wheel"
+            if w[0] == "act" && (w[1].ends_with("up") || w[1].ends_with("down") || w[1].ends_with("visual-line-end")) { p.mouse = true }
+        }
+    }
+}

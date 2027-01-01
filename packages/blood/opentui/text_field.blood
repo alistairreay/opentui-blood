@@ -1,0 +1,908 @@
+/// `Input` and `Textarea`: their options, what an app can do with one, and how they take keys and are painted
+/// (`renderables/EditBufferRenderable.ts`, `Textarea.ts`, `Input.ts` and `editor-view.zig`). The text itself is an
+/// `Editor`.
+///
+/// Places in a text are lines and columns, or offsets, all from 0. Columns and offsets count terminal cells; an offset
+/// counts one for each newline.
+namespace opentui
+
+/// How the terminal cursor looks in one text field, in place of `Ui.set_cursor_style` and `Ui.set_cursor_color`.
+@derive(Copy, Eq, Show)
+pub struct CursorLook {
+    pub style: CursorStyle = CursorStyle.Block
+    pub blinking: bool = true
+    pub color: Option<Rgba> = Option<Rgba>.None
+}
+
+/// Keys a text field wants for itself, for an app that gives them another meaning elsewhere.
+@derive(Copy, Eq, Show)
+pub enum EditorCapture { Escape, Navigate, Submit, Tab }
+
+/// What a text field says about itself to the rest of an app.
+pub struct EditorTraits {
+    pub capture: Vec<EditorCapture> = []
+    /// Its key bindings do nothing for now; typing still does.
+    pub suspend: bool = false
+    pub status: str = ""
+}
+
+pub struct InputOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
+    pub value: str = ""
+    pub placeholder: str = ""
+    /// Shorter values are not submitted, and longer ones not taken, in UTF-16 code units.
+    pub min_length: u64 = 0
+    pub max_length: u64 = 1000
+    pub background_color: str = ""
+    pub text_color: str = ""
+    pub focused_background_color: str = ""
+    pub focused_text_color: str = ""
+    pub placeholder_color: str = ""
+    pub attributes: u16 = 0
+    pub selectable: bool = true
+    pub selection_bg: str = ""
+    pub selection_fg: str = ""
+    pub selection_occupancy: SelectionOccupancy = SelectionOccupancy.Cell
+    pub show_cursor: bool = true
+    pub cursor: Option<CursorLook> = Option<CursorLook>.None
+    /// The share of the view to keep between the cursor and its edges, up to a half.
+    pub scroll_margin: f64 = 0.2
+    pub tab_indicator: str = ""
+    pub tab_indicator_color: str = ""
+    /// Bindings over the defaults, and other names for keys.
+    pub key_bindings: Vec<KeyBinding<EditAction>> = []
+    pub key_aliases: Vec<KeyAlias> = []
+}
+
+pub struct TextareaOptions {
+    pub id: str = ""
+    pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
+    pub initial_value: str = ""
+    pub placeholder: str = ""
+    /// A placeholder with styles of its own, in place of `placeholder`.
+    pub placeholder_spans: Vec<Span> = []
+    pub wrap_mode: WrapMode = WrapMode.Word
+    pub background_color: str = ""
+    pub text_color: str = ""
+    pub focused_background_color: str = ""
+    pub focused_text_color: str = ""
+    pub placeholder_color: str = ""
+    pub attributes: u16 = 0
+    pub selectable: bool = true
+    pub selection_bg: str = ""
+    pub selection_fg: str = ""
+    pub selection_occupancy: SelectionOccupancy = SelectionOccupancy.Cell
+    pub show_cursor: bool = true
+    pub cursor: Option<CursorLook> = Option<CursorLook>.None
+    /// The share of the view to keep between the cursor and its edges, up to a half.
+    pub scroll_margin: f64 = 0.2
+    /// Lines a second that a selection dragged to an edge scrolls.
+    pub scroll_speed: f64 = 16.0
+    /// What to show at the start of each tab.
+    pub tab_indicator: str = ""
+    pub tab_indicator_color: str = ""
+    /// Bindings over the defaults, and other names for keys.
+    pub key_bindings: Vec<KeyBinding<EditAction>> = []
+    pub key_aliases: Vec<KeyAlias> = []
+}
+
+priv struct EditorState {
+    editor: Editor
+    placeholder: Vec<Run> = []
+    wrap: WrapMode = WrapMode.None
+    bg: Rgba = TRANSPARENT
+    fg: Rgba = WHITE
+    focused_bg: Rgba = TRANSPARENT
+    focused_fg: Rgba = WHITE
+    placeholder_color: Rgba = WHITE
+    attrs: u16 = 0
+    min_length: u64 = 0
+    scroll_margin: f64 = 0.2
+    scroll_speed: f64 = 16.0
+    show_cursor: bool = true
+    look: Option<CursorLook> = Option<CursorLook>.None
+    tab_indicator: str = ""
+    tab_color: Option<Rgba> = Option<Rgba>.None
+    /// Every binding, when the app gave some of its own; without any, `edit_action` has them.
+    bindings: Vec<KeyBinding<EditAction>> = []
+    own_bindings: Vec<KeyBinding<EditAction>> = []
+    aliases: Vec<KeyAlias> = []
+    styles: StyleSet = StyleSet {}
+    traits: EditorTraits = EditorTraits {}
+    /// The value at the last change event, and the cursor the app was last told.
+    committed: str = ""
+    told: TextCursor = TextCursor {}
+    /// The size it was last fitted to.
+    width: i32 = -1
+    height: i32 = -1
+}
+
+priv fn copy_bindings(list: [KeyBinding<EditAction>]) -> Vec<KeyBinding<EditAction>> { merge_bindings([], list, [KeyAlias { name: "", means: "" }]) }
+
+/// Works out every binding of a field from the app's.
+priv fn EditorState.bind(mut s: EditorState) {
+    s.bindings.clear()
+    if s.own_bindings.len() == 0 && s.aliases.len() == 0 { return }
+    let defaults = default_edit_bindings()
+    if !s.editor.multiline {
+        for k in 0..defaults.len() { if defaults[k].action == EditAction.Newline { defaults[k].action = .Submit } }
+    }
+    s.bindings = merge_bindings(defaults, s.own_bindings, s.aliases)
+}
+
+priv fn placeholder_runs(text: str, spans: [Span], color: Rgba) -> Vec<Run> {
+    let runs = text_runs(if spans.len() > 0 { "" } else { text.clone() }, spans, if spans.len() > 0 { WHITE } else { color }, TRANSPARENT, 0)
+    // Control characters show as in the field's own text.
+    for k in 0..runs.len() {
+        let shown = ""
+        for c in split_clusters(runs[k].text) { shown.push(if control_width(c) > 0 { edit_glyphs(c) } else { c }) }
+        runs[k].text = shown
+    }
+    runs
+}
+
+pub fn Ui.input(mut ui: Ui, parent: NodeId, options: InputOptions) -> NodeId {
+    ui.touch()
+    let editor = Editor.new(options.value, false, options.max_length)
+    editor.occupancy = options.selection_occupancy
+    let committed = editor.value()
+    let placeholder_color = color_or(options.placeholder_color, rgb(102, 102, 102))
+    let state = EditorState {
+        editor,
+        placeholder: placeholder_runs(options.placeholder, [], placeholder_color),
+        bg: color_or(options.background_color, TRANSPARENT),
+        fg: color_or(options.text_color, WHITE),
+        focused_bg: color_or(options.focused_background_color, color_or(options.background_color, TRANSPARENT)),
+        focused_fg: color_or(options.focused_text_color, color_or(options.text_color, WHITE)),
+        placeholder_color, attrs: options.attributes, min_length: options.min_length,
+        scroll_margin: std.num.clamp(options.scroll_margin, 0.0, 0.5), show_cursor: options.show_cursor, look: options.cursor,
+        tab_indicator: options.tab_indicator.clone(), tab_color: color_opt(options.tab_indicator_color),
+        own_bindings: copy_bindings(options.key_bindings), aliases: options.key_aliases.clone(), committed,
+    }
+    state.told = state.editor.place(state.editor.cursor)
+    state.bind()
+    let layout = options.layout
+    layout.height = Size.Cells(1.0)
+    ui.attach(parent, Node {
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
+        widget: Widget.Editor(move state),
+    })
+}
+
+pub fn Ui.textarea(mut ui: Ui, parent: NodeId, options: TextareaOptions) -> NodeId {
+    ui.touch()
+    let editor = Editor.new(options.initial_value, true, 1_000_000)
+    editor.cursor = 0
+    editor.occupancy = options.selection_occupancy
+    let committed = editor.value()
+    let placeholder_color = color_or(options.placeholder_color, rgb(102, 102, 102))
+    let state = EditorState {
+        editor,
+        placeholder: placeholder_runs(options.placeholder, options.placeholder_spans, placeholder_color),
+        wrap: options.wrap_mode,
+        bg: color_or(options.background_color, TRANSPARENT),
+        fg: color_or(options.text_color, WHITE),
+        focused_bg: color_or(options.focused_background_color, color_or(options.background_color, TRANSPARENT)),
+        focused_fg: color_or(options.focused_text_color, color_or(options.text_color, WHITE)),
+        placeholder_color, attrs: options.attributes, scroll_margin: std.num.clamp(options.scroll_margin, 0.0, 0.5),
+        scroll_speed: std.num.max(options.scroll_speed, 0.0), show_cursor: options.show_cursor, look: options.cursor,
+        tab_indicator: options.tab_indicator.clone(), tab_color: color_opt(options.tab_indicator_color),
+        own_bindings: copy_bindings(options.key_bindings), aliases: options.key_aliases.clone(), committed,
+    }
+    state.bind()
+    ui.attach(parent, Node {
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
+        widget: Widget.Editor(move state),
+    })
+}
+
+// ---- Reading and changing one field ----
+
+@inline
+priv fn Ui.edit_field(mut ui: Ui, id: NodeId, change: (mut EditorState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            change(mut s)
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+}
+
+fn Ui.is_field(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    ui.nodes[i].widget is .Editor(_)
+}
+
+/// Tells the app where the cursor is, if it moved.
+fn Ui.tell_cursor(mut ui: Ui, id: NodeId) {
+    let .Some(i) = ui.slot(id) else { return }
+    let .Editor(s) = ui.nodes[i].widget else { return }
+    let at = s.editor.place(s.editor.cursor)
+    if at == s.told { return }
+    let moved = at.line != s.told.line || at.column != s.told.column
+    ui.edit_field(id) { mut s => s.told = at }
+    if moved { ui.events.push(Event.CursorChange { node: id, line: at.line, column: at.column }) }
+}
+
+/// Changes a field's text or cursor, and tells of what came of it.
+@inline
+priv fn Ui.change_field(mut ui: Ui, id: NodeId, change: (mut EditorState) -> bool) -> bool {
+    ui.touch()
+    let changed = false
+    ui.edit_field(id) { mut s => changed = change(mut s) }
+    if changed { ui.events.push(Event.Input { node: id, value: ui.value(id) }) }
+    ui.tell_cursor(id)
+    changed
+}
+
+/// Drops what is selected in the field and everywhere else. Returns whether the field had a selection.
+pub fn Ui.clear_field_selection(mut ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let .Editor(s) = ui.nodes[i].widget else { return false }
+    let had = s.editor.selection() is .Some(_)
+    // A cursor that a drag left inside a virtual mark leaves by the side the drag came from.
+    let side: i32 = if s.editor.anchor is .Some(a) { if a > s.editor.cursor { 1 } else if a < s.editor.cursor { -1 } else { 0 } } else { 0 }
+    ui.clear_selection()
+    ui.edit_field(id) { mut s =>
+        s.editor.unselect()
+        if had { s.editor.keep_outside(side) }
+    }
+    had
+}
+
+/// Types over the selection, as the keyboard would. Returns whether the text changed.
+pub fn Ui.insert_text(mut ui: Ui, id: NodeId, text: str) -> bool {
+    if !ui.is_field(id) { return false }
+    let replaces = ui.field_selection(id) is .Some(_)
+    let changed = ui.change_field(id, { mut s =>
+        let done = s.editor.insert(text)
+        // Text that joins a character can move a mark's edge across the cursor.
+        if done { s.editor.keep_outside(0) }
+        done
+    })
+    if replaces && changed { ui.clear_selection() }
+    changed
+}
+
+/// Replaces the whole text as an edit that undo takes back. `Ui.set_text` starts over, with nothing to undo.
+pub fn Ui.replace_text(mut ui: Ui, id: NodeId, text: str) {
+    ui.drop_pick(id)
+    let _ = ui.change_field(id, { mut s =>
+        s.editor.replace_text(text)
+        true
+    })
+}
+
+/// Empties the field: text, marks and highlights.
+pub fn Ui.clear_text(mut ui: Ui, id: NodeId) {
+    ui.drop_pick(id)
+    let _ = ui.change_field(id, { mut s =>
+        s.editor.clear()
+        true
+    })
+}
+
+/// Deletes what lies between two places.
+pub fn Ui.delete_range(mut ui: Ui, id: NodeId, line: i32, column: i32, end_line: i32, end_column: i32) -> bool {
+    ui.drop_pick(id)
+    ui.change_field(id, { mut s =>
+        let a = s.editor.cluster_at(line, column)
+        let b = s.editor.cluster_at(end_line, end_column)
+        s.editor.delete(std.num.min(a, b), std.num.max(a, b))
+    })
+}
+
+/// Deletes the selected text. Returns whether there was any.
+pub fn Ui.delete_selection(mut ui: Ui, id: NodeId) -> bool {
+    let .Some((from, to)) = ui.field_selection(id) else { return false }
+    let _ = ui.change_field(id, { mut s => s.editor.delete(from, to) })
+    ui.clear_selection()
+    true
+}
+
+priv fn Ui.field_selection(ui: Ui, id: NodeId) -> Option<(u64, u64)> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .Editor(s) => s.editor.selection(),
+        _ => .None,
+    }
+}
+
+/// The offsets of a field's selection, start and end.
+pub fn Ui.selected_range(ui: Ui, id: NodeId) -> Option<(i32, i32)> {
+    let .Some((from, to)) = ui.field_selection(id) else { return .None }
+    let .Some(i) = ui.slot(id) else { return .None }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    .Some((s.editor.place(from).offset, s.editor.place(to).offset))
+}
+
+/// Selects the text from one offset to another and leaves the cursor where it is.
+pub fn Ui.select_range(mut ui: Ui, id: NodeId, start: i32, end: i32) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let .Editor(before) = ui.nodes[i].widget else { return }
+    let follow = before.editor.follow
+    ui.clear_selection()
+    ui.edit_field(id) { mut s =>
+        // A view that the mouse left where it is stays there.
+        s.editor.follow = follow
+        let from = s.editor.cluster_at_offset(start)
+        let to = s.editor.cluster_at_offset(end)
+        // A character that the end cuts is taken whole.
+        if s.editor.place(to).offset < end && to < s.editor.text.len() { to += 1 }
+        s.editor.select(from, to)
+    }
+    ui.tell_cursor(id)
+}
+
+/// As `select_range`, but takes in the character at the larger offset too, where the field selects by cells.
+pub fn Ui.select_range_inclusive(mut ui: Ui, id: NodeId, start: i32, end: i32) {
+    let last = std.num.max(start, end)
+    let .Some(i) = ui.slot(id) else { return }
+    let .Editor(s) = ui.nodes[i].widget else { return }
+    let at = s.editor.cluster_at_offset(last)
+    let to = if s.editor.occupancy == SelectionOccupancy.Cell && at < s.editor.text.len() && s.editor.text[at] != "\n" { s.editor.place(at + 1).offset } else { last }
+    ui.select_range(id, std.num.min(start, end), to)
+}
+
+/// The text between two offsets: every character that starts there.
+pub fn Ui.text_range(ui: Ui, id: NodeId, start: i32, end: i32) -> str {
+    let .Some(i) = ui.slot(id) else { return "" }
+    match ui.nodes[i].widget {
+        .Editor(s) => s.editor.text_range(start, end),
+        _ => "",
+    }
+}
+
+/// The text between two places.
+pub fn Ui.text_range_at(ui: Ui, id: NodeId, line: i32, column: i32, end_line: i32, end_column: i32) -> str {
+    let .Some(from) = ui.offset_of(id, line, column) else { return "" }
+    let .Some(to) = ui.offset_of(id, end_line, end_column) else { return "" }
+    ui.text_range(id, from, to)
+}
+
+/// The offset of a line and column, unless the text has no such line or the line no such column.
+pub fn Ui.offset_of(ui: Ui, id: NodeId, line: i32, column: i32) -> Option<i32> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    let widths = s.editor.line_widths()
+    if line < 0 || column < 0 || line.to_u64() >= widths.len() || column > widths[line.to_u64()] { return .None }
+    let out = column
+    for k in 0..line.to_u64() { out += widths[k] + 1 }
+    .Some(out)
+}
+
+/// The line and column of an offset, unless it is past the end of the text.
+pub fn Ui.place_of(ui: Ui, id: NodeId, offset: i32) -> Option<TextCursor> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    let start: i32 = 0
+    let line: i32 = 0
+    for w in s.editor.line_widths() {
+        if offset >= start && offset <= start + w { return .Some(TextCursor { line, column: offset - start, offset }) }
+        start += w + 1
+        line += 1
+    }
+    .None
+}
+
+/// Puts the cursor at a line and column, at the nearest there is.
+pub fn Ui.set_cursor(mut ui: Ui, id: NodeId, line: i32, column: i32) {
+    if !ui.is_field(id) { return }
+    let _ = ui.clear_field_selection(id)
+    let _ = ui.change_field(id, { mut s =>
+        let at = s.editor.cluster_at(line, column)
+        s.editor.move_to(at, false)
+        s.editor.goal = .None
+        false
+    })
+}
+
+/// Goes to the start of a line, or to the end of the text for a line past it.
+pub fn Ui.goto_line(mut ui: Ui, id: NodeId, line: i32) {
+    if line >= ui.line_count(id) { ui.set_cursor(id, line, std.i32.MAX) } else { ui.set_cursor(id, line, 0) }
+}
+
+/// Goes to the start or the end of the cursor's line.
+pub fn Ui.goto_line_start(mut ui: Ui, id: NodeId) { if ui.logical_cursor(id) is .Some(c) { ui.set_cursor(id, c.line, 0) } }
+
+pub fn Ui.goto_line_end(mut ui: Ui, id: NodeId) { if ui.logical_cursor(id) is .Some(c) { ui.set_cursor(id, c.line, std.i32.MAX) } }
+
+/// Where a field's cursor is in its text.
+pub fn Ui.logical_cursor(ui: Ui, id: NodeId) -> Option<TextCursor> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .Editor(s) => .Some(s.editor.place(s.editor.cursor)),
+        _ => .None,
+    }
+}
+
+/// Where a field's cursor shows: the row and column from its top left corner.
+@derive(Copy, Eq, Show)
+pub struct VisualCursor {
+    pub row: i32
+    pub column: i32
+    pub place: TextCursor
+}
+
+/// Where a field's cursor is on its wrapped rows, scrolled to as the next frame will.
+pub fn Ui.visual_cursor(mut ui: Ui, id: NodeId) -> Option<VisualCursor> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    if !ui.is_field(id) { return .None }
+    let r = ui.nodes[i].rect
+    ui.edit_field(id) { mut s => fit_field(mut s, r) }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    let rows = s.editor.rows(r.w, s.wrap)
+    let (row, column) = s.editor.position(rows)
+    .Some(VisualCursor { row: std.num.max(row - s.editor.scroll_y, 0), column: std.num.max(column - s.editor.scroll_x, 0), place: s.editor.place(s.editor.cursor) })
+}
+
+/// Where the word after the cursor starts, and the one before it.
+pub fn Ui.next_word_boundary(ui: Ui, id: NodeId) -> Option<TextCursor> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .Editor(s) => .Some(s.editor.place(s.editor.word_right(s.editor.cursor))),
+        _ => .None,
+    }
+}
+
+pub fn Ui.previous_word_boundary(ui: Ui, id: NodeId) -> Option<TextCursor> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .Editor(s) => .Some(s.editor.place(s.editor.word_left(s.editor.cursor))),
+        _ => .None,
+    }
+}
+
+/// Where the cursor's line ends.
+pub fn Ui.line_end(ui: Ui, id: NodeId) -> Option<TextCursor> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .Editor(s) => .Some(s.editor.place(s.editor.line_end(s.editor.cursor))),
+        _ => .None,
+    }
+}
+
+pub fn Ui.can_undo(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    ui.nodes[i].widget is .Editor(s) && s.editor.can_undo()
+}
+
+pub fn Ui.can_redo(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    ui.nodes[i].widget is .Editor(s) && s.editor.can_redo()
+}
+
+/// Forgets what undo and redo could bring back.
+pub fn Ui.clear_history(mut ui: Ui, id: NodeId) { ui.edit_field(id) { mut s => s.editor.clear_history() } }
+
+pub fn Ui.undo(mut ui: Ui, id: NodeId) -> bool { ui.edit(id, .Undo) }
+
+pub fn Ui.redo(mut ui: Ui, id: NodeId) -> bool { ui.edit(id, .Redo) }
+
+/// Submits the field as Enter would. Returns false for a value shorter than `min_length`.
+pub fn Ui.submit(mut ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let .Editor(s) = ui.nodes[i].widget else { return false }
+    let value = s.editor.value()
+    if s.editor.utf16_total() < s.min_length { return false }
+    let fresh = value != s.committed
+    if fresh {
+        ui.edit_field(id) { mut s => s.committed = value.clone() }
+        ui.events.push(Event.Change { node: id, value: value.clone() })
+    }
+    ui.events.push(Event.Submit { node: id, value })
+    true
+}
+
+// ---- Settings ----
+
+/// Sets a field's colours; an empty string takes the default again.
+pub fn Ui.set_field_colors(mut ui: Ui, id: NodeId, text: Option<str> = .None, background: Option<str> = .None, focused_text: Option<str> = .None,
+    focused_background: Option<str> = .None, placeholder: Option<str> = .None) {
+    ui.repaint()
+    ui.edit_field(id) { mut s =>
+        if text is .Some(c) { s.fg = color_or(c, WHITE) }
+        if background is .Some(c) { s.bg = color_or(c, TRANSPARENT) }
+        if focused_text is .Some(c) { s.focused_fg = color_or(c, WHITE) }
+        if focused_background is .Some(c) { s.focused_bg = color_or(c, TRANSPARENT) }
+        if placeholder is .Some(c) {
+            let color = color_or(c, rgb(102, 102, 102))
+            for k in 0..s.placeholder.len() { if s.placeholder[k].fg == s.placeholder_color { s.placeholder[k].fg = color } }
+            s.placeholder_color = color
+        }
+    }
+}
+
+/// Sets what shows while the field is empty.
+pub fn Ui.set_placeholder(mut ui: Ui, id: NodeId, text: str, spans: [Span] = []) {
+    ui.touch()
+    ui.edit_field(id) { mut s => s.placeholder = placeholder_runs(text, spans, s.placeholder_color) }
+}
+
+pub fn Ui.set_field_attributes(mut ui: Ui, id: NodeId, attributes: u16) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.attrs = attributes }
+}
+
+/// Keeps the cursor this share of the view away from its edges, up to a half.
+pub fn Ui.set_scroll_margin(mut ui: Ui, id: NodeId, margin: f64) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.scroll_margin = std.num.clamp(margin, 0.0, 0.5) }
+}
+
+/// Sets how many lines a second a selection dragged to an edge scrolls.
+pub fn Ui.set_scroll_speed(mut ui: Ui, id: NodeId, lines: f64) { ui.edit_field(id) { mut s => s.scroll_speed = std.num.max(lines, 0.0) } }
+
+/// Shows the terminal cursor in the field, or not, and how: `None` leaves its look to `Ui.set_cursor_style`.
+pub fn Ui.set_field_cursor(mut ui: Ui, id: NodeId, show: bool, look: Option<CursorLook> = .None) {
+    ui.repaint()
+    ui.edit_field(id) { mut s =>
+        s.show_cursor = show
+        s.look = look
+    }
+}
+
+pub fn Ui.set_selection_occupancy(mut ui: Ui, id: NodeId, occupancy: SelectionOccupancy) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.editor.occupancy = occupancy }
+    ui.pick_again(id)
+}
+
+/// Changes what keys do in the field, over the defaults, and what other names they go by.
+pub fn Ui.set_edit_bindings(mut ui: Ui, id: NodeId, bindings: [KeyBinding<EditAction>], aliases: [KeyAlias] = []) {
+    ui.edit_field(id) { mut s =>
+        s.own_bindings = copy_bindings(bindings)
+        s.aliases = aliases.to_vec()
+        s.bind()
+    }
+}
+
+pub fn Ui.set_min_length(mut ui: Ui, id: NodeId, length: u64) { ui.edit_field(id) { mut s => s.min_length = length } }
+
+/// Sets the most an `Input` holds, and cuts what is over it.
+pub fn Ui.set_max_length(mut ui: Ui, id: NodeId, length: u64) {
+    ui.touch()
+    ui.edit_field(id) { mut s =>
+        s.editor.max_length = length
+        if !s.editor.multiline && s.editor.utf16_total() > length {
+            s.editor.set_value(s.editor.value())
+            s.editor.cursor = 0
+        }
+    }
+    ui.tell_cursor(id)
+}
+
+/// Says what the field wants of the app around it. `Event.TraitsChanged` tells the app.
+pub fn Ui.set_traits(mut ui: Ui, id: NodeId, traits: EditorTraits) {
+    let changed = false
+    ui.edit_field(id) { mut s =>
+        changed = s.traits.suspend != traits.suspend || s.traits.status != traits.status || s.traits.capture != traits.capture
+        s.traits = EditorTraits { capture: traits.capture.clone(), suspend: traits.suspend, status: traits.status.clone() }
+    }
+    if changed { ui.events.push(Event.TraitsChanged { node: id }) }
+}
+
+pub fn Ui.traits(ui: Ui, id: NodeId) -> EditorTraits {
+    let .Some(i) = ui.slot(id) else { return EditorTraits {} }
+    match ui.nodes[i].widget {
+        .Editor(s) => EditorTraits { capture: s.traits.capture.clone(), suspend: s.traits.suspend, status: s.traits.status.clone() },
+        _ => EditorTraits {},
+    }
+}
+
+/// Gives the field the styles that its highlights and extmarks name by number.
+pub fn Ui.set_text_styles(mut ui: Ui, id: NodeId, styles: StyleSet) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.styles = StyleSet { entries: styles.entries.clone() } }
+}
+
+/// Highlights columns of one line. Highlights keep to their line and columns while the text changes.
+pub fn Ui.add_highlight(mut ui: Ui, id: NodeId, line: u64, highlight: TextHighlight) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => if line < s.editor.line_count() { s.editor.highlights.add(line, highlight) } }
+}
+
+/// Highlights columns counted from the start of the text, newlines left out.
+pub fn Ui.add_highlight_range(mut ui: Ui, id: NodeId, highlight: TextHighlight) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.editor.highlights.add_range(s.editor.line_widths(), highlight) }
+}
+
+/// Removes the highlights with this `tag`.
+pub fn Ui.remove_highlights(mut ui: Ui, id: NodeId, tag: u32) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.editor.highlights.remove_tag(tag) }
+}
+
+pub fn Ui.clear_line_highlights(mut ui: Ui, id: NodeId, line: u64) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.editor.highlights.clear_line(line) }
+}
+
+pub fn Ui.clear_highlights(mut ui: Ui, id: NodeId) {
+    ui.repaint()
+    ui.edit_field(id) { mut s => s.editor.highlights.lines.clear() }
+}
+
+pub fn Ui.line_highlights(ui: Ui, id: NodeId, line: u64) -> Vec<TextHighlight> {
+    let .Some(i) = ui.slot(id) else { return [] }
+    let .Editor(s) = ui.nodes[i].widget else { return [] }
+    if line < s.editor.highlights.lines.len() { s.editor.highlights.lines[line].clone() } else { [] }
+}
+
+// ---- Keys ----
+
+/// Does what a key bound to `action` does. Returns whether the text changed.
+pub fn Ui.edit(mut ui: Ui, id: NodeId, action: EditAction) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let .Editor(state) = ui.nodes[i].widget else { return false }
+    if action == EditAction.Submit { return ui.submit(id) }
+    if action == EditAction.Newline && !state.editor.multiline { return false }
+    let wrap = state.wrap
+    let selects = action.selects() && ui.nodes[i].selectable
+    ui.touch()
+    if action == EditAction.SelectAll {
+        let _ = ui.clear_field_selection(id)
+        ui.edit_field(id) { mut s => s.editor.move_to(0, false) }
+        return ui.edit(id, .SelectBufferEnd)
+    }
+    let width = std.num.max(ui.nodes[i].rect.w, 1)
+    if selects { ui.begin_typed_selection(id) }
+    let changed = false
+    ui.edit_field(id) { mut s =>
+        changed = s.editor.apply(action, width, wrap)
+        if action.selects() && !selects { s.editor.unselect() }
+    }
+    if selects { ui.extend_typed_selection(id) } else if !action.selects() && ui.has_selection() { ui.clear_selection() }
+    if changed { ui.events.push(Event.Input { node: id, value: ui.value(id) }) }
+    ui.tell_cursor(id)
+    changed
+}
+
+/// A key for the focused text field. Returns whether it used it.
+fn Ui.field_key(mut ui: Ui, id: NodeId, key: KeyEvent) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let .Editor(s) = ui.nodes[i].widget else { return false }
+    let action: Option<EditAction> = if s.traits.suspend { .None } else if s.bindings.len() > 0 { bound_to(s.bindings, key) } else { edit_action(key) }
+    if action is .Some(a) {
+        if a == EditAction.Submit || (a == EditAction.Newline && !s.editor.multiline && s.bindings.len() == 0) { return ui.submit(id) }
+        if a == EditAction.Newline && !s.editor.multiline { return false }
+        let _ = ui.edit(id, a)
+        return true
+    }
+    if key.text.len() == 0 || key.ctrl || key.meta || key.super_key || key.hyper { return false }
+    let _ = ui.insert_text(id, key.text)
+    true
+}
+
+// ---- Layout and painting ----
+
+/// The rows or columns to keep between the cursor and the edges of a view.
+fn field_margin(s: EditorState, view: i32) -> i32 { std.num.max((view.to_f32() * s.scroll_margin.to_f32()).to_i32(), 1) }
+
+/// The scroll offset that keeps `at` `margin` away from the edges of the view, where `length` allows.
+priv fn follow_cursor(scroll: i32, at: i32, view: i32, margin: i32, length: i32) -> i32 {
+    if view <= 0 { return scroll }
+    let m = std.num.min(margin, (view - 1) / 2)
+    if at < scroll + m { return std.num.max(at - m, 0) }
+    if at >= scroll + view - m { return std.num.min(at + m - view + 1, std.num.max(length - view, 0)) }
+    scroll
+}
+
+/// Fits the scrolling to a place `r`, and to the cursor while it follows that.
+fn fit_field(mut s: EditorState, r: Rect) {
+    let rows = s.editor.rows(r.w, s.wrap)
+    let count = rows.len().to_i32()
+    let tall = s.editor.multiline
+    let flat = !tall || s.wrap == WrapMode.None
+    let resized = s.width != r.w || s.height != r.h
+    s.width = r.w
+    s.height = r.h
+    if resized && flat && r.w > 0 {
+        let widest: i32 = 0
+        for w in s.editor.line_widths() { widest = std.num.max(widest, w) }
+        s.editor.scroll_x = std.num.min(s.editor.scroll_x, std.num.max(widest - r.w, 0))
+    }
+    let (row, col) = s.editor.position(rows)
+    if s.editor.follow || resized { s.editor.scroll_y = follow_cursor(s.editor.scroll_y, row, r.h, field_margin(s, r.h), if tall { count } else { 1 }) }
+    // As in the original, rows that went leave room below until the cursor or the size moves the view.
+    if resized { s.editor.scroll_y = std.num.clamp(s.editor.scroll_y, 0, std.num.max(count - r.h, 0)) }
+    // Wrapped text has nothing to its right.
+    if !flat { s.editor.scroll_x = 0 } else if s.editor.follow || resized { s.editor.scroll_x = follow_cursor(s.editor.scroll_x, col, r.w, field_margin(s, r.w), std.i32.MAX) }
+}
+
+fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
+    if s.editor.text.len() == 0 && s.placeholder.len() > 0 {
+        let (w, h) = measure_runs(s.placeholder, if s.editor.multiline { most } else { -1 }, if s.editor.multiline { s.wrap } else { WrapMode.None })
+        return if s.editor.multiline { (std.num.max(w, 1).to_f64(), h.to_f64()) } else { (std.num.max(w, 1).to_f64(), 1.0) }
+    }
+    let rows = s.editor.rows(most, s.wrap)
+    let widest: i32 = 0
+    for row in rows { widest = std.num.max(widest, s.editor.columns(row.0, row.1)) }
+    ((widest + 1).to_f64(), if s.editor.multiline { rows.len().to_f64() } else { 1.0 })
+}
+
+/// How a cluster looks apart from the selection: what the highest of its highlights and marks says.
+priv fn EditorState.look_at(s: EditorState, k: u64, line: u64, col: i32, fg: Rgba) -> (Rgba, Rgba, u16) {
+    let found: Option<(Option<Rgba>, Option<Rgba>, u16)> = .None
+    let priority: u32 = 0
+    if s.editor.highlights.top(line, col) is .Some(h) {
+        found = .Some(s.styles.look(h.style_id))
+        priority = h.priority
+    }
+    if s.editor.has_marks() && s.editor.mark_style(k, s.styles) is .Some(m) && (found is .None || m.3 >= priority) { found = .Some((m.0, m.1, m.2)) }
+    let .Some(look) = found else { return (fg, TRANSPARENT, s.attrs) }
+    (look.0 ?? fg, look.1 ?? TRANSPARENT, s.attrs | look.2)
+}
+
+/// Paints a field and returns where the terminal cursor goes.
+fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chosen: Option<Highlight>) -> Option<(i32, i32)> {
+    if r.w <= 0 || r.h <= 0 { return .None }
+    let bg = if focused { s.focused_bg } else { s.bg }
+    let fg = if focused { s.focused_fg } else { s.fg }
+    b.fill_rect(r, bg)
+    b.push_scissor(r)
+    let rows = s.editor.rows(r.w, s.wrap)
+    let (cursor_row, cursor_col) = s.editor.position(rows)
+    if s.editor.text.len() == 0 {
+        let lines = wrap_runs(s.placeholder, r.w, if s.editor.multiline { s.wrap } else { WrapMode.None })
+        for k in 0..lines.len() {
+            let x = r.x
+            let y = r.y + k.to_i32()
+            for piece in lines[k].pieces {
+                let run = s.placeholder[piece.run]
+                x += b.draw_text(x, y, piece.text, run.fg, run.bg, run.attrs)
+            }
+            paint_tab_marks(mut b, r, r.x, y, lines[k], s.placeholder, 2, s.tab_indicator, s.tab_color, .None)
+        }
+    } else {
+        let selection = s.editor.selection()
+        let styled = s.editor.has_marks() || s.editor.highlights.lines.len() > 0
+        let tab = s.editor.tab_width
+        let line: u64 = 0
+        let col: i32 = 0
+        if styled && s.editor.scroll_y.to_u64() < rows.len() {
+            let p = s.editor.place(rows[s.editor.scroll_y.to_u64()].0)
+            line = p.line.to_u64()
+            col = p.column
+        }
+        for row in s.editor.scroll_y..s.editor.scroll_y + r.h {
+            if row < 0 || row.to_u64() >= rows.len() { break }
+            let (from, to) = rows[row.to_u64()]
+            if row > s.editor.scroll_y && from > 0 && s.editor.text[from - 1] == "\n" {
+                line += 1
+                col = 0
+            }
+            let x = r.x - s.editor.scroll_x
+            let y = r.y + row - s.editor.scroll_y
+            for k in from..to {
+                let c: str = s.editor.text[k].clone()
+                let w = edit_width(c, tab)
+                if x + w > r.x && x < r.x + r.w {
+                    let (front, back, attrs) = if styled { s.look_at(k, line, col, fg) } else { (fg, TRANSPARENT, s.attrs) }
+                    if chosen is .Some(h) && selection is .Some((a, z)) && k >= a && k < z {
+                        let swapped = h.colors(front, if back.a == 0 { bg } else { back })
+                        front = swapped.0
+                        back = swapped.1
+                    }
+                    let _ = b.draw_text(x, y, edit_glyphs(c, tab), front, back, attrs)
+                    if c == "\t" { paint_tab_mark(mut b, r, x, y, tab, s.tab_indicator, s.tab_color ?? front, back, attrs) }
+                }
+                x += w
+                col += w
+            }
+        }
+    }
+    b.pop_scissor()
+    if !focused || !s.show_cursor { return .None }
+    let cx = r.x + (if !s.editor.multiline || s.wrap == WrapMode.None { cursor_col } else { std.num.min(cursor_col, r.w - 1) }) - s.editor.scroll_x
+    let cy = r.y + cursor_row - s.editor.scroll_y
+    if r.contains(cx, cy) && b.scissor().contains(cx, cy) { .Some((cx, cy)) } else { .None }
+}
+
+/// Draws the sign of every tab on a painted line that starts at `x`.
+fn paint_tab_marks(mut b: Buffer, r: Rect, x: i32, y: i32, line: Line, runs: [Run], tab: i32, sign: str, color: Option<Rgba>, chosen: Option<Highlight>) {
+    if sign.len() == 0 || line.tabs.len() == 0 { return }
+    let end: i32 = 0
+    let next: u64 = 0
+    for piece in line.pieces {
+        end += piece.width
+        let run = runs[piece.run]
+        while next < line.tabs.len() && line.tabs[next] < end {
+            let at = line.tabs[next]
+            let colors = (run.fg, run.bg)
+            if chosen is .Some(h) && line.offset + at >= h.start && line.offset + at < h.end { colors = h.colors(run.fg, run.bg) }
+            paint_tab_mark(mut b, r, x + at, y, tab, sign, color ?? colors.0, colors.1, run.attrs)
+            next += 1
+        }
+    }
+}
+
+/// Draws the sign at the start of a tab, where it fits.
+fn paint_tab_mark(mut b: Buffer, r: Rect, x: i32, y: i32, tab: i32, sign: str, fg: Rgba, bg: Rgba, attrs: u16) {
+    if sign.len() == 0 { return }
+    let c: str = split_clusters(sign)[0].clone()
+    let w = cluster_width(c)
+    if w < 1 || w > tab || x < r.x || x + w > r.x + r.w { return }
+    let _ = b.draw_text(x, y, c, fg, bg, attrs)
+}
+
+/// Gives the terminal cursor the look of the focused field, or the app's own back.
+fn Ui.use_cursor_look(mut ui: Ui, look: Option<CursorLook>) {
+    let .Some(l) = look else {
+        let .Some(own) = ui.app_cursor else { return }
+        ui.app_cursor = .None
+        ui.term_cursor(own.style, own.blinking, own.color)
+        return
+    }
+    if ui.app_cursor is .None { ui.app_cursor = .Some(CursorLook { style: ui.term.cursor_style, blinking: ui.term.cursor_blinking, color: ui.term.cursor_color }) }
+    ui.term_cursor(l.style, l.blinking, if l.color is .Some(_) { l.color } else { ui.term.cursor_color })
+}
+
+priv fn Ui.term_cursor(mut ui: Ui, style: CursorStyle, blinking: bool, color: Option<Rgba>) {
+    ui.set_cursor_style(style, blinking)
+    if ui.term.cursor_color == color { return }
+    ui.term.cursor_color = color
+    ui.term.cursor_color_due = true
+}
+
+// ---- Offsets and bytes ----
+
+/// The offset at the end of `text`, as a text field shows it.
+pub fn measure_edit_text(text: str, tab_width: i32 = 2) -> i32 {
+    let tab = tab_columns(tab_width)
+    let n: i32 = 0
+    for c in split_clusters(text) { n += if c == "\n" || c == "\r\n" || c == "\r" { 1 } else { edit_width(c, tab) } }
+    n
+}
+
+/// The offset of a byte of the field's value: of the character that holds it, or the end.
+pub fn Ui.offset_of_byte(ui: Ui, id: NodeId, byte: u64) -> i32 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    let .Editor(s) = ui.nodes[i].widget else { return 0 }
+    let at: u64 = 0
+    for k in 0..s.editor.text.len() {
+        at += s.editor.text[k].len()
+        if at > byte { return s.editor.place(k).offset }
+    }
+    s.editor.place(s.editor.text.len()).offset
+}
+
+/// The byte of the field's value where the character at an offset starts, or the value's length.
+pub fn Ui.byte_of_offset(ui: Ui, id: NodeId, offset: i32) -> u64 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    let .Editor(s) = ui.nodes[i].widget else { return 0 }
+    let at: u64 = 0
+    for k in 0..s.editor.cluster_at_offset(std.num.max(offset, 0)) { at += s.editor.text[k].len() }
+    at
+}

@@ -1,0 +1,221 @@
+namespace opentui
+
+priv fn held_key(b: KeyBinding<EditAction>) -> KeyEvent {
+    KeyEvent { name: b.name.clone(), ctrl: b.ctrl, shift: b.shift, meta: b.meta, super_key: b.super_key }
+}
+
+test "the key table and the quick look-up of it agree" {
+    let all = default_edit_bindings()
+    assert all.len() > 60
+    for b in all {
+        assert edit_action(held_key(b)) is .Some(a) && a == b.action
+        assert bound_to(all, held_key(b)) is .Some(a) && a == b.action
+    }
+    // Nothing is bound that the table leaves out.
+    let names = ["a", "b", "d", "e", "f", "k", "u", "w", "z", "-", ".", "left", "right", "up", "down", "home", "end", "backspace", "delete", "return", "linefeed", "kpenter", "enter"]
+    let merged = merge_bindings(all, [], [])
+    for name in names {
+        for held in 0..16u64 {
+            let key = KeyEvent { name: name.clone(), ctrl: held & 1 != 0, shift: held & 2 != 0, meta: held & 4 != 0, super_key: held & 8 != 0 }
+            let quick = edit_action(key)
+            assert quick == bound_to(merged, key)
+        }
+    }
+}
+
+test "a field takes key bindings and aliases of its own" {
+    let ui = Ui.new(30, 3)
+    let area = ui.textarea(ui.root(), .{
+        initial_value: "one two",
+        key_bindings: [KeyBinding<EditAction> { name: "j", ctrl: true, action: .BufferEnd }, KeyBinding<EditAction> { name: "return", action: .Submit }],
+        key_aliases: [KeyAlias { name: "left", means: "h" }],
+    })
+    ui.focus(area)
+    let _ = ui.press_key("ctrl+j")
+    assert ui.cursor_offset(area) == .Some(7)
+    let _ = ui.press_key("h")
+    assert ui.cursor_offset(area) == .Some(6) && ui.value(area) == "one two"
+    let _ = ui.take_events()
+    let _ = ui.press_key("return")
+    let sent = false
+    for ev in ui.take_events() { if ev is .Submit { value, .. } { sent = value == "one two" } }
+    assert sent && ui.value(area) == "one two"
+    ui.set_edit_bindings(area, [])
+    let _ = ui.press_key("h")
+    assert ui.value(area) == "one twho"
+}
+
+test "a field can be edited from code" {
+    let ui = Ui.new(30, 4)
+    let area = ui.textarea(ui.root(), .{ initial_value: "alpha beta\ngamma" })
+    ui.render()
+    assert ui.cursor_offset(area) == .Some(0)
+    ui.set_cursor(area, 1, 2)
+    assert ui.logical_cursor(area) is .Some(p) && p == TextCursor { line: 1, column: 2, offset: 13 }
+    assert ui.insert_text(area, "X") && ui.value(area) == "alpha beta\ngaXmma"
+    assert ui.delete_range(area, 0, 5, 1, 2) && ui.value(area) == "alphaXmma"
+    assert ui.can_undo(area) && !ui.can_redo(area)
+    assert ui.undo(area) && ui.undo(area) && ui.value(area) == "alpha beta\ngamma"
+    assert ui.redo(area) && ui.value(area) == "alpha beta\ngaXmma"
+    ui.select_range(area, 0, 5)
+    assert ui.selected_range(area) == .Some((0, 5)) && ui.selected_text_of(area) == "alpha"
+    assert ui.delete_selection(area) && ui.value(area) == " beta\ngaXmma"
+    ui.goto_line(area, 1)
+    assert ui.logical_cursor(area) is .Some(p) && p.line == 1 && p.column == 0
+    ui.goto_line_end(area)
+    assert ui.logical_cursor(area) is .Some(p) && p.column == 6
+    assert ui.text_range(area, 1, 5) == "beta" && ui.text_range_at(area, 0, 1, 1, 2) == "beta\nga"
+    ui.replace_text(area, "new")
+    assert ui.value(area) == "new" && ui.cursor_offset(area) == .Some(0) && ui.undo(area) && ui.value(area) == " beta\ngaXmma"
+    ui.clear_history(area)
+    assert !ui.can_undo(area) && !ui.undo(area)
+    assert ui.edit(area, .SelectAll) && false || ui.selected_text_of(area) == " beta\ngaXmma"
+    ui.clear_text(area)
+    assert ui.value(area) == "" && ui.selected_range(area) is .None
+}
+
+test "offsets, bytes, words and lines" {
+    let ui = Ui.new(8, 6)
+    let area = ui.textarea(ui.root(), .{ initial_value: "a漢b foo bar\nx", layout: .{ width: .Cells(8.0), height: .Cells(4.0) } })
+    ui.render()
+    assert ui.offset_of_byte(area, 4) == 3 && ui.byte_of_offset(area, 3) == 4 && ui.byte_of_offset(area, 99) == 15
+    assert ui.offset_of(area, 1, 1) == .Some(14) && ui.offset_of(area, 1, 2) is .None && ui.offset_of(area, 2, 0) is .None
+    assert ui.place_of(area, 13) is .Some(p) && p.line == 1 && p.column == 0
+    assert ui.next_word_boundary(area) is .Some(p) && p.offset == 1
+    ui.set_cursor(area, 0, 9)
+    assert ui.visual_cursor(area) is .Some(v) && v.row == 1 && v.column == 1
+    assert ui.previous_word_boundary(area) is .Some(p) && p.offset == 5
+    assert ui.line_end(area) is .Some(p) && p.column == 12
+    let info = ui.line_info(area)
+    assert info.starts == [0, 8, 13] && info.widths == [8, 4, 1] && info.sources == [0, 0, 1] && info.wraps == [0, 1, 0] && info.widest == 12
+    assert ui.line_count(area) == 2 && ui.virtual_line_count(area) == info.starts.len().to_i32()
+    ui.set_wrap_mode(area, .None)
+    assert ui.virtual_line_count(area) == 2
+    assert measure_edit_text("a\t漢\n\x07") == 1 + 2 + 2 + 1 + 2
+}
+
+test "cursor changes are told" {
+    let ui = Ui.new(30, 3)
+    let area = ui.textarea(ui.root(), .{ initial_value: "ab\ncd" })
+    ui.focus(area)
+    let _ = ui.take_events()
+    let _ = ui.press_key("down")
+    let _ = ui.press_key("right")
+    let seen: Vec<(i32, i32)> = []
+    for ev in ui.take_events() { if ev is .CursorChange { line, column, .. } { seen.push((line, column)) } }
+    assert seen == [(1, 0), (1, 1)]
+}
+
+test "highlights colour a field's text, the highest priority last" {
+    let ui = Ui.new(12, 2)
+    let area = ui.textarea(ui.root(), .{ initial_value: "abcdef\nghi", attributes: ITALIC })
+    let styles = StyleSet.new()
+    let red = styles.register("red", .{ fg: "#ff0000" })
+    let blue = styles.register("blue", .{ bg: "#0000ff", attributes: BOLD })
+    assert red == 1 && styles.id_of("blue") is .Some(k) && k == blue
+    ui.set_text_styles(area, styles)
+    ui.add_highlight(area, 0, .{ start: 0, end: 4, style_id: red, priority: 1, tag: 7 })
+    ui.add_highlight_range(area, .{ start: 2, end: 8, style_id: blue })
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == rgb(255, 0, 0) && ui.buffer.get(3, 0).fg == rgb(255, 0, 0)
+    assert ui.buffer.get(4, 0).bg == rgb(0, 0, 255) && ui.buffer.get(4, 0).attrs == (BOLD | ITALIC)
+    // The offsets leave out the newline.
+    assert ui.buffer.get(1, 1).bg == rgb(0, 0, 255) && ui.buffer.get(2, 1).bg != rgb(0, 0, 255)
+    assert ui.line_highlights(area, 0).len() == 2
+    ui.remove_highlights(area, 7)
+    ui.clear_line_highlights(area, 1)
+    assert ui.line_highlights(area, 0).len() == 1 && ui.line_highlights(area, 1).len() == 0
+    ui.clear_highlights(area)
+    ui.render()
+    assert ui.buffer.get(4, 0).attrs == ITALIC
+}
+
+test "traits suspend a field's keys and tell of a change" {
+    let ui = Ui.new(20, 2)
+    let area = ui.textarea(ui.root(), .{ initial_value: "ab" })
+    ui.focus(area)
+    let _ = ui.take_events()
+    ui.set_traits(area, EditorTraits { capture: [.Escape, .Tab], suspend: true, status: "busy" })
+    assert ui.traits(area).status == "busy" && ui.traits(area).capture.len() == 2
+    let told = false
+    for ev in ui.take_events() { if ev is .TraitsChanged { .. } { told = true } }
+    assert told
+    let _ = ui.press_key("right")
+    assert ui.cursor_offset(area) == .Some(0)
+    ui.type_text("x")
+    assert ui.value(area) == "xab"
+}
+
+test "control characters stay in the text and show as signs" {
+    let ui = Ui.new(12, 1)
+    let area = ui.textarea(ui.root(), .{ initial_value: "a\x07b" })
+    assert ui.capture_char_frame() == "a^Gb        \n"
+    assert ui.value(area) == "a\x07b"
+    ui.set_cursor(area, 0, 3)
+    let _ = ui.edit(area, .Backspace)
+    assert ui.value(area) == "ab"
+}
+
+test "tabs have a width and a sign" {
+    let ui = Ui.new(12, 1)
+    let area = ui.textarea(ui.root(), .{ initial_value: "a\tb", tab_indicator: "→", tab_indicator_color: "#00ff00" })
+    assert ui.capture_char_frame() == "a→ b        \n" && ui.buffer.get(1, 0).fg == rgb(0, 255, 0)
+    ui.set_tab_width(area, 4)
+    assert ui.capture_char_frame() == "a→   b      \n"
+    ui.set_tab_indicator(area, "")
+    assert ui.capture_char_frame() == "a    b      \n"
+}
+
+test "a field's looks can change" {
+    let ui = Ui.new(12, 2)
+    let area = ui.textarea(ui.root(), .{ placeholder: "type" })
+    ui.set_placeholder(area, "", [Span { text: "ty", fg: "#ff0000" }, Span { text: "pe", attrs: BOLD }])
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == rgb(255, 0, 0) && ui.buffer.get(2, 0).attrs == BOLD
+    ui.set_text(area, "text")
+    ui.set_field_colors(area, .Some("#00ff00"), .Some("#111111"), .Some("#0000ff"))
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == rgb(0, 255, 0) && ui.buffer.get(0, 0).bg == rgb(17, 17, 17)
+    ui.focus(area)
+    ui.set_field_attributes(area, UNDERLINE)
+    ui.set_field_cursor(area, true, .Some(CursorLook { style: .Underline, blinking: false, color: .Some(rgb(1, 2, 3)) }))
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == rgb(0, 0, 255) && ui.buffer.get(0, 0).attrs == UNDERLINE
+    assert ui.cursor is .Some(_)
+    ui.set_field_cursor(area, false)
+    ui.render()
+    assert ui.cursor is .None
+}
+
+test "a short value is not submitted" {
+    let ui = Ui.new(12, 1)
+    let field = ui.input(ui.root(), .{ value: "ab", min_length: 3 })
+    ui.focus(field)
+    let _ = ui.take_events()
+    let _ = ui.press_key("return")
+    for ev in ui.take_events() { assert !(ev is .Submit { .. }) }
+    ui.type_text("c")
+    assert ui.submit(field)
+    ui.set_max_length(field, 2)
+    assert ui.value(field) == "ab"
+}
+
+test "the wheel scrolls a field and its cursor goes along" {
+    let ui = Ui.new(12, 4)
+    let area = ui.textarea(ui.root(), .{ initial_value: "0\n1\n2\n3\n4\n5\n6\n7", layout: .{ height: .Cells(4.0) } })
+    ui.render()
+    ui.mouse(.ScrollDown, 0, 1, 1)
+    assert ui.capture_char_frame().starts_with("1 ")
+    assert ui.logical_cursor(area) is .Some(p) && p.line == 2
+}
+
+test "marks by kind, with what the app keeps beside them" {
+    let ui = Ui.new(20, 1)
+    let field = ui.input(ui.root(), .{ value: "one two" })
+    let kind = ui.register_extmark_type(field, "chip")
+    let a = ui.create_extmark(field, .{ start: 0, end: 3, type_id: kind, virtual: true, metadata: "{\"n\":1}" })
+    let _ = ui.create_extmark(field, .{ start: 4, end: 7 })
+    assert ui.virtual_extmarks(field).len() == 1 && ui.extmarks_of_type(field, kind).len() == 1
+    assert ui.extmark_metadata(field, a) is .Some(m) && m == "{\"n\":1}"
+    assert ui.extmark_type_id(field, "chip") == .Some(kind) && ui.extmark_type_id(field, "no") is .None
+}

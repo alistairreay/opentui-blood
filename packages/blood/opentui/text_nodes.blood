@@ -1,0 +1,323 @@
+/// A tree of text nodes for a `Text` (`renderables/TextNode.ts`): each has children, which are strings or nodes, and a
+/// style that its children take over where they have none. `Ui.edit_text_tree` changes a `Text`'s tree.
+namespace opentui
+
+/// A node of one `TextTree`.
+@derive(Copy, Eq, Show)
+pub struct TextNodeId {
+    index: u32
+    serial: u32 = 0
+}
+
+/// What a tree hangs from. It has the `Text`'s own colours and attributes.
+pub const TEXT_ROOT: TextNodeId = TextNodeId { index: 0, serial: 0 }
+
+pub struct TextNodeOptions {
+    /// A name for `TextTree.find`.
+    pub id: str = ""
+    /// Empty colours and links take the parent's. Attributes add to the parent's.
+    pub fg: str = ""
+    pub bg: str = ""
+    pub attributes: u16 = 0
+    pub link: str = ""
+}
+
+pub enum TextChild {
+    Text(str)
+    Node(TextNodeId)
+}
+
+priv fn copy_child(c: TextChild) -> TextChild { match c { .Text(t) => .Text(t.clone()), .Node(n) => .Node(n) } }
+
+priv struct TextPart {
+    name: str = ""
+    fg: str = ""
+    bg: str = ""
+    attrs: u16 = 0
+    link: str = ""
+    parent: Option<u32> = Option<u32>.None
+    children: Vec<TextChild> = []
+    serial: u32 = 0
+    gone: bool = false
+}
+
+pub struct TextTree {
+    parts: Vec<TextPart> = []
+    free: Vec<u32> = []
+    changed: bool = false
+}
+
+pub fn TextTree.new() -> TextTree { TextTree { parts: [TextPart {}] } }
+
+priv fn TextTree.at(t: TextTree, n: TextNodeId) -> Option<u64> {
+    let k = n.index.to_u64()
+    if k < t.parts.len() && t.parts[k].serial == n.serial && !t.parts[k].gone { .Some(k) } else { .None }
+}
+
+priv fn TextTree.id_at(t: TextTree, k: u64) -> TextNodeId { TextNodeId { index: k.to_u32(), serial: t.parts[k].serial } }
+
+/// Makes a node that hangs nowhere yet.
+pub fn TextTree.node(mut t: TextTree, options: TextNodeOptions = TextNodeOptions {}) -> TextNodeId {
+    let part = TextPart { name: options.id.clone(), fg: options.fg.clone(), bg: options.bg.clone(), attrs: options.attributes, link: options.link.clone() }
+    if (try t.free.pop()).ok() is .Some(k) {
+        part.serial = t.parts[k.to_u64()].serial + 1
+        t.parts[k.to_u64()] = part
+        return TextNodeId { index: k, serial: t.parts[k.to_u64()].serial }
+    }
+    t.parts.push(part)
+    TextNodeId { index: t.parts.len().to_u32() - 1 }
+}
+
+/// Makes a node that holds `text`.
+pub fn TextTree.text_node(mut t: TextTree, text: str, options: TextNodeOptions = TextNodeOptions {}) -> TextNodeId {
+    let n = t.node(options)
+    let _ = t.add_text(n, text)
+    n
+}
+
+/// Makes a node that holds `nodes`.
+pub fn TextTree.node_of(mut t: TextTree, nodes: [TextNodeId], options: TextNodeOptions = TextNodeOptions {}) -> TextNodeId {
+    let n = t.node(options)
+    for c in nodes { let _ = t.add(n, c) }
+    n
+}
+
+priv fn TextTree.place_of(t: TextTree, parent: u64, child: TextNodeId) -> Option<u64> {
+    for k in 0..t.parts[parent].children.len() { if t.parts[parent].children[k] is .Node(n) && n == child { return .Some(k) } }
+    .None
+}
+
+/// Whether `k` is `other` or hangs somewhere below it.
+priv fn TextTree.is_below(t: TextTree, k: u64, other: u64) -> bool {
+    let at = k
+    loop {
+        if at == other { return true }
+        let .Some(up) = t.parts[at].parent else { return false }
+        at = up.to_u64()
+    }
+}
+
+/// Takes a node from its parent. The nodes below it stay with it.
+priv fn TextTree.cut_loose(mut t: TextTree, k: u64) {
+    let .Some(up) = t.parts[k].parent else { return }
+    let id = t.id_at(k)
+    if t.place_of(up.to_u64(), id) is .Some(i) { let _ = try t.parts[up.to_u64()].children.remove(i) }
+    t.parts[k].parent = .None
+}
+
+priv fn TextTree.put(mut t: TextTree, parent: u64, move child: TextChild, at: u64) -> u64 {
+    let i = std.num.min(at, t.parts[parent].children.len())
+    let _ = try t.parts[parent].children.insert(i, child)
+    t.changed = true
+    i
+}
+
+/// Hangs `child` under `parent`, before the child at `index` or last, after taking it from where it was. Returns its
+/// index, or `None` for a node that is gone or would hang below itself.
+pub fn TextTree.add(mut t: TextTree, parent: TextNodeId, child: TextNodeId, index: Option<u64> = .None) -> Option<u64> {
+    let .Some(p) = t.at(parent) else { return .None }
+    let .Some(c) = t.at(child) else { return .None }
+    if c == 0 || t.is_below(p, c) { return .None }
+    let at = index ?? t.parts[p].children.len()
+    if t.place_of(p, child) is .Some(now) && now < at { at -= 1 }
+    t.cut_loose(c)
+    t.parts[c].parent = .Some(p.to_u32())
+    .Some(t.put(p, .Node(child), at))
+}
+
+/// Adds a string to a node, before the child at `index` or last. Returns its index.
+pub fn TextTree.add_text(mut t: TextTree, parent: TextNodeId, text: str, index: Option<u64> = .None) -> Option<u64> {
+    let .Some(p) = t.at(parent) else { return .None }
+    let at = index ?? t.parts[p].children.len()
+    .Some(t.put(p, .Text(text.clone()), at))
+}
+
+/// Adds a node for each span. Returns the index of the first.
+pub fn TextTree.add_spans(mut t: TextTree, parent: TextNodeId, spans: [Span], index: Option<u64> = .None) -> Option<u64> {
+    let .Some(p) = t.at(parent) else { return .None }
+    let first = std.num.min(index ?? t.parts[p].children.len(), t.parts[p].children.len())
+    let at = first
+    for s in spans {
+        let n = t.text_node(s.text, .{ fg: s.fg.clone(), bg: s.bg.clone(), attributes: s.attrs, link: s.link.clone() })
+        let _ = t.add(parent, n, .Some(at))
+        at += 1
+    }
+    .Some(first)
+}
+
+/// Puts a string or a node before the child node `anchor`. Returns false when `anchor` is no child of `parent`.
+pub fn TextTree.insert_before(mut t: TextTree, parent: TextNodeId, child: TextChild, anchor: TextNodeId) -> bool {
+    let .Some(p) = t.at(parent) else { return false }
+    let .Some(at) = t.place_of(p, anchor) else { return false }
+    match child {
+        .Text(text) => t.add_text(parent, text, .Some(at)) is .Some(_),
+        .Node(n) => n == anchor || t.add(parent, n, .Some(at)) is .Some(_),
+    }
+}
+
+/// Puts a string or a node in place of the child at `index`.
+pub fn TextTree.replace(mut t: TextTree, parent: TextNodeId, child: TextChild, index: u64) -> bool {
+    let .Some(p) = t.at(parent) else { return false }
+    if index >= t.parts[p].children.len() { return false }
+    let old = copy_child(t.parts[p].children[index])
+    if child is .Node(n) {
+        if old is .Node(o) && o == n { return true }
+        let .Some(c) = t.at(n) else { return false }
+        if c == 0 || t.is_below(p, c) { return false }
+    }
+    let at = index
+    if child is .Node(n) && t.place_of(p, n) is .Some(now) && now < index { at -= 1 }
+    if child is .Node(n) { t.cut_loose(n.index.to_u64()) }
+    if old is .Node(o) { t.cut_loose(o.index.to_u64()) } else { let _ = try t.parts[p].children.remove(at) }
+    match child {
+        .Text(text) => t.add_text(parent, text, .Some(at)) is .Some(_),
+        .Node(n) => t.add(parent, n, .Some(at)) is .Some(_),
+    }
+}
+
+/// Takes a child node off `parent`. It can be added again; `drop_node` is for one that will not be.
+pub fn TextTree.remove(mut t: TextTree, parent: TextNodeId, child: TextNodeId) -> bool {
+    let .Some(p) = t.at(parent) else { return false }
+    if t.place_of(p, child) is .None { return false }
+    t.cut_loose(child.index.to_u64())
+    t.changed = true
+    true
+}
+
+/// Removes the child at `index`, be it a string or a node.
+pub fn TextTree.remove_at(mut t: TextTree, parent: TextNodeId, index: u64) -> bool {
+    let .Some(p) = t.at(parent) else { return false }
+    if index >= t.parts[p].children.len() { return false }
+    let node: Option<TextNodeId> = .None
+    if t.parts[p].children[index] is .Node(n) { node = .Some(n) }
+    if node is .Some(n) { return t.remove(parent, n) }
+    let _ = try t.parts[p].children.remove(index)
+    t.changed = true
+    true
+}
+
+/// Takes every child off a node.
+pub fn TextTree.clear(mut t: TextTree, node: TextNodeId) {
+    let .Some(p) = t.at(node) else { return }
+    for k in 0..t.parts.len() { if t.parts[k].parent == .Some(p.to_u32()) { t.parts[k].parent = .None } }
+    t.parts[p].children.clear()
+    t.changed = true
+}
+
+/// Gives up a node and all below it, so that their room can be used again.
+pub fn TextTree.drop_node(mut t: TextTree, node: TextNodeId) {
+    let .Some(k) = t.at(node) else { return }
+    if k == 0 { return }
+    if t.parts[k].parent is .Some(_) { t.changed = true }
+    t.cut_loose(k)
+    let below: Vec<TextNodeId> = []
+    for c in t.parts[k].children { if c is .Node(n) { below.push(n) } }
+    for n in below { t.drop_node(n) }
+    t.parts[k].children.clear()
+    t.parts[k].gone = true
+    t.free.push(k.to_u32())
+}
+
+pub fn TextTree.children(t: TextTree, node: TextNodeId) -> Vec<TextChild> {
+    let out: Vec<TextChild> = []
+    if t.at(node) is .Some(k) { for c in t.parts[k].children { out.push(copy_child(c)) } }
+    out
+}
+
+pub fn TextTree.child_count(t: TextTree, node: TextNodeId) -> u64 { if t.at(node) is .Some(k) { t.parts[k].children.len() } else { 0 } }
+
+pub fn TextTree.parent(t: TextTree, node: TextNodeId) -> Option<TextNodeId> {
+    let .Some(k) = t.at(node) else { return .None }
+    let .Some(up) = t.parts[k].parent else { return .None }
+    .Some(t.id_at(up.to_u64()))
+}
+
+/// The child node of `parent` with this name, and its index among the children.
+pub fn TextTree.find(t: TextTree, parent: TextNodeId, name: str) -> Option<(TextNodeId, u64)> {
+    let .Some(p) = t.at(parent) else { return .None }
+    for k in 0..t.parts[p].children.len() {
+        if t.parts[p].children[k] is .Node(n) && t.parts[n.index.to_u64()].name == name { return .Some((n, k)) }
+    }
+    .None
+}
+
+/// Changes a node's own style. An empty colour or link goes back to the parent's.
+pub fn TextTree.set_style(mut t: TextTree, node: TextNodeId, fg: Option<str> = .None, bg: Option<str> = .None, attributes: Option<u16> = .None, link: Option<str> = .None) {
+    let .Some(k) = t.at(node) else { return }
+    if fg is .Some(c) { t.parts[k].fg = c.clone() }
+    if bg is .Some(c) { t.parts[k].bg = c.clone() }
+    if attributes is .Some(a) { t.parts[k].attrs = a }
+    if link is .Some(url) { t.parts[k].link = url.clone() }
+    t.changed = true
+}
+
+/// A node's own style: its name, colours, attributes and link.
+pub fn TextTree.style(t: TextTree, node: TextNodeId) -> TextNodeOptions {
+    let .Some(k) = t.at(node) else { return TextNodeOptions {} }
+    TextNodeOptions { id: t.parts[k].name.clone(), fg: t.parts[k].fg.clone(), bg: t.parts[k].bg.clone(), attributes: t.parts[k].attrs, link: t.parts[k].link.clone() }
+}
+
+priv fn TextTree.gather(t: TextTree, k: u64, fg: str, bg: str, attrs: u16, link: str, mut out: Vec<Span>) {
+    let own_fg = if t.parts[k].fg.len() > 0 { t.parts[k].fg.clone() } else { fg.clone() }
+    let own_bg = if t.parts[k].bg.len() > 0 { t.parts[k].bg.clone() } else { bg.clone() }
+    let own_link = if t.parts[k].link.len() > 0 { t.parts[k].link.clone() } else { link.clone() }
+    let own_attrs = attrs | t.parts[k].attrs
+    for c in t.parts[k].children {
+        match c {
+            .Text(text) => out.push(Span { text: text.clone(), fg: own_fg.clone(), bg: own_bg.clone(), attrs: own_attrs, link: own_link.clone() }),
+            .Node(n) => t.gather(n.index.to_u64(), own_fg, own_bg, own_attrs, own_link, mut out),
+        }
+    }
+}
+
+/// The text below `node` as spans, each with the style it ends up with.
+pub fn TextTree.spans(t: TextTree, node: TextNodeId = TEXT_ROOT) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if t.at(node) is .Some(k) { t.gather(k, "", "", 0, "", mut out) }
+    out
+}
+
+/// Changes the tree of a `Text`, which then shows what the tree holds: `ui.edit_text_tree(id) { mut t => ... }`.
+/// `Ui.set_text` and `Ui.set_spans` show something else until the tree changes again.
+@inline
+pub fn Ui.edit_text_tree(mut ui: Ui, id: NodeId, change: (mut TextTree) -> ()) {
+    let tree = ui.lend_text_tree(id)
+    change(mut tree)
+    ui.return_text_tree(id, tree)
+}
+
+/// Takes the tree out of a `Text`, for `return_text_tree` to put back.
+pub fn Ui.lend_text_tree(mut ui: Ui, id: NodeId) -> TextTree {
+    let tree: Option<TextTree> = .None
+    let .Some(i) = ui.slot(id) else { return TextTree.new() }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            tree = std.mem.replace(mut s.tree, Option<TextTree>.None)
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
+    match move tree { .Some(t) => move t, .None => TextTree.new() }
+}
+
+pub fn Ui.return_text_tree(mut ui: Ui, id: NodeId, move tree: TextTree) {
+    let t = move tree
+    let .Some(i) = ui.slot(id) else { return }
+    let changed = t.changed
+    t.changed = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            if changed {
+                let runs = fill_text(mut s, "", t.spans())
+                ui.replace_runs(i, mut s, move runs)
+            }
+            s.tree = .Some(move t)
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
+}

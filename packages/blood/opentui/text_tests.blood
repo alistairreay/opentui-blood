@@ -1,0 +1,150 @@
+namespace opentui
+
+priv fn told(spans: [Span]) -> str {
+    let out = ""
+    for s in spans { out.push("[${s.text}|${s.fg}|${s.bg}|${s.attrs}|${s.link}]") }
+    out
+}
+
+test "style functions nest and add up" {
+    assert told([bold(red("hi"))]) == "[hi|red||1|]"
+    assert told([fg("#123456", bg_blue(italic(underline(5u64))))]) == "[5|#123456|blue|12|]"
+    assert told([green(red("x")), link("https://a.b", dim(true)), bright_cyan("c"), strikethrough(reverse(blink("z")))])
+        == "[x|green||0|][true|||2|https://a.b][c|brightcyan||0|][z|||176|]"
+}
+
+test "a template puts parts in place of its braces" {
+    let line = styled("Hello {}, {}!", [bold("you"), red("now")])
+    assert told(line) == "[Hello |||0|][you|||1|][, |||0|][now|red||0|][!|||0|]" && spans_text(line) == "Hello you, now!"
+    assert spans_text(styled("{}{} {}", [plain("a"), plain("b")])) == "ab {}" && spans_text(styled("a", [plain("b")])) == "ab"
+    let ui = Ui.new(20, 1)
+    let t = ui.text(ui.root(), .{ spans: line })
+    assert ui.capture_char_frame() == "Hello you, now!     \n" && ui.buffer.get(6, 0).attrs == BOLD && ui.plain_text(t) == "Hello you, now!"
+}
+
+test "text nodes take over their parent's style" {
+    let t = TextTree.new()
+    let outer = t.node(.{ id: "outer", fg: "red", attributes: BOLD })
+    let inner = t.text_node("in", .{ bg: "blue", attributes: ITALIC, link: "https://a.b" })
+    let _ = t.add(TEXT_ROOT, outer)
+    let _ = t.add_text(outer, "a")
+    let _ = t.add(outer, inner)
+    let _ = t.add_text(outer, "z")
+    assert told(t.spans()) == "[a|red||1|][in|red|blue|5|https://a.b][z|red||1|]"
+    assert t.find(TEXT_ROOT, "outer") is .Some((n, k)) && n == outer && k == 0
+    assert t.parent(inner) == .Some(outer) && t.child_count(outer) == 3
+    t.set_style(outer, .Some("green"), .None, .Some(0))
+    assert told(t.spans(outer)) == "[a|green||0|][in|green|blue|4|https://a.b][z|green||0|]" && t.style(outer).fg == "green"
+}
+
+test "text nodes can be moved, replaced and taken away" {
+    let t = TextTree.new()
+    let a = t.text_node("a")
+    let b = t.text_node("b")
+    let c = t.text_node("c")
+    let _ = t.add(TEXT_ROOT, a)
+    let _ = t.add(TEXT_ROOT, b)
+    assert t.add(TEXT_ROOT, a) == .Some(1) && spans_text(t.spans()) == "ba"
+    assert t.insert_before(TEXT_ROOT, .Node(c), a) && t.insert_before(TEXT_ROOT, .Text("-"), b) && spans_text(t.spans()) == "-bca"
+    assert !t.insert_before(a, .Text("x"), b)
+    assert t.replace(TEXT_ROOT, .Text("+"), 1) && spans_text(t.spans()) == "-+ca" && t.parent(b) is .None
+    assert t.replace(TEXT_ROOT, .Node(a), 0) && spans_text(t.spans()) == "a+c"
+    // A node cannot hang below itself.
+    assert t.add(a, b) == .Some(1) && t.add(b, a) is .None && t.add(a, TEXT_ROOT) is .None
+    assert t.remove(TEXT_ROOT, a) && !t.remove(TEXT_ROOT, a) && t.remove_at(TEXT_ROOT, 0) && spans_text(t.spans()) == "c"
+    t.drop_node(a)
+    assert t.add(TEXT_ROOT, a) is .None && t.add(TEXT_ROOT, b) is .None
+    let d = t.node_of([t.text_node("d")])
+    assert d != a && t.add(TEXT_ROOT, d) == .Some(1) && spans_text(t.spans()) == "cd"
+    let _ = t.add_spans(TEXT_ROOT, [bold("1"), plain("2")], .Some(1))
+    assert spans_text(t.spans()) == "c12d" && t.children(TEXT_ROOT).len() == 4
+    t.clear(TEXT_ROOT)
+    assert t.spans().len() == 0 && t.parent(d) is .None
+}
+
+test "a text shows its tree" {
+    let ui = Ui.new(12, 2)
+    let id = ui.text(ui.root(), .{ fg: "#00ff00" })
+    let node = TEXT_ROOT
+    ui.edit_text_tree(id) { mut t =>
+        node = t.text_node("red", .{ fg: "#ff0000" })
+        let _ = t.add_text(TEXT_ROOT, "so ")
+        let _ = t.add(TEXT_ROOT, node)
+    }
+    assert ui.capture_char_frame().starts_with("so red ") && ui.buffer.get(0, 0).fg == rgb(0, 255, 0) && ui.buffer.get(3, 0).fg == rgb(255, 0, 0)
+    ui.set_text_style(id, .Some("#0000ff"), .None, .Some(BOLD))
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == rgb(0, 0, 255) && ui.buffer.get(3, 0).fg == rgb(255, 0, 0) && ui.buffer.get(3, 0).attrs == BOLD
+    ui.edit_text_tree(id) { mut t => { let _ = t.remove(TEXT_ROOT, node) } }
+    assert ui.capture_char_frame().starts_with("so     ")
+}
+
+test "a text can change after it was made" {
+    let ui = Ui.new(12, 4)
+    let id = ui.text(ui.root(), .{ content: "one two three\tx", tab_indicator: ">", layout: .{ width: .Cells(8.0), height: .Cells(2.0) } })
+    assert ui.capture_char_frame().starts_with("one two ") && ui.line_info(id).starts == [0, 8]
+    ui.set_wrap_mode(id, .None)
+    assert ui.text_scroll_size(id) == (16, 1) && ui.text_scroll_range(id) == (8, 0)
+    assert ui.set_text_scroll(id, 99, 99) && ui.text_scroll(id) == (8, 0) && ui.capture_char_frame().starts_with("three> x")
+    ui.set_truncate(id, true)
+    assert ui.text_scroll(id) == (0, 0) && ui.capture_char_frame().starts_with("on...> x")
+    ui.set_truncate(id, false)
+    ui.set_tab_width(id, 4)
+    ui.set_text(id, "a\tb")
+    assert ui.capture_char_frame().starts_with("a>   b") && ui.text_length(id) == 6
+    ui.set_tab_indicator(id, "")
+    ui.append_text(id, "!")
+    ui.append_spans(id, [red("?")])
+    ui.set_text_align(id, .Right)
+    assert ui.capture_char_frame().starts_with("a    b!?") && ui.buffer.get(7, 0).fg == rgb(255, 0, 0)
+}
+
+test "a text buffer stands alone" {
+    let b = TextBuffer.new()
+    b.set_text("alpha beta")
+    b.append("\ngamma")
+    assert b.plain_text() == "alpha beta\ngamma" && b.line_count() == 2 && b.length() == 15 && b.byte_size() == 16
+    assert b.text_range(6, 13) == "beta\nga"
+    let v = TextBufferView.new(.Word)
+    assert v.virtual_line_count(b) == 2 && v.measure(b, 6) == (3, 6)
+    v.set_wrap_width(.Some(6))
+    assert v.all_line_info(b).starts == [0, 6, 11]
+    v.set_viewport(0, 1, 6, 2)
+    assert v.line_info(b).starts == [6, 11]
+    let styles = StyleSet.new()
+    let hot = styles.register("hot", .{ fg: "#ff0000" })
+    b.set_styles(styles)
+    b.add_highlight(0, .{ start: 6, end: 8, style_id: hot, tag: 3 })
+    let screen = Buffer.new(8, 3)
+    v.draw(b, mut screen, 1, 0)
+    assert screen.get(1, 0).ch == 'b' && screen.get(1, 0).fg == rgb(255, 0, 0) && screen.get(3, 0).fg == WHITE && screen.get(1, 1).ch == 'g'
+    assert v.select_cells(b, (1, 0), (2, 1)) && v.selected_text(b) == "eta\ngam" && v.selection() == .Some((7, 14))
+    assert v.extend_cells(b, (2, 0)) && v.selected_text(b) == "et"
+    v.set_selection_occupancy(.Boundary)
+    assert v.select_cells(b, (0, 0), (2, 0)) && v.selected_text(b) == "be"
+    v.reset_selection()
+    assert v.selection() is .None
+    assert b.highlight_count() == 1 && b.line_highlights(0).len() == 1
+    b.remove_highlights(3)
+    b.clear()
+    assert b.highlight_count() == 0 && b.plain_text() == "" && b.line_count() == 1
+    b.set_spans([bold("x"), plain("\ty")])
+    b.set_tab_width(4)
+    assert b.length() == 6 && b.tab_width() == 4
+}
+
+test "an editor stands alone" {
+    let e = Editor.new("one\ttwo\nthree", true, 1000)
+    e.set_tab_width(4)
+    e.move_to(0, false)
+    let screen = Buffer.new(12, 2)
+    let styles = StyleSet.new()
+    let hot = styles.register("hot", .{ bg: "#ff0000" })
+    e.add_highlight_range(.{ start: 8, end: 12, style_id: hot })
+    let look = EditorLook { styles, tab_indicator: ">" }
+    assert e.draw(mut screen, Rect { x: 0, y: 0, w: 12, h: 2 }, look) == .Some((0, 0))
+    assert screen.get(3, 0).ch == '>' && screen.get(7, 0).ch == 't' && screen.get(8, 0).bg == rgb(255, 0, 0) && screen.get(1, 1).bg == rgb(255, 0, 0) && screen.get(2, 1).bg != rgb(255, 0, 0)
+    assert e.apply(.SelectRight, 12, .Word) == false && e.selected_text() == "on"
+    assert e.insert("X") && e.value() == "Xe\ttwo\nthree" && e.line_widths() == [9, 5]
+    e.clear_highlights()
+}

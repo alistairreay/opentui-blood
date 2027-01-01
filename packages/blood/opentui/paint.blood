@@ -77,24 +77,6 @@ fn Ui.measure_leaf(mut ui: Ui, i: u64, width: f32, mode: MeasureMode, height: f3
     (w, h)
 }
 
-priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
-    if !s.editor.multiline {
-        let w: i32 = 0
-        for c in s.editor.text { w += edit_width(c) }
-        let p: i32 = 0
-        for c in split_clusters(s.placeholder) { p += cluster_width(c) }
-        return (std.num.max(w + 1, p).to_f64(), 1.0)
-    }
-    let rows = s.editor.rows(most, s.wrap)
-    let widest: i32 = 0
-    for row in rows {
-        let w: i32 = 0
-        for k in row.0..row.1 { w += edit_width(s.editor.text[k]) }
-        widest = std.num.max(widest, w)
-    }
-    ((widest + 1).to_f64(), rows.len().to_f64())
-}
-
 /// Fits scroll offsets and list windows to the sizes layout gave. Returns whether a scrollbar
 /// appeared or vanished, which changes the layout.
 priv fn Ui.settle(mut ui: Ui) -> bool {
@@ -103,26 +85,13 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
         if !ui.nodes[i].alive { continue }
         // Only these have anything to fit, and moving a widget out and back is not free.
         if !(ui.nodes[i].widget is .ScrollBox(_) | .Canvas(_) | .Select(_) | .Tabs(_) | .Editor(_)) { continue }
+        if ui.nodes[i].widget is .ScrollBox(_) {
+            if ui.settle_scroll(i) { relayout = true }
+            continue
+        }
         let rect = ui.nodes[i].rect
         let w = take_widget(mut ui, i)
         ui.nodes[i].widget = match move w {
-            .ScrollBox(state) => {
-                let s = move state
-                let inset_y = (if s.frame.top { 1 } else { 0 }) + (if s.frame.bottom { 1 } else { 0 })
-                s.view_height = std.num.max(rect.h - inset_y, 0)
-                let c = s.content
-                s.content_height = ui.nodes[c].rect.h
-                let most = std.num.max(s.content_height - s.view_height, 0)
-                if s.stuck && s.sticky == StickyStart.Bottom { s.scroll = most }
-                if s.stuck && s.sticky == StickyStart.Top { s.scroll = 0 }
-                s.scroll = std.num.clamp(s.scroll, 0, most)
-                let bar = most > 0
-                if bar != s.bar {
-                    s.bar = bar
-                    relayout = true
-                }
-                Widget.ScrollBox(move s)
-            },
             .Canvas(state) => {
                 let s = move state
                 // A hidden one has no size, and keeps its picture for when it shows again.
@@ -148,14 +117,7 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
             },
             .Editor(state) => {
                 let s = move state
-                let rows = s.editor.rows(rect.w, s.wrap)
-                let (row, col) = s.editor.position(rows)
-                let tall = s.editor.multiline
-                if s.editor.follow { s.editor.scroll_y = follow_cursor(s.editor.scroll_y, row, rect.h, if tall { rows.len().to_i32() } else { 1 }) }
-                s.editor.scroll_y = std.num.clamp(s.editor.scroll_y, 0, std.num.max(rows.len().to_i32() - rect.h, 0))
-                // Wrapped text has nothing to its right.
-                if tall && s.wrap != WrapMode.None { s.editor.scroll_x = 0 }
-                else if s.editor.follow { s.editor.scroll_x = follow_cursor(s.editor.scroll_x, col, rect.w, 1_000_000) }
+                fit_field(mut s, rect)
                 Widget.Editor(move s)
             },
             other => move other,
@@ -165,18 +127,6 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
     relayout
 }
 
-/// The scroll offset that keeps `at` a fifth of the view away from its edges, where `length` allows.
-priv fn follow_cursor(scroll: i32, at: i32, view: i32, length: i32) -> i32 {
-    if view <= 0 { return scroll }
-    let margin = std.num.min(std.num.max(view / 5, 1), (view - 1) / 2)
-    if at < scroll + margin { return std.num.max(at - margin, 0) }
-    if at >= scroll + view - margin { return std.num.min(at + margin - view + 1, std.num.max(length - view, 0)) }
-    scroll
-}
-
-priv fn select_item_rows(s: SelectState) -> i32 {
-    std.num.max(1 + (if s.show_description { 1 } else { 0 }) + s.spacing, 1)
-}
 
 /// Makes the next `render` lay out and paint everything again. Every method that changes the view
 /// does this itself where it has to.
@@ -188,7 +138,10 @@ fn Ui.repaint(mut ui: Ui) { if ui.stale < STALE_PAINT { ui.stale = STALE_PAINT }
 /// Lays out and paints the tree into `ui.buffer`. It redoes only what changed since the last call:
 /// nothing, the rows of some texts, the painting, or layout and painting.
 pub fn Ui.render(mut ui: Ui) {
-    if ui.drag_scrolling() { ui.touch() }
+    if ui.drag_scrolling() {
+        ui.touch()
+        ui.step_scrolls()
+    }
     ui.scroll_drag()
     if ui.hooked.len() > 0 { ui.run_updates() }
     if ui.sched.overdrawn && (ui.stale != STALE_NOTHING || ui.damaged.len() > 0) {
@@ -208,6 +161,35 @@ pub fn Ui.render(mut ui: Ui) {
         ui.buffer.scribbled = false
         return
     }
+    ui.scrolling.frame += 1
+    ui.lay_out()
+    if ui.scroll_news() {
+        ui.stale = STALE_NOTHING
+        ui.tell_scrolls()
+        // What they change still belongs to this frame.
+        ui.lay_out()
+    }
+    ui.finish_scrolls()
+    ui.buffer.clear(ui.background)
+    if ui.unwritten { ui.buffer.clear_unwritten() }
+    ui.buffer.backdrop = Rgba { r: ui.background.r, g: ui.background.g, b: ui.background.b }
+    ui.hits.clear()
+    ui.cursor = .None
+    ui.paint(0, 0, 0)
+    if ui.app_cursor is .Some(_) && ui.focused_editor() is .None { ui.use_cursor_look(.None) }
+    ui.stale = STALE_NOTHING
+    ui.damaged.clear()
+    ui.painted_background = ui.background
+    ui.buffer.scribbled = false
+    ui.unshown_from = 0
+    ui.unshown_to = ui.buffer.height
+    // What these change shows in the next frame.
+    if ui.hooked.len() > 0 { ui.tell_sizes() }
+    if ui.pointer.seen { ui.recheck_hover() }
+}
+
+/// Brings sizes, places and scrolling up to date.
+priv fn Ui.lay_out(mut ui: Ui) {
     let layout = if ui.stale == STALE_LAYOUT {
         true
     } else if ui.stale == STALE_SIZES {
@@ -219,26 +201,11 @@ pub fn Ui.render(mut ui: Ui) {
     ui.resized.clear()
     if layout {
         // Bars, wrapping and gutters change each other's room; a few rounds settle them.
-        for _ in 0..4 {
+        for _ in 0..16 {
             ui.arrange()
             if !ui.settle() { break }
         }
     }
-    ui.buffer.clear(ui.background)
-    if ui.unwritten { ui.buffer.clear_unwritten() }
-    ui.buffer.backdrop = Rgba { r: ui.background.r, g: ui.background.g, b: ui.background.b }
-    ui.hits.clear()
-    ui.cursor = .None
-    ui.paint(0, 0, 0)
-    ui.stale = STALE_NOTHING
-    ui.damaged.clear()
-    ui.painted_background = ui.background
-    ui.buffer.scribbled = false
-    ui.unshown_from = 0
-    ui.unshown_to = ui.buffer.height
-    // What these change shows in the next frame.
-    if ui.hooked.len() > 0 { ui.tell_sizes() }
-    if ui.pointer.seen { ui.recheck_hover() }
 }
 
 /// Repaints rows `from..to`, leaving the rest of the buffer as it is.
@@ -286,24 +253,8 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     }
 
     let clip = ui.nodes[i].layout.overflow != Overflow.Visible
-    let scroll: Option<(Rect, i32, bool, i32)> = match ui.nodes[i].widget {
-        .ScrollBox(s) => {
-            let inner = Rect {
-                x: r.x + (if s.frame.left { 1 } else { 0 }),
-                y: r.y + (if s.frame.top { 1 } else { 0 }),
-                w: r.w - (if s.frame.left { 1 } else { 0 }) - (if s.frame.right { 1 } else { 0 }),
-                h: s.view_height,
-            }
-            .Some((inner, s.scroll, s.bar, s.content_height))
-        },
-        _ => .None,
-    }
-
-    if scroll is .Some((inner, top, bar, content)) {
-        ui.buffer.push_scissor(inner)
-        ui.paint_children(i, shift_x, shift_y - top)
-        ui.buffer.pop_scissor()
-        if bar { ui.paint_scrollbar(Rect { x: inner.x + inner.w - 1, y: inner.y, w: 1, h: inner.h }, top, content) }
+    if ui.nodes[i].widget is .ScrollBox(_) {
+        ui.paint_scrolled(i, r, shift_x, shift_y)
     } else {
         if clip { ui.buffer.push_scissor(r) }
         ui.paint_children(i, shift_x, shift_y)
@@ -313,8 +264,9 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
 }
 
 /// Paints the children of `i` by z-index, ties in the order they were added.
-priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
+fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     let count = ui.nodes[i].children.len()
+    let window = if ui.scrolling.window is .Some(w) && w.content == i { ui.scrolling.window } else { Option<CullWindow>.None }
     let sorted = true
     let last: i32 = -2_147_483_647
     for c in ui.nodes[i].children {
@@ -329,6 +281,7 @@ priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     if sorted {
         for k in 0..count {
             let child = ui.nodes[i].children[k].to_u64()
+            if window is .Some(w) && ui.cull(w, child, dx, dy) { continue }
             ui.paint(child, dx, dy)
         }
         return
@@ -348,13 +301,10 @@ priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
             k -= 1
         }
     }
-    for entry in order { ui.paint(entry.1, dx, dy) }
-}
-
-priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
-    let range = std.num.max(content - r.h, 0)
-    paint_slider(mut ui.buffer, r, Orientation.Vertical, top.to_f64(), 0.0, range.to_f64(), r.h.to_f64(),
-        rgb(0x25, 0x25, 0x27), rgb(0x9a, 0x9e, 0xa3))
+    for entry in order {
+        if window is .Some(w) && ui.cull(w, entry.1, dx, dy) { continue }
+        ui.paint(entry.1, dx, dy)
+    }
 }
 
 fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
@@ -375,14 +325,18 @@ fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
         },
         .Table(state) => {
             let s = move state
-            paint_table(mut ui.buffer, r, mut s, chosen)
+            let colors = ui.highlight_colors(i, 0, 0)
+            paint_table(mut ui.buffer, r, mut s, colors)
             Widget.Table(move s)
         },
         .Editor(state) => {
             let s = move state
             let h = if s.editor.selection() is .Some(_) { Option<Highlight>.Some(ui.highlight_colors(i, 0, 0)) } else { Option<Highlight>.None }
             let cursor = paint_editor(mut ui.buffer, r, s, focused, h)
-            if focused { ui.cursor = cursor }
+            if focused {
+                ui.cursor = cursor
+                if s.look is .Some(_) || ui.app_cursor is .Some(_) { ui.use_cursor_look(s.look) }
+            }
             Widget.Editor(move s)
         },
         .Font(state) => {
@@ -402,10 +356,15 @@ fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
             Widget.FirstDraw(move s)
         },
         other => {
-            ui.paint_other(r, other, focused)
+            ui.paint_other(r, other, focused || ui.lit_within(i))
             move other
         },
     }
+}
+
+/// Whether a box that takes focus has it somewhere inside, which colours its border too.
+priv fn Ui.lit_within(ui: Ui, i: u64) -> bool {
+    ui.nodes[i].focusable && ui.nodes[i].children.len() > 0 && ui.focused is .Some(f) && ui.exists(f) && ui.holds(i, f.index.to_u64())
 }
 
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
@@ -420,7 +379,10 @@ priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
             }
         },
         .Box(s) => paint_box(mut ui.buffer, r, s, focused),
-        .ScrollBox(s) => paint_box(mut ui.buffer, r, s.frame, focused),
+        .ScrollBox(s) => {
+            paint_box(mut ui.buffer, r, s.frame, focused)
+            paint_scroll_fills(mut ui.buffer, r, s)
+        },
         .Select(s) => paint_select(mut ui.buffer, r, s, focused),
         .Tabs(s) => paint_tabs(mut ui.buffer, r, s, focused),
         .Slider(s) => paint_slider(mut ui.buffer, r, s.orientation, s.value, s.min, s.max, s.viewport, s.bg, s.fg),
@@ -614,9 +576,15 @@ priv fn culled(b: Buffer, r: Rect) -> bool {
     r.w <= 0 || r.h <= 0 || Rect.intersect(b.scissor(), r).is_empty()
 }
 
-priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<Highlight>) {
+fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<Highlight>) {
     if culled(b, r) { return }
     s.cache.wrap(s.runs, r.w, s.wrap)
+    paint_laid_text(mut b, r, s, chosen)
+}
+
+/// Text whose lines are already in its cache.
+fn paint_laid_text(mut b: Buffer, r: Rect, s: TextState, chosen: Option<Highlight>) {
+    if culled(b, r) { return }
     b.push_scissor(r)
     for row in s.scroll_y.to_u64()..s.cache.lines.len() {
         let y = r.y + row.to_i32() - s.scroll_y
@@ -627,24 +595,25 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<High
                 let (head, tail) = truncated(s.cache.lines[row], r.w)
                 let kept = text_width(head)
                 // What is left is narrower than the box when a wide character did not fit.
-                let left = r.x + align_offset(s.align, r.w, kept + 3 + text_width(tail))
-                if chosen is .Some(h) {
-                    let start = s.cache.lines[row].offset
-                    let resume = s.cache.lines[row].width - text_width(tail)
+                let left = r.x + align_offset(s.align, r.w, kept + 3 + text_width(tail)) - s.scroll_x
+                let line = s.cache.lines[row]
+                let resume = line.width - text_width(tail)
+                draw_columns(mut b, r, left, y, s, line, 0, kept, chosen)
+                if chosen is .Some(h) && line.offset + kept >= h.start && line.offset + kept < h.end {
                     let dots = h
-                    if start + kept >= h.start && start + kept < h.end { dots.end = start + kept + 3 } else { dots.end = 0 }
-                    let x = left + draw_selected(mut b, left, y, head, s.fg, s.bg, s.attrs, start, h)
-                    x += draw_selected(mut b, x, y, "...", s.fg, s.bg, s.attrs, start + kept, dots)
-                    let _ = draw_selected(mut b, x, y, tail, s.fg, s.bg, s.attrs, start + resume, h)
+                    dots.end = line.offset + kept + 3
+                    let _ = draw_selected(mut b, left + kept, y, "...", s.fg, s.bg, s.attrs, line.offset + kept, dots)
                 } else {
-                    head.push("...")
-                    head.push(tail)
-                    let _ = b.draw_text(left, y, head, s.fg, s.bg, s.attrs)
+                    let _ = b.draw_text(left + kept, y, "...", s.fg, s.bg, s.attrs)
                 }
+                draw_columns(mut b, r, left + kept + 3 - resume, y, s, line, resume, line.width, chosen)
             }
             continue
         }
-        let x = r.x - s.scroll_x + align_offset(s.align, r.w, s.cache.lines[row].width)
+        let aside = align_offset(s.align, r.w, s.cache.lines[row].width)
+        let x = r.x - s.scroll_x + aside
+        // Columns scrolled past are gone, also where lining up leaves room for them.
+        if aside > 0 && s.scroll_x > 0 { b.push_scissor(Rect { x: r.x + aside, y: r.y, w: r.w - aside, h: r.h }) }
         let from = x - s.cache.lines[row].offset
         for piece in s.cache.lines[row].pieces {
             let k = piece.run
@@ -655,7 +624,35 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<High
                 b.draw_text(x, y, piece.text, s.runs[k].fg, s.runs[k].bg, s.runs[k].attrs, 1_000_000, link)
             }
         }
+        if s.tab_indicator.len() > 0 {
+            paint_tab_marks(mut b, r, from + s.cache.lines[row].offset, y, s.cache.lines[row], s.runs, s.tab_width, s.tab_indicator, s.tab_color, chosen)
+        }
+        if aside > 0 && s.scroll_x > 0 { b.pop_scissor() }
     }
+    b.pop_scissor()
+}
+
+/// Draws the columns `from..to` of a line that starts at `x`.
+priv fn draw_columns(mut b: Buffer, r: Rect, x: i32, y: i32, s: TextState, line: Line, from: i32, to: i32, chosen: Option<Highlight>) {
+    let col: i32 = 0
+    for piece in line.pieces {
+        let run = s.runs[piece.run]
+        let link = b.link_slot(run.link)
+        for c in split_clusters(piece.text) {
+            let w = cluster_width(c)
+            if col >= from && col + w <= to {
+                if chosen is .Some(h) {
+                    let _ = draw_selected(mut b, x + col, y, c, run.fg, run.bg, run.attrs, line.offset + col, h, link)
+                } else {
+                    let _ = b.draw_text(x + col, y, c, run.fg, run.bg, run.attrs, 1_000_000, link)
+                }
+            }
+            col += w
+        }
+    }
+    if s.tab_indicator.len() == 0 { return }
+    b.push_scissor(Rect { x: x + from, y: r.y, w: to - from, h: r.h })
+    paint_tab_marks(mut b, r, x, y, line, s.runs, s.tab_width, s.tab_indicator, s.tab_color, chosen)
     b.pop_scissor()
 }
 
@@ -701,111 +698,16 @@ priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState, chosen: Option<High
     b.pop_scissor()
 }
 
-priv fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chosen: Option<Highlight>) -> Option<(i32, i32)> {
-    if r.w <= 0 || r.h <= 0 { return .None }
-    let bg = if focused { s.focused_bg } else { s.bg }
-    let fg = if focused { s.focused_fg } else { s.fg }
-    b.fill_rect(r, bg)
-    b.push_scissor(r)
-    let rows = s.editor.rows(r.w, s.wrap)
-    let (cursor_row, cursor_col) = s.editor.position(rows)
-    if s.editor.text.len() == 0 {
-        let lines = s.placeholder.split("\n")
-        for k in 0..lines.len() {
-            let _ = b.draw_text(r.x, r.y + k.to_i32(), lines[k], s.placeholder_color, TRANSPARENT, 0)
-        }
-    } else {
-        let selection = s.editor.selection()
-        let marked = s.editor.has_marks()
-        for row in s.editor.scroll_y..s.editor.scroll_y + r.h {
-            if row < 0 || row.to_u64() >= rows.len() { break }
-            let (from, to) = rows[row.to_u64()]
-            let x = r.x - s.editor.scroll_x
-            for k in from..to {
-                let c: str = s.editor.text[k].clone()
-                let w = edit_width(c)
-                if x + w > r.x && x < r.x + r.w {
-                    let front = fg
-                    let back = TRANSPARENT
-                    let attrs: u16 = 0
-                    if marked && s.editor.mark_style(k) is .Some(look) {
-                        front = look.0 ?? fg
-                        back = look.1 ?? TRANSPARENT
-                        attrs = look.2
-                    }
-                    if chosen is .Some(h) && selection is .Some((a, z)) && k >= a && k < z {
-                        let swapped = h.colors(front, if back.a == 0 { bg } else { back })
-                        front = swapped.0
-                        back = swapped.1
-                    }
-                    let _ = b.draw_text(x, r.y + row - s.editor.scroll_y, edit_glyphs(c), front, back, attrs)
-                }
-                x += w
-            }
-        }
-    }
-    b.pop_scissor()
-    let cx = r.x + (if !s.editor.multiline || s.wrap == WrapMode.None { cursor_col } else { std.num.min(cursor_col, r.w - 1) }) - s.editor.scroll_x
-    let cy = r.y + cursor_row - s.editor.scroll_y
-    if focused && r.contains(cx, cy) && b.scissor().contains(cx, cy) { .Some((cx, cy)) } else { .None }
-}
-
 /// Text that stops before column `end`.
-priv fn draw_until(mut b: Buffer, x: i32, y: i32, end: i32, text: str, color: Rgba) {
+fn draw_until(mut b: Buffer, x: i32, y: i32, end: i32, text: str, color: Rgba) {
     if end > x { let _ = b.draw_text(x, y, text, color, TRANSPARENT, 0, end - x) }
-}
-
-priv fn paint_select(mut b: Buffer, r: Rect, s: SelectState, focused: bool) {
-    if r.w <= 0 || r.h <= 0 { return }
-    let bg = if focused { s.focused_bg } else { s.bg }
-    let per = select_item_rows(s)
-    let selected_rows = per - s.spacing
-    let visible = std.num.max(r.h / per, 1).to_u64()
-    let n = s.options.len()
-    let scrolls = s.scroll_indicator && n > visible
-    let indicator_y = if scrolls {
-        let percent = s.offset.to_f64() / (n - visible).to_f64()
-        r.y + 1 + (percent * std.num.max(1, r.h - 2).to_f64()).to_i32()
-    } else {
-        -1
-    }
-    b.push_scissor(r)
-    b.fill_rect(r, bg)
-    for k in 0..visible {
-        let index = s.offset + k
-        if index >= n { break }
-        let item_y = r.y + k.to_i32() * per
-        if item_y + per - 1 >= r.y + r.h { break }
-        let chosen = index == s.selected
-        if chosen { b.fill_rect(Rect { x: r.x, y: item_y, w: r.w, h: selected_rows }, s.selected_bg) }
-        let base = if focused { s.focused_fg } else { s.fg }
-        let name_color = if chosen { s.selected_fg } else { base }
-        let text_x = r.x + 1 + (if s.show_indicator { 2 } else { 0 })
-        let label = if s.show_indicator { if chosen { "\u{25b6} " } else { "  " } } else { "" }
-        let end_x = r.x + r.w
-        let stop = if item_y == indicator_y { end_x - 1 } else { end_x }
-        // Without a marker to join on, the name is drawn as it is.
-        if label.len() == 0 {
-            draw_until(mut b, r.x + 1, item_y, stop, s.options[index].name, name_color)
-        } else {
-            let line = "$label${s.options[index].name}"
-            draw_until(mut b, r.x + 1, item_y, stop, line, name_color)
-        }
-        if s.show_description && item_y + 1 < r.y + r.h {
-            let color = if chosen { s.selected_description } else { s.description }
-            draw_until(mut b, text_x, item_y + 1, if item_y + 1 == indicator_y { end_x - 1 } else { end_x }, s.options[index].description, color)
-        }
-    }
-    if scrolls { let _ = b.draw_text(r.x + r.w - 1, indicator_y, "\u{2588}", rgb(0x66, 0x66, 0x66), TRANSPARENT, 0) }
-    b.pop_scissor()
 }
 
 /// `text` cut to `width` columns, ending in an ellipsis when it was cut.
 priv fn fit_ellipsis(text: str, width: i32) -> str {
     if text_width(text) <= width { return text.clone() }
-    if width <= 3 { return take_columns("...", width, false) }
-    let out = take_columns(text, width - 3, false)
-    out.push("...")
+    let out = take_columns(text, width - 1, false)
+    out.push("\u{2026}")
     out
 }
 
@@ -859,7 +761,7 @@ fn slider_thumb(orientation: Orientation, r: Rect, value: f64, min: f64, max: f6
     (start, size)
 }
 
-priv fn paint_slider(mut b: Buffer, r: Rect, orientation: Orientation, value: f64, min: f64, max: f64, viewport: f64, bg: Rgba, fg: Rgba) {
+fn paint_slider(mut b: Buffer, r: Rect, orientation: Orientation, value: f64, min: f64, max: f64, viewport: f64, bg: Rgba, fg: Rgba) {
     if r.w <= 0 || r.h <= 0 { return }
     let (start, size) = slider_thumb(orientation, r, value, min, max, viewport)
     b.fill_rect(r, bg)
@@ -890,144 +792,3 @@ priv fn paint_slider(mut b: Buffer, r: Rect, orientation: Orientation, value: f6
     }
 }
 
-/// `text` uppercased, one scalar at a time.
-priv fn font_text(text: str) -> Vec<u32> {
-    let out: Vec<u32> = []
-    let at: u64 = 0
-    while at < text.len() {
-        let d = std.text.decode_char(text, at)
-        let c: u32 = d.c
-        out.push(if c >= 'a' && c <= 'z' { c - 32 } else { c })
-        at += d.len
-    }
-    out
-}
-
-/// The width of one row of a glyph, with its `<cN>` tags left out.
-priv fn glyph_width(rows: str) -> i32 {
-    let w: i32 = 0
-    let at: u64 = 0
-    while at < rows.len() {
-        let c = rows.byte(at)
-        if c == '\n' { break }
-        if c == '<' && at + 3 < rows.len() && (rows.byte(at + 1) == 'c' || rows.byte(at + 1) == '/') {
-            while at < rows.len() && rows.byte(at) != '>' { at += 1 }
-            at += 1
-            continue
-        }
-        let d = std.text.decode_char(rows, at)
-        at += d.len
-        w += 1
-    }
-    w
-}
-
-/// Where each character of `text` starts in `font`, and where the last one ends.
-fn font_starts(text: str, font: Font) -> Vec<i32> {
-    let chars = font_text(text)
-    let spacing = glyph_width(font_spacing(font))
-    let out: Vec<i32> = [0]
-    let x: i32 = 0
-    for i in 0..chars.len() {
-        let rows = font_glyph(font, chars[i])
-        x += if rows.len() > 0 { glyph_width(rows) } else { std.num.max(glyph_width(font_glyph(font, ' ')), 1) }
-        if i + 1 < chars.len() { x += spacing }
-        out.push(x)
-    }
-    out
-}
-
-/// Draws the text with the selected characters again on top, in the font's own selection colours.
-/// Without any, a selected font looks as it did.
-priv fn paint_font_selection(mut b: Buffer, r: Rect, s: FontState, h: Highlight, bg: Option<Rgba>, fg: Option<Rgba>) {
-    if r.w <= 0 || r.h <= 0 { return }
-    let whole = Rect { x: 0, y: 0, w: r.w, h: r.h }
-    let pixels = Buffer.new(r.w.to_u32(), r.h.to_u32())
-    pixels.backdrop = b.backdrop
-    paint_font(mut pixels, whole, s)
-    let starts = font_starts(s.text, s.font)
-    let from = starts[h.start.to_u64()]
-    let to = starts[h.end.to_u64()]
-    let text = ""
-    let k: i32 = 0
-    for c in s.text.chars() {
-        if k >= h.start && k < h.end { push_scalar(mut text, c) }
-        k += 1
-    }
-    let part = Rect { x: from, y: 0, w: r.w - from, h: r.h }
-    if bg is .Some(color) { pixels.fill_rect(Rect { x: from, y: 0, w: to - from, h: r.h }, color) }
-    let colors: Vec<Rgba> = if fg is .Some(color) { [color] } else { s.colors.clone() }
-    paint_font(mut pixels, part, FontState { text, font: s.font, colors, bg: bg ?? s.bg }, false)
-    paint_canvas(mut b, r, pixels)
-}
-
-/// The columns and rows `text` takes in `font`.
-pub fn measure_font(text: str, font: Font) -> (i32, i32) {
-    let chars = font_text(text)
-    let spacing = glyph_width(font_spacing(font))
-    let x: i32 = 0
-    for i in 0..chars.len() {
-        let rows = font_glyph(font, chars[i])
-        if rows.len() == 0 {
-            let space = glyph_width(font_glyph(font, ' '))
-            x += if space > 0 { space } else { 1 }
-            continue
-        }
-        x += glyph_width(rows)
-        if i + 1 < chars.len() { x += spacing }
-    }
-    (x, font_lines(font))
-}
-
-priv fn paint_font(mut b: Buffer, r: Rect, s: FontState, fill: bool = true) {
-    if r.w <= 0 || r.h <= 0 { return }
-    b.push_scissor(r)
-    if fill { b.fill_rect(r, s.bg) }
-    let chars = font_text(s.text)
-    let spacing = glyph_width(font_spacing(s.font))
-    let x = r.x
-    for i in 0..chars.len() {
-        if x >= r.x + r.w { break }
-        let rows = font_glyph(s.font, chars[i])
-        if rows.len() == 0 {
-            let space = glyph_width(font_glyph(s.font, ' '))
-            x += if space > 0 { space } else { 1 }
-            continue
-        }
-        let at: u64 = 0
-        let cx = x
-        let cy = r.y
-        let color: u64 = 0
-        while at < rows.len() {
-            let c = rows.byte(at)
-            if c == '\n' {
-                cx = x
-                cy += 1
-                color = 0
-                at += 1
-                continue
-            }
-            if c == '<' && at + 3 < rows.len() && rows.byte(at + 1) == 'c' {
-                color = (rows.byte(at + 2) - '1').to_u64()
-                at += 4
-                continue
-            }
-            if c == '<' && at + 4 < rows.len() && rows.byte(at + 1) == '/' && rows.byte(at + 2) == 'c' {
-                color = 0
-                at += 5
-                continue
-            }
-            let d = std.text.decode_char(rows, at)
-            let ch: u32 = d.c
-            at += d.len
-            if ch != ' ' {
-                let fg = if color < s.colors.len() { s.colors[color] } else { s.colors[0] }
-                b.set_cell(cx, cy, Cell { ch, fg, bg: s.bg })
-            }
-            cx += 1
-        }
-        x += glyph_width(rows)
-        if i + 1 < chars.len() { x += spacing }
-    }
-    b.pop_scissor()
-}

@@ -1,0 +1,152 @@
+/// Changing a `Text` after it was made, and asking how it scrolls (`renderables/TextBufferRenderable.ts`).
+namespace opentui
+
+/// What a run has of its own, over the defaults of its text.
+@derive(Copy, Eq)
+struct OwnStyle {
+    fg: bool = false
+    bg: bool = false
+    attrs: u16 = 0
+}
+
+priv fn own_styles(content: str, spans: [Span]) -> Vec<OwnStyle> {
+    let out: Vec<OwnStyle> = []
+    if spans.len() == 0 { return out }
+    if content.len() > 0 { out.push(OwnStyle {}) }
+    for s in spans { out.push(OwnStyle { fg: s.fg.len() > 0, bg: s.bg.len() > 0, attrs: s.attrs }) }
+    out
+}
+
+/// The runs for new content, and a note of what each has of its own.
+fn fill_text(mut s: TextState, content: str, spans: [Span]) -> Vec<Run> {
+    s.own = own_styles(content, spans)
+    text_runs(content, spans, s.fg, s.bg, s.attrs)
+}
+
+/// Gives every run without a style of its own the defaults.
+fn restyle_runs(mut runs: Vec<Run>, own: [OwnStyle], fg: Rgba, bg: Rgba, attrs: u16) {
+    for k in 0..runs.len() {
+        let o = if k < own.len() { own[k] } else { OwnStyle {} }
+        if !o.fg { runs[k].fg = fg }
+        if !o.bg { runs[k].bg = bg }
+        runs[k].attrs = attrs | o.attrs
+    }
+}
+
+@inline
+priv fn Ui.edit_text(mut ui: Ui, id: NodeId, change: (mut TextState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            change(mut s)
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Changes the colours and attributes of a `Text` where its spans have none of their own. An empty colour goes back to
+/// white on nothing.
+pub fn Ui.set_text_style(mut ui: Ui, id: NodeId, fg: Option<str> = .None, bg: Option<str> = .None, attributes: Option<u16> = .None) {
+    ui.repaint()
+    ui.edit_text(id) { mut s =>
+        if fg is .Some(c) { s.fg = color_or(c, WHITE) }
+        if bg is .Some(c) { s.bg = color_or(c, TRANSPARENT) }
+        s.attrs = attributes ?? s.attrs
+        restyle_runs(mut s.runs, s.own, s.fg, s.bg, s.attrs)
+    }
+}
+
+pub fn Ui.set_text_align(mut ui: Ui, id: NodeId, align: TextAlign) {
+    ui.repaint()
+    ui.edit_text(id) { mut s => s.align = align }
+}
+
+/// Cuts lines that are too long with an ellipsis, or not.
+pub fn Ui.set_truncate(mut ui: Ui, id: NodeId, truncate: bool) {
+    ui.repaint()
+    ui.edit_text(id) { mut s =>
+        if truncate && !s.truncate { s.scroll_x = 0 }
+        s.truncate = truncate
+    }
+}
+
+/// Gives the selected part of one node colours of its own. Empty ones go back to the `Ui`'s.
+pub fn Ui.set_node_selection_colors(mut ui: Ui, id: NodeId, bg: str, fg: str) {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].selection_bg = color_opt(bg)
+    ui.nodes[i].selection_fg = color_opt(fg)
+}
+
+/// Adds to the end of a `Text`, in its own style.
+pub fn Ui.append_text(mut ui: Ui, id: NodeId, text: str) { ui.append_spans(id, [Span { text: text.clone() }]) }
+
+/// Adds styled text to the end of a `Text`.
+pub fn Ui.append_spans(mut ui: Ui, id: NodeId, spans: [Span]) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            while s.own.len() < s.runs.len() { s.own.push(OwnStyle {}) }
+            for o in own_styles("", spans) { s.own.push(o) }
+            let runs: Vec<Run> = std.mem.replace(mut s.runs, Vec<Run>.new())
+            for r in text_runs("", spans, s.fg, s.bg, s.attrs) { runs.push(copy_run(r)) }
+            ui.replace_runs(i, mut s, move runs)
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
+}
+
+fn copy_run(r: Run) -> Run { Run { text: r.text.clone(), fg: r.fg, bg: r.bg, attrs: r.attrs, link: r.link.clone() } }
+
+/// What a `Text`, `Code`, `Input` or `Textarea` holds, without styles.
+pub fn Ui.plain_text(ui: Ui, id: NodeId) -> str {
+    let .Some(i) = ui.slot(id) else { return "" }
+    match ui.nodes[i].widget {
+        .Text(s) => runs_text(s.runs),
+        .Code(s) => s.content.clone(),
+        .Editor(s) => s.editor.value(),
+        _ => "",
+    }
+}
+
+fn runs_text(runs: [Run]) -> str {
+    let out = ""
+    for r in runs { out.push(r.text) }
+    out
+}
+
+/// The columns of a text, leaving out its newlines.
+fn runs_columns(runs: [Run], tab: i32) -> i32 {
+    let n: i32 = 0
+    for r in runs { for c in split_clusters(r.text) { if break_kind(c) != BREAK { n += text_cluster_width(c, tab) } } }
+    n
+}
+
+/// The columns of a `Text`'s content, leaving out its newlines.
+pub fn Ui.text_length(ui: Ui, id: NodeId) -> i32 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    match ui.nodes[i].widget {
+        .Text(s) => runs_columns(s.runs, s.tab_width),
+        _ => 0,
+    }
+}
+
+/// The columns of a `Text`'s widest line before wrapping, and its rows.
+pub fn Ui.text_scroll_size(mut ui: Ui, id: NodeId) -> (i32, i32) {
+    let info = ui.line_info(id)
+    (info.widest, info.starts.len().to_i32())
+}
+
+/// The most columns and rows a `Text` can be scrolled by.
+pub fn Ui.text_scroll_range(mut ui: Ui, id: NodeId) -> (i32, i32) {
+    let .Some(i) = ui.slot(id) else { return (0, 0) }
+    let area = content_rect(ui.nodes[i].padding, ui.nodes[i].rect)
+    let (w, h) = ui.text_scroll_size(id)
+    (std.num.max(w - area.w, 0), std.num.max(h - area.h, 0))
+}

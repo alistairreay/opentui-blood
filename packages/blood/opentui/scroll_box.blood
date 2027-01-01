@@ -1,0 +1,1271 @@
+/// Scroll boxes: a viewport over content that may be larger, both ways, with its own scrollbars
+/// (`renderables/ScrollBox.ts`, `ScrollBoxParts.ts` and the scroll state of `scene.zig`).
+namespace opentui
+
+/// The edge a scroll box keeps to as its content grows.
+@derive(Copy, Eq, Show)
+pub enum StickyStart { Off, Top, Bottom, Left, Right }
+
+/// What a distance to scroll counts.
+@derive(Copy, Eq, Show)
+pub enum ScrollUnit { Absolute, Viewport, Content, Step }
+
+/// Where `Ui.scroll_child_into_view` puts the child: as near as it can, or its start or end at the viewport's.
+@derive(Copy, Eq, Show)
+pub enum ScrollAlign { Nearest, Start, End }
+
+/// A position past any end.
+pub const SCROLL_END: i32 = std.i32.MAX
+
+/// How one of a scroll box's bars looks and when it shows.
+pub struct ScrollBarStyle {
+    /// Holds the bar shown or hidden; without it, the bar shows while there is something to scroll.
+    pub visible: Option<bool> = Option<bool>.None
+    pub show_arrows: bool = false
+    pub track_color: str = ""
+    pub thumb_color: str = ""
+    /// Defaults to `arrow_background_color`, or white without one.
+    pub arrow_color: str = ""
+    pub arrow_background_color: str = ""
+    pub arrow_attributes: u16 = 0
+    /// The arrow towards the start and the one towards the end; empty draws triangles.
+    pub start_arrow: str = ""
+    pub end_arrow: str = ""
+    /// Columns of an upright bar, rows of a flat one.
+    pub thickness: i32 = 1
+    /// Blank cells between the content and the bar.
+    pub gap: i32 = 0
+    /// Lays the bar over the content's edge instead of giving it room of its own.
+    pub overlay: bool = false
+    /// What `ScrollUnit.Step` scrolls by.
+    pub scroll_step: f64 = 1.0
+}
+
+/// Functions that run for a scroll box, each with `context` last.
+@derive(Copy)
+pub struct ScrollHooks {
+    pub context: u64 = 0
+    /// The box scrolled: along which axis, and to where. `Event.ScrollChange` tells the app's own handler.
+    pub on_change: Option<fn(mut Ui, NodeId, Orientation, i32, u64) -> ()> = .None
+    /// The content, or the part that shows, has another size.
+    pub on_content_size_change: Option<fn(mut Ui, NodeId, u64) -> ()> = .None
+    pub on_viewport_size_change: Option<fn(mut Ui, NodeId, u64) -> ()> = .None
+}
+
+pub struct ScrollBoxOptions {
+    pub id: str = ""
+    /// The place and size of the box. Its direction, wrapping, alignment, gaps and padding are the content's, unless
+    /// `content_layout` says otherwise.
+    pub layout: Layout = Layout {}
+    pub content_layout: Option<Layout> = Option<Layout>.None
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
+    pub background_color: str = ""
+    pub border: bool = false
+    /// Naming any side draws only the named sides.
+    pub border_top: bool = false
+    pub border_right: bool = false
+    pub border_bottom: bool = false
+    pub border_left: bool = false
+    pub border_style: BorderStyle = BorderStyle.Unset
+    pub border_color: str = ""
+    pub focused_border_color: str = ""
+    pub custom_border_chars: Option<BorderCharacters> = Option<BorderCharacters>.None
+    pub title: str = ""
+    pub title_color: str = ""
+    pub title_alignment: TextAlign = TextAlign.Left
+    pub bottom_title: str = ""
+    pub bottom_title_alignment: TextAlign = TextAlign.Left
+    pub should_fill: bool = true
+    /// Behind the content and a flat bar, behind what shows of the content, and behind the content alone.
+    pub wrapper_background: str = ""
+    pub viewport_background: str = ""
+    pub content_background: str = ""
+    /// Cells between the viewport's edges and the content, which the content scrolls through.
+    pub viewport_padding: Edges = Edges {}
+    /// The directions it scrolls. Along another, the content is at most as big as the viewport.
+    pub scroll_x: bool = false
+    pub scroll_y: bool = true
+    /// Keeps the view at this edge while it is there, as content grows; `sticky_scroll` turns that off and on.
+    pub sticky_start: StickyStart = StickyStart.Off
+    pub sticky_scroll: bool = true
+    /// Both bars, and one of them in place of that.
+    pub scrollbar: ScrollBarStyle = ScrollBarStyle {}
+    pub vertical_scrollbar: Option<ScrollBarStyle> = Option<ScrollBarStyle>.None
+    pub horizontal_scrollbar: Option<ScrollBarStyle> = Option<ScrollBarStyle>.None
+    pub scroll_acceleration: ScrollAcceleration = ScrollAcceleration.Linear
+    /// Leaves out children that are out of view altogether, with their hooks for painting.
+    pub viewport_culling: bool = true
+    pub hooks: ScrollHooks = ScrollHooks {}
+}
+
+/// One bar, with its colours resolved.
+priv struct BarState {
+    visible: Option<bool>
+    arrows: bool
+    track: Rgba
+    thumb: Rgba
+    arrow_fg: Rgba
+    arrow_bg: Rgba
+    arrow_attrs: u16
+    start: str
+    end: str
+    thickness: i32
+    gap: i32
+    overlay: bool
+    step: f64
+}
+
+/// A node to bring into view.
+@derive(Copy)
+priv struct Reveal {
+    node: NodeId
+    align: ScrollAlign
+    inset: i32
+}
+
+/// A node to hold at its place in the viewport: its position less the offset, once it has one.
+@derive(Copy)
+priv struct ScrollAnchor {
+    node: NodeId
+    row: Option<[f64; 2]>
+    token: u64
+}
+
+/// Along arrays of two, 0 is across and 1 is down.
+priv struct ScrollState {
+    frame: BoxState
+    /// The node that holds the children.
+    content: u64
+    axes: [bool; 2] = [false, true]
+    sticky: StickyStart = StickyStart.Off
+    sticky_scroll: bool = true
+    /// Still at the sticky edge, so new content keeps it there.
+    stuck: bool = true
+    culling: bool = true
+    padding: Edges = Edges {}
+    fills: [Rgba; 3] = [TRANSPARENT; 3]
+    bars: Vec<BarState> = []
+    shown: [bool; 2] = [false; 2]
+    /// How often a bar came or went in this frame.
+    toggles: u32 = 0
+    toggle_frame: u64 = 0
+    offset: [i32; 2] = [0; 2]
+    most: [i32; 2] = [0; 2]
+    extent: [i32; 2] = [0; 2]
+    /// Where the viewport is, and the content before scrolling, from the corner of the box.
+    view: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+    origin: [i32; 2] = [0; 2]
+    /// Whether it was ever laid out.
+    solved: bool = false
+    /// Where to be once the next frame is laid out.
+    target: [Option<f64>; 2] = [Option<f64>.None; 2]
+    reveal: Option<Reveal> = Option<Reveal>.None
+    anchor: Option<ScrollAnchor> = Option<ScrollAnchor>.None
+    /// The layout it was last fitted to, by `Scrolling.layouts`.
+    fitted: u64 = 0
+    /// Its entry in `Scrolling.own`, for the functions, which a widget cannot hold.
+    own: u64 = 0
+    /// The offset and sizes the app was last told.
+    told_offset: [i32; 2] = [0; 2]
+    told_extent: [i32; 2] = [0; 2]
+    told_view: [i32; 2] = [0; 2]
+    /// Parts of a row that wheel steps left over.
+    left_over: [f64; 2] = [0.0; 2]
+}
+
+/// What the mouse holds of a scrollbar.
+@derive(Copy)
+priv enum BarHold {
+    /// The thumb, this many half cells from its start, last moved from `at`.
+    Thumb { grab: f64, at: f64 }
+    /// An arrow, which scrolls again at `due`.
+    Arrow { direction: f64, due: u64, repeated: bool }
+}
+
+@derive(Copy)
+priv struct BarPress {
+    node: NodeId
+    axis: u64
+    hold: BarHold
+}
+
+/// A scroll box that scrolls by itself, because a selection is dragged near its edge.
+@derive(Copy)
+priv struct AutoScroll {
+    node: NodeId
+    x: i32
+    y: i32
+    speed: f64
+    /// The selection it follows, by `Selecting.serial`.
+    owner: Option<u64>
+    time: u64
+    parts: [f64; 2] = [0.0; 2]
+}
+
+@derive(Copy)
+priv struct AfterLayout {
+    node: NodeId
+    run: fn(mut Ui, NodeId, u64) -> ()
+    context: u64
+    /// The frame it was asked in.
+    frame: u64
+}
+
+/// The part of a scroll box's content that shows, while its children are painted.
+@derive(Copy)
+priv struct CullWindow {
+    content: u64
+    view: Rect
+    row: bool
+}
+
+/// What one scroll box has of functions.
+priv struct ScrollOwn {
+    node: NodeId
+    hooks: ScrollHooks = ScrollHooks {}
+    accel: Accelerator = Accelerator {}
+}
+
+/// What a `Ui` keeps for its scroll boxes together.
+priv struct Scrolling {
+    frame: u64 = 0
+    /// Counts the layouts that were not the one before over again.
+    layouts: u64 = 0
+    /// The boxes with a place to be after the next layout, and those with news for the app.
+    requested: Vec<u32> = []
+    news: Vec<u32> = []
+    press: Option<BarPress> = Option<BarPress>.None
+    auto: Vec<AutoScroll> = []
+    callbacks: Vec<AfterLayout> = []
+    own: Vec<ScrollOwn> = []
+    window: Option<CullWindow> = Option<CullWindow>.None
+    tokens: u64 = 0
+}
+
+/// A box with fewer children than this does not cull them.
+priv const CULL_CHILDREN_MIN: u64 = 16
+
+priv fn round_to(v: f64) -> f64 { std.f64.floor(v + 0.5) }
+
+priv fn axis_of(o: Orientation) -> u64 { if o == Orientation.Vertical { 1 } else { 0 } }
+
+priv fn orientation_of(axis: u64) -> Orientation { if axis == 1 { .Vertical } else { .Horizontal } }
+
+priv fn bar_state(s: ScrollBarStyle, axis: u64) -> BarState {
+    let back = color_opt(s.arrow_background_color)
+    BarState {
+        visible: s.visible, arrows: s.show_arrows,
+        track: color_or(s.track_color, rgb(0x25, 0x25, 0x27)), thumb: color_or(s.thumb_color, rgb(0x9a, 0x9e, 0xa3)),
+        arrow_fg: color_or(s.arrow_color, back ?? WHITE), arrow_bg: back ?? TRANSPARENT, arrow_attrs: s.arrow_attributes,
+        start: if s.start_arrow.len() > 0 { s.start_arrow.clone() } else if axis == 1 { "▲" } else { "◀" },
+        end: if s.end_arrow.len() > 0 { s.end_arrow.clone() } else if axis == 1 { "▼" } else { "▶" },
+        thickness: std.num.clamp(s.thickness, 1, 255), gap: std.num.clamp(s.gap, 0, 255), overlay: s.overlay, step: s.scroll_step,
+    }
+}
+
+priv fn scroll_frame(o: ScrollBoxOptions) -> BoxState {
+    box_state(BoxOptions {
+        background_color: o.background_color.clone(), border: o.border, border_style: o.border_style,
+        border_top: o.border_top, border_right: o.border_right, border_bottom: o.border_bottom, border_left: o.border_left,
+        border_color: o.border_color.clone(), focused_border_color: o.focused_border_color.clone(),
+        custom_border_chars: o.custom_border_chars.clone(), title: o.title.clone(), title_color: o.title_color.clone(),
+        title_alignment: o.title_alignment, bottom_title: o.bottom_title.clone(), bottom_title_alignment: o.bottom_title_alignment,
+        should_fill: o.should_fill,
+    })
+}
+
+/// The layout of the box and that of its content.
+priv fn scroll_layouts(o: ScrollBoxOptions) -> (Layout, Layout) {
+    let outer = o.layout
+    let content = o.content_layout ?? Layout {
+        flex_direction: outer.flex_direction, flex_wrap: outer.flex_wrap, align_items: outer.align_items, align_content: outer.align_content,
+        justify_content: outer.justify_content, gap: outer.gap, row_gap: outer.row_gap, column_gap: outer.column_gap, layout_mode: outer.layout_mode,
+    }
+    if content.paddings() == (Edges {}) {
+        content.padding = outer.padding
+        content.padding_x = outer.padding_x
+        content.padding_y = outer.padding_y
+        content.padding_top = outer.padding_top
+        content.padding_right = outer.padding_right
+        content.padding_bottom = outer.padding_bottom
+        content.padding_left = outer.padding_left
+    }
+    if content.flex_shrink < 0.0 { content.flex_shrink = 0.0 }
+    if content.align_self == Align.Auto { content.align_self = .FlexStart }
+    if content.min_width == Size.Auto { content.min_width = percent(100.0) }
+    if content.min_height == Size.Auto { content.min_height = percent(100.0) }
+    if content.max_width == Size.Auto && !o.scroll_x { content.max_width = percent(100.0) }
+    if content.max_height == Size.Auto && !o.scroll_y { content.max_height = percent(100.0) }
+    let plain = Layout {}
+    outer.flex_direction = Direction.Row
+    outer.flex_wrap = plain.flex_wrap
+    outer.align_items = Align.Stretch
+    outer.align_content = plain.align_content
+    outer.justify_content = Justify.FlexStart
+    outer.layout_mode = LayoutMode.Flex
+    outer.overflow = Overflow.Hidden
+    outer.padding = 0
+    outer.padding_x = UNSET
+    outer.padding_y = UNSET
+    outer.padding_top = UNSET
+    outer.padding_right = UNSET
+    outer.padding_bottom = UNSET
+    outer.padding_left = UNSET
+    outer.gap = 0
+    outer.row_gap = UNSET
+    outer.column_gap = UNSET
+    (outer, content)
+}
+
+/// Takes over from `o` all that can change later.
+priv fn ScrollState.set(mut s: ScrollState, o: ScrollBoxOptions) {
+    s.frame = scroll_frame(o)
+    s.axes = [o.scroll_x, o.scroll_y]
+    let before = s.follows()
+    s.sticky = o.sticky_start
+    s.sticky_scroll = o.sticky_scroll
+    if s.solved && s.follows() != before { s.restick() }
+    s.culling = o.viewport_culling
+    s.padding = o.viewport_padding
+    s.fills = [color_or(o.wrapper_background, TRANSPARENT), color_or(o.viewport_background, TRANSPARENT), color_or(o.content_background, TRANSPARENT)]
+    s.bars = [bar_state(o.horizontal_scrollbar ?? o.scrollbar, 0), bar_state(o.vertical_scrollbar ?? o.scrollbar, 1)]
+    for k in 0..2u64 { s.show_bar(k) }
+}
+
+/// A scrolling container. Children added to the returned node scroll; give it a height or `flex_grow`.
+pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> NodeId {
+    ui.touch()
+    let (outer, content) = scroll_layouts(options)
+    let id = ui.attach(parent, Node {
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: outer, parent: 0, widget: Widget.Group,
+    })
+    let inner = ui.attach(id, Node { layout: content, parent: 0, widget: Widget.Group })
+    let state = ScrollState { frame: BoxState {}, content: inner.index.to_u64() }
+    state.set(options)
+    state.own = ui.scrolling.own.len()
+    for k in 0..ui.scrolling.own.len() { if !ui.exists(ui.scrolling.own[k].node) { state.own = k } }
+    if state.own == ui.scrolling.own.len() { ui.scrolling.own.push(ScrollOwn { node: id }) }
+    ui.scrolling.own[state.own] = ScrollOwn { node: id, hooks: options.hooks, accel: Accelerator { kind: options.scroll_acceleration } }
+    ui.nodes[id.index.to_u64()].widget = Widget.ScrollBox(move state)
+    id
+}
+
+/// Gives a scroll box new options and keeps its children and where it is scrolled to.
+pub fn Ui.update_scroll_box(mut ui: Ui, id: NodeId, options: ScrollBoxOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .ScrollBox(_)) { return }
+    ui.touch()
+    let (outer, content) = scroll_layouts(options)
+    ui.nodes[i].layout = outer
+    ui.nodes[i].z_index = options.z_index
+    ui.nodes[i].opacity = options.opacity
+    ui.nodes[i].buffered = options.buffered
+    ui.set_focusable(id, options.focusable)
+    ui.set_visible(id, options.visible)
+    ui.set_layout(ui.host_of(id), content)
+    ui.edit_scroll(id) { mut s => s.set(options) }
+    ui.set_scroll_acceleration(id, options.scroll_acceleration)
+    ui.set_scroll_hooks(id, options.hooks)
+}
+
+@inline
+priv fn Ui.edit_scroll(mut ui: Ui, id: NodeId, change: (mut ScrollState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .ScrollBox(state) => {
+            let s = move state
+            change(mut s)
+            Widget.ScrollBox(move s)
+        },
+        other => move other,
+    }
+}
+
+/// The node new children of `id` go under: a scroll box's content, else `id`.
+fn Ui.host_of(ui: Ui, id: NodeId) -> NodeId {
+    let .Some(i) = ui.slot(id) else { return id }
+    if ui.nodes[i].widget is .ScrollBox(s) { return id_of(ui, s.content) }
+    id
+}
+
+/// Where to add the children of a scroll box. `Ui.set_layout` on it lays them out another way.
+pub fn Ui.content_of(ui: Ui, id: NodeId) -> NodeId { ui.host_of(id) }
+
+// ---- Settings ----
+
+/// Turns keeping to an edge on or off, and sets which one.
+pub fn Ui.set_sticky_scroll(mut ui: Ui, id: NodeId, on: bool, start: StickyStart) {
+    ui.repaint()
+    ui.edit_scroll(id) { mut s =>
+        let before = s.follows()
+        s.sticky_scroll = on
+        s.sticky = start
+        if s.follows() != before { s.restick() }
+    }
+}
+
+/// Sets the directions a scroll box scrolls.
+pub fn Ui.set_scroll_axes(mut ui: Ui, id: NodeId, x: bool, y: bool) {
+    let .Some(i) = ui.slot(id) else { return }
+    let .ScrollBox(s) = ui.nodes[i].widget else { return }
+    let inner = s.content
+    ui.touch()
+    ui.nodes[inner].layout.max_width = if x { Size.Auto } else { percent(100.0) }
+    ui.nodes[inner].layout.max_height = if y { Size.Auto } else { percent(100.0) }
+    ui.edit_scroll(id) { mut s => s.axes = [x, y] }
+}
+
+/// Changes how one bar looks.
+pub fn Ui.set_scrollbar(mut ui: Ui, id: NodeId, bar: Orientation, style: ScrollBarStyle) {
+    ui.touch()
+    let axis = axis_of(bar)
+    ui.edit_scroll(id) { mut s =>
+        s.bars[axis] = bar_state(style, axis)
+        s.show_bar(axis)
+    }
+}
+
+/// Holds one bar shown or hidden; `None` lets it follow the content again.
+pub fn Ui.set_scrollbar_visible(mut ui: Ui, id: NodeId, bar: Orientation, visible: Option<bool>) {
+    ui.touch()
+    let axis = axis_of(bar)
+    ui.edit_scroll(id) { mut s =>
+        s.bars[axis].visible = visible
+        s.show_bar(axis)
+    }
+}
+
+pub fn Ui.set_viewport_culling(mut ui: Ui, id: NodeId, on: bool) {
+    ui.repaint()
+    ui.edit_scroll(id) { mut s => s.culling = on }
+}
+
+pub fn Ui.set_viewport_padding(mut ui: Ui, id: NodeId, padding: Edges) {
+    ui.touch()
+    ui.edit_scroll(id) { mut s => s.padding = padding }
+}
+
+pub fn Ui.set_scroll_acceleration(mut ui: Ui, id: NodeId, kind: ScrollAcceleration) {
+    if ui.own_of(id) is .Some(k) { ui.scrolling.own[k].accel = Accelerator { kind } }
+}
+
+pub fn Ui.set_scroll_hooks(mut ui: Ui, id: NodeId, hooks: ScrollHooks) {
+    let .Some(k) = ui.own_of(id) else { return }
+    ui.scrolling.own[k].hooks = hooks
+    ui.edit_scroll(id) { mut s =>
+        s.told_extent = s.extent
+        s.told_view = [s.view.w, s.view.h]
+    }
+}
+
+/// Which entry of `Scrolling.own` is a scroll box's.
+priv fn Ui.own_of(ui: Ui, id: NodeId) -> Option<u64> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .ScrollBox(s) => .Some(s.own),
+        _ => .None,
+    }
+}
+
+// ---- State ----
+
+priv fn Ui.scroll_pair(ui: Ui, id: NodeId, what: (ScrollState) -> [i32; 2]) -> [i32; 2] {
+    let .Some(i) = ui.slot(id) else { return [0, 0] }
+    match ui.nodes[i].widget {
+        .ScrollBox(s) => what(s),
+        _ => [0, 0],
+    }
+}
+
+/// A scroll box's offset from the top, in rows.
+pub fn Ui.scroll_top(ui: Ui, id: NodeId) -> i32 { ui.scroll_pair(id, { s => s.offset })[1] }
+
+/// A scroll box's offset from the left, in columns.
+pub fn Ui.scroll_left(ui: Ui, id: NodeId) -> i32 { ui.scroll_pair(id, { s => s.offset })[0] }
+
+/// The size of a scroll box's content, as the last frame laid it out.
+pub fn Ui.scroll_width(ui: Ui, id: NodeId) -> i32 { ui.scroll_pair(id, { s => s.extent })[0] }
+
+pub fn Ui.scroll_height(ui: Ui, id: NodeId) -> i32 { ui.scroll_pair(id, { s => s.extent })[1] }
+
+/// The furthest that a scroll box scrolls, in columns and rows.
+pub fn Ui.scroll_range(ui: Ui, id: NodeId) -> (i32, i32) {
+    let most = ui.scroll_pair(id, { s => s.most })
+    (most[0], most[1])
+}
+
+/// Where on screen a scroll box shows its content.
+pub fn Ui.viewport_rect(ui: Ui, id: NodeId) -> Rect {
+    let none = Rect { x: 0, y: 0, w: 0, h: 0 }
+    let .Some(i) = ui.slot(id) else { return none }
+    let r = ui.nodes[i].rect
+    match ui.nodes[i].widget {
+        .ScrollBox(s) => Rect { x: r.x + s.view.x, y: r.y + s.view.y, w: s.view.w, h: s.view.h },
+        _ => none,
+    }
+}
+
+/// Where on screen one of a scroll box's bars is, if it shows.
+pub fn Ui.scrollbar_rect(ui: Ui, id: NodeId, bar: Orientation) -> Option<Rect> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let axis = axis_of(bar)
+    match ui.nodes[i].widget {
+        .ScrollBox(s) => if s.shown[axis] { .Some(s.bar_rects(axis, ui.nodes[i].rect).bar) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a scroll box keeps to an edge, and that edge.
+priv fn ScrollState.follows(s: ScrollState) -> StickyStart { if s.sticky_scroll { s.sticky } else { .Off } }
+
+priv fn ScrollState.follow_axis(s: ScrollState) -> Option<u64> {
+    match s.follows() {
+        .Off => .None,
+        .Top | .Bottom => .Some(1),
+        .Left | .Right => .Some(0),
+    }
+}
+
+priv fn ScrollState.follow_edge(s: ScrollState, axis: u64) -> i32 {
+    let f = s.follows()
+    if f == StickyStart.Bottom || f == StickyStart.Right { s.most[axis] } else { 0 }
+}
+
+/// Whether the view is at its sticky edge now. A range of one cell does not count as having left it.
+priv fn ScrollState.restick(mut s: ScrollState) {
+    if s.follow_axis() is .Some(axis) { s.stuck = s.most[axis] <= 1 || s.offset[axis] == s.follow_edge(axis) }
+}
+
+priv fn ScrollState.show_bar(mut s: ScrollState, axis: u64) { s.shown[axis] = s.bars[axis].visible ?? (s.most[axis] > 0) }
+
+priv fn ScrollState.pad(s: ScrollState, axis: u64) -> i32 { if axis == 1 { s.padding.top + s.padding.bottom } else { s.padding.left + s.padding.right } }
+
+priv fn ScrollState.view_size(s: ScrollState, axis: u64) -> i32 { if axis == 1 { s.view.h } else { s.view.w } }
+
+/// The room that the bars that show take from the viewport.
+fn scroll_gutter(s: ScrollState, axis: u64) -> i32 {
+    if s.shown[axis] && !s.bars[axis].overlay { s.bars[axis].gap + s.bars[axis].thickness } else { 0 }
+}
+
+/// Where a request for the next layout is to land: the end, for a place at or past it.
+priv fn ScrollState.target_of(s: ScrollState, axis: u64, position: f64) -> f64 {
+    if position >= SCROLL_END.to_f64() || (position > 0.0 && position >= s.most[axis].to_f64() && s.extent[axis] > 0) {
+        return std.f64.INFINITY
+    }
+    std.num.max(round_to(position), 0.0)
+}
+
+/// Moves to whole cells inside the range, and takes an anchor along.
+priv fn ScrollState.move_to(mut s: ScrollState, to: [Option<f64>; 2]) {
+    let before = s.offset
+    for k in 0..2u64 {
+        let .Some(position) = to[k] else { continue }
+        s.offset[k] = round_to(std.num.clamp(position, 0.0, s.most[k].to_f64())).to_i32()
+        if s.follow_axis() == Option<u64>.Some(k) { s.restick() }
+    }
+    if s.anchor is .Some(a) && a.row is .Some(was) {
+        let row = was
+        for k in 0..2u64 { row[k] += (before[k] - s.offset[k]).to_f64() }
+        s.anchor = .Some(ScrollAnchor { node: a.node, row: .Some(row), token: a.token })
+    }
+}
+
+/// Moves now and, with a target kept, again after the next layout. At the sticky edge that is the edge's to do.
+priv fn ScrollState.aim(mut s: ScrollState, to: [Option<f64>; 2]) {
+    s.move_to(to)
+    let .Some(axis) = s.follow_axis() else { return }
+    let .Some(at) = to[axis] else { return }
+    if !s.stuck || round_to(at) != s.offset[axis].to_f64() { return }
+    s.target[axis] = .None
+    s.reveal = .None
+}
+
+/// Scrolls one axis to `position`, or by it. `again` applies it once more after the next layout.
+priv fn ScrollState.scroll(mut s: ScrollState, axis: u64, position: f64, relative: bool, again: bool) {
+    if std.f64.is_nan(position) { return }
+    if !again { s.target = [Option<f64>.None; 2] }
+    s.reveal = .None
+    if relative && position == 0.0 { return }
+    let pending = s.target[axis] ?? s.offset[axis].to_f64()
+    let base = if pending == std.f64.INFINITY { s.most[axis].to_f64() } else { pending }
+    let to = if relative { base + position } else { position }
+    let all = [Option<f64>.None; 2]
+    all[axis] = .Some(to)
+    if again {
+        s.target[axis] = .Some(s.target_of(axis, to))
+        if s.target[axis] == Option<f64>.Some(std.f64.INFINITY) { s.anchor = .None }
+        s.aim(all)
+    } else {
+        s.move_to(all)
+    }
+}
+
+/// The offsets that bring `bounds` (left, top, width and height among the content) into view.
+priv fn ScrollState.reveal_offsets(s: ScrollState, reveal: Reveal, bounds: [f64; 4]) -> [Option<f64>; 2] {
+    let out = [Option<f64>.None; 2]
+    let inset = reveal.inset.to_f64()
+    for k in 0..2u64 {
+        let start = bounds[k] - inset
+        let end = bounds[k] + bounds[k + 2] + inset - (s.view_size(k) - s.pad(k)).to_f64()
+        out[k] = .Some(match reveal.align {
+            .Start => start,
+            .End => end,
+            .Nearest => {
+                // The least move that shows it; none when it covers the viewport already.
+                let offset = s.offset[k].to_f64()
+                let before = start < offset
+                if before == (end > offset) || end == start { offset } else if before == (end < start) { start } else { end }
+            },
+        })
+    }
+    out
+}
+
+/// Applies `change` to a scroll box, keeps it for the next layout when asked to, and tells of the new offset.
+@inline
+priv fn Ui.scroll_with(mut ui: Ui, id: NodeId, again: bool, change: (mut ScrollState) -> ()) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .ScrollBox(_)) { return }
+    ui.repaint()
+    let before = ui.scroll_pair(id, { s => s.offset })
+    ui.edit_scroll(id) { mut s => change(mut s) }
+    if again { ui.scrolling.requested.push(i.to_u32()) }
+    let after = ui.scroll_pair(id, { s => s.offset })
+    if before == after { return }
+    if ui.is_selecting() {
+        // A selection that is being dragged looks for its text before the next frame places it.
+        ui.shift_rects(ui.host_of(id).index.to_u64(), before[0] - after[0], before[1] - after[1])
+    }
+    ui.tell_offset(i)
+}
+
+priv fn Ui.shift_rects(mut ui: Ui, i: u64, dx: i32, dy: i32) {
+    ui.nodes[i].rect.x += dx
+    ui.nodes[i].rect.y += dy
+    for k in 0..ui.nodes[i].children.len() { ui.shift_rects(ui.nodes[i].children[k].to_u64(), dx, dy) }
+}
+
+/// Scrolls to a row, and a column when given, now and again after the next layout: a place past the end lands once
+/// the content has grown that far, and one at the end stays there.
+pub fn Ui.scroll_to(mut ui: Ui, id: NodeId, top: i32, left: Option<i32> = .None) {
+    ui.scroll_with(id, true) { mut s => s.scroll(1, top.to_f64(), false, true) }
+    if left is .Some(x) { ui.scroll_with(id, true) { mut s => s.scroll(0, x.to_f64(), false, true) } }
+}
+
+/// Scrolls to a row that exists already; `scroll_to` also works for content that is still to come.
+pub fn Ui.set_scroll_top(mut ui: Ui, id: NodeId, top: i32) {
+    ui.scroll_with(id, false) { mut s => s.scroll(1, top.to_f64(), false, false) }
+}
+
+pub fn Ui.set_scroll_left(mut ui: Ui, id: NodeId, left: i32) {
+    ui.scroll_with(id, false) { mut s => s.scroll(0, left.to_f64(), false, false) }
+}
+
+/// Scrolls by rows and columns.
+pub fn Ui.scroll_by(mut ui: Ui, id: NodeId, rows: i32, columns: i32 = 0) { ui.scroll_by_unit(id, rows.to_f64(), .Absolute, columns.to_f64()) }
+
+/// Scrolls down by `down` and right by `across` cells, viewports, contents or steps.
+pub fn Ui.scroll_by_unit(mut ui: Ui, id: NodeId, down: f64, unit: ScrollUnit, across: f64 = 0.0) {
+    if down != 0.0 { ui.scroll_with(id, true) { mut s => s.scroll(1, down * s.unit_size(1, unit), true, true) } }
+    if across != 0.0 { ui.scroll_with(id, true) { mut s => s.scroll(0, across * s.unit_size(0, unit), true, true) } }
+}
+
+priv fn ScrollState.unit_size(s: ScrollState, axis: u64, unit: ScrollUnit) -> f64 {
+    match unit {
+        .Absolute => 1.0,
+        .Viewport => s.view_size(axis).to_f64(),
+        .Content => s.extent[axis].to_f64(),
+        .Step => s.bars[axis].step,
+    }
+}
+
+/// Scrolls a node inside a scroll box into view, now and again after the next layout. `inset` cells stay free
+/// between it and the viewport's edge. Returns whether the box holds the node.
+pub fn Ui.scroll_child_into_view(mut ui: Ui, id: NodeId, child: NodeId, align: ScrollAlign = .Nearest, inset: i32 = 0) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let .Some(c) = ui.slot(child) else { return false }
+    if !(ui.nodes[i].widget is .ScrollBox(_)) || i == c || !ui.holds(i, c) { return false }
+    let reveal = Reveal { node: child, align, inset }
+    let bounds = ui.content_bounds(i, c)
+    ui.scroll_with(id, true) { mut s =>
+        s.target = [Option<f64>.None; 2]
+        s.reveal = .Some(reveal)
+        if bounds is .Some(b) { s.aim(s.reveal_offsets(reveal, b)) }
+    }
+    true
+}
+
+/// Keeps a node inside a scroll box at its place in the viewport while the layout around it changes, over the sticky
+/// edge too. A scroll moves the place it keeps; one to the end, or a later anchor, ends it. Returns what
+/// `release_anchor` takes.
+pub fn Ui.anchor(mut ui: Ui, id: NodeId, node: NodeId) -> u64 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    let .Some(c) = ui.slot(node) else { return 0 }
+    if i == c || !ui.holds(i, c) { return 0 }
+    let bounds = ui.content_bounds(i, c)
+    ui.scrolling.tokens += 1
+    let token = ui.scrolling.tokens
+    ui.edit_scroll(id) { mut s =>
+        let row = if bounds is .Some(b) { Option<[f64; 2]>.Some([b[0] - s.offset[0].to_f64(), b[1] - s.offset[1].to_f64()]) } else { Option<[f64; 2]>.None }
+        s.anchor = .Some(ScrollAnchor { node, row, token })
+    }
+    token
+}
+
+/// Lets go of an anchor, unless a later one took its place.
+pub fn Ui.release_anchor(mut ui: Ui, id: NodeId, token: u64) {
+    ui.edit_scroll(id) { mut s => if s.anchor is .Some(a) && a.token == token { s.anchor = .None } }
+}
+
+/// Runs a function once in the next frame, after its layout and before it is painted: sizes are up to date in it, and
+/// a scroll it makes shows in that frame. It waits while the box is hidden, and goes with the box.
+pub fn Ui.after_layout(mut ui: Ui, id: NodeId, run: fn(mut Ui, NodeId, u64) -> (), context: u64 = 0) {
+    if !ui.exists(id) { return }
+    ui.repaint()
+    ui.scrolling.callbacks.push(AfterLayout { node: id, run, context, frame: ui.scrolling.frame })
+}
+
+// ---- Layout ----
+
+/// Where `c` is among the content of scroll box `i`, from the last layout; `None` before its first one.
+priv fn Ui.content_bounds(mut ui: Ui, i: u64, c: u64) -> Option<[f64; 4]> {
+    if !ui.was_laid(c) { return .None }
+    let r = ui.nodes[c].laid
+    let x = r.x
+    let y = r.y
+    let at = ui.nodes[c].parent
+    while at != NO_NODE {
+        let k = at.to_u64()
+        at = ui.nodes[k].parent
+        if at == i.to_u32() {
+            let inner = ui.nodes[k].laid
+            return .Some([(x - inner.x).to_f64(), (y - inner.y).to_f64(), r.w.to_f64(), r.h.to_f64()])
+        }
+        if ui.nodes[k].widget is .ScrollBox(_) {
+            // Inside another scroll box, which has to be worked out first.
+            let _ = ui.settle_scroll(k)
+            let o = ui.scroll_pair(id_of(ui, k), { s => s.offset })
+            x -= o[0]
+            y -= o[1]
+        }
+    }
+    .None
+}
+
+/// Where a node that a request named is now, if the scroll box still holds it.
+priv fn Ui.held_bounds(mut ui: Ui, i: u64, node: NodeId) -> Option<[f64; 4]> {
+    let .Some(c) = ui.slot(node) else { return .None }
+    if !ui.holds(i, c) { return .None }
+    ui.content_bounds(i, c)
+}
+
+/// Fits a scroll box to its new layout: follows its anchor, request or sticky edge, stays in range and shows or hides
+/// its bars. Returns whether that changes the layout.
+fn Ui.settle_scroll(mut ui: Ui, i: u64) -> bool {
+    let .Some(view) = ui.viewport_box(i) else { return false }
+    let .ScrollBox(was) = ui.nodes[i].widget else { return false }
+    if was.fitted == ui.scrolling.layouts { return false }
+    let anchor = was.anchor
+    let reveal = was.reveal
+    let inner = ui.nodes[was.content].laid
+    let box = ui.nodes[i].laid
+    let held = if anchor is .Some(a) { ui.held_bounds(i, a.node) } else { Option<[f64; 4]>.None }
+    let anchored = anchor is .Some(a) && ui.slot(a.node) is .Some(c) && ui.holds(i, c)
+    let shown = if reveal is .Some(r) { ui.held_bounds(i, r.node) } else { Option<[f64; 4]>.None }
+    let frame = ui.scrolling.frame
+    let layouts = ui.scrolling.layouts
+    let relayout = false
+    let news = false
+    ui.edit_scroll(id_of(ui, i)) { mut s =>
+        s.fitted = layouts
+        let before = (s.most, s.extent, s.view)
+        let gutters = [scroll_gutter(s, 0), scroll_gutter(s, 1)]
+        s.solved = true
+        s.view = view
+        s.origin = [inner.x - box.x, inner.y - box.y]
+        s.extent = [inner.w, inner.h]
+        for k in 0..2u64 { s.most[k] = if s.axes[k] { std.num.max(s.extent[k] - (s.view_size(k) - s.pad(k)), 0) } else { 0 } }
+        // It moves only when the range did, so that a reader who scrolled a little stays there.
+        let moved = before != (s.most, s.extent, s.view)
+        let place = [s.offset[0].to_f64(), s.offset[1].to_f64()]
+        let aimed = false
+        let follow = s.follow_axis()
+        if held is .Some(b) && s.anchor is .Some(a) {
+            let row = a.row ?? [b[0] - place[0], b[1] - place[1]]
+            s.anchor = .Some(ScrollAnchor { node: a.node, row: .Some(row), token: a.token })
+            place = [b[0] - row[0], b[1] - row[1]]
+            aimed = true
+        } else {
+            if !anchored { s.anchor = .None }
+            if s.reveal is .Some(r) {
+                aimed = true
+                if shown is .Some(b) {
+                    let to = s.reveal_offsets(r, b)
+                    for k in 0..2u64 { place[k] = to[k] ?? place[k] }
+                }
+            }
+            for k in 0..2u64 { place[k] = s.target[k] ?? place[k] }
+            if follow is .Some(axis) && s.target[axis] is .Some(_) { aimed = true }
+        }
+        for k in 0..2u64 { s.offset[k] = round_to(std.num.clamp(place[k], 0.0, s.most[k].to_f64())).to_i32() }
+        if follow is .Some(axis) {
+            if aimed { s.restick() } else if s.stuck && moved { s.offset[axis] = s.follow_edge(axis) }
+        }
+        if s.toggle_frame != frame {
+            s.toggle_frame = frame
+            s.toggles = 0
+        }
+        for k in 0..2u64 {
+            let wanted = s.bars[k].visible ?? (s.most[k] > 0)
+            // After two changes a bar may still come but not go, or wrapping text could go on for ever.
+            if wanted == s.shown[k] || (s.toggles >= 2 && !wanted) { continue }
+            s.shown[k] = wanted
+            s.toggles += 1
+        }
+        relayout = gutters != [scroll_gutter(s, 0), scroll_gutter(s, 1)]
+        news = s.offset != s.told_offset || s.extent != s.told_extent || s.told_view != [view.w, view.h]
+    }
+    if news && !ui.scrolling.news.contains(i.to_u32()) { ui.scrolling.news.push(i.to_u32()) }
+    relayout
+}
+
+/// Tells the app where a scroll box is scrolled to, if it does not know.
+priv fn Ui.tell_offset(mut ui: Ui, i: u64) {
+    let id = id_of(ui, i)
+    for axis in [1u64, 0] {
+        let .Some(now) = ui.slot(id) else { return }
+        let .ScrollBox(s) = ui.nodes[now].widget else { return }
+        if s.offset[axis] == s.told_offset[axis] { continue }
+        let position = s.offset[axis]
+        let hooks = ui.scrolling.own[s.own].hooks
+        ui.edit_scroll(id) { mut s => s.told_offset[axis] = position }
+        ui.events.push(Event.ScrollChange { node: id, axis: orientation_of(axis), position })
+        if hooks.on_change is .Some(f) { f(mut ui, id, orientation_of(axis), position, hooks.context) }
+    }
+}
+
+/// Whether scroll boxes have something to tell between layout and painting.
+fn Ui.scroll_news(ui: Ui) -> bool { ui.scrolling.news.len() > 0 || ui.scrolling.callbacks.len() > 0 }
+
+/// Tells of offsets and sizes that the layout changed, and runs what waited for it.
+fn Ui.tell_scrolls(mut ui: Ui) {
+    for slot in std.mem.replace(mut ui.scrolling.news, []) {
+        let i = slot.to_u64()
+        if !ui.nodes[i].alive || !(ui.nodes[i].widget is .ScrollBox(_)) { continue }
+        let id = id_of(ui, i)
+        ui.tell_offset(i)
+        if !ui.exists(id) { continue }
+        let .ScrollBox(s) = ui.nodes[i].widget else { continue }
+        let hooks = ui.scrolling.own[s.own].hooks
+        let extent = s.extent != s.told_extent
+        let view = s.told_view != [s.view.w, s.view.h]
+        ui.edit_scroll(id) { mut s =>
+            s.told_extent = s.extent
+            s.told_view = [s.view.w, s.view.h]
+        }
+        if view && hooks.on_viewport_size_change is .Some(f) { f(mut ui, id, hooks.context) }
+        if extent && ui.exists(id) && hooks.on_content_size_change is .Some(f) { f(mut ui, id, hooks.context) }
+    }
+    if ui.scrolling.callbacks.len() == 0 { return }
+    let waiting: Vec<AfterLayout> = []
+    let due: Vec<AfterLayout> = []
+    for c in ui.scrolling.callbacks {
+        if !ui.exists(c.node) { continue }
+        if c.frame < ui.scrolling.frame && ui.was_laid(c.node.index.to_u64()) { due.push(c) } else { waiting.push(c) }
+    }
+    ui.scrolling.callbacks = waiting
+    for c in due { if ui.exists(c.node) { (c.run)(mut ui, c.node, c.context) } }
+}
+
+/// Ends a frame: what was asked for it has been done.
+fn Ui.finish_scrolls(mut ui: Ui) {
+    if ui.scrolling.requested.len() == 0 { return }
+    for slot in std.mem.replace(mut ui.scrolling.requested, []) {
+        let i = slot.to_u64()
+        if !ui.nodes[i].alive { continue }
+        ui.edit_scroll(id_of(ui, i)) { mut s =>
+            s.target = [Option<f64>.None; 2]
+            s.reveal = .None
+        }
+    }
+}
+
+// ---- Painting ----
+
+@derive(Copy)
+priv struct BarRects {
+    bar: Rect
+    track: Rect
+    start: Rect
+    end: Rect
+}
+
+/// Where a bar, its track and its arrows are, for a box at `r`.
+priv fn ScrollState.bar_rects(s: ScrollState, axis: u64, r: Rect) -> BarRects {
+    let left = if s.frame.left { 1 } else { 0 }
+    let top = if s.frame.top { 1 } else { 0 }
+    let bar = Rect {
+        x: r.x + left, y: r.y + top,
+        w: std.num.max(r.w - left - (if s.frame.right { 1 } else { 0 }), 0), h: std.num.max(r.h - top - (if s.frame.bottom { 1 } else { 0 }), 0),
+    }
+    let thick = s.bars[axis].thickness
+    if axis == 1 {
+        bar.x += std.num.max(bar.w - thick, 0)
+        bar.w = std.num.min(bar.w, thick)
+    } else {
+        bar.w = std.num.max(bar.w - scroll_gutter(s, 1), 0)
+        bar.y += std.num.max(bar.h - thick, 0)
+        bar.h = std.num.min(bar.h, thick)
+    }
+    let none = Rect { x: 0, y: 0, w: 0, h: 0 }
+    let out = BarRects { bar, track: bar, start: none, end: none }
+    if !s.bars[axis].arrows || bar.is_empty() { return out }
+    let length = if axis == 1 { bar.h } else { bar.w }
+    let ends = std.num.min(length, 2)
+    out.start = if axis == 1 { Rect { x: bar.x + (bar.w - 1) / 2, y: bar.y, w: 1, h: 1 } } else { Rect { x: bar.x, y: bar.y + (bar.h - 1) / 2, w: 1, h: 1 } }
+    out.end = out.start
+    if axis == 1 {
+        out.end.y += length - 1
+        out.track.y += std.num.min(ends, 1)
+        out.track.h -= ends
+    } else {
+        out.end.x += length - 1
+        out.track.x += std.num.min(ends, 1)
+        out.track.w -= ends
+    }
+    out
+}
+
+/// The backgrounds of a scroll box's parts, for a box at `r`.
+fn paint_scroll_fills(mut b: Buffer, r: Rect, s: ScrollState) {
+    if s.fills[0].a == 0 && s.fills[1].a == 0 && s.fills[2].a == 0 { return }
+    let view = Rect { x: r.x + s.view.x, y: r.y + s.view.y, w: s.view.w, h: s.view.h }
+    let columns = s.bar_rects(0, r).bar
+    let rows = s.bar_rects(1, r).bar
+    let content = Rect { x: r.x + s.origin[0] - s.offset[0], y: r.y + s.origin[1] - s.offset[1], w: s.extent[0], h: s.extent[1] }
+    if s.fills[0].a > 0 { b.fill_rect(Rect { x: columns.x, y: rows.y, w: columns.w, h: rows.h }, s.fills[0]) }
+    if s.fills[1].a > 0 { b.fill_rect(view, s.fills[1]) }
+    if s.fills[2].a > 0 { b.fill_rect(Rect.intersect(view, content), s.fills[2]) }
+}
+
+/// The bars of a scroll box at `r`, over its children.
+priv fn paint_scroll_bars(mut b: Buffer, r: Rect, s: ScrollState) {
+    for axis in 0..2u64 {
+        if !s.shown[axis] { continue }
+        let at = s.bar_rects(axis, r)
+        paint_slider(mut b, at.track, orientation_of(axis), s.offset[axis].to_f64(), 0.0, s.most[axis].to_f64(),
+            std.num.max(s.view_size(axis) - s.pad(axis), 1).to_f64(), s.bars[axis].track, s.bars[axis].thumb)
+        if !s.bars[axis].arrows { continue }
+        if !at.start.is_empty() { let _ = b.draw_text(at.start.x, at.start.y, s.bars[axis].start, s.bars[axis].arrow_fg, s.bars[axis].arrow_bg, s.bars[axis].arrow_attrs) }
+        if !at.end.is_empty() { let _ = b.draw_text(at.end.x, at.end.y, s.bars[axis].end, s.bars[axis].arrow_fg, s.bars[axis].arrow_bg, s.bars[axis].arrow_attrs) }
+    }
+}
+
+/// Paints the children of scroll box `i` at `r`, cut to the viewport, and its bars.
+fn Ui.paint_scrolled(mut ui: Ui, i: u64, r: Rect, dx: i32, dy: i32) {
+    let .ScrollBox(s) = ui.nodes[i].widget else { return }
+    let view = Rect { x: r.x + s.view.x, y: r.y + s.view.y, w: s.view.w, h: s.view.h }
+    let left = s.offset[0]
+    let top = s.offset[1]
+    let content = s.content
+    let bars = s.shown[0] || s.shown[1]
+    let outer = ui.scrolling.window
+    let direction = ui.nodes[content].layout.flex_direction
+    ui.scrolling.window = if s.culling && (ui.nodes[content].children.len() >= CULL_CHILDREN_MIN || view.is_empty()) {
+        let row = (direction == Direction.Row || direction == Direction.RowReverse) && ui.nodes[content].layout.layout_mode != LayoutMode.List
+        .Some(CullWindow { content, view, row })
+    } else {
+        .None
+    }
+    ui.buffer.push_scissor(view)
+    ui.paint_children(i, dx - left, dy - top)
+    ui.buffer.pop_scissor()
+    ui.scrolling.window = outer
+    if !bars { return }
+    let .ScrollBox(s) = ui.nodes[i].widget else { return }
+    paint_scroll_bars(mut ui.buffer, r, s)
+    if ui.repairing { return }
+    let clipped = ui.buffer.scissor()
+    for axis in 0..2u64 {
+        if !s.shown[axis] { continue }
+        let hit = Rect.intersect(clipped, s.bar_rects(axis, r).bar)
+        if !hit.is_empty() { ui.hits.push(Hit { rect: hit, node: i.to_u32() }) }
+    }
+}
+
+/// Whether child `i` of the content being painted is out of view. It then only learns its new place.
+fn Ui.cull(mut ui: Ui, w: CullWindow, i: u64, dx: i32, dy: i32) -> bool {
+    let r = ui.nodes[i].laid
+    r.x += dx + ui.nodes[i].translate_x
+    r.y += dy + ui.nodes[i].translate_y
+    let wide = std.num.max(r.w, 1)
+    let high = std.num.max(r.h, 1)
+    let v = w.view
+    let seen = if v.is_empty() {
+        false
+    } else if w.row {
+        r.x < v.x + v.w && r.x + wide > v.x && r.y <= v.y + v.h && r.y + high >= v.y
+    } else {
+        r.y < v.y + v.h && r.y + high > v.y && r.x <= v.x + v.w && r.x + wide >= v.x
+    }
+    if seen { return false }
+    if ui.nodes[i].visible && ui.nodes[i].rect != r { ui.place(i, dx, dy) }
+    true
+}
+
+/// Gives a node and those under it their places on screen without painting them.
+priv fn Ui.place(mut ui: Ui, i: u64, dx: i32, dy: i32) {
+    if !ui.nodes[i].visible { return }
+    let x = dx + ui.nodes[i].translate_x
+    let y = dy + ui.nodes[i].translate_y
+    let r = ui.nodes[i].laid
+    ui.nodes[i].rect = Rect { x: r.x + x, y: r.y + y, w: r.w, h: r.h }
+    if ui.nodes[i].widget is .ScrollBox(s) {
+        x -= s.offset[0]
+        y -= s.offset[1]
+    }
+    for k in 0..ui.nodes[i].children.len() { ui.place(ui.nodes[i].children[k].to_u64(), x, y) }
+}
+
+// ---- Input ----
+
+/// A key for the focused scroll box. Returns whether it is one it uses.
+fn ScrollState.key(mut s: ScrollState, name: str) -> bool {
+    let (axis, delta, unit): (u64, f64, ScrollUnit) = match name {
+        "up" | "k" => (1, -0.2, .Viewport),
+        "down" | "j" => (1, 0.2, .Viewport),
+        "left" | "h" => (0, -0.2, .Viewport),
+        "right" | "l" => (0, 0.2, .Viewport),
+        "pageup" => (1, -0.5, .Viewport),
+        "pagedown" => (1, 0.5, .Viewport),
+        "home" => (1, -1.0, .Content),
+        "end" => (1, 1.0, .Content),
+        _ => return false,
+    }
+    s.scroll(axis, delta * s.unit_size(axis, unit), true, true)
+    s.left_over = [0.0; 2]
+    true
+}
+
+/// A key for the focused scroll box `id`.
+fn Ui.scroll_key(mut ui: Ui, id: NodeId, name: str) -> bool {
+    let used = false
+    ui.scroll_with(id, true) { mut s => used = s.key(name) }
+    if used && ui.own_of(id) is .Some(k) { ui.scrolling.own[k].accel.reset() }
+    used
+}
+
+/// One wheel step on scroll box `i`. Returns whether it can move that way.
+fn Ui.wheel_scroll_box(mut ui: Ui, i: u64, dx: i32, dy: i32) -> bool {
+    let .ScrollBox(s) = ui.nodes[i].widget else { return false }
+    let axis: u64 = if dy != 0 { 1 } else { 0 }
+    let sign: f64 = if dx + dy < 0 { -1.0 } else { 1.0 }
+    let from = s.offset[axis]
+    if (if sign < 0.0 { from <= 0 } else { from >= s.most[axis] }) { return false }
+    let now = ui.now_ms()
+    let own = s.own
+    let rows = ui.scrolling.own[own].accel.tick(now)
+    ui.scroll_with(id_of(ui, i), false) { mut s =>
+        let rest = s.left_over[axis]
+        if rest * sign < 0.0 { rest = 0.0 }
+        rest += sign * rows
+        let step = rest.to_i32()
+        if step != 0 { s.scroll(axis, (from + step).to_f64(), false, false) }
+        // What an edge cut off is not kept.
+        s.left_over[axis] = if s.offset[axis] - from == step { rest - step.to_f64() } else { 0.0 }
+    }
+    true
+}
+
+/// A scroll box's share of a mouse event on it or in it: its bars, and scrolling while text is selected.
+fn Ui.scroll_mouse(mut ui: Ui, i: u64, mut event: MouseEvent) {
+    let id = id_of(ui, i)
+    if ui.scroll_bar_mouse(i, mut event) { return }
+    if event.kind == MouseKind.Drag && event.is_dragging {
+        ui.update_auto_scroll(id, event.x, event.y)
+    } else if event.kind == MouseKind.Release {
+        ui.stop_auto_scroll(id)
+    }
+}
+
+priv fn Ui.scroll_bar_mouse(mut ui: Ui, i: u64, mut event: MouseEvent) -> bool {
+    let id = id_of(ui, i)
+    if ui.scrolling.press is .Some(p) && p.node == id
+        && (event.kind == MouseKind.Drag || event.kind == MouseKind.Release || event.kind == MouseKind.DragEnd) {
+        if event.kind != MouseKind.DragEnd { ui.drag_thumb(i, event.x, event.y) }
+        if event.kind == MouseKind.Release { ui.scrolling.press = .None }
+        event.stop_propagation()
+        return true
+    }
+    if event.kind != MouseKind.Press || event.button != 0 || event.target != id { return false }
+    for axis in [1u64, 0] {
+        let .ScrollBox(s) = ui.nodes[i].widget else { return false }
+        if !s.shown[axis] { continue }
+        let at = s.bar_rects(axis, ui.nodes[i].rect)
+        let direction: f64 = if at.start.contains(event.x, event.y) { -1.0 } else if at.end.contains(event.x, event.y) { 1.0 } else { 0.0 }
+        if direction == 0.0 && !at.track.contains(event.x, event.y) { continue }
+        event.stop_propagation()
+        event.prevent_default()
+        if direction == 0.0 {
+            ui.press_track(i, axis, event.x, event.y)
+            return true
+        }
+        ui.scrolling.press = .Some(BarPress { node: id, axis, hold: .Arrow { direction, due: ui.now_ms() + 500, repeated: false } })
+        ui.scroll_arrow(id, axis, direction * 0.5)
+        return true
+    }
+    false
+}
+
+priv fn Ui.scroll_arrow(mut ui: Ui, id: NodeId, axis: u64, amount: f64) {
+    ui.scroll_with(id, true) { mut s => s.scroll(axis, amount * s.unit_size(axis, .Viewport), true, true) }
+}
+
+/// The pointer along a bar's track, the track's length and the thumb's start and size, in half cells.
+priv fn ScrollState.thumb_pointer(s: ScrollState, r: Rect, axis: u64, x: i32, y: i32) -> (f64, f64, f64, f64) {
+    let track = s.bar_rects(axis, r).track
+    let length = if axis == 1 { track.h } else { track.w }
+    let along = std.num.clamp(if axis == 1 { y - track.y } else { x - track.x }, 0, std.num.max(length, 0))
+    let (start, size) = slider_thumb(orientation_of(axis), track, s.offset[axis].to_f64(), 0.0, s.most[axis].to_f64(), std.num.max(s.view_size(axis) - s.pad(axis), 1).to_f64())
+    (along.to_f64() * 2.0, length.to_f64() * 2.0, start, size)
+}
+
+/// Holds the thumb, after moving it to the pointer when the press was beside it.
+priv fn Ui.press_track(mut ui: Ui, i: u64, axis: u64, x: i32, y: i32) {
+    let id = id_of(ui, i)
+    let r = ui.nodes[i].rect
+    let .ScrollBox(s) = ui.nodes[i].widget else { return }
+    let (at, length, start, size) = s.thumb_pointer(r, axis, x, y)
+    let most = s.most[axis].to_f64()
+    if at < std.f64.floor(start / 2.0) * 2.0 || at >= std.f64.ceil((start + size) / 2.0) * 2.0 {
+        ui.scroll_with(id, false) { mut s => s.scroll(axis, if length == 0.0 { 0.0 } else { at / length * most }, false, false) }
+    }
+    let .Some(k) = ui.slot(id) else { return }
+    let .ScrollBox(s) = ui.nodes[k].widget else { return }
+    let (at, length, _, size) = s.thumb_pointer(r, axis, x, y)
+    // From the start the offset stands for, not the painted one, which is rounded.
+    let from = if s.most[axis] == 0 { 0.0 } else { s.offset[axis].to_f64() / s.most[axis].to_f64() * std.num.max(length - size, 0.0) }
+    ui.scrolling.press = .Some(BarPress { node: id, axis, hold: .Thumb { grab: std.num.clamp(at - from, 0.0, size), at } })
+}
+
+priv fn Ui.drag_thumb(mut ui: Ui, i: u64, x: i32, y: i32) {
+    let .Some(p) = ui.scrolling.press else { return }
+    let .Thumb { grab, at } = p.hold else { return }
+    let .ScrollBox(s) = ui.nodes[i].widget else { return }
+    let (now, length, _, size) = s.thumb_pointer(ui.nodes[i].rect, p.axis, x, y)
+    if now == at { return }
+    let most = s.most[p.axis].to_f64()
+    ui.scrolling.press = .Some(BarPress { node: p.node, axis: p.axis, hold: .Thumb { grab, at: now } })
+    let span = std.num.max(length - size, 0.0)
+    let to = if span == 0.0 { 0.0 } else { std.num.clamp(now - grab, 0.0, span) / span * most }
+    ui.scroll_with(p.node, false) { mut s => s.scroll(p.axis, to, false, false) }
+}
+
+/// How near an edge the pointer starts scrolling, in cells, and how fast, in cells a second.
+priv const AUTO_SCROLL_EDGE: i32 = 3
+priv const AUTO_SCROLL_SLOW: f64 = 6.0
+priv const AUTO_SCROLL_MEDIUM: f64 = 36.0
+priv const AUTO_SCROLL_FAST: f64 = 72.0
+
+/// Which way, and how fast, a pointer at `(x, y)` scrolls box `i`.
+priv fn Ui.auto_direction(ui: Ui, i: u64, x: i32, y: i32) -> ([i32; 2], f64) {
+    let r = ui.nodes[i].rect
+    let .ScrollBox(s) = ui.nodes[i].widget else { return ([0, 0], 0.0) }
+    let before = [x - r.x, y - r.y]
+    let after = [r.w - before[0], r.h - before[1]]
+    let way = [0i32, 0]
+    for k in 0..2u64 {
+        if before[k] <= AUTO_SCROLL_EDGE { if s.offset[k] > 0 { way[k] = -1 } }
+        else if after[k] <= AUTO_SCROLL_EDGE { if s.offset[k] < s.most[k] { way[k] = 1 } }
+    }
+    let least = std.num.min(std.num.min(before[0], after[0]), std.num.min(before[1], after[1]))
+    (way, if least <= 1 { AUTO_SCROLL_FAST } else if least <= 2 { AUTO_SCROLL_MEDIUM } else { AUTO_SCROLL_SLOW })
+}
+
+priv fn Ui.dragging_selection(ui: Ui) -> Option<u64> { if ui.is_selecting() { .Some(ui.selecting.serial) } else { .None } }
+
+/// Scrolls a box while the pointer is held near one of its edges, as dragging a selection there does by itself.
+pub fn Ui.start_auto_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.stop_auto_scroll(id)
+    let (_, speed) = ui.auto_direction(i, x, y)
+    let owner = ui.dragging_selection()
+    let time = ui.now_ms()
+    ui.scrolling.auto.push(AutoScroll { node: id, x, y, speed, owner, time })
+}
+
+/// Tells the box where the pointer is now.
+pub fn Ui.update_auto_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) {
+    let .Some(i) = ui.slot(id) else { return }
+    let (way, speed) = ui.auto_direction(i, x, y)
+    if way == [0i32, 0] { return ui.stop_auto_scroll(id) }
+    let owner = ui.dragging_selection()
+    for k in 0..ui.scrolling.auto.len() {
+        if ui.scrolling.auto[k].node != id || ui.scrolling.auto[k].owner != owner { continue }
+        ui.scrolling.auto[k].x = x
+        ui.scrolling.auto[k].y = y
+        ui.scrolling.auto[k].speed = speed
+        return
+    }
+    ui.start_auto_scroll(id, x, y)
+}
+
+pub fn Ui.stop_auto_scroll(mut ui: Ui, id: NodeId) { ui.scrolling.auto.retain { a => a.node != id } }
+
+/// Whether an arrow is held, or a scroll box scrolls by itself, so that frames should keep coming.
+fn Ui.keeps_scrolling(ui: Ui) -> bool {
+    ui.scrolling.auto.len() > 0 || (ui.scrolling.press is .Some(p) && p.hold is .Arrow { .. })
+}
+
+/// Scrolls what is held or near an edge for the time that passed. `render` calls it.
+fn Ui.step_scrolls(mut ui: Ui) {
+    let now = ui.now_ms()
+    if ui.scrolling.press is .Some(p) && p.hold is .Arrow { direction, due, repeated } {
+        if !ui.exists(p.node) {
+            ui.scrolling.press = .None
+        } else if now >= due {
+            ui.scrolling.press = .Some(BarPress { node: p.node, axis: p.axis, hold: .Arrow { direction, due: now + 200, repeated: true } })
+            ui.scroll_arrow(p.node, p.axis, direction * (if repeated { 0.2 } else { 0.5 }))
+        }
+    }
+    let scrolled = false
+    for a in ui.scrolling.auto.clone() {
+        let .Some(i) = ui.slot(a.node) else {
+            ui.stop_auto_scroll(a.node)
+            continue
+        }
+        let (way, _) = ui.auto_direction(i, a.x, a.y)
+        if way == [0i32, 0] || (a.owner is .Some(_) && a.owner != ui.dragging_selection()) {
+            ui.stop_auto_scroll(a.node)
+            continue
+        }
+        let far = a.speed * now.saturating_sub(a.time).to_f64() / 1000.0
+        let parts = a.parts
+        for k in 0..2u64 {
+            if way[k] == 0 { continue }
+            parts[k] += far * way[k].to_f64()
+            let whole = parts[k].to_i32()
+            if whole == 0 { continue }
+            parts[k] -= whole.to_f64()
+            scrolled = true
+            ui.scroll_with(a.node, false) { mut s => s.scroll(k, whole.to_f64(), true, false) }
+        }
+        for k in 0..ui.scrolling.auto.len() {
+            if ui.scrolling.auto[k].node != a.node { continue }
+            ui.scrolling.auto[k].time = now
+            ui.scrolling.auto[k].parts = parts
+        }
+    }
+    if scrolled { ui.request_selection_update() }
+}

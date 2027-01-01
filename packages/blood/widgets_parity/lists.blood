@@ -1,0 +1,207 @@
+/// Replays `lists.ts`.
+namespace widgets_parity
+
+priv struct Shelf {
+    view: opentui.Ui
+    node: opentui.NodeId
+    kind: str = ""
+    where: i32 = 0
+}
+
+priv fn font_named(name: str) -> opentui.Font {
+    match name { "block" => .Block, "shade" => .Shade, "slick" => .Slick, "huge" => .Huge, "grid" => .Grid, "pallet" => .Pallet, _ => .Tiny }
+}
+
+priv fn choices(text: str) -> Vec<opentui.Choice> {
+    let out: Vec<opentui.Choice> = []
+    if text.len() == 0 { return out }
+    for part in unescape(text).split(",") {
+        let p = part.split(";")
+        out.push(opentui.Choice { name: p[0].clone(), description: p[1].clone() })
+    }
+    out
+}
+
+priv fn set_select(mut o: opentui.SelectOptions, name: str, v: str) {
+    match name {
+        "backgroundColor" => o.background_color = v.clone(),
+        "textColor" => o.text_color = v.clone(),
+        "focusedBackgroundColor" => o.focused_background_color = v.clone(),
+        "focusedTextColor" => o.focused_text_color = v.clone(),
+        "selectedBackgroundColor" => o.selected_background_color = v.clone(),
+        "selectedTextColor" => o.selected_text_color = v.clone(),
+        "descriptionColor" => o.description_color = v.clone(),
+        "selectedDescriptionColor" => o.selected_description_color = v.clone(),
+        "showScrollIndicator" => o.show_scroll_indicator = v == "1",
+        "wrapSelection" => o.wrap_selection = v == "1",
+        "showDescription" => o.show_description = v == "1",
+        "showSelectionIndicator" => o.show_selection_indicator = v == "1",
+        "itemSpacing" => o.item_spacing = number(v),
+        "fastScrollStep" => o.fast_scroll_step = number(v).to_u64(),
+        _ => o.font = if v == "" { .None } else { .Some(font_named(v)) },
+    }
+}
+
+priv fn set_tabs(mut o: opentui.TabSelectOptions, name: str, v: str) {
+    match name {
+        "backgroundColor" => o.background_color = v.clone(),
+        "textColor" => o.text_color = v.clone(),
+        "focusedBackgroundColor" => o.focused_background_color = v.clone(),
+        "focusedTextColor" => o.focused_text_color = v.clone(),
+        "selectedBackgroundColor" => o.selected_background_color = v.clone(),
+        "selectedTextColor" => o.selected_text_color = v.clone(),
+        "selectedDescriptionColor" => o.selected_description_color = v.clone(),
+        "showScrollArrows" => o.show_scroll_arrows = v == "1",
+        "showDescription" => o.show_description = v == "1",
+        "showUnderline" => o.show_underline = v == "1",
+        "wrapSelection" => o.wrap_selection = v == "1",
+        _ => o.tab_width = number(v),
+    }
+}
+
+priv fn set_slide(mut o: opentui.SliderOptions, name: str, v: str) {
+    match name {
+        "backgroundColor" => o.background_color = v.clone(),
+        "foregroundColor" => o.foreground_color = v.clone(),
+        "orientation" => o.orientation = if v == "vertical" { .Vertical } else { .Horizontal },
+        "min" => o.min = decimal(v),
+        "max" => o.max = decimal(v),
+        _ => o.viewport_size = decimal(v),
+    }
+}
+
+priv fn set_letters(mut o: opentui.AsciiFontOptions, name: str, v: str) {
+    match name {
+        "text" => o.text = v.clone(),
+        "font" => o.font = font_named(v),
+        "color" => o.color = v.clone(),
+        "backgroundColor" => o.background_color = v.clone(),
+        "selectionBg" => o.selection_bg = v.clone(),
+        _ => o.selection_fg = v.clone(),
+    }
+}
+
+priv fn make(mut p: Shelf, w: [str]) {
+    p.kind = w[1].clone()
+    let layout: opentui.Layout = .{ width: size(w[2]), height: size(w[3]) }
+    let own = w[7] == "1"
+    let root = p.view.root()
+    let pairs: Vec<(str, str)> = []
+    for part in w[4].split(",") {
+        let kv = part.split("=")
+        pairs.push((kv[0].clone(), kv[1].clone()))
+    }
+    match w[1] {
+        "select" => {
+            let o = opentui.SelectOptions { layout, options: choices(w[5]), selected_index: number(w[6]).to_u64() }
+            for p in pairs { set_select(mut o, p.0, p.1) }
+            if own {
+                o.key_bindings = [.{ name: "x", action: .MoveDown }, .{ name: "j", action: .SelectCurrent }]
+                o.key_aliases = [.{ name: "x", means: "y" }]
+            }
+            p.node = p.view.select(root, o)
+        },
+        "tabs" => {
+            let o = opentui.TabSelectOptions { layout: .{ width: size(w[2]) }, options: choices(w[5]) }
+            for p in pairs { set_tabs(mut o, p.0, p.1) }
+            if own { o.key_bindings = [.{ name: "x", action: .MoveRight }] }
+            p.node = p.view.tab_select(root, o)
+        },
+        "slider" => {
+            let o = opentui.SliderOptions { layout }
+            for p in pairs { set_slide(mut o, p.0, p.1) }
+            o.value = decimal(w[8])
+            p.node = p.view.slider(root, o)
+        },
+        _ => {
+            let o = opentui.AsciiFontOptions {}
+            for p in pairs { set_letters(mut o, p.0, p.1) }
+            p.node = p.view.ascii_font(root, o)
+        },
+    }
+}
+
+priv fn show_shelf(mut p: Shelf, mut out: std.bytes.Bytes) {
+    p.view.render()
+    let id = p.node
+    for ev in p.view.take_events() {
+        match ev {
+            .SelectionChanged { index, .. } => out.push_str("changed $index\n"),
+            .ItemSelected { index, .. } => out.push_str("chosen $index\n"),
+            _ => {},
+        }
+    }
+    match p.kind {
+        "slider" => out.push_str("value ${p.view.slider_value(id).to_i64()}\n"),
+        "font" => {
+            let o = p.view.ascii_font_options(id)
+            out.push_str("starts ${listed(opentui.character_positions(o.text, o.font))} at ${opentui.character_at_column(p.where, o.text, o.font)}\n")
+        },
+        _ => out.push_str("at ${p.view.selected(id)} ${if p.view.selected_option(id) is .Some(c) { c.name.clone() } else { "none" }}\n"),
+    }
+    dump(p.view, mut out)
+}
+
+fn lists_script(script: str, mut out: std.bytes.Bytes) {
+    let nowhere = opentui.Ui.new(1, 1)
+    let p = Shelf { node: nowhere.root(), view: nowhere }
+    let scene: u64 = 0
+    let last = ""
+    let started = false
+    let due = false
+    for text in script.split("\n") {
+        if text.len() == 0 { continue }
+        let w = text.split("|")
+        let id = p.node
+        // A font's `show` is followed by where to look.
+        if due && w[0] != "where" {
+            show_shelf(mut p, mut out)
+            due = false
+        }
+        match w[0] {
+            "scene" => {
+                let view = opentui.Ui.new(number(w[1]).to_u32(), number(w[2]).to_u32())
+                view.clock = .Some(1000)
+                p = Shelf { node: view.root(), view }
+                out.push_str("## scene $scene\n")
+                scene += 1
+                started = false
+            },
+            "show" => {
+                if started { out.push_str("# $last\n") }
+                started = true
+                due = true
+            },
+            "where" => {
+                p.where = number(w[1])
+                show_shelf(mut p, mut out)
+                due = false
+            },
+            "make" => make(mut p, w),
+            "change" => {
+                let (name, v) = (w[1].clone(), w[2].clone())
+                match p.kind {
+                    "select" => p.view.change_select(id) { mut o => set_select(mut o, name, v) },
+                    "tabs" => p.view.change_tab_select(id) { mut o => set_tabs(mut o, name, v) },
+                    "slider" => p.view.change_slider(id) { mut o => set_slide(mut o, name, v) },
+                    _ => p.view.change_ascii_font(id) { mut o => set_letters(mut o, name, v) },
+                }
+            },
+            "focus" => p.view.focus(id),
+            "key" => { let _ = p.view.press_key(if w[1] == "J" { "shift+j" } else { w[1] }) },
+            "options" => p.view.set_options(id, choices(w[1])),
+            "steps" => { let _ = p.view.move_selected(id, number(w[1]).to_i64()) },
+            "current" => { let _ = p.view.select_current(id) },
+            "value" => p.view.set_slider(id, decimal(w[1])),
+            "size" => {
+                let layout = p.view.layout_of(id)
+                layout.width = size(w[1])
+                layout.height = size(w[2])
+                p.view.set_layout(id, layout)
+            },
+            _ => {},
+        }
+        if w[0] != "scene" && w[0] != "show" && w[0] != "where" { last = text.clone() }
+    }
+    if due { show_shelf(mut p, mut out) }
+}

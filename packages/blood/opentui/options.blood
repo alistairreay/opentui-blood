@@ -102,60 +102,12 @@ pub struct TextOptions {
     pub wrap_mode: WrapMode = WrapMode.Word
     pub text_align: TextAlign = TextAlign.Left
     pub truncate: bool = false
+    /// Columns of a tab, an even number, and what to show at the start of each.
+    pub tab_width: i32 = 2
+    pub tab_indicator: str = ""
+    pub tab_indicator_color: str = ""
     /// Whether the mouse can select its text. Empty selection colours take the `Ui`'s, or swap the
     /// text's own.
-    pub selectable: bool = true
-    pub selection_bg: str = ""
-    pub selection_fg: str = ""
-}
-
-pub struct InputOptions {
-    pub id: str = ""
-    pub layout: Layout = Layout {}
-    /// Hidden nodes take no room.
-    pub visible: bool = true
-    pub opacity: f64 = 1.0
-    /// Siblings with a higher one paint later and get the mouse first.
-    pub z_index: i32 = 0
-    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
-    /// leaves its box.
-    pub buffered: bool = false
-    /// Whether it can take focus.
-    pub focusable: bool = true
-    pub value: str = ""
-    pub placeholder: str = ""
-    pub max_length: u64 = 1000
-    pub background_color: str = ""
-    pub text_color: str = ""
-    pub focused_background_color: str = ""
-    pub focused_text_color: str = ""
-    pub placeholder_color: str = ""
-    pub selectable: bool = true
-    pub selection_bg: str = ""
-    pub selection_fg: str = ""
-}
-
-pub struct TextareaOptions {
-    pub id: str = ""
-    pub layout: Layout = Layout {}
-    /// Hidden nodes take no room.
-    pub visible: bool = true
-    pub opacity: f64 = 1.0
-    /// Siblings with a higher one paint later and get the mouse first.
-    pub z_index: i32 = 0
-    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
-    /// leaves its box.
-    pub buffered: bool = false
-    /// Whether it can take focus.
-    pub focusable: bool = true
-    pub initial_value: str = ""
-    pub placeholder: str = ""
-    pub wrap_mode: WrapMode = WrapMode.Word
-    pub background_color: str = ""
-    pub text_color: str = ""
-    pub focused_background_color: str = ""
-    pub focused_text_color: str = ""
-    pub placeholder_color: str = ""
     pub selectable: bool = true
     pub selection_bg: str = ""
     pub selection_fg: str = ""
@@ -195,8 +147,13 @@ pub struct SelectOptions {
     pub wrap_selection: bool = false
     pub show_description: bool = true
     pub show_selection_indicator: bool = true
+    /// Draws the names in large letters.
+    pub font: Option<Font> = Option<Font>.None
     pub item_spacing: i32 = 0
     pub fast_scroll_step: u64 = 5
+    /// Bindings over the defaults, and other names for keys.
+    pub key_bindings: Vec<KeyBinding<SelectAction>> = []
+    pub key_aliases: Vec<KeyAlias> = []
 }
 
 pub struct TabSelectOptions {
@@ -225,6 +182,9 @@ pub struct TabSelectOptions {
     pub show_description: bool = true
     pub show_underline: bool = true
     pub wrap_selection: bool = false
+    /// Bindings over the defaults, and other names for keys.
+    pub key_bindings: Vec<KeyBinding<TabSelectAction>> = []
+    pub key_aliases: Vec<KeyAlias> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -251,32 +211,6 @@ pub struct SliderOptions {
     pub viewport_size: f64 = 0.0
     pub background_color: str = ""
     pub foreground_color: str = ""
-}
-
-@derive(Copy, Eq, Show)
-pub enum StickyStart { Off, Top, Bottom }
-
-pub struct ScrollBoxOptions {
-    pub id: str = ""
-    pub layout: Layout = Layout {}
-    /// Hidden nodes take no room.
-    pub visible: bool = true
-    pub opacity: f64 = 1.0
-    /// Siblings with a higher one paint later and get the mouse first.
-    pub z_index: i32 = 0
-    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
-    /// leaves its box.
-    pub buffered: bool = false
-    /// Whether it can take focus.
-    pub focusable: bool = true
-    pub background_color: str = ""
-    pub border: bool = false
-    pub border_style: BorderStyle = BorderStyle.Unset
-    pub border_color: str = ""
-    pub focused_border_color: str = ""
-    pub title: str = ""
-    /// Keeps the view at this end while it is there, as content grows.
-    pub sticky_start: StickyStart = StickyStart.Off
 }
 
 pub struct AsciiFontOptions {

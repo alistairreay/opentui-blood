@@ -18,6 +18,8 @@ pub struct Extmark {
     pub priority: u32 = 0
     /// See `Ui.register_extmark_type`; 0 for none.
     pub type_id: u32 = 0
+    /// A number of the field's `StyleSet`, whose look the three above go over; 0 for none.
+    pub style_id: u32 = 0
     pub data: str = ""
 }
 
@@ -30,7 +32,11 @@ pub struct ExtmarkOptions {
     pub attributes: u16 = 0
     pub priority: u32 = 0
     pub type_id: u32 = 0
+    /// A number of the field's `StyleSet`, whose look the three above go over; 0 for none.
+    pub style_id: u32 = 0
     pub data: str = ""
+    /// More data, which only `Ui.extmark_metadata` gives.
+    pub metadata: str = ""
 }
 
 /// An extmark as the editor keeps it: a range of clusters.
@@ -46,7 +52,9 @@ priv struct Mark {
     attributes: u16
     priority: u32
     type_id: u32
+    style_id: u32
     data: str
+    metadata: str
 }
 
 priv struct Marks {
@@ -85,12 +93,12 @@ fn Editor.marks_inserted(mut e: Editor, at: u64, count: u64) {
     }
 }
 
-/// The mark that colours cluster `k`.
-fn Editor.mark_style(e: Editor, k: u64) -> Option<(Option<Rgba>, Option<Rgba>, u16)> {
+/// How the mark that shows at cluster `k` makes it look, and its priority.
+fn Editor.mark_style(e: Editor, k: u64, styles: StyleSet) -> Option<(Option<Rgba>, Option<Rgba>, u16, u32)> {
     let top: Option<u64> = .None
     for i in 0..e.marks.list.len() {
         let at = e.marks.list[i].from <= k && k < e.marks.list[i].to
-        let styled = e.marks.list[i].fg is .Some(_) || e.marks.list[i].bg is .Some(_) || e.marks.list[i].attributes != 0
+        let styled = e.marks.list[i].fg is .Some(_) || e.marks.list[i].bg is .Some(_) || e.marks.list[i].attributes != 0 || e.marks.list[i].style_id != 0
         if !at || !styled { continue }
         if top is .Some(t) {
             let old = (e.marks.list[t].priority, e.marks.list[t].id)
@@ -99,7 +107,10 @@ fn Editor.mark_style(e: Editor, k: u64) -> Option<(Option<Rgba>, Option<Rgba>, u
         top = .Some(i)
     }
     let .Some(t) = top else { return .None }
-    .Some((e.marks.list[t].fg, e.marks.list[t].bg, e.marks.list[t].attributes))
+    let named = styles.look(e.marks.list[t].style_id)
+    let fg = e.marks.list[t].fg
+    let bg = e.marks.list[t].bg
+    .Some((if fg is .Some(_) { fg } else { named.0 }, if bg is .Some(_) { bg } else { named.1 }, e.marks.list[t].attributes | named.2, e.marks.list[t].priority))
 }
 
 fn Editor.has_virtual(e: Editor) -> bool {
@@ -111,9 +122,9 @@ fn Editor.has_virtual(e: Editor) -> bool {
 priv fn Editor.offsets(e: Editor) -> Vec<u32> {
     let out: Vec<u32> = []
     let at: u32 = 0
-    for c in e.text {
+    for k in 0..e.text.len() {
         out.push(at)
-        at += if c == "\n" { 1 } else { edit_width(c).to_u32() }
+        at += if e.text[k] == "\n" { 1 } else { e.width_of(k).to_u32() }
     }
     out.push(at)
     out
@@ -165,7 +176,7 @@ priv fn Editor.unit_before(e: Editor, start: u64) -> u64 {
 
 /// Where the cursor goes when it stands inside a virtual mark: to its end for `delta` above 0, its start
 /// for below, and the nearer one for 0.
-priv fn Editor.keep_outside(mut e: Editor, delta: i32) {
+fn Editor.keep_outside(mut e: Editor, delta: i32) {
     let start = e.outside(e.cursor, false)
     if start == e.cursor { return }
     let end = e.outside(e.cursor, true)
@@ -180,23 +191,37 @@ fn Editor.apply_atomic(mut e: Editor, action: EditAction, width: i32, wrap: Wrap
     let c = e.cursor
     let n = e.text.len()
     let most = std.u64.MAX
+    // Extending a selection that is not there yet goes by the same rules.
+    let select = action.selects()
     match action {
-        .MoveRight => {
+        .MoveRight | .SelectRight => {
             // From one cell before a mark the original goes to the mark's end too.
-            let next = if c < n && (e.text[c] == "\n" || edit_width(e.text[c]) == 1) { e.oldest_virtual(c + 1, c, most) } else { Option<(u64, u64)>.None }
+            let next = if c < n && (e.text[c] == "\n" || e.width_of(c) == 1) { e.oldest_virtual(c + 1, c, most) } else { Option<(u64, u64)>.None }
             let here = e.oldest_virtual(c, c, most)
             let mark = if here is .Some(_) { here } else { next }
-            e.move_to(if mark is .Some(m) { m.1 } else { c + 1 }, false)
+            e.move_to(if mark is .Some(m) { m.1 } else { c + 1 }, select)
             e.keep_outside(1)
         },
-        .MoveLeft => {
+        .MoveLeft | .SelectLeft => {
             let mark = if c > 0 { e.oldest_virtual(c - 1, 0, c) } else { Option<(u64, u64)>.None }
-            e.move_to(if mark is .Some(m) { e.unit_before(m.0) } else { c.saturating_sub(1) }, false)
+            e.move_to(if mark is .Some(m) { e.unit_before(m.0) } else { c.saturating_sub(1) }, select)
             e.keep_outside(-1)
         },
-        .MoveUp | .MoveDown => {
-            let down = action == EditAction.MoveDown
-            e.vertical(if down { 1 } else { -1 }, false, width, wrap)
+        .WordForward | .SelectWordForward => {
+            let to = e.word_right(c)
+            let mark = if to > c { e.oldest_virtual(to, c, most) } else { Option<(u64, u64)>.None }
+            e.move_to(if mark is .Some(m) { m.1 } else { to }, select)
+            e.keep_outside(if to > c { 1 } else { 0 })
+        },
+        .WordBackward | .SelectWordBackward => {
+            let to = e.word_left(c)
+            let mark = if to < c { e.oldest_virtual(to, 0, c) } else { Option<(u64, u64)>.None }
+            e.move_to(if mark is .Some(m) { e.unit_before(m.0) } else { to }, select)
+            e.keep_outside(if to < c { -1 } else { 0 })
+        },
+        .MoveUp | .MoveDown | .SelectUp | .SelectDown => {
+            let down = action == EditAction.MoveDown || action == EditAction.SelectDown
+            e.vertical(if down { 1 } else { -1 }, select, width, wrap)
             let at = e.cursor
             if e.oldest_virtual(at, 0, most) is .Some((from, to)) {
                 let p = from.saturating_sub(1)
@@ -245,7 +270,7 @@ priv fn Ui.with_editor(mut ui: Ui, id: NodeId, with: (mut Editor) -> ()) {
 priv fn mark_out(m: Mark, offsets: [u32]) -> Extmark {
     Extmark {
         id: m.id, start: offsets[m.from], end: offsets[m.to], virtual: m.virtual, fg: m.fg_text.clone(), bg: m.bg_text.clone(),
-        attributes: m.attributes, priority: m.priority, type_id: m.type_id, data: m.data.clone(),
+        attributes: m.attributes, priority: m.priority, type_id: m.type_id, style_id: m.style_id, data: m.data.clone(),
     }
 }
 
@@ -263,7 +288,7 @@ pub fn Ui.create_extmark(mut ui: Ui, field: NodeId, options: ExtmarkOptions) -> 
         e.marks.list.push(Mark {
             id: made, from, to: std.num.max(index_of_offset(offsets, options.end), from), virtual: options.virtual,
             fg: color_opt(options.fg), bg: color_opt(options.bg), fg_text: options.fg.clone(), bg_text: options.bg.clone(),
-            attributes: options.attributes, priority: options.priority, type_id: options.type_id, data: options.data.clone(),
+            attributes: options.attributes, priority: options.priority, type_id: options.type_id, style_id: options.style_id, data: options.data.clone(), metadata: options.metadata.clone(),
         })
     }
     made
@@ -306,6 +331,27 @@ pub fn Ui.extmarks_at(ui: Ui, field: NodeId, offset: u32) -> Vec<Extmark> {
     out
 }
 
+/// The marks that act as one character.
+pub fn Ui.virtual_extmarks(ui: Ui, field: NodeId) -> Vec<Extmark> {
+    let out = ui.extmarks(field)
+    out.retain { m => m.virtual }
+    out
+}
+
+pub fn Ui.extmarks_of_type(ui: Ui, field: NodeId, type_id: u32) -> Vec<Extmark> {
+    let out = ui.extmarks(field)
+    out.retain { m => m.type_id == type_id }
+    out
+}
+
+/// The `metadata` of a mark, while it stands.
+pub fn Ui.extmark_metadata(ui: Ui, field: NodeId, id: u32) -> Option<str> {
+    let .Some(i) = ui.slot(field) else { return .None }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    for m in s.editor.marks.list { if m.id == id { return .Some(m.metadata.clone()) } }
+    .None
+}
+
 /// Removes every mark of the field.
 pub fn Ui.clear_extmarks(mut ui: Ui, field: NodeId) { ui.with_editor(field) { mut e => e.marks.list.clear() } }
 
@@ -321,6 +367,14 @@ pub fn Ui.register_extmark_type(mut ui: Ui, field: NodeId, name: str) -> u32 {
         }
     }
     out
+}
+
+/// The number `register_extmark_type` gave a name.
+pub fn Ui.extmark_type_id(ui: Ui, field: NodeId, name: str) -> Option<u32> {
+    let .Some(i) = ui.slot(field) else { return .None }
+    let .Editor(s) = ui.nodes[i].widget else { return .None }
+    for k in 0..s.editor.marks.types.len() { if s.editor.marks.types[k] == name { return .Some(k.to_u32() + 1) } }
+    .None
 }
 
 /// The name registered for a mark's `type_id`, or an empty string.
@@ -340,9 +394,11 @@ pub fn Ui.set_cursor_offset(mut ui: Ui, field: NodeId, offset: u32) {
         let to = index_of_offset(e.offsets(), offset)
         e.unselect()
         e.goal = .None
+        e.affinity = .None
         e.cursor = to
         e.keep_outside(if to > c { 1 } else if to < c { -1 } else { 0 })
     }
+    ui.tell_cursor(field)
 }
 
 fn Editor.has_marks(e: Editor) -> bool { e.marks.list.len() > 0 }

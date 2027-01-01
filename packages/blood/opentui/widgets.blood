@@ -37,20 +37,13 @@ priv struct TextState {
     truncate: bool = false
     scroll_x: i32 = 0
     scroll_y: i32 = 0
+    tab_width: i32 = 2
+    tab_indicator: str = ""
+    tab_color: Option<Rgba> = Option<Rgba>.None
+    /// What each run has of its own; empty when none has.
+    own: Vec<OwnStyle> = []
+    tree: Option<TextTree> = Option<TextTree>.None
     cache: WrapCache = WrapCache {}
-}
-
-priv struct EditorState {
-    editor: Editor
-    placeholder: str = ""
-    wrap: WrapMode = WrapMode.None
-    bg: Rgba = TRANSPARENT
-    fg: Rgba = WHITE
-    focused_bg: Rgba = TRANSPARENT
-    focused_fg: Rgba = WHITE
-    placeholder_color: Rgba = WHITE
-    /// The value at the last change event.
-    committed: str = ""
 }
 
 priv struct SelectState {
@@ -71,6 +64,10 @@ priv struct SelectState {
     show_indicator: bool = true
     spacing: i32 = 0
     fast_step: u64 = 5
+    font: Option<Font> = Option<Font>.None
+    bindings: Vec<KeyBinding<SelectAction>> = []
+    /// The options it was made with, but for the entries.
+    given: SelectOptions = SelectOptions {}
 }
 
 priv struct TabsState {
@@ -89,6 +86,8 @@ priv struct TabsState {
     show_description: bool = true
     underline: bool = true
     wrap: bool = false
+    bindings: Vec<KeyBinding<TabSelectAction>> = []
+    given: TabSelectOptions = TabSelectOptions {}
 }
 
 priv struct SliderState {
@@ -103,18 +102,7 @@ priv struct SliderState {
     dragged: bool = false
     bg: Rgba = TRANSPARENT
     fg: Rgba = WHITE
-}
-
-priv struct ScrollState {
-    frame: BoxState
-    content: u64
-    scroll: i32 = 0
-    content_height: i32 = 0
-    view_height: i32 = 0
-    bar: bool = false
-    sticky: StickyStart = StickyStart.Off
-    /// Still at the sticky end, so new content keeps it there.
-    stuck: bool = true
+    given: SliderOptions = SliderOptions {}
 }
 
 priv struct FontState {
@@ -122,6 +110,7 @@ priv struct FontState {
     font: Font = Font.Tiny
     colors: Vec<Rgba> = []
     bg: Rgba = TRANSPARENT
+    given: AsciiFontOptions = AsciiFontOptions {}
 }
 
 struct CodeState {

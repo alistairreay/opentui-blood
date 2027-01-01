@@ -99,8 +99,8 @@ fn control_width(c: str) -> i32 {
 }
 
 /// The columns a cluster takes in text that is only shown, where control characters are hidden.
-fn text_cluster_width(c: str) -> i32 {
-    if c == "\t" { 2 } else if c == "\r\n" || c == "\r" || control_width(c) > 0 { 0 } else { cluster_width(c) }
+fn text_cluster_width(c: str, tab: i32 = 2) -> i32 {
+    if c == "\t" { tab } else if c == "\r\n" || c == "\r" || control_width(c) > 0 { 0 } else { cluster_width(c) }
 }
 
 /// Whether a word may end between two clusters of these kinds.
@@ -218,7 +218,8 @@ pub struct Line {
 }
 
 /// The runs broken into visual lines `width` columns wide.
-pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec<Line> {
+pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0, tab: i32 = 2) -> Vec<Line> {
+    let blanks = spaces(tab)
     let clusters: Vec<str> = []
     let owners: Vec<u64> = []
     let widths: Vec<i32> = []
@@ -231,9 +232,9 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec
             let c: str = text[at..info.end].clone()
             at = info.end
             let kind = break_kind(c)
-            widths.push(text_cluster_width(c))
+            widths.push(text_cluster_width(c, tab))
             kinds.push(kind)
-            clusters.push(if c == "\t" { "  " } else if control_width(c) > 0 { "" } else { c.clone() })
+            clusters.push(if c == "\t" { blanks.clone() } else if control_width(c) > 0 { "" } else { c.clone() })
             owners.push(r)
         }
     }
@@ -259,7 +260,7 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec
                 piece_width = 0
             }
             owner = owners[i]
-            if widths[i] == 2 && clusters[i] == "  " { line.tabs.push(line.width) }
+            if widths[i] == tab && clusters[i] == blanks { line.tabs.push(line.width) }
             piece.push(clusters[i])
             piece_width += widths[i]
             line.width += widths[i]
@@ -271,8 +272,8 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec
 }
 
 /// The columns and rows the text wants when it may be at most `limit` wide (negative: no limit).
-pub fn measure_runs(runs: [Run], limit: i32, mode: WrapMode, first: i32 = 0) -> (i32, i32) {
-    let lines = wrap_runs(runs, limit, mode, first)
+pub fn measure_runs(runs: [Run], limit: i32, mode: WrapMode, first: i32 = 0, tab: i32 = 2) -> (i32, i32) {
+    let lines = wrap_runs(runs, limit, mode, first, tab)
     let widest: i32 = 0
     for line in lines { widest = std.num.max(widest, line.width) }
     (widest, lines.len().to_i32())
@@ -292,6 +293,8 @@ pub struct WrapCache {
     pub partner: i32 = -1
     /// Columns that other text takes on the first line.
     first: i32 = 0
+    /// Columns of a tab.
+    tab: i32 = 2
     /// Set when `sizes` no longer holds every width layout asked about.
     forgot_sizes: bool = false
 }
@@ -304,7 +307,7 @@ pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapM
     for entry in cache.sizes {
         if entry.0 == limit { return (entry.1, entry.2) }
     }
-    let (w, h) = measure_runs(runs, limit, mode, cache.first)
+    let (w, h) = measure_runs(runs, limit, mode, cache.first, cache.tab)
     if cache.sizes.len() >= 4 {
         cache.sizes.clear()
         cache.forgot_sizes = true
@@ -317,7 +320,7 @@ pub fn WrapCache.size(mut cache: WrapCache, runs: [Run], limit: i32, mode: WrapM
 pub fn WrapCache.measures_the_same(cache: WrapCache, runs: [Run], mode: WrapMode) -> bool {
     if cache.partner >= 0 || cache.first != 0 || cache.forgot_sizes { return false }
     for entry in cache.sizes {
-        let (w, h) = measure_runs(runs, entry.0, mode, 0)
+        let (w, h) = measure_runs(runs, entry.0, mode, 0, cache.tab)
         if w != entry.1 || h != entry.2 { return false }
     }
     true
@@ -332,7 +335,7 @@ pub fn WrapCache.forget_lines(mut cache: WrapCache) {
 
 pub fn WrapCache.wrap(mut cache: WrapCache, runs: [Run], width: i32, mode: WrapMode) {
     if cache.width == width { return }
-    cache.lines = wrap_runs(runs, width, mode, cache.first)
+    cache.lines = wrap_runs(runs, width, mode, cache.first, cache.tab)
     cache.width = width
     cache.partner = -1
     cache.widest = 0

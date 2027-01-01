@@ -86,7 +86,7 @@ test "code waits for its highlighter, and shows what it found" {
     assert ui.answer_highlight(id, again[0].version, .{ highlights: [hl(0, 3, "keyword")] })
     ui.render()
     assert !ui.is_highlighting(id) && ui.buffer.get(0, 0).fg == parse_color("#ff0000") && ui.buffer.get(0, 0).attrs == BOLD
-    assert ui.line_highlights(id, 0).len() == 2
+    assert ui.code_line_highlights(id, 0).len() == 2
     // A new style needs no new answer.
     ui.set_syntax_style(id, SyntaxStyle.from_styles([("keyword", ScopeStyle { fg: "#0000ff" })]))
     ui.render()
@@ -210,7 +210,7 @@ test "alignment, tab marks and line highlights" {
     ui.remove_line_highlights(id, 8)
     ui.render()
     assert ui.buffer.get(3, 0).bg.a == 0 && ui.buffer.get(2, 0).bg == parse_color("#111111")
-    ui.clear_line_highlights(id)
+    ui.clear_code_highlights(id)
     ui.render()
     assert ui.buffer.get(2, 0).bg.a == 0
 }

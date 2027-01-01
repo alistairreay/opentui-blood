@@ -1,0 +1,133 @@
+namespace opentui
+
+/// A box that fills the screen, with `rows` numbered lines.
+priv fn list_of(mut ui: Ui, rows: u64, options: ScrollBoxOptions) -> NodeId {
+    let list = ui.scroll_box(ui.root(), options)
+    for n in 0..rows { let _ = ui.text(list, TextOptions { content: "line $n", selectable: true }) }
+    list
+}
+
+priv fn full() -> Layout { Layout { width: percent(100.0), height: percent(100.0) } }
+
+test "a place past the end lands once the content grows, and the end stays the end" {
+    let ui = Ui.new(12, 4)
+    let list = list_of(mut ui, 6, ScrollBoxOptions { layout: full() })
+    ui.render()
+    ui.scroll_to(list, 9)
+    assert ui.scroll_top(list) == 2
+    for n in 0..10u64 { let _ = ui.text(list, TextOptions { content: "more $n" }) }
+    ui.render()
+    assert ui.scroll_top(list) == 12
+    ui.scroll_to(list, 5)
+    ui.render()
+    for n in 0..10u64 { let _ = ui.text(list, TextOptions { content: "even more $n" }) }
+    ui.render()
+    assert ui.scroll_top(list) == 5
+}
+
+priv fn report_rows(mut ui: Ui, id: NodeId, context: u64) {
+    let t = NodeId { index: context.to_u32(), generation: 0 }
+    ui.set_text(t, "${ui.scroll_height(id)} rows")
+    ui.scroll_to(id, SCROLL_END)
+}
+
+test "after_layout sees the new sizes and scrolls in the same frame" {
+    let ui = Ui.new(12, 5)
+    let status = ui.text(ui.root(), TextOptions { content: "-" })
+    let list = ui.scroll_box(ui.root(), ScrollBoxOptions { layout: Layout { flex_grow: 1.0, height: cells(4) } })
+    ui.render()
+    for n in 0..9u64 { let _ = ui.text(list, TextOptions { content: "line $n" }) }
+    ui.after_layout(list, report_rows, status.index.to_u64())
+    let frame = ui.capture_char_frame()
+    assert frame.starts_with("9 rows") && frame.contains("line 8") && !frame.contains("line 4")
+    ui.scroll_to(list, 0)
+    ui.render()
+    assert ui.scroll_top(list) == 0
+}
+
+test "an arrow held down scrolls on" {
+    let ui = Ui.new(12, 10)
+    ui.clock = .Some(0)
+    let list = list_of(mut ui, 60, ScrollBoxOptions { layout: full(), vertical_scrollbar: .Some(ScrollBarStyle { show_arrows: true }) })
+    ui.render()
+    ui.mouse(.Press, 0, 11, 9)
+    assert ui.scroll_top(list) == 5 && ui.drag_scrolling()
+    ui.clock = .Some(499)
+    ui.render()
+    assert ui.scroll_top(list) == 5
+    ui.clock = .Some(500)
+    ui.render()
+    assert ui.scroll_top(list) == 10
+    ui.clock = .Some(700)
+    ui.render()
+    assert ui.scroll_top(list) == 12
+    ui.mouse(.Release, 0, 11, 9)
+    assert !ui.drag_scrolling() && !ui.has_selection()
+}
+
+test "a selection dragged to an edge scrolls the box and grows with it" {
+    let ui = Ui.new(12, 10)
+    ui.clock = .Some(0)
+    let list = list_of(mut ui, 60, ScrollBoxOptions { layout: full() })
+    ui.render()
+    ui.mouse(.Press, 0, 0, 1)
+    ui.mouse(.Drag, 0, 3, 5)
+    assert !ui.drag_scrolling()
+    ui.mouse(.Drag, 0, 3, 9)
+    assert ui.drag_scrolling()
+    ui.clock = .Some(100)
+    ui.render()
+    assert ui.scroll_top(list) == 7
+    ui.render()
+    assert ui.selected_text().ends_with("line 15\nline")
+    ui.mouse(.Release, 0, 3, 9)
+    ui.clock = .Some(900)
+    ui.render()
+    assert !ui.drag_scrolling() && ui.scroll_top(list) == 7
+}
+
+test "quick wheel steps grow with macOS acceleration and not without" {
+    let ui = Ui.new(12, 6)
+    ui.clock = .Some(1000)
+    let list = list_of(mut ui, 200, ScrollBoxOptions { layout: full(), scroll_acceleration: macos_acceleration() })
+    ui.render()
+    for k in 0..8u64 {
+        ui.clock = .Some(1000 + k * 10)
+        ui.mouse(.ScrollDown, 0, 1, 1)
+    }
+    assert ui.scroll_top(list) > 30
+    ui.set_scroll_acceleration(list, .Linear)
+    ui.set_scroll_top(list, 0)
+    for _ in 0..8u64 { ui.mouse(.ScrollDown, 0, 1, 1) }
+    assert ui.scroll_top(list) == 8
+}
+
+priv fn count_change(mut ui: Ui, _: NodeId, axis: Orientation, position: i32, context: u64) {
+    let t = NodeId { index: context.to_u32(), generation: 0 }
+    ui.set_text(t, "${if axis == Orientation.Vertical { "y" } else { "x" }}$position")
+}
+
+test "a scroll box tells its hook and the app where it is" {
+    let ui = Ui.new(12, 5)
+    let status = ui.text(ui.root(), TextOptions { content: "-" })
+    let list = list_of(mut ui, 9, ScrollBoxOptions { layout: Layout { height: cells(4) }, hooks: ScrollHooks { context: status.index.to_u64(), on_change: .Some(count_change) } })
+    ui.render()
+    ui.scroll_by(list, 3)
+    assert ui.capture_char_frame().starts_with("y3")
+    let seen: i32 = 0
+    for ev in ui.take_events() { if ev is .ScrollChange { node, position, .. } && node == list { seen = position } }
+    assert seen == 3
+}
+
+test "options of a scroll box change after it was made" {
+    let ui = Ui.new(10, 4)
+    let list = list_of(mut ui, 9, ScrollBoxOptions { layout: full() })
+    ui.scroll_to(list, 2)
+    ui.render()
+    ui.update_scroll_box(list, ScrollBoxOptions { layout: full(), border: true, title: "x", scrollbar: ScrollBarStyle { visible: .Some(false) } })
+    let frame = ui.capture_char_frame()
+    assert frame.contains("x") && frame.contains("line 2") && !frame.contains("█")
+    ui.set_scrollbar_visible(list, .Vertical, .Some(true))
+    ui.render()
+    assert ui.scrollbar_rect(list, .Vertical) == Option<Rect>.Some(Rect { x: 8, y: 1, w: 1, h: 2 })
+}

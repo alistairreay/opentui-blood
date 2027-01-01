@@ -1,0 +1,392 @@
+/// Text with styles and highlights that no renderable holds, and views of it that wrap, align, select and draw it into a
+/// `Buffer` (`text-buffer.ts`, `text-buffer-view.ts`). Several views can show one buffer: each call takes it along.
+///
+/// `Editor` is the same for text that can be edited (`edit-buffer.ts`, `editor-view.ts`).
+namespace opentui
+
+pub struct TextBuffer {
+    runs: Vec<Run> = []
+    own: Vec<OwnStyle> = []
+    /// The runs that were set with styles: also a plain one of them hides highlights of priority 0.
+    spanned: u64 = 0
+    fg: Rgba = WHITE
+    bg: Rgba = TRANSPARENT
+    attrs: u16 = 0
+    tab: i32 = 2
+    marks: Highlights = Highlights {}
+    styles: StyleSet = StyleSet {}
+    /// Goes up with every change, for views to know theirs is old.
+    revision: u64 = 1
+}
+
+pub fn TextBuffer.new() -> TextBuffer { TextBuffer {} }
+
+pub fn TextBuffer.set_text(mut b: TextBuffer, text: str) {
+    b.runs = text_runs(text, [], b.fg, b.bg, b.attrs)
+    b.own = []
+    b.spanned = 0
+    if b.marks.lines.len() > 0 { b.marks.keep_lines(b.line_count().to_u64()) }
+    b.revision += 1
+}
+
+/// Adds text to the end, without a style.
+pub fn TextBuffer.append(mut b: TextBuffer, text: str) {
+    if text.len() == 0 { return }
+    while b.own.len() < b.runs.len() { b.own.push(OwnStyle {}) }
+    b.runs.push(Run { text: text.clone(), fg: b.fg, bg: b.bg, attrs: b.attrs })
+    b.own.push(OwnStyle {})
+    b.revision += 1
+}
+
+/// Puts the contents of a file in place of the text. Returns false, and changes nothing, when it cannot be read.
+pub fn TextBuffer.load_file(mut b: TextBuffer, path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    b.set_text(text)
+    true
+}
+
+/// Puts styled text in place of the text and the highlights.
+pub fn TextBuffer.set_spans(mut b: TextBuffer, spans: [Span]) {
+    b.runs = text_runs("", spans, b.fg, b.bg, b.attrs)
+    b.own = []
+    for s in spans { b.own.push(OwnStyle { fg: s.fg.len() > 0, bg: s.bg.len() > 0, attrs: s.attrs }) }
+    b.spanned = b.runs.len()
+    b.marks.lines.clear()
+    b.revision += 1
+}
+
+/// Sets how text without a style of its own looks.
+pub fn TextBuffer.set_defaults(mut b: TextBuffer, fg: Option<str> = .None, bg: Option<str> = .None, attributes: Option<u16> = .None) {
+    if fg is .Some(c) { b.fg = color_or(c, WHITE) }
+    if bg is .Some(c) { b.bg = color_or(c, TRANSPARENT) }
+    b.attrs = attributes ?? b.attrs
+    restyle_runs(mut b.runs, b.own, b.fg, b.bg, b.attrs)
+    b.revision += 1
+}
+
+pub fn TextBuffer.reset_defaults(mut b: TextBuffer) { b.set_defaults(.Some(""), .Some(""), .Some(0)) }
+
+pub fn TextBuffer.line_count(b: TextBuffer) -> i32 { break_count(b.runs) + 1 }
+
+/// The columns of the text, leaving out its newlines.
+pub fn TextBuffer.length(b: TextBuffer) -> i32 { runs_columns(b.runs, b.tab) }
+
+pub fn TextBuffer.byte_size(b: TextBuffer) -> u64 {
+    let n: u64 = 0
+    for r in b.runs { n += r.text.len() }
+    n
+}
+
+pub fn TextBuffer.plain_text(b: TextBuffer) -> str { runs_text(b.runs) }
+
+/// The text between two offsets, in columns with one for each newline.
+pub fn TextBuffer.text_range(b: TextBuffer, start: i32, end: i32) -> str { if start >= end { "" } else { text_between(b.runs, start, end, b.tab) } }
+
+/// Empties the text, and keeps the highlights.
+pub fn TextBuffer.clear(mut b: TextBuffer) {
+    b.runs = []
+    b.own = []
+    b.spanned = 0
+    b.revision += 1
+}
+
+/// Empties the text and the highlights.
+pub fn TextBuffer.reset(mut b: TextBuffer) {
+    b.clear()
+    b.marks.lines.clear()
+}
+
+/// Sets the columns of a tab: an even number from 2 to 254.
+pub fn TextBuffer.set_tab_width(mut b: TextBuffer, width: i32) {
+    b.tab = tab_columns(width)
+    b.revision += 1
+}
+
+pub fn TextBuffer.tab_width(b: TextBuffer) -> i32 { b.tab }
+
+/// The styles that highlights name by number.
+pub fn TextBuffer.set_styles(mut b: TextBuffer, styles: StyleSet) {
+    b.styles = copy_styles(styles)
+    b.revision += 1
+}
+
+pub fn TextBuffer.add_highlight(mut b: TextBuffer, line: u64, highlight: TextHighlight) {
+    b.marks.add(line, highlight)
+    b.revision += 1
+}
+
+/// Adds a highlight whose columns count from the start of the text, newlines left out.
+pub fn TextBuffer.add_highlight_range(mut b: TextBuffer, highlight: TextHighlight) {
+    let widths: Vec<i32> = [0]
+    for r in b.runs {
+        for c in split_clusters(r.text) {
+            if break_kind(c) == BREAK { widths.push(0) } else { widths[widths.len() - 1] += text_cluster_width(c, b.tab) }
+        }
+    }
+    b.marks.add_range(widths, highlight)
+    b.revision += 1
+}
+
+pub fn TextBuffer.remove_highlights(mut b: TextBuffer, tag: u32) {
+    b.marks.remove_tag(tag)
+    b.revision += 1
+}
+
+pub fn TextBuffer.clear_line_highlights(mut b: TextBuffer, line: u64) {
+    b.marks.clear_line(line)
+    b.revision += 1
+}
+
+pub fn TextBuffer.clear_highlights(mut b: TextBuffer) {
+    b.marks.lines.clear()
+    b.revision += 1
+}
+
+pub fn TextBuffer.line_highlights(b: TextBuffer, line: u64) -> Vec<TextHighlight> { if line < b.marks.lines.len() { b.marks.lines[line].clone() } else { [] } }
+
+pub fn TextBuffer.highlight_count(b: TextBuffer) -> u64 {
+    let n: u64 = 0
+    for l in b.marks.lines { n += l.len() }
+    n
+}
+
+/// The runs as they look with the highlights over them.
+priv fn TextBuffer.painted(b: TextBuffer) -> Vec<Run> {
+    let out: Vec<Run> = []
+    if b.highlight_count() == 0 {
+        for r in b.runs { out.push(copy_run(r)) }
+        return out
+    }
+    let line: u64 = 0
+    let col: i32 = 0
+    for k in 0..b.runs.len() {
+        let r = b.runs[k]
+        // The highlight that the run being built shows, as its place in the line.
+        let held: Option<TextHighlight> = .None
+        let text = ""
+        for c in split_clusters(r.text) {
+            let top = b.marks.top(line, col)
+            if k < b.spanned && top is .Some(h) && h.priority == 0 { top = .None }
+            if top != held && text.len() > 0 {
+                out.push(b.look(r, held, text))
+                text = ""
+            }
+            held = top
+            text.push(c)
+            if break_kind(c) == BREAK {
+                line += 1
+                col = 0
+            } else {
+                col += text_cluster_width(c, b.tab)
+            }
+        }
+        if text.len() > 0 { out.push(b.look(r, held, text)) }
+    }
+    out
+}
+
+priv fn TextBuffer.look(b: TextBuffer, r: Run, shown: Option<TextHighlight>, text: str) -> Run {
+    let .Some(h) = shown else { return Run { text: text.clone(), fg: r.fg, bg: r.bg, attrs: r.attrs, link: r.link.clone() } }
+    let style = b.styles.look(h.style_id)
+    Run { text: text.clone(), fg: style.0 ?? b.fg, bg: style.1 ?? b.bg, attrs: b.attrs | style.2 }
+}
+
+/// How one place shows a `TextBuffer`. It wraps only once it has a width, and starts out showing every row.
+pub struct TextBufferView {
+    state: TextState = TextState {}
+    /// The buffer's revision that `state.runs` was made from.
+    seen: u64 = 0
+    wrap_width: Option<i32> = Option<i32>.None
+    /// The columns, rows, width and height that show.
+    viewport: Option<Rect> = Option<Rect>.None
+    first: i32 = 0
+    /// Where a selection was made, in offsets, and what it takes in.
+    anchor: i32 = 0
+    focus: i32 = 0
+    behavior: SelectionBehavior = SelectionBehavior.Cell
+    picked: Option<(i32, i32)> = Option<(i32, i32)>.None
+    boundary: bool = false
+    selection_bg: Option<Rgba> = Option<Rgba>.None
+    selection_fg: Option<Rgba> = Option<Rgba>.None
+}
+
+pub fn TextBufferView.new(wrap: WrapMode = .None) -> TextBufferView { TextBufferView { state: TextState { wrap } } }
+
+priv fn TextBufferView.forget(mut v: TextBufferView) { v.state.cache = WrapCache { first: v.first, tab: v.state.tab_width } }
+
+pub fn TextBufferView.set_wrap_mode(mut v: TextBufferView, mode: WrapMode) {
+    v.state.wrap = mode
+    v.forget()
+}
+
+/// The columns to wrap at, or `None` to wrap at the view's width.
+pub fn TextBufferView.set_wrap_width(mut v: TextBufferView, width: Option<i32>) {
+    v.wrap_width = if width is .Some(w) && w > 0 { width } else { .None }
+    v.forget()
+}
+
+pub fn TextBufferView.set_text_align(mut v: TextBufferView, align: TextAlign) { v.state.align = align }
+
+pub fn TextBufferView.set_truncate(mut v: TextBufferView, truncate: bool) { v.state.truncate = truncate }
+
+/// Columns that other text takes on the first row.
+pub fn TextBufferView.set_first_line_offset(mut v: TextBufferView, columns: i32) {
+    v.first = std.num.max(columns, 0)
+    v.forget()
+}
+
+/// Shows `width` by `height` cells from a column and row of the wrapped text.
+pub fn TextBufferView.set_viewport(mut v: TextBufferView, x: i32, y: i32, width: i32, height: i32) {
+    v.viewport = .Some(Rect { x, y, w: width, h: height })
+    v.wrap_width = if width > 0 { .Some(width) } else { .None }
+    v.state.scroll_x = x
+    v.state.scroll_y = y
+}
+
+/// Changes the size of what shows, and keeps where it starts.
+pub fn TextBufferView.set_viewport_size(mut v: TextBufferView, width: i32, height: i32) { v.set_viewport(v.state.scroll_x, v.state.scroll_y, width, height) }
+
+/// Shows `sign` at the start of each tab, in the text's colour or one of its own.
+pub fn TextBufferView.set_tab_indicator(mut v: TextBufferView, sign: str, color: str = "") {
+    v.state.tab_indicator = sign.clone()
+    v.state.tab_color = color_opt(color)
+}
+
+/// Lays `b` out as the view shows it.
+priv fn TextBufferView.lay(mut v: TextBufferView, b: TextBuffer) {
+    if v.seen != b.revision || v.state.tab_width != b.tab {
+        v.state.runs = b.painted()
+        v.state.tab_width = b.tab
+        v.state.fg = b.fg
+        v.state.bg = b.bg
+        v.state.attrs = b.attrs
+        v.seen = b.revision
+        v.forget()
+    }
+    v.state.cache.wrap(v.state.runs, v.wrap_width ?? -1, v.state.wrap)
+}
+
+/// The rows that show.
+pub fn TextBufferView.line_info(mut v: TextBufferView, b: TextBuffer) -> LineInfo {
+    let all = v.all_line_info(b)
+    let .Some(r) = v.viewport else { return all }
+    let info = LineInfo {}
+    for k in std.num.max(r.y, 0)..std.num.min(r.y + r.h, all.starts.len().to_i32()) {
+        let i = k.to_u64()
+        info.starts.push(all.starts[i])
+        info.widths.push(all.widths[i])
+        info.sources.push(all.sources[i])
+        info.wraps.push(all.wraps[i])
+        info.widest = std.num.max(info.widest, all.widths[i])
+    }
+    info
+}
+
+/// Every row, shown or not.
+pub fn TextBufferView.all_line_info(mut v: TextBufferView, b: TextBuffer) -> LineInfo {
+    v.lay(b)
+    lines_info(v.state.cache.lines, widest_line(v.state.runs, b.tab))
+}
+
+pub fn TextBufferView.virtual_line_count(mut v: TextBufferView, b: TextBuffer) -> i32 {
+    v.lay(b)
+    v.state.cache.lines.len().to_i32()
+}
+
+/// The rows and the widest of them at some other width, without changing the view.
+pub fn TextBufferView.measure(mut v: TextBufferView, b: TextBuffer, width: i32) -> (i32, i32) {
+    v.lay(b)
+    let (w, h) = measure_runs(v.state.runs, if width > 0 { width } else { -1 }, v.state.wrap, v.first, b.tab)
+    (h, w)
+}
+
+priv fn TextBufferView.map(mut v: TextBufferView, b: TextBuffer) -> TextMap {
+    v.lay(b)
+    let width = if v.viewport is .Some(r) { r.w } else { v.wrap_width ?? v.state.cache.widest }
+    let align = if v.viewport is .Some(_) { v.state.align } else { TextAlign.Left }
+    let m = map_runs(v.state.runs, v.state.cache.lines, width, align, v.state.truncate && v.viewport is .Some(_), b.tab)
+    m.left = v.state.scroll_x
+    m.top = v.state.scroll_y
+    m.boundary = v.boundary
+    m
+}
+
+/// Selects the offsets `start..end`. Empty colours swap the text's own.
+pub fn TextBufferView.set_selection(mut v: TextBufferView, start: i32, end: i32, bg: str = "", fg: str = "") {
+    v.anchor = start
+    v.focus = end
+    v.picked = .Some((start, end))
+    v.set_selection_colors(bg, fg)
+}
+
+/// Moves the end of the selection there is.
+pub fn TextBufferView.update_selection(mut v: TextBufferView, end: i32) {
+    if v.picked is .None { return }
+    v.focus = end
+    v.picked = .Some((std.num.min(v.anchor, end), std.num.max(v.anchor, end)))
+}
+
+pub fn TextBufferView.set_selection_colors(mut v: TextBufferView, bg: str, fg: str) {
+    v.selection_bg = color_opt(bg)
+    v.selection_fg = color_opt(fg)
+}
+
+/// Selects between characters or whole characters.
+pub fn TextBufferView.set_selection_occupancy(mut v: TextBufferView, occupancy: SelectionOccupancy) { v.boundary = occupancy == SelectionOccupancy.Boundary }
+
+/// Selects as a drag from one cell of the view to another does. Returns whether the selection changed.
+pub fn TextBufferView.select_cells(mut v: TextBufferView, b: TextBuffer, anchor: (i32, i32), focus: (i32, i32), behavior: SelectionBehavior = .Cell) -> bool {
+    let m = v.map(b)
+    v.anchor = text_offset_at(m, anchor.0, anchor.1)
+    v.behavior = behavior
+    // Nothing is selected when both cells are off the same end of the text.
+    let most = m.rows.len().to_i32() - 1
+    if (anchor.1 < 0 && focus.1 < 0) || (anchor.1 > most && focus.1 > most) {
+        let had = v.selection() is .Some(_)
+        v.picked = .None
+        return had
+    }
+    // Where there is no word to select, it takes the cells.
+    let f = text_offset_at(m, focus.0, focus.1)
+    if picked_range(m, v.anchor, f, behavior) is .None {
+        let before = v.selection()
+        v.focus = f
+        v.picked = .Some(cell_range(m, v.anchor, f))
+        return v.selection() != before
+    }
+    v.extend(m, focus)
+}
+
+/// Moves the free end of the selection to another cell. Its start stays on the same text.
+pub fn TextBufferView.extend_cells(mut v: TextBufferView, b: TextBuffer, focus: (i32, i32)) -> bool {
+    let m = v.map(b)
+    v.extend(m, focus)
+}
+
+priv fn TextBufferView.extend(mut v: TextBufferView, m: TextMap, focus: (i32, i32)) -> bool {
+    v.focus = text_offset_at(m, focus.0, focus.1)
+    let before = v.selection()
+    if picked_range(m, v.anchor, v.focus, v.behavior) is .Some(r) { v.picked = .Some(r) }
+    v.selection() != before
+}
+
+pub fn TextBufferView.reset_selection(mut v: TextBufferView) { v.picked = .None }
+
+/// The offsets that are selected, unless there are none.
+pub fn TextBufferView.selection(v: TextBufferView) -> Option<(i32, i32)> { if v.picked is .Some((a, z)) && a < z { v.picked } else { .None } }
+
+pub fn TextBufferView.selected_text(v: TextBufferView, b: TextBuffer) -> str { if v.selection() is .Some((a, z)) { b.text_range(a, z) } else { "" } }
+
+/// Draws what the view shows at a cell of `target`. Without a viewport that is all of it.
+pub fn TextBufferView.draw(mut v: TextBufferView, b: TextBuffer, mut target: Buffer, x: i32, y: i32) {
+    v.lay(b)
+    let r = if v.viewport is .Some(p) { Rect { x, y, w: p.w, h: p.h } }
+        else { Rect { x, y, w: std.num.max(v.state.cache.widest, v.wrap_width ?? 0), h: v.state.cache.lines.len().to_i32() } }
+    let chosen: Option<Highlight> = .None
+    if v.selection() is .Some((a, z)) { chosen = .Some(Highlight { start: a, end: z, bg: v.selection_bg, fg: v.selection_fg }) }
+    // Lines line up with the edges of a viewport only.
+    let align = v.state.align
+    if v.viewport is .None { v.state.align = .Left }
+    paint_laid_text(mut target, r, v.state, chosen)
+    v.state.align = align
+}

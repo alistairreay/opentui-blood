@@ -30,62 +30,98 @@ pub fn edit_action(key: KeyEvent) -> Option<EditAction> {
     if key.on_base_layout() is .Some(other) { named_action(other) } else { .None }
 }
 
+/// `named_action` is `default_edit_bindings` as a `match`; a test keeps them the same.
 priv fn named_action(key: KeyEvent) -> Option<EditAction> {
     let name: str = key.name.clone()
-    if key.super_key {
-        return match name {
-            "left" => .Some(if key.shift { EditAction.SelectVisualLineHome } else { EditAction.VisualLineHome }),
-            "right" => .Some(if key.shift { EditAction.SelectVisualLineEnd } else { EditAction.VisualLineEnd }),
-            "up" => .Some(if key.shift { EditAction.SelectBufferHome } else { EditAction.BufferHome }),
-            "down" => .Some(if key.shift { EditAction.SelectBufferEnd } else { EditAction.BufferEnd }),
-            "backspace" => .Some(EditAction.DeleteToLineStart),
-            "a" => .Some(EditAction.SelectAll),
-            "z" => .Some(if key.shift { EditAction.Redo } else { EditAction.Undo }),
+    let shift = key.shift
+    let held: u8 = (if key.ctrl { 1 } else { 0 }) + (if key.meta { 2 } else { 0 }) + (if key.super_key { 4 } else { 0 })
+    match held {
+        0 => match name {
+            "left" => .Some(if shift { EditAction.SelectLeft } else { EditAction.MoveLeft }),
+            "right" => .Some(if shift { EditAction.SelectRight } else { EditAction.MoveRight }),
+            "up" => .Some(if shift { EditAction.SelectUp } else { EditAction.MoveUp }),
+            "down" => .Some(if shift { EditAction.SelectDown } else { EditAction.MoveDown }),
+            "home" => .Some(if shift { EditAction.SelectBufferHome } else { EditAction.BufferHome }),
+            "end" => .Some(if shift { EditAction.SelectBufferEnd } else { EditAction.BufferEnd }),
+            "backspace" => .Some(EditAction.Backspace),
+            "delete" => .Some(EditAction.Delete),
+            "return" | "linefeed" | "kpenter" | "enter" => if shift { .None } else { .Some(EditAction.Newline) },
             _ => .None,
-        }
-    }
-    if key.ctrl {
-        return match name {
-            "a" => .Some(if key.shift { EditAction.SelectLineHome } else { EditAction.LineHome }),
-            "e" => .Some(if key.shift { EditAction.SelectLineEnd } else { EditAction.LineEnd }),
-            "f" => .Some(EditAction.MoveRight),
-            "b" => .Some(EditAction.MoveLeft),
-            "w" | "backspace" => .Some(EditAction.DeleteWordBackward),
-            "delete" => .Some(EditAction.DeleteWordForward),
-            "d" => .Some(if key.shift { EditAction.DeleteLine } else { EditAction.Delete }),
-            "k" => .Some(EditAction.DeleteToLineEnd),
-            "u" => .Some(EditAction.DeleteToLineStart),
-            "-" => .Some(EditAction.Undo),
-            "." => .Some(EditAction.Redo),
-            "right" => .Some(if key.shift { EditAction.SelectWordForward } else { EditAction.WordForward }),
-            "left" => .Some(if key.shift { EditAction.SelectWordBackward } else { EditAction.WordBackward }),
+        },
+        1 => match name {
+            "a" => .Some(if shift { EditAction.SelectLineHome } else { EditAction.LineHome }),
+            "e" => .Some(if shift { EditAction.SelectLineEnd } else { EditAction.LineEnd }),
+            "d" => .Some(if shift { EditAction.DeleteLine } else { EditAction.Delete }),
+            "f" => if shift { .None } else { .Some(EditAction.MoveRight) },
+            "b" => if shift { .None } else { .Some(EditAction.MoveLeft) },
+            "w" | "backspace" => if shift { .None } else { .Some(EditAction.DeleteWordBackward) },
+            "delete" => if shift { .None } else { .Some(EditAction.DeleteWordForward) },
+            "k" => if shift { .None } else { .Some(EditAction.DeleteToLineEnd) },
+            "u" => if shift { .None } else { .Some(EditAction.DeleteToLineStart) },
+            "-" => if shift { .None } else { .Some(EditAction.Undo) },
+            "." => if shift { .None } else { .Some(EditAction.Redo) },
+            "right" => if shift { .None } else { .Some(EditAction.WordForward) },
+            "left" => if shift { .None } else { .Some(EditAction.WordBackward) },
             _ => .None,
-        }
-    }
-    if key.meta {
-        return match name {
-            "a" => .Some(if key.shift { EditAction.SelectVisualLineHome } else { EditAction.VisualLineHome }),
-            "e" => .Some(if key.shift { EditAction.SelectVisualLineEnd } else { EditAction.VisualLineEnd }),
-            "d" | "delete" => .Some(EditAction.DeleteWordForward),
-            "return" | "kpenter" => .Some(EditAction.Submit),
-            "f" | "right" => .Some(if key.shift { EditAction.SelectWordForward } else { EditAction.WordForward }),
-            "b" | "left" => .Some(if key.shift { EditAction.SelectWordBackward } else { EditAction.WordBackward }),
-            "backspace" => .Some(EditAction.DeleteWordBackward),
+        },
+        2 => match name {
+            "a" => .Some(if shift { EditAction.SelectVisualLineHome } else { EditAction.VisualLineHome }),
+            "e" => .Some(if shift { EditAction.SelectVisualLineEnd } else { EditAction.VisualLineEnd }),
+            "f" | "right" => .Some(if shift { EditAction.SelectWordForward } else { EditAction.WordForward }),
+            "b" | "left" => .Some(if shift { EditAction.SelectWordBackward } else { EditAction.WordBackward }),
+            "d" | "delete" => if shift { .None } else { .Some(EditAction.DeleteWordForward) },
+            "return" | "kpenter" | "enter" => if shift { .None } else { .Some(EditAction.Submit) },
+            "backspace" => if shift { .None } else { .Some(EditAction.DeleteWordBackward) },
             _ => .None,
-        }
-    }
-    match name {
-        "left" => .Some(if key.shift { EditAction.SelectLeft } else { EditAction.MoveLeft }),
-        "right" => .Some(if key.shift { EditAction.SelectRight } else { EditAction.MoveRight }),
-        "up" => .Some(if key.shift { EditAction.SelectUp } else { EditAction.MoveUp }),
-        "down" => .Some(if key.shift { EditAction.SelectDown } else { EditAction.MoveDown }),
-        "home" => .Some(if key.shift { EditAction.SelectBufferHome } else { EditAction.BufferHome }),
-        "end" => .Some(if key.shift { EditAction.SelectBufferEnd } else { EditAction.BufferEnd }),
-        "backspace" => .Some(EditAction.Backspace),
-        "delete" => .Some(EditAction.Delete),
-        "return" | "linefeed" | "kpenter" => .Some(EditAction.Newline),
+        },
+        4 => match name {
+            "left" => .Some(if shift { EditAction.SelectVisualLineHome } else { EditAction.VisualLineHome }),
+            "right" => .Some(if shift { EditAction.SelectVisualLineEnd } else { EditAction.VisualLineEnd }),
+            "up" => .Some(if shift { EditAction.SelectBufferHome } else { EditAction.BufferHome }),
+            "down" => .Some(if shift { EditAction.SelectBufferEnd } else { EditAction.BufferEnd }),
+            "z" => .Some(if shift { EditAction.Redo } else { EditAction.Undo }),
+            "backspace" => if shift { .None } else { .Some(EditAction.DeleteToLineStart) },
+            "a" => if shift { .None } else { .Some(EditAction.SelectAll) },
+            _ => .None,
+        },
         _ => .None,
     }
+}
+
+/// The bindings every `Textarea` starts from. In an `Input`, Return submits.
+pub fn default_edit_bindings() -> Vec<KeyBinding<EditAction>> {
+    // Modifiers: c for ctrl, s for shift, m for meta and w for super.
+    let all: [(str, str, EditAction); 65] = [
+        ("left", "", .MoveLeft), ("right", "", .MoveRight), ("up", "", .MoveUp),
+        ("down", "", .MoveDown), ("left", "s", .SelectLeft), ("right", "s", .SelectRight),
+        ("up", "s", .SelectUp), ("down", "s", .SelectDown), ("home", "", .BufferHome),
+        ("end", "", .BufferEnd), ("home", "s", .SelectBufferHome), ("end", "s", .SelectBufferEnd),
+        ("a", "c", .LineHome), ("e", "c", .LineEnd), ("a", "cs", .SelectLineHome),
+        ("e", "cs", .SelectLineEnd), ("a", "m", .VisualLineHome), ("e", "m", .VisualLineEnd),
+        ("a", "sm", .SelectVisualLineHome), ("e", "sm", .SelectVisualLineEnd), ("f", "c", .MoveRight),
+        ("b", "c", .MoveLeft), ("w", "c", .DeleteWordBackward), ("backspace", "c", .DeleteWordBackward),
+        ("d", "m", .DeleteWordForward), ("delete", "m", .DeleteWordForward), ("delete", "c", .DeleteWordForward),
+        ("d", "cs", .DeleteLine), ("k", "c", .DeleteToLineEnd), ("u", "c", .DeleteToLineStart),
+        ("backspace", "", .Backspace), ("backspace", "s", .Backspace), ("d", "c", .Delete),
+        ("delete", "", .Delete), ("delete", "s", .Delete), ("return", "", .Newline),
+        ("kpenter", "", .Newline), ("linefeed", "", .Newline), ("return", "m", .Submit),
+        ("kpenter", "m", .Submit), ("-", "c", .Undo), (".", "c", .Redo),
+        ("z", "w", .Undo), ("z", "sw", .Redo), ("f", "m", .WordForward),
+        ("b", "m", .WordBackward), ("right", "m", .WordForward), ("left", "m", .WordBackward),
+        ("right", "c", .WordForward), ("left", "c", .WordBackward), ("f", "sm", .SelectWordForward),
+        ("b", "sm", .SelectWordBackward), ("right", "sm", .SelectWordForward), ("left", "sm", .SelectWordBackward),
+        ("backspace", "m", .DeleteWordBackward), ("left", "w", .VisualLineHome), ("right", "w", .VisualLineEnd),
+        ("up", "w", .BufferHome), ("down", "w", .BufferEnd), ("backspace", "w", .DeleteToLineStart),
+        ("left", "sw", .SelectVisualLineHome), ("right", "sw", .SelectVisualLineEnd), ("up", "sw", .SelectBufferHome),
+        ("down", "sw", .SelectBufferEnd), ("a", "w", .SelectAll),
+    ]
+    let out: Vec<KeyBinding<EditAction>> = []
+    for row in all {
+        out.push(KeyBinding<EditAction> {
+            name: row.0.clone(), ctrl: row.1.contains("c"), shift: row.1.contains("s"), meta: row.1.contains("m"), super_key: row.1.contains("w"), action: row.2,
+        })
+    }
+    out
 }
 
 priv struct Snapshot {
@@ -94,13 +130,32 @@ priv struct Snapshot {
     marks: Vec<Mark>
 }
 
-/// Text being edited, one grapheme cluster per element (`"\n"` ends a line).
+/// What a selection covers: the cells under both ends, or what lies between the ends, as an editor with a bar for a
+/// cursor has it.
+@derive(Copy, Eq, Show)
+pub enum SelectionOccupancy { Cell, Boundary }
+
+/// A place in a text: its line from 0, its column there in cells, and its offset in cells from the start, where each
+/// newline counts as one.
+@derive(Copy, Eq, Show)
+pub struct TextCursor {
+    pub line: i32 = 0
+    pub column: i32 = 0
+    pub offset: i32 = 0
+}
+
+/// Text being edited, one grapheme cluster per element (`"\n"` ends a line). It works on its own, without a `Ui`.
 pub struct Editor {
     pub text: Vec<str>
     pub cursor: u64 = 0
     pub anchor: Option<u64> = Option<u64>.None
-    /// What a word or line click selected; without it the selection runs from `anchor` to `cursor`.
+    /// What a word or line click selected, or the app; without it the selection runs from `anchor` to `cursor`.
     pub range: Option<(u64, u64)> = Option<(u64, u64)>.None
+    /// The app set `range`, so extending the selection starts a new one.
+    loose: bool = false
+    /// Set when `range` is what was selected before the cursor left it, and `anchor` still holds.
+    parted: bool = false
+    pub occupancy: SelectionOccupancy = SelectionOccupancy.Cell
     /// Whether scrolling keeps the cursor in view, which a mouse selection turns off.
     pub follow: bool = true
     pub multiline: bool = false
@@ -109,13 +164,19 @@ pub struct Editor {
     /// First visible column and row, kept so the cursor stays in view.
     pub scroll_x: i32 = 0
     pub scroll_y: i32 = 0
+    /// Columns of a tab.
+    tab_width: i32 = 2
     /// The column vertical movement aims for.
     goal: Option<i32> = Option<i32>.None
+    /// Where a wrapped line goes on, the cursor can stand at the end of one row or the start of the next: the row, for
+    /// this cursor.
+    affinity: Option<(u64, i32)> = Option<(u64, i32)>.None
     undo_stack: Vec<Snapshot> = []
     redo_stack: Vec<Snapshot> = []
     /// The cursor kept with this text while undo or redo led to it.
     restored: Option<u64> = Option<u64>.None
     marks: Marks = Marks {}
+    highlights: Highlights = Highlights {}
 }
 
 /// Splits `s` into grapheme clusters.
@@ -152,6 +213,13 @@ priv fn utf16_len(c: str) -> u64 {
     n
 }
 
+/// The length of the text in UTF-16 code units.
+fn Editor.utf16_total(e: Editor) -> u64 {
+    let n: u64 = 0
+    for c in e.text { n += utf16_len(c) }
+    n
+}
+
 /// The clusters of `s` that fit in `room` code units and may go in this editor. One that does not fit
 /// whole ends the text, and a single line leaves out line breaks.
 priv fn Editor.fit(e: Editor, s: str, room: u64) -> Vec<str> {
@@ -168,8 +236,15 @@ priv fn Editor.fit(e: Editor, s: str, room: u64) -> Vec<str> {
     out
 }
 
-/// Replaces the text and puts the cursor at its end.
+/// Replaces the text and puts the cursor at its end. Nothing is left to undo.
 pub fn Editor.set_value(mut e: Editor, value: str) {
+    e.change_text(value)
+    e.undo_stack.clear()
+    e.redo_stack.clear()
+    e.restored = .None
+}
+
+priv fn Editor.change_text(mut e: Editor, value: str) {
     e.text = e.fit(value, if e.multiline { std.u64.MAX } else { e.max_length })
     e.marks.list.clear()
     e.cursor = e.text.len()
@@ -177,7 +252,25 @@ pub fn Editor.set_value(mut e: Editor, value: str) {
     e.goal = .None
     e.scroll_x = 0
     e.scroll_y = 0
+    e.trim_highlights()
 }
+
+/// Replaces the text as an edit that undo takes back, and puts the cursor at the start.
+pub fn Editor.replace_text(mut e: Editor, value: str) {
+    e.snapshot()
+    e.change_text(value)
+    e.cursor = 0
+}
+
+/// Removes the text, the marks and the highlights. What was there before the last edit can still come back.
+pub fn Editor.clear(mut e: Editor) {
+    e.change_text("")
+    e.highlights.lines.clear()
+    e.redo_stack.clear()
+    e.restored = .None
+}
+
+priv fn Editor.trim_highlights(mut e: Editor) { if e.highlights.lines.len() > 0 { e.highlights.keep_lines(e.line_count()) } }
 
 fn Editor.snapshot(mut e: Editor) {
     if e.undo_stack.len() >= 200 { let _ = try e.undo_stack.remove(0) }
@@ -186,34 +279,73 @@ fn Editor.snapshot(mut e: Editor) {
     e.restored = .None
 }
 
+pub fn Editor.can_undo(e: Editor) -> bool { e.undo_stack.len() > 0 }
+
+pub fn Editor.can_redo(e: Editor) -> bool { e.redo_stack.len() > 0 }
+
+pub fn Editor.clear_history(mut e: Editor) {
+    e.undo_stack.clear()
+    e.redo_stack.clear()
+    e.restored = .None
+}
+
+/// Where the text ends that a selection with this end takes in.
+priv fn Editor.covered_end(e: Editor, last: u64) -> u64 {
+    if e.occupancy == SelectionOccupancy.Cell && last < e.text.len() && e.text[last] != "\n" { last + 1 } else { last }
+}
+
 /// The selected range, ordered, or `None` when nothing is selected. As in OpenTUI, it takes in the
-/// characters at both ends: the one under the cursor too.
+/// characters at both ends, the one under the cursor too, unless `occupancy` says otherwise.
 pub fn Editor.selection(e: Editor) -> Option<(u64, u64)> {
     if e.range is .Some(r) { return if r.0 < r.1 { .Some(r) } else { .None } }
     let .Some(a) = e.anchor else { return .None }
     if a == e.cursor { return .None }
-    let last = std.num.max(a, e.cursor)
-    let end = if last < e.text.len() && e.text[last] != "\n" { last + 1 } else { last }
-    .Some((std.num.min(a, e.cursor), end))
+    .Some((std.num.min(a, e.cursor), e.covered_end(std.num.max(a, e.cursor))))
+}
+
+/// Selects the clusters `from..to` and leaves the cursor where it is.
+pub fn Editor.select(mut e: Editor, from: u64, to: u64) {
+    let follow = e.follow
+    e.unselect()
+    e.follow = follow
+    let end = std.num.min(to, e.text.len())
+    if from >= end { return }
+    e.range = .Some((from, end))
+    e.loose = true
 }
 
 /// A copy with the cursor elsewhere, for asking where that is.
-fn Editor.clone_at(e: Editor, cursor: u64) -> Editor { Editor { text: e.text.clone(), cursor, multiline: e.multiline } }
+fn Editor.clone_at(e: Editor, cursor: u64) -> Editor { Editor { text: e.text.clone(), cursor, multiline: e.multiline, tab_width: e.tab_width } }
 
 /// Drops the selection and leaves the cursor where it is.
 pub fn Editor.unselect(mut e: Editor) {
     e.anchor = .None
     e.range = .None
+    e.loose = false
+    e.parted = false
     e.follow = true
 }
 
+/// Keeps what is selected as it is while the cursor goes elsewhere. Extending it goes on from its anchor.
+fn Editor.part_selection(mut e: Editor) {
+    if e.range is .None && e.selection() is .Some(r) {
+        e.range = .Some(r)
+        e.parted = true
+    }
+}
+
 /// Turns a word or line selection into one from an anchor to the cursor, ready to be extended.
-priv fn Editor.settle_range(mut e: Editor) {
+fn Editor.settle_range(mut e: Editor) {
     let .Some((from, to)) = e.range else { return }
+    if e.loose { return e.unselect() }
     e.range = .None
+    if e.parted {
+        e.parted = false
+        return
+    }
     if from >= to { return }
     e.anchor = .Some(from)
-    e.cursor = to - 1
+    e.cursor = if e.occupancy == SelectionOccupancy.Cell { to - 1 } else { to }
 }
 
 pub fn Editor.selected_text(e: Editor) -> str {
@@ -236,12 +368,21 @@ fn Editor.remove_range(mut e: Editor, from: u64, to: u64) {
     e.unselect()
 }
 
+/// Removes the clusters `from..to` as one edit. Returns whether there were any.
+pub fn Editor.delete(mut e: Editor, from: u64, to: u64) -> bool {
+    let end = std.num.min(to, e.text.len())
+    if end <= from { return false }
+    e.snapshot()
+    e.remove_range(from, end)
+    e.goal = .None
+    true
+}
+
 /// Types `s` over the selection, control characters included. Returns whether the text changed.
 pub fn Editor.insert(mut e: Editor, s: str) -> bool {
     let room = std.u64.MAX
     if !e.multiline {
-        let used: u64 = 0
-        for c in e.text { used += utf16_len(c) }
+        let used = e.utf16_total()
         if e.selection() is .Some((a, b)) {
             for i in a..b { used -= utf16_len(e.text[i]) }
         }
@@ -250,7 +391,13 @@ pub fn Editor.insert(mut e: Editor, s: str) -> bool {
     let incoming = e.fit(s, room)
     if incoming.len() == 0 { return false }
     e.snapshot()
-    if e.selection() is .Some((a, b)) { e.remove_range(a, b) }
+    if e.selection() is .Some((a, b)) {
+        // What was selected goes as a step of its own, which undo brings back last.
+        e.remove_range(a, b)
+        e.unselect()
+        e.cursor = a
+        e.snapshot()
+    }
     let next: Vec<str> = []
     for i in 0..e.cursor { next.push(e.text[i].clone()) }
     let added = incoming.len()
@@ -264,36 +411,140 @@ pub fn Editor.insert(mut e: Editor, s: str) -> bool {
     true
 }
 
-priv fn Editor.line_start(e: Editor, at: u64) -> u64 {
+// ---- Places ----
+
+/// Where the line of cluster `at` starts, and where its newline or the end of the text is.
+pub fn Editor.line_start(e: Editor, at: u64) -> u64 {
     let i = at
     while i > 0 && e.text[i - 1] != "\n" { i -= 1 }
     i
 }
 
-priv fn Editor.line_end(e: Editor, at: u64) -> u64 {
+pub fn Editor.line_end(e: Editor, at: u64) -> u64 {
     let i = at
     while i < e.text.len() && e.text[i] != "\n" { i += 1 }
     i
 }
 
-priv fn is_word(c: str) -> bool {
-    if c.len() == 0 { return false }
-    let b = c.byte(0)
-    b >= 0x80 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+pub fn Editor.line_count(e: Editor) -> u64 {
+    let n: u64 = 1
+    for c in e.text { if c == "\n" { n += 1 } }
+    n
 }
 
-priv fn Editor.word_right(e: Editor, at: u64) -> u64 {
-    let i = at
-    while i < e.text.len() && !is_word(e.text[i]) { i += 1 }
-    while i < e.text.len() && is_word(e.text[i]) { i += 1 }
+/// The columns a cluster of this text takes.
+pub fn Editor.width_of(e: Editor, k: u64) -> i32 { edit_width(e.text[k], e.tab_width) }
+
+/// The columns of each line.
+pub fn Editor.line_widths(e: Editor) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let w: i32 = 0
+    for k in 0..e.text.len() {
+        if e.text[k] == "\n" {
+            out.push(w)
+            w = 0
+        } else {
+            w += e.width_of(k)
+        }
+    }
+    out.push(w)
+    out
+}
+
+/// The line, column and offset of cluster `at`.
+pub fn Editor.place(e: Editor, at: u64) -> TextCursor {
+    let p = TextCursor {}
+    for k in 0..std.num.min(at, e.text.len()) {
+        if e.text[k] == "\n" {
+            p.line += 1
+            p.column = 0
+            p.offset += 1
+        } else {
+            let w = e.width_of(k)
+            p.column += w
+            p.offset += w
+        }
+    }
+    p
+}
+
+/// The cluster at a line and column: the one that covers the column, the line's end past it, and the last line for a
+/// line past that.
+pub fn Editor.cluster_at(e: Editor, line: i32, column: i32) -> u64 {
+    let count = e.line_count().to_i32()
+    let want = std.num.clamp(line, 0, count - 1)
+    let i: u64 = 0
+    let row: i32 = 0
+    while row < want {
+        if e.text[i] == "\n" { row += 1 }
+        i += 1
+    }
+    let used: i32 = 0
+    while i < e.text.len() && e.text[i] != "\n" {
+        let w = e.width_of(i)
+        if used + w > column { break }
+        used += w
+        i += 1
+    }
     i
 }
 
-priv fn Editor.word_left(e: Editor, at: u64) -> u64 {
-    let i = at
-    while i > 0 && !is_word(e.text[i - 1]) { i -= 1 }
-    while i > 0 && is_word(e.text[i - 1]) { i -= 1 }
-    i
+/// The cluster that covers the offset `offset`, or the end of the text.
+pub fn Editor.cluster_at_offset(e: Editor, offset: i32) -> u64 {
+    let at: i32 = 0
+    for k in 0..e.text.len() {
+        let w = if e.text[k] == "\n" { 1 } else { e.width_of(k) }
+        if at + w > offset { return k }
+        at += w
+    }
+    e.text.len()
+}
+
+/// The text between two offsets: every cluster that starts there.
+pub fn Editor.text_range(e: Editor, start: i32, end: i32) -> str {
+    let out = ""
+    let at: i32 = 0
+    for k in 0..e.text.len() {
+        if at >= end { break }
+        let next = at + (if e.text[k] == "\n" { 1 } else { e.width_of(k) })
+        if at >= start || next > start { out.push(e.text[k]) }
+        at = next
+    }
+    out
+}
+
+/// Whether a word ends with cluster `k`: after a space or punctuation, and between Latin and Chinese, Japanese or
+/// Korean letters.
+priv fn Editor.ends_word(e: Editor, k: u64) -> bool {
+    let kind = break_kind(e.text[k])
+    if kind == SPACE || kind == PUNCT || kind == CLOSE { return true }
+    if k + 1 >= e.text.len() { return false }
+    let next = break_kind(e.text[k + 1])
+    (kind == WORD && (next == CJK || next == CJK_MARK)) || ((kind == CJK || kind == CJK_MARK) && next == WORD)
+}
+
+/// Where the word after `at` starts.
+pub fn Editor.word_right(e: Editor, at: u64) -> u64 {
+    let end = e.line_end(at)
+    for k in at..end {
+        if !e.ends_word(k) { continue }
+        let kind = break_kind(e.text[k])
+        // On a space or punctuation itself, go to the next one.
+        if k == at && (kind == SPACE || kind == PUNCT || kind == CLOSE) { continue }
+        return k + 1
+    }
+    if end < e.text.len() { end + 1 } else { end }
+}
+
+/// Where the word before `at` starts, or the end of the line above.
+pub fn Editor.word_left(e: Editor, at: u64) -> u64 {
+    let start = e.line_start(at)
+    let k = at
+    while k > start + 1 {
+        k -= 1
+        if e.ends_word(k - 1) { return k }
+    }
+    start.saturating_sub(1)
 }
 
 /// Columns the cluster takes.
@@ -304,15 +555,27 @@ pub fn cluster_width(c: str) -> i32 {
 }
 
 /// Columns the cluster takes in a text field, which shows a control character as `^G` or `<85>`.
-pub fn edit_width(c: str) -> i32 {
-    if c == "\t" { return 2 }
+pub fn edit_width(c: str, tab: i32 = 2) -> i32 {
+    if c == "\t" { return tab }
     let control = control_width(c)
     if control > 0 { control } else { cluster_width(c) }
 }
 
+/// The columns of a tab that is to be `width` wide: an even number from 2 to 254.
+fn tab_columns(width: i32) -> i32 {
+    let w = std.num.clamp(width, 2, 254)
+    w + w % 2
+}
+
+fn spaces(n: i32) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
 /// What a text field shows for a cluster.
-fn edit_glyphs(c: str) -> str {
-    if c == "\t" { return "  " }
+fn edit_glyphs(c: str, tab: i32 = 2) -> str {
+    if c == "\t" { return spaces(tab) }
     match control_width(c) {
         2 => {
             let out = "^"
@@ -333,22 +596,36 @@ pub fn Editor.rows(e: Editor, width: i32, wrap: WrapMode) -> Vec<(u64, u64)> {
     let widths: Vec<i32> = []
     let kinds: Vec<u8> = []
     for c in e.text {
-        widths.push(edit_width(c))
+        widths.push(edit_width(c, e.tab_width))
         kinds.push(break_kind(c))
     }
     wrap_rows(widths, kinds, width, if e.multiline { wrap } else { WrapMode.None }, true)
 }
 
+/// The columns of the clusters `from..to`.
+pub fn Editor.columns(e: Editor, from: u64, to: u64) -> i32 {
+    let col: i32 = 0
+    for i in from..to { col += e.width_of(i) }
+    col
+}
+
+/// Whether the text of `rows[row]` runs on into the next one.
+priv fn Editor.runs_on(e: Editor, rows: [(u64, u64)], row: u64) -> bool {
+    let to = rows[row].1
+    row + 1 < rows.len() && to < e.text.len() && e.text[to] != "\n"
+}
+
 /// The row and column of the cursor among `rows`.
 pub fn Editor.position(e: Editor, rows: [(u64, u64)]) -> (i32, i32) {
+    if e.affinity is .Some((cursor, row)) && cursor == e.cursor && row >= 0 && row.to_u64() < rows.len() {
+        let (from, to) = rows[row.to_u64()]
+        if from <= cursor && cursor <= to { return (row, e.columns(from, cursor)) }
+    }
     let row: u64 = 0
     for i in 0..rows.len() {
         if rows[i].0 <= e.cursor { row = i }
     }
-    let col: i32 = 0
-    let upto = std.num.min(e.cursor, rows[row].1)
-    for i in rows[row].0..upto { col += edit_width(e.text[i]) }
-    (row.to_i32(), col)
+    (row.to_i32(), e.columns(rows[row].0, std.num.min(e.cursor, rows[row].1)))
 }
 
 /// The cursor index at `row` and `col` of `rows`, clamped to the text.
@@ -358,21 +635,35 @@ pub fn Editor.index_at(e: Editor, rows: [(u64, u64)], row: i32, col: i32) -> u64
     let (from, to) = rows[row.to_u64()]
     let used: i32 = 0
     for i in from..to {
-        let w = edit_width(e.text[i])
+        let w = e.width_of(i)
         if used + w > col { return i }
         used += w
     }
     to
 }
 
-fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
-    if select {
-        if e.selection() is .None { e.anchor = .Some(e.cursor) }
-        e.follow = true
-    } else {
-        e.unselect()
-    }
-    e.cursor = std.num.min(at, e.text.len())
+/// The place of the cursor on a row for a wanted column. The end of a row that runs on is the start of the next one:
+/// there it stays on the last character, or remembers the row.
+fn Editor.go_to_row(mut e: Editor, rows: [(u64, u64)], row: u64, col: i32) {
+    let at = e.index_at(rows, row.to_i32(), col)
+    let boundary = e.occupancy == SelectionOccupancy.Boundary
+    if !boundary && at == rows[row].1 && at > rows[row].0 && e.runs_on(rows, row) { at -= 1 }
+    e.cursor = at
+    e.affinity = if boundary { .Some((at, row.to_i32())) } else { .None }
+}
+
+/// Starts a selection at the cursor, unless there is one to extend.
+priv fn Editor.hold(mut e: Editor) {
+    e.settle_range()
+    if e.selection() is .None { e.anchor = .Some(e.cursor) }
+}
+
+/// Moves the cursor to cluster `at`, and with `select` the end of the selection along with it.
+pub fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
+    if select { e.hold() } else { e.unselect() }
+    let to = std.num.min(at, e.text.len())
+    if to != e.cursor { e.affinity = .None }
+    e.cursor = to
 }
 
 fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wrap: WrapMode) {
@@ -380,23 +671,24 @@ fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wrap: Wr
     let (row, col) = e.position(rows)
     let goal = e.goal ?? col
     let next = row + delta
-    let target = if next < 0 || next >= rows.len().to_i32() { e.cursor } else { e.index_at(rows, next, goal) }
-    e.move_to(target, select)
+    if select { e.hold() } else { e.unselect() }
+    if next < 0 || next >= rows.len().to_i32() { return }
+    e.go_to_row(rows, next.to_u64(), goal)
     e.goal = .Some(goal)
 }
 
-/// The visual row the cursor is on, from its first index to its end.
-priv fn Editor.visual_row(e: Editor, width: i32, wrap: WrapMode) -> (u64, u64) {
+/// Where the visual row of the cursor starts.
+priv fn Editor.visual_start(e: Editor, width: i32, wrap: WrapMode) -> u64 {
     let rows = e.rows(width, wrap)
-    let (row, _) = e.position(rows)
-    rows[row.to_u64()]
+    rows[e.position(rows).0.to_u64()].0
 }
 
-/// Where the cursor goes at the end of its visual row. The end of a wrapped row is the start of the next, so
-/// there it stays on the last character.
-priv fn Editor.visual_end(e: Editor, width: i32, wrap: WrapMode) -> u64 {
-    let (from, to) = e.visual_row(width, wrap)
-    if to < e.text.len() && e.text[to] != "\n" && to > from { to - 1 } else { to }
+/// Goes to the end of the cursor's visual row.
+priv fn Editor.visual_end(mut e: Editor, select: bool, width: i32, wrap: WrapMode) {
+    let rows = e.rows(width, wrap)
+    let row = e.position(rows).0.to_u64()
+    if select { e.hold() } else { e.unselect() }
+    e.go_to_row(rows, row, std.i32.MAX)
 }
 
 /// Applies `action`; `width` is the visible width, used for vertical motion. Returns whether the
@@ -407,7 +699,7 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         e.goal = .None
     }
     let n = e.text.len()
-    if action.selects() { e.settle_range() }
+    if action.selects() && action != EditAction.SelectAll { e.settle_range() }
     if e.selection() is .Some((a, b)) {
         // Moving along the text from a selection goes to its edge and no further.
         let edge: Option<u64> = match action {
@@ -417,6 +709,7 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         }
         if edge is .Some(to) {
             e.move_to(to, false)
+            if e.has_virtual() { e.keep_outside(if to == a { -1 } else { 1 }) }
             return false
         }
     }
@@ -435,14 +728,19 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         .BufferEnd => e.move_to(n, false),
         .SelectBufferHome => e.move_to(0, true),
         .SelectBufferEnd => e.move_to(n, true),
-        .LineHome => e.move_to(e.line_start(at), false),
-        .LineEnd => e.move_to(e.line_end(at), false),
-        .SelectLineHome => e.move_to(e.line_start(at), true),
-        .SelectLineEnd => e.move_to(e.line_end(at), true),
-        .VisualLineHome => e.move_to(e.visual_row(width, wrap).0, false),
-        .VisualLineEnd => e.move_to(e.visual_end(width, wrap), false),
-        .SelectVisualLineHome => e.move_to(e.visual_row(width, wrap).0, true),
-        .SelectVisualLineEnd => e.move_to(e.visual_end(width, wrap), true),
+        // From the start of a line, home goes to the end of the one above, and end the other way.
+        .LineHome | .SelectLineHome => {
+            let start = e.line_start(at)
+            e.move_to(if start == at { at.saturating_sub(1) } else { start }, action == EditAction.SelectLineHome)
+        },
+        .LineEnd | .SelectLineEnd => {
+            let end = e.line_end(at)
+            e.move_to(if end == at { at + 1 } else { end }, action == EditAction.SelectLineEnd)
+        },
+        .VisualLineHome => e.move_to(e.visual_start(width, wrap), false),
+        .VisualLineEnd => e.visual_end(false, width, wrap),
+        .SelectVisualLineHome => e.move_to(e.visual_start(width, wrap), true),
+        .SelectVisualLineEnd => e.visual_end(true, width, wrap),
         .WordForward => e.move_to(e.word_right(at), false),
         .WordBackward => e.move_to(e.word_left(at), false),
         .SelectWordForward => e.move_to(e.word_right(at), true),
@@ -451,62 +749,62 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
             e.unselect()
             e.anchor = .Some(0)
             e.cursor = n
+            e.affinity = .None
         },
-        .Backspace | .Delete | .DeleteWordBackward | .DeleteWordForward | .DeleteLine | .DeleteToLineEnd | .DeleteToLineStart => {
-            let from: u64 = at
-            let to: u64 = at
-            if e.selection() is .Some((a, b)) && (action == EditAction.Backspace || action == EditAction.Delete
-                || action == EditAction.DeleteWordBackward || action == EditAction.DeleteWordForward) {
-                from = a
-                to = b
-            } else if action == EditAction.Backspace {
-                from = at.saturating_sub(1)
-            } else if action == EditAction.Delete {
-                to = std.num.min(at + 1, n)
-            } else if action == EditAction.DeleteWordBackward {
-                from = e.word_left(at)
-            } else if action == EditAction.DeleteWordForward {
-                to = e.word_right(at)
-            } else if action == EditAction.DeleteToLineEnd {
-                to = e.line_end(at)
-                if to == at && at < n { to = at + 1 }
-            } else if action == EditAction.DeleteToLineStart {
-                from = e.line_start(at)
-                if from == at && at > 0 { from = at - 1 }
-            } else {
-                from = e.line_start(at)
-                to = std.num.min(e.line_end(at) + 1, n)
-            }
-            if to > from {
-                e.snapshot()
-                e.remove_range(from, to)
-                return true
+        .Backspace | .Delete | .DeleteWordBackward | .DeleteWordForward => {
+            if e.selection() is .Some((a, b)) { return e.delete(a, b) }
+            return match action {
+                .Backspace => e.delete(at.saturating_sub(1), at),
+                .Delete => e.delete(at, at + 1),
+                .DeleteWordBackward => e.delete(e.word_left(at), at),
+                _ => e.delete(at, e.word_right(at)),
             }
         },
-        .Newline => return e.multiline && e.insert("\n"),
+        .DeleteToLineEnd => return e.delete(at, e.line_end(at)),
+        .DeleteToLineStart => {
+            let start = e.line_start(at)
+            return e.delete(if start == at { at.saturating_sub(1) } else { start }, at)
+        },
+        .DeleteLine => {
+            let start = e.line_start(at)
+            let end = e.line_end(at)
+            // The last line takes the newline before it along.
+            return if end < n { e.delete(start, end + 1) } else { e.delete(start.saturating_sub(1), end) }
+        },
+        .Newline => {
+            if !e.multiline { return false }
+            if !e.loose { e.unselect() }
+            return e.insert("\n")
+        },
         .Submit => {},
         .Undo => {
             if (try e.undo_stack.pop()).ok() is .Some(snap) {
                 e.redo_stack.push(Snapshot { text: e.text.clone(), cursor: e.restored ?? e.cursor, marks: e.marks.list.clone() })
-                e.text = snap.text.clone()
-                e.cursor = snap.cursor
-                e.restored = .Some(snap.cursor)
-                e.marks.list = snap.marks.clone()
-                e.unselect()
+                e.restore(snap)
                 return true
             }
         },
         .Redo => {
             if (try e.redo_stack.pop()).ok() is .Some(snap) {
                 e.undo_stack.push(Snapshot { text: e.text.clone(), cursor: e.restored ?? e.cursor, marks: e.marks.list.clone() })
-                e.text = snap.text.clone()
-                e.cursor = snap.cursor
-                e.restored = .Some(snap.cursor)
-                e.marks.list = snap.marks.clone()
-                e.unselect()
+                e.restore(snap)
                 return true
             }
         },
     }
+    if !action.selects() && !idle && action != EditAction.Submit && e.has_virtual() { e.keep_outside(0) }
     false
+}
+
+priv fn Editor.restore(mut e: Editor, snap: Snapshot) {
+    // A range that the app chose stays at its columns.
+    let kept: Option<(i32, i32)> = .None
+    if e.loose && e.selection() is .Some((a, b)) { kept = .Some((e.place(a).offset, e.place(b).offset)) }
+    e.text = snap.text.clone()
+    e.cursor = snap.cursor
+    e.affinity = .None
+    e.restored = .Some(snap.cursor)
+    e.marks.list = snap.marks.clone()
+    e.unselect()
+    if kept is .Some((a, b)) { e.select(e.cluster_at_offset(a), e.cluster_at_offset(b)) }
 }

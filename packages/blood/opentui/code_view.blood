@@ -647,16 +647,6 @@ pub fn Ui.set_code_align(mut ui: Ui, id: NodeId, align: TextAlign) {
     ui.with_code(i) { s => { s.more.align = align } }
 }
 
-/// Marks where tabs begin with a character, in the text's colour unless `color` is set.
-pub fn Ui.set_tab_indicator(mut ui: Ui, id: NodeId, mark: str, color: str = "") {
-    ui.touch()
-    let .Some(i) = ui.slot(id) else { return }
-    ui.with_code(i) { s =>
-        s.more.tab_mark = mark.clone()
-        s.more.tab_color = color_opt(color)
-    }
-}
-
 /// A `Code`'s text, with nothing hidden.
 pub fn Ui.code_content(ui: Ui, id: NodeId) -> str {
     let .Some(i) = ui.slot(id) else { return "" }
@@ -664,7 +654,7 @@ pub fn Ui.code_content(ui: Ui, id: NodeId) -> str {
 }
 
 /// The styled stretches of a line that shows, counted from 0.
-pub fn Ui.line_highlights(ui: Ui, id: NodeId, line: i64) -> Vec<LineHighlight> {
+pub fn Ui.code_line_highlights(ui: Ui, id: NodeId, line: i64) -> Vec<LineHighlight> {
     let out: Vec<LineHighlight> = []
     let .Some(i) = ui.slot(id) else { return out }
     let .Code(s) = ui.nodes[i].widget else { return out }
@@ -700,7 +690,7 @@ pub fn Ui.add_line_highlight(mut ui: Ui, id: NodeId, line: i64, highlight: LineH
 }
 
 /// Clears the highlights that `add_line_highlight` put on a line, or on every line.
-pub fn Ui.clear_line_highlights(mut ui: Ui, id: NodeId, line: Option<i64> = .None) {
+pub fn Ui.clear_code_highlights(mut ui: Ui, id: NodeId, line: Option<i64> = .None) {
     ui.change_code(id) { s => s.more.marks.retain { m => if line is .Some(n) { m.0 != n } else { false } } }
 }
 
