@@ -36,6 +36,7 @@ pub fn main() -> u8 {
             let w = line.split("|")
             let got = match w[0] {
                 "text" | "area" => wrapped(w),
+                "yoga" => play(w[1]),
                 _ => "?",
             }
             out.push_str(got.replace("\n", "/"))

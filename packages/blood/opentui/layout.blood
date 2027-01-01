@@ -23,16 +23,20 @@ pub enum Direction { Row, Column, RowReverse, ColumnReverse }
 pub enum Justify { FlexStart, Center, FlexEnd, SpaceBetween, SpaceAround, SpaceEvenly }
 
 @derive(Copy, Eq, Show)
-pub enum Align { Auto, Stretch, FlexStart, Center, FlexEnd }
+pub enum Align { Auto, Stretch, FlexStart, Center, FlexEnd, Baseline, SpaceBetween, SpaceAround, SpaceEvenly }
 
 @derive(Copy, Eq, Show)
 pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
 
 @derive(Copy, Eq, Show)
-pub enum Position { Relative, Absolute }
+pub enum Position { Relative, Absolute, Static }
 
 @derive(Copy, Eq, Show)
-pub enum Overflow { Visible, Hidden }
+pub enum Overflow { Visible, Hidden, Scroll }
+
+/// `List` stacks children as a column does, without growing, shrinking or wrapping them.
+@derive(Copy, Eq, Show)
+pub enum LayoutMode { Flex, List }
 
 /// A padding or margin side left to the shorthand above it.
 pub const UNSET: i32 = -1_000_000

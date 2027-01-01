@@ -1,0 +1,674 @@
+/// Flexbox without renderables: OpenTUI's `yoga.js` module, a tree of styled boxes and their computed places.
+/// `yoga_layout.blood` holds the algorithm.
+///
+/// ```
+/// let t = YogaTree.new()
+/// let root = t.node()
+/// t.set_width(root, .point(80.0))
+/// t.insert_child(root, t.node(), 0)
+/// t.calculate(root)
+/// let place = t.computed(root)
+/// ```
+namespace opentui
+
+/// Which way text, rows and the `Start` and `End` edges run.
+@derive(Copy, Eq, Show)
+pub enum TextDirection { Inherit, Ltr, Rtl }
+
+@derive(Copy, Eq, Show)
+pub enum Display { Flex, None, Contents }
+
+@derive(Copy, Eq, Show)
+pub enum BoxSizing { BorderBox, ContentBox }
+
+@derive(Copy, Eq, Show)
+pub enum YogaEdge { Left, Top, Right, Bottom, Start, End, Horizontal, Vertical, All }
+
+@derive(Copy, Eq, Show)
+pub enum YogaGutter { Column, Row, All }
+
+@derive(Copy, Eq, Show)
+pub enum YogaUnit { Undefined, Point, Percent, Auto }
+
+/// What a measure function may take of an axis: as much as it likes, exactly so much, or at most so much.
+@derive(Copy, Eq, Show)
+pub enum MeasureMode { Undefined, Exactly, AtMost }
+
+@derive(Copy, Eq, Show)
+pub struct YogaValue {
+    pub unit: YogaUnit = YogaUnit.Undefined
+    pub value: f32 = 0.0
+}
+
+pub fn YogaValue.point(v: f32) -> YogaValue {
+    if std.f32.is_nan(v) || std.f32.is_infinite(v) { YogaValue {} } else { YogaValue { unit: .Point, value: v } }
+}
+
+pub fn YogaValue.percent(v: f32) -> YogaValue {
+    if std.f32.is_nan(v) || std.f32.is_infinite(v) { YogaValue {} } else { YogaValue { unit: .Percent, value: v } }
+}
+
+pub const YOGA_AUTO: YogaValue = YogaValue { unit: YogaUnit.Auto, value: 0.0 }
+pub const YOGA_UNDEFINED: YogaValue = YogaValue { unit: YogaUnit.Undefined, value: 0.0 }
+
+/// A handle to a node of one `YogaTree`.
+@derive(Copy, Eq, Show)
+pub struct YogaRef {
+    pub index: u32
+    pub generation: u32
+}
+
+/// How a whole tree is laid out.
+@derive(Copy, Show)
+pub struct YogaConfig {
+    /// New nodes are rows that stretch their lines and may shrink, as on the web.
+    pub web_defaults: bool = false
+    /// Edges land on multiples of 1 / this; 0 rounds nothing.
+    pub point_scale: f32 = 1.0
+    /// Rounds each position from the edges that size the node, as OpenTUI's renderer does, so that a child's
+    /// rounded edges stay inside its parent's.
+    pub absolute_edges: bool = false
+    /// Yoga's errata: a stretched basis, static children placed without the padding, and percentages of
+    /// absolute children that go by the inner size.
+    pub stretch_flex_basis: bool = false
+    pub insets_exclude_padding: bool = false
+    pub percent_against_inner: bool = false
+    /// Yoga's experimental `WebFlexBasis`: a flex basis is worked out anew in each layout.
+    pub web_flex_basis: bool = false
+}
+
+/// A node's computed place, from its parent's corner.
+@derive(Copy, Eq, Show)
+pub struct YogaPlace {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// An earlier answer about a node's size.
+@derive(Copy)
+priv struct Measured {
+    available_w: f32 = -1.0
+    available_h: f32 = -1.0
+    mode_w: MeasureMode = MeasureMode.Undefined
+    mode_h: MeasureMode = MeasureMode.Undefined
+    w: f32 = -1.0
+    h: f32 = -1.0
+    owner_w: f32 = -1.0
+    owner_h: f32 = -1.0
+    /// The size before the node's minimum and maximum, for one that measures itself.
+    free_w: f32 = -1.0
+    free_h: f32 = -1.0
+}
+
+/// One box. Sides are kept as left, top, right and bottom, which is all that layout needs until a style uses
+/// `Start` or `End`.
+priv struct YogaNode {
+    generation: u32 = 0
+    alive: bool = true
+    owner: u32 = NO_NODE
+    children: Vec<u32> = []
+    /// The children with those of `Display.Contents` nodes in their place, when there are any.
+    flat: Vec<u32> = []
+    contents: bool = false
+
+    text_direction: TextDirection = TextDirection.Inherit
+    flex_direction: Direction = Direction.Column
+    justify: Justify = Justify.FlexStart
+    align_content: Align = Align.FlexStart
+    align_items: Align = Align.Stretch
+    align_self: Align = Align.Auto
+    position: Position = Position.Relative
+    wrap: FlexWrap = FlexWrap.NoWrap
+    overflow: Overflow = Overflow.Visible
+    display: Display = Display.Flex
+    sizing: BoxSizing = BoxSizing.BorderBox
+    /// Stacks its children as a column without flexing them.
+    list: bool = false
+    /// Asks for all of its parent's room, however little it holds.
+    fill: bool = false
+    flex: f32 = std.f32.NAN
+    grow: f32 = std.f32.NAN
+    shrink: f32 = std.f32.NAN
+    ratio: f32 = std.f32.NAN
+    basis: YogaValue = YOGA_AUTO
+    size: [YogaValue; 2] = [YOGA_AUTO; 2]
+    min: [YogaValue; 2] = [YogaValue {}; 2]
+    max: [YogaValue; 2] = [YogaValue {}; 2]
+    margin: [YogaValue; 4] = [YogaValue {}; 4]
+    padding: [YogaValue; 4] = [YogaValue {}; 4]
+    border: [f32; 4] = [0.0; 4]
+    inset: [YogaValue; 4] = [YogaValue {}; 4]
+    /// Between columns, and between rows.
+    gap: [YogaValue; 2] = [YogaValue {}; 2]
+    /// A style with a `Start` or `End` edge, which `YogaTree.given` has.
+    logical: bool = false
+    measures: bool = false
+    reference_baseline: bool = false
+    text: bool = false
+    contains: bool = false
+
+    dirty: bool = true
+    fresh: bool = true
+    watched: bool = false
+    rtl: bool = false
+    had_overflow: bool = false
+    /// The size with equal limits put in its place.
+    processed: [YogaValue; 2] = [YOGA_AUTO; 2]
+    at: [f32; 4] = [0.0; 4]
+    raw_at: [f32; 4] = [0.0; 4]
+    dim: [f32; 2] = [std.f32.NAN; 2]
+    raw_dim: [f32; 2] = [std.f32.NAN; 2]
+    got: [f32; 2] = [std.f32.NAN; 2]
+    got_margin: [f32; 4] = [0.0; 4]
+    got_border: [f32; 4] = [0.0; 4]
+    got_padding: [f32; 4] = [0.0; 4]
+    got_basis: f32 = std.f32.NAN
+    basis_pass: u32 = 0
+    line: u32 = 0
+    pass: u32 = 0
+    owner_rtl: Option<bool> = Option<bool>.None
+    laid: Measured = Measured {}
+    /// The last few sizes asked for.
+    asked: Vec<Measured> = []
+    asked_next: u64 = 0
+}
+
+/// Sides as they were given, for nodes made through the API.
+@derive(Copy)
+priv struct YogaGiven {
+    margin: [YogaValue; 9] = [YogaValue {}; 9]
+    padding: [YogaValue; 9] = [YogaValue {}; 9]
+    border: [YogaValue; 9] = [YogaValue {}; 9]
+    inset: [YogaValue; 9] = [YogaValue {}; 9]
+    gap: [YogaValue; 3] = [YogaValue {}; 3]
+}
+
+pub struct YogaTree {
+    pub config: YogaConfig = YogaConfig {}
+    nodes: Vec<YogaNode> = []
+    given: Vec<YogaGiven> = []
+    free: Vec<u32> = []
+    pass: u32 = 0
+    dirtied: Vec<YogaRef> = []
+}
+
+pub fn YogaTree.new(config: YogaConfig = YogaConfig {}) -> YogaTree { YogaTree { config } }
+
+/// A new node with no parent.
+pub fn YogaTree.node(mut t: YogaTree) -> YogaRef {
+    let node = YogaNode {}
+    if t.config.web_defaults {
+        node.flex_direction = .Row
+        node.align_content = .Stretch
+    }
+    if (try t.free.pop()).ok() is .Some(index) {
+        let i = index.to_u64()
+        let generation = t.nodes[i].generation + 1
+        node.generation = generation
+        t.nodes[i] = node
+        t.given[i] = YogaGiven {}
+        return YogaRef { index, generation }
+    }
+    t.nodes.push(node)
+    t.given.push(YogaGiven {})
+    YogaRef { index: t.nodes.len().to_u32() - 1, generation: 0 }
+}
+
+pub fn YogaTree.exists(t: YogaTree, id: YogaRef) -> bool {
+    let i = id.index.to_u64()
+    i < t.nodes.len() && t.nodes[i].alive && t.nodes[i].generation == id.generation
+}
+
+priv fn YogaTree.slot(t: YogaTree, id: YogaRef) -> Option<u64> {
+    if t.exists(id) { .Some(id.index.to_u64()) } else { .None }
+}
+
+fn YogaTree.ref_of(t: YogaTree, i: u64) -> YogaRef { YogaRef { index: i.to_u32(), generation: t.nodes[i].generation } }
+
+/// Frees a node. Its parent loses it, and its children lose their parent.
+pub fn YogaTree.free_node(mut t: YogaTree, id: YogaRef) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.parent_of(id) is .Some(parent) { t.remove_child(parent, id) }
+    t.remove_all_children(id)
+    t.nodes[i].alive = false
+    t.free.push(id.index)
+}
+
+/// Frees a node and everything under it.
+pub fn YogaTree.free_recursive(mut t: YogaTree, id: YogaRef) {
+    for child in t.children(id) { t.free_recursive(child) }
+    t.free_node(id)
+}
+
+/// Makes a node with no parent and no children like a new one.
+pub fn YogaTree.reset(mut t: YogaTree, id: YogaRef) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.nodes[i].owner != NO_NODE || t.nodes[i].children.len() > 0 { return }
+    let node = YogaNode { generation: id.generation }
+    if t.config.web_defaults {
+        node.flex_direction = .Row
+        node.align_content = .Stretch
+    }
+    t.nodes[i] = node
+    t.given[i] = YogaGiven {}
+}
+
+/// Puts a node that has no parent at `index` among the children of `parent`, which must not measure itself.
+/// Returns whether it did.
+pub fn YogaTree.insert_child(mut t: YogaTree, parent: YogaRef, child: YogaRef, index: u64) -> bool {
+    let .Some(p) = t.slot(parent) else { return false }
+    let .Some(c) = t.slot(child) else { return false }
+    if t.nodes[c].owner != NO_NODE || t.nodes[p].measures { return false }
+    let above = p
+    loop {
+        if above == c { return false }
+        if t.nodes[above].owner == NO_NODE { break }
+        above = t.nodes[above].owner.to_u64()
+    }
+    t.nodes[p].children.push(child.index)
+    let at = t.nodes[p].children.len() - 1
+    while at > index {
+        t.nodes[p].children[at] = t.nodes[p].children[at - 1]
+        t.nodes[p].children[at - 1] = child.index
+        at -= 1
+    }
+    t.nodes[c].owner = parent.index
+    t.soil(p)
+    true
+}
+
+pub fn YogaTree.remove_child(mut t: YogaTree, parent: YogaRef, child: YogaRef) {
+    let .Some(p) = t.slot(parent) else { return }
+    let .Some(c) = t.slot(child) else { return }
+    if t.nodes[c].owner != parent.index { return }
+    t.nodes[p].children.retain { k => k != child.index }
+    t.nodes[c].owner = NO_NODE
+    t.forget_place(c)
+    t.soil(p)
+}
+
+pub fn YogaTree.remove_all_children(mut t: YogaTree, id: YogaRef) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.nodes[i].children.len() == 0 { return }
+    let gone = std.mem.replace(mut t.nodes[i].children, [])
+    for c in gone {
+        t.nodes[c.to_u64()].owner = NO_NODE
+        t.forget_place(c.to_u64())
+    }
+    t.soil(i)
+}
+
+/// Drops what a layout worked out about a node.
+priv fn YogaTree.forget_place(mut t: YogaTree, i: u64) {
+    t.nodes[i].at = [0.0; 4]
+    t.nodes[i].raw_at = [0.0; 4]
+    t.nodes[i].dim = [std.f32.NAN; 2]
+    t.nodes[i].raw_dim = [std.f32.NAN; 2]
+    t.nodes[i].got = [std.f32.NAN; 2]
+    t.nodes[i].got_margin = [0.0; 4]
+    t.nodes[i].got_border = [0.0; 4]
+    t.nodes[i].got_padding = [0.0; 4]
+    t.nodes[i].got_basis = std.f32.NAN
+    t.nodes[i].had_overflow = false
+    t.nodes[i].owner_rtl = .None
+    t.nodes[i].rtl = false
+    t.nodes[i].pass = 0
+    t.nodes[i].basis_pass = 0
+    t.nodes[i].line = 0
+    t.nodes[i].laid = Measured {}
+    t.nodes[i].asked.clear()
+    t.nodes[i].asked_next = 0
+}
+
+pub fn YogaTree.children(t: YogaTree, id: YogaRef) -> Vec<YogaRef> {
+    let out: Vec<YogaRef> = []
+    let .Some(i) = t.slot(id) else { return out }
+    for c in t.nodes[i].children { out.push(t.ref_of(c.to_u64())) }
+    out
+}
+
+pub fn YogaTree.parent_of(t: YogaTree, id: YogaRef) -> Option<YogaRef> {
+    let .Some(i) = t.slot(id) else { return .None }
+    if t.nodes[i].owner == NO_NODE { .None } else { .Some(t.ref_of(t.nodes[i].owner.to_u64())) }
+}
+
+/// Marks a node and those above it as out of date.
+priv fn YogaTree.soil(mut t: YogaTree, from: u64) {
+    let i = from
+    while !t.nodes[i].dirty {
+        t.nodes[i].dirty = true
+        t.nodes[i].got_basis = std.f32.NAN
+        if t.nodes[i].watched { t.dirtied.push(t.ref_of(i)) }
+        if t.nodes[i].owner == NO_NODE { break }
+        i = t.nodes[i].owner.to_u64()
+    }
+}
+
+/// Has the next layout measure a node again, after its content changed. Only a node that measures itself can need
+/// this.
+pub fn YogaTree.mark_dirty(mut t: YogaTree, id: YogaRef) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.nodes[i].measures { t.soil(i) }
+}
+
+pub fn YogaTree.is_dirty(t: YogaTree, id: YogaRef) -> bool {
+    let .Some(i) = t.slot(id) else { return true }
+    t.nodes[i].dirty
+}
+
+/// Lists the node in `take_dirtied` each time it goes from clean to out of date.
+pub fn YogaTree.watch_dirty(mut t: YogaTree, id: YogaRef, on: bool) {
+    let .Some(i) = t.slot(id) else { return }
+    t.nodes[i].watched = on
+}
+
+/// The watched nodes that went out of date since the last call.
+pub fn YogaTree.take_dirtied(mut t: YogaTree) -> Vec<YogaRef> { std.mem.replace(mut t.dirtied, []) }
+
+/// Whether a layout has given the node a place since `mark_seen`.
+pub fn YogaTree.has_new_layout(t: YogaTree, id: YogaRef) -> bool {
+    let .Some(i) = t.slot(id) else { return false }
+    t.nodes[i].fresh
+}
+
+pub fn YogaTree.mark_seen(mut t: YogaTree, id: YogaRef) {
+    let .Some(i) = t.slot(id) else { return }
+    t.nodes[i].fresh = false
+}
+
+/// Whether the node's size comes from the function given to `calculate_with`. It may then have no children,
+/// and counts as text: see `set_text_node`.
+pub fn YogaTree.set_measured(mut t: YogaTree, id: YogaRef, on: bool) {
+    let .Some(i) = t.slot(id) else { return }
+    if on && t.nodes[i].children.len() > 0 { return }
+    t.nodes[i].measures = on
+    t.nodes[i].text = on
+}
+
+pub fn YogaTree.is_measured(t: YogaTree, id: YogaRef) -> bool {
+    let .Some(i) = t.slot(id) else { return false }
+    t.nodes[i].measures
+}
+
+/// Rounds a text node's place down and its size up, so that no text is cut.
+pub fn YogaTree.set_text_node(mut t: YogaTree, id: YogaRef, on: bool) {
+    let .Some(i) = t.slot(id) else { return }
+    t.nodes[i].text = on
+}
+
+/// Gives the baseline of this node to its parent.
+pub fn YogaTree.set_reference_baseline(mut t: YogaTree, id: YogaRef, on: bool) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.nodes[i].reference_baseline == on { return }
+    t.nodes[i].reference_baseline = on
+    t.soil(i)
+}
+
+pub fn YogaTree.is_reference_baseline(t: YogaTree, id: YogaRef) -> bool {
+    let .Some(i) = t.slot(id) else { return false }
+    t.nodes[i].reference_baseline
+}
+
+/// Has absolute descendants go by this node even when its position is static.
+pub fn YogaTree.set_forms_containing_block(mut t: YogaTree, id: YogaRef, on: bool) {
+    let .Some(i) = t.slot(id) else { return }
+    t.nodes[i].contains = on
+}
+
+/// Every style but the sides, limits and gaps, which are set one by one.
+@derive(Copy, Eq, Show)
+pub struct YogaStyle {
+    pub direction: TextDirection = TextDirection.Inherit
+    pub flex_direction: Direction = Direction.Column
+    pub justify_content: Justify = Justify.FlexStart
+    pub align_content: Align = Align.FlexStart
+    pub align_items: Align = Align.Stretch
+    pub align_self: Align = Align.Auto
+    pub position: Position = Position.Relative
+    pub flex_wrap: FlexWrap = FlexWrap.NoWrap
+    pub overflow: Overflow = Overflow.Visible
+    pub display: Display = Display.Flex
+    pub box_sizing: BoxSizing = BoxSizing.BorderBox
+    pub layout_mode: LayoutMode = LayoutMode.Flex
+}
+
+pub fn YogaTree.style(t: YogaTree, id: YogaRef) -> YogaStyle {
+    let .Some(i) = t.slot(id) else { return YogaStyle {} }
+    YogaStyle {
+        direction: t.nodes[i].text_direction, flex_direction: t.nodes[i].flex_direction, justify_content: t.nodes[i].justify,
+        align_content: t.nodes[i].align_content, align_items: t.nodes[i].align_items, align_self: t.nodes[i].align_self,
+        position: t.nodes[i].position, flex_wrap: t.nodes[i].wrap, overflow: t.nodes[i].overflow, display: t.nodes[i].display,
+        box_sizing: t.nodes[i].sizing, layout_mode: if t.nodes[i].list { .List } else { .Flex },
+    }
+}
+
+pub fn YogaTree.set_style(mut t: YogaTree, id: YogaRef, s: YogaStyle) {
+    let .Some(i) = t.slot(id) else { return }
+    if s == t.style(id) { return }
+    t.nodes[i].text_direction = s.direction
+    t.nodes[i].flex_direction = s.flex_direction
+    t.nodes[i].justify = s.justify_content
+    t.nodes[i].align_content = s.align_content
+    t.nodes[i].align_items = s.align_items
+    t.nodes[i].align_self = s.align_self
+    t.nodes[i].position = s.position
+    t.nodes[i].wrap = s.flex_wrap
+    t.nodes[i].overflow = s.overflow
+    t.nodes[i].display = s.display
+    t.nodes[i].sizing = s.box_sizing
+    t.nodes[i].list = s.layout_mode == LayoutMode.List
+    t.soil(i)
+}
+
+/// Copies every style of `from`, sides and limits too.
+pub fn YogaTree.copy_style(mut t: YogaTree, to: YogaRef, from: YogaRef) {
+    let .Some(i) = t.slot(to) else { return }
+    let .Some(j) = t.slot(from) else { return }
+    if i == j { return }
+    t.set_style(to, t.style(from))
+    t.nodes[i].flex = t.nodes[j].flex
+    t.nodes[i].grow = t.nodes[j].grow
+    t.nodes[i].shrink = t.nodes[j].shrink
+    t.nodes[i].ratio = t.nodes[j].ratio
+    t.nodes[i].basis = t.nodes[j].basis
+    t.nodes[i].size = t.nodes[j].size
+    t.nodes[i].min = t.nodes[j].min
+    t.nodes[i].max = t.nodes[j].max
+    t.given[i] = t.given[j]
+    t.settle_sides(i)
+}
+
+/// Marks the node as out of date if a style of it changed.
+priv fn YogaTree.changed(mut t: YogaTree, i: u64, changed: bool) { if changed { t.soil(i) } }
+
+priv fn same_number(a: f32, b: f32) -> bool { a == b || (std.f32.is_nan(a) && std.f32.is_nan(b)) }
+
+/// `flex: n`: a positive one grows from a basis of 0 and a negative one shrinks. NaN unsets it, here and below.
+pub fn YogaTree.set_flex(mut t: YogaTree, id: YogaRef, v: f32) {
+    let .Some(i) = t.slot(id) else { return }
+    let old = std.mem.replace(mut t.nodes[i].flex, v)
+    t.changed(i, !same_number(old, v))
+}
+
+pub fn YogaTree.set_flex_grow(mut t: YogaTree, id: YogaRef, v: f32) {
+    let .Some(i) = t.slot(id) else { return }
+    let old = std.mem.replace(mut t.nodes[i].grow, v)
+    t.changed(i, !same_number(old, v))
+}
+
+pub fn YogaTree.set_flex_shrink(mut t: YogaTree, id: YogaRef, v: f32) {
+    let .Some(i) = t.slot(id) else { return }
+    let old = std.mem.replace(mut t.nodes[i].shrink, v)
+    t.changed(i, !same_number(old, v))
+}
+
+/// Width over height. 0 and infinity unset it.
+pub fn YogaTree.set_aspect_ratio(mut t: YogaTree, id: YogaRef, v: f32) {
+    let .Some(i) = t.slot(id) else { return }
+    let ratio = if v == 0.0 || std.f32.is_infinite(v) { std.f32.NAN } else { v }
+    let old = std.mem.replace(mut t.nodes[i].ratio, ratio)
+    t.changed(i, !same_number(old, ratio))
+}
+
+pub fn YogaTree.set_flex_basis(mut t: YogaTree, id: YogaRef, v: YogaValue) {
+    let .Some(i) = t.slot(id) else { return }
+    let old = std.mem.replace(mut t.nodes[i].basis, v)
+    t.changed(i, old != v)
+}
+
+priv fn YogaTree.set_length(mut t: YogaTree, id: YogaRef, which: u64, k: u64, v: YogaValue) {
+    let .Some(i) = t.slot(id) else { return }
+    let old = YOGA_UNDEFINED
+    match which {
+        0 => { old = std.mem.replace(mut t.nodes[i].size[k], v) },
+        1 => { old = std.mem.replace(mut t.nodes[i].min[k], v) },
+        _ => { old = std.mem.replace(mut t.nodes[i].max[k], v) },
+    }
+    t.changed(i, old != v)
+}
+
+pub fn YogaTree.set_width(mut t: YogaTree, id: YogaRef, v: YogaValue) { t.set_length(id, 0, 0, v) }
+
+pub fn YogaTree.set_height(mut t: YogaTree, id: YogaRef, v: YogaValue) { t.set_length(id, 0, 1, v) }
+
+pub fn YogaTree.set_min_width(mut t: YogaTree, id: YogaRef, v: YogaValue) { t.set_length(id, 1, 0, v) }
+
+pub fn YogaTree.set_min_height(mut t: YogaTree, id: YogaRef, v: YogaValue) { t.set_length(id, 1, 1, v) }
+
+pub fn YogaTree.set_max_width(mut t: YogaTree, id: YogaRef, v: YogaValue) { t.set_length(id, 2, 0, v) }
+
+pub fn YogaTree.set_max_height(mut t: YogaTree, id: YogaRef, v: YogaValue) { t.set_length(id, 2, 1, v) }
+
+priv fn YogaEdge.at(e: YogaEdge) -> u64 {
+    match e { .Left => 0, .Top => 1, .Right => 2, .Bottom => 3, .Start => 4, .End => 5, .Horizontal => 6, .Vertical => 7, .All => 8 }
+}
+
+pub fn YogaTree.set_margin(mut t: YogaTree, id: YogaRef, edge: YogaEdge, v: YogaValue) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.given[i].margin[edge.at()] == v { return }
+    t.given[i].margin[edge.at()] = v
+    t.settle_sides(i)
+}
+
+pub fn YogaTree.set_padding(mut t: YogaTree, id: YogaRef, edge: YogaEdge, v: YogaValue) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.given[i].padding[edge.at()] == v { return }
+    t.given[i].padding[edge.at()] = v
+    t.settle_sides(i)
+}
+
+/// A border's width, in points.
+pub fn YogaTree.set_border(mut t: YogaTree, id: YogaRef, edge: YogaEdge, v: f32) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.given[i].border[edge.at()] == YogaValue.point(v) { return }
+    t.given[i].border[edge.at()] = YogaValue.point(v)
+    t.settle_sides(i)
+}
+
+/// `left`, `top` and so on.
+pub fn YogaTree.set_position(mut t: YogaTree, id: YogaRef, edge: YogaEdge, v: YogaValue) {
+    let .Some(i) = t.slot(id) else { return }
+    if t.given[i].inset[edge.at()] == v { return }
+    t.given[i].inset[edge.at()] = v
+    t.settle_sides(i)
+}
+
+pub fn YogaTree.set_gap(mut t: YogaTree, id: YogaRef, gutter: YogaGutter, v: YogaValue) {
+    let .Some(i) = t.slot(id) else { return }
+    let k = match gutter { .Column => 0u64, .Row => 1, .All => 2 }
+    if t.given[i].gap[k] == v { return }
+    t.given[i].gap[k] = v
+    t.settle_sides(i)
+}
+
+/// The side that `edge` (0 to 3) has in text that runs `rtl`, by the order of precedence.
+priv fn side_of(given: [YogaValue; 9], edge: u64, rtl: bool) -> YogaValue {
+    let set = YogaUnit.Undefined
+    if edge == 0 || edge == 2 {
+        let logical: u64 = if (edge == 0) == rtl { 5 } else { 4 }
+        if given[logical].unit != set { return given[logical] }
+        if given[edge].unit != set { return given[edge] }
+        if given[6].unit != set { return given[6] }
+        return given[8]
+    }
+    if given[edge].unit != set { return given[edge] }
+    if given[7].unit != set { given[7] } else { given[8] }
+}
+
+/// Works out the four sides after one was set.
+priv fn YogaTree.settle_sides(mut t: YogaTree, i: u64) {
+    let g = t.given[i]
+    for edge in 0..4u64 {
+        t.nodes[i].margin[edge] = side_of(g.margin, edge, false)
+        t.nodes[i].padding[edge] = side_of(g.padding, edge, false)
+        t.nodes[i].border[edge] = std.f32.max(side_of(g.border, edge, false).value, 0.0)
+        t.nodes[i].inset[edge] = side_of(g.inset, edge, false)
+    }
+    for k in 0..2u64 { t.nodes[i].gap[k] = if g.gap[k].unit != YogaUnit.Undefined { g.gap[k] } else { g.gap[2] } }
+    let logical = false
+    for k in 4..6u64 {
+        if g.margin[k].unit != YogaUnit.Undefined || g.padding[k].unit != YogaUnit.Undefined || g.border[k].unit != YogaUnit.Undefined
+            || g.inset[k].unit != YogaUnit.Undefined { logical = true }
+    }
+    t.nodes[i].logical = logical
+    t.soil(i)
+}
+
+/// Lays out the tree under `root`, which has all the room it wants unless `width` or `height` says otherwise.
+pub fn YogaTree.calculate(mut t: YogaTree, root: YogaRef, width: f32 = std.f32.NAN, height: f32 = std.f32.NAN, direction: TextDirection = .Ltr) {
+    t.calculate_with(root, width, height, direction) { _, _, _, _, _ => (0.0f32, 0.0f32) }
+}
+
+/// `calculate` for trees with nodes that measure themselves: `measure(node, width, width_mode, height, height_mode)`
+/// answers a node's content size. NaN is no limit.
+pub fn YogaTree.calculate_with(
+    mut t: YogaTree, root: YogaRef, width: f32, height: f32, direction: TextDirection,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) {
+    let .Some(i) = t.slot(root) else { return }
+    yoga_layout(mut t, i, width, height, direction == TextDirection.Rtl, measure)
+}
+
+pub fn YogaTree.computed(t: YogaTree, id: YogaRef) -> YogaPlace {
+    let .Some(i) = t.slot(id) else { return YogaPlace { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, width: 0.0, height: 0.0 } }
+    YogaPlace {
+        left: t.nodes[i].at[0], top: t.nodes[i].at[1], right: t.nodes[i].at[2], bottom: t.nodes[i].at[3],
+        width: t.nodes[i].dim[0], height: t.nodes[i].dim[1],
+    }
+}
+
+/// Which of the four sides an edge means in the node's own direction.
+priv fn YogaTree.physical(t: YogaTree, i: u64, edge: YogaEdge) -> u64 {
+    match edge {
+        .Start => if t.nodes[i].rtl { 2 } else { 0 },
+        .End => if t.nodes[i].rtl { 0 } else { 2 },
+        .Left | .Top | .Right | .Bottom => edge.at(),
+        _ => 0,
+    }
+}
+
+/// The margin of one side, or of `Start` or `End`, in points.
+pub fn YogaTree.computed_margin(t: YogaTree, id: YogaRef, edge: YogaEdge) -> f32 {
+    let .Some(i) = t.slot(id) else { return 0.0 }
+    t.nodes[i].got_margin[t.physical(i, edge)]
+}
+
+pub fn YogaTree.computed_padding(t: YogaTree, id: YogaRef, edge: YogaEdge) -> f32 {
+    let .Some(i) = t.slot(id) else { return 0.0 }
+    t.nodes[i].got_padding[t.physical(i, edge)]
+}
+
+pub fn YogaTree.computed_border(t: YogaTree, id: YogaRef, edge: YogaEdge) -> f32 {
+    let .Some(i) = t.slot(id) else { return 0.0 }
+    t.nodes[i].got_border[t.physical(i, edge)]
+}
+
+/// Whether the children did not fit.
+pub fn YogaTree.had_overflow(t: YogaTree, id: YogaRef) -> bool {
+    let .Some(i) = t.slot(id) else { return false }
+    t.nodes[i].had_overflow
+}

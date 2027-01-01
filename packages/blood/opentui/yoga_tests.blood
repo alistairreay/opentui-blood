@@ -1,0 +1,119 @@
+/// Yoga's hand-written tests of everything but places, which `core_parity` checks.
+namespace opentui
+
+fn sized_root(mut t: YogaTree) -> YogaRef {
+    let root = t.node()
+    let style = t.style(root)
+    style.align_items = .FlexStart
+    t.set_style(root, style)
+    t.set_width(root, .point(100.0))
+    t.set_height(root, .point(100.0))
+    root
+}
+
+test "yoga: only nodes that measure themselves can be marked dirty, and say so once" {
+    let t = YogaTree.new()
+    let root = sized_root(mut t)
+    let leaf = t.node()
+    t.set_measured(leaf, true)
+    t.insert_child(root, leaf, 0)
+    let plain = t.node()
+    t.insert_child(root, plain, 0)
+    t.calculate(root)
+    t.watch_dirty(root, true)
+    assert !t.is_dirty(root)
+    t.mark_dirty(plain)
+    assert !t.is_dirty(root)
+    t.mark_dirty(leaf)
+    t.mark_dirty(leaf)
+    assert t.take_dirtied() == [root]
+    t.calculate(root)
+    assert !t.is_dirty(leaf)
+    // Setting a style to what it is changes nothing.
+    t.set_width(root, .point(100.0))
+    assert !t.is_dirty(root)
+    t.set_width(root, .point(101.0))
+    assert t.is_dirty(root)
+}
+
+test "yoga: a layout marks the nodes it placed as new until they are seen" {
+    let t = YogaTree.new()
+    let root = sized_root(mut t)
+    let a = t.node()
+    t.set_height(a, .point(20.0))
+    t.insert_child(root, a, 0)
+    assert t.has_new_layout(root)
+    for id in [root, a] { t.mark_seen(id) }
+    t.calculate(root)
+    assert t.has_new_layout(root) && t.has_new_layout(a)
+    for id in [root, a] { t.mark_seen(id) }
+    assert !t.has_new_layout(root) && !t.has_new_layout(a)
+    t.remove_child(root, a)
+    t.mark_seen(a)
+    t.reset(a)
+    assert t.has_new_layout(a)
+}
+
+test "yoga: a node is not measured more than it must be" {
+    let t = YogaTree.new()
+    let root = sized_root(mut t)
+    let leaf = t.node()
+    t.set_measured(leaf, true)
+    t.set_flex_grow(leaf, 1.0)
+    t.set_flex_shrink(leaf, 1.0)
+    t.insert_child(root, leaf, 0)
+    let calls: u64 = 0
+    let style = t.style(root)
+    style.align_items = .Stretch
+    t.set_style(root, style)
+    t.calculate_with(root, std.f32.NAN, std.f32.NAN, .Ltr) { _, _, _, _, _ =>
+        calls += 1
+        (100.0f32, 100.0f32)
+    }
+    assert calls == 0
+    style.align_items = .FlexStart
+    style.flex_direction = .Row
+    t.set_style(root, style)
+    t.set_flex_shrink(leaf, std.f32.NAN)
+    t.calculate_with(root, std.f32.NAN, std.f32.NAN, .Ltr) { _, w, w_mode, h, h_mode =>
+        calls += 1
+        (if w_mode == MeasureMode.Undefined { 10.0 } else { w }, if h_mode == MeasureMode.Undefined { 10.0 } else { h })
+    }
+    assert calls == 1
+}
+
+test "yoga: computed margins, paddings and borders follow the direction of text" {
+    for rtl in [false, true] {
+        let t = YogaTree.new()
+        let root = sized_root(mut t)
+        t.set_margin(root, .Start, .percent(10.0))
+        t.set_padding(root, .Start, .percent(10.0))
+        t.set_border(root, .Start, 10.0)
+        t.calculate(root, 100.0, 100.0, if rtl { .Rtl } else { .Ltr })
+        let (near_side, far_side): (YogaEdge, YogaEdge) = if rtl { (.Right, .Left) } else { (.Left, .Right) }
+        assert t.computed_margin(root, near_side) == 10.0 && t.computed_margin(root, far_side) == 0.0
+        assert t.computed_padding(root, near_side) == 10.0 && t.computed_padding(root, far_side) == 0.0
+        assert t.computed_border(root, near_side) == 10.0 && t.computed_border(root, far_side) == 0.0
+        assert t.computed_margin(root, .Start) == 10.0 && t.computed_padding(root, .End) == 0.0
+    }
+}
+
+test "yoga: handles of freed nodes do nothing, and trees have no loops" {
+    let t = YogaTree.new()
+    let root = t.node()
+    let a = t.node()
+    let b = t.node()
+    assert t.insert_child(root, a, 0) && t.insert_child(a, b, 7)
+    assert !t.insert_child(b, root, 0) && !t.insert_child(root, b, 0)
+    assert t.parent_of(b) == Option<YogaRef>.Some(a) && t.children(root) == [a]
+    t.free_node(a)
+    assert !t.exists(a) && t.parent_of(b) is .None && t.children(root).len() == 0
+    let c = t.node()
+    assert c.index == a.index && c != a
+    t.set_width(a, .point(5.0))
+    t.insert_child(root, c, 0)
+    t.calculate(root, 40.0, 10.0)
+    assert t.computed(c).width == 40.0 && t.computed(a).width == 0.0
+    t.free_recursive(root)
+    assert !t.exists(c)
+}

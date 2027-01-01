@@ -1,0 +1,148 @@
+/// Repeats the layout scripts that `yoga_record.ts` writes, through the public API.
+namespace core_parity
+
+fn float(text: str) -> f32 { if text == "-" || text == "auto" { std.f32.NAN } else { ((std.num.parse_f64(text)) ?? 0.0).to_f32() } }
+
+fn length(text: str) -> opentui.YogaValue {
+    if text == "-" { return opentui.YOGA_UNDEFINED }
+    if text == "auto" { return opentui.YOGA_AUTO }
+    if text.ends_with("%") { return opentui.YogaValue.percent(float(text.replace("%", ""))) }
+    opentui.YogaValue.point(float(text))
+}
+
+const EDGES: [opentui.YogaEdge; 9] = [.Left, .Top, .Right, .Bottom, .Start, .End, .Horizontal, .Vertical, .All]
+const ALIGNS: [opentui.Align; 9] = [.Auto, .FlexStart, .Center, .FlexEnd, .Stretch, .Baseline, .SpaceBetween, .SpaceAround, .SpaceEvenly]
+
+/// Upstream's `intrinsicSizeMeasureFunc`: words of 10 by 10 letters.
+fn words_size(text: str, column: bool, w: f32, wm: opentui.MeasureMode, h: f32, hm: opentui.MeasureMode) -> (f32, f32) {
+    let len = text.len().to_u32().to_f32() * 10.0
+    let width = match wm { .Exactly => w, .AtMost => std.f32.min(w, len), .Undefined => len }
+    let high: f32 = 10.0
+    if len > width {
+        let longest: f32 = 0.0
+        for word in text.split(" ") { longest = std.f32.max(longest, word.len().to_u32().to_f32() * 10.0) }
+        let room = if column { width } else { std.f32.max(longest, width) }
+        let lines: f32 = 1.0
+        let used: f32 = 0.0
+        for word in text.split(" ") {
+            let size = word.len().to_u32().to_f32() * 10.0
+            if size > room {
+                lines += if used > 0.0 { 2.0 } else { 1.0 }
+                used = 0.0
+            } else if used + size <= room {
+                used += 10.0 + size
+            } else {
+                lines += 1.0
+                used = 10.0 + size
+            }
+        }
+        high = (if used == 0.0 { lines - 1.0 } else { lines }) * 10.0
+    }
+    (width, match hm { .Exactly => h, .AtMost => std.f32.min(h, high), .Undefined => high })
+}
+
+/// What a node that measures itself says: nothing, `text,<direction>,<words>`, or `cells,<count>` that wrap anywhere.
+fn answer(how: str, w: f32, wm: opentui.MeasureMode, h: f32, hm: opentui.MeasureMode) -> (f32, f32) {
+    if how.starts_with("text,") { return words_size(how[7..how.len()].clone(), how.starts_with("text,0"), w, wm, h, hm) }
+    if how.starts_with("cells,") {
+        let n = float(how[6..how.len()].clone())
+        let width = if wm == opentui.MeasureMode.Undefined { n } else { std.f32.min(n, std.f32.max(w, 1.0)) }
+        return (width, std.f32.ceil(n / std.f32.max(width, 1.0)))
+    }
+    (0.0, 0.0)
+}
+
+fn thousandth(v: f32) -> str {
+    if std.f32.is_nan(v) { return "n" }
+    let n = std.f64.floor(v.to_f64() * 1000.0 + 0.5)
+    if n > 1.0e18 { "big" } else if n < -1.0e18 { "-big" } else { "${n.to_i64()}" }
+}
+
+/// The places of every node after each layout that a script asks for.
+fn play(script: str) -> str {
+    let config = opentui.YogaConfig {}
+    let t = opentui.YogaTree.new()
+    let nodes: Vec<opentui.YogaRef> = []
+    let hows: Vec<str> = []
+    let out = ""
+    for op in script.split(";") {
+        let w = op.split(",")
+        let name = w[0]
+        if name == "web" || name == "scale" || name == "errata" || name == "webbasis" || name == "edges" {
+            let v = number(w[1])
+            if name == "web" { config.web_defaults = v != 0 }
+            if name == "scale" { config.point_scale = float(w[1]) }
+            if name == "webbasis" { config.web_flex_basis = v != 0 }
+            if name == "edges" { config.absolute_edges = v != 0 }
+            if name == "errata" {
+                config.stretch_flex_basis = v % 2 == 1
+                config.insets_exclude_padding = v / 2 % 2 == 1
+                config.percent_against_inner = v / 4 % 2 == 1
+            }
+            t.config = config
+            continue
+        }
+        if name == "node" {
+            nodes.push(t.node())
+            hows.push("")
+            continue
+        }
+        let i = number(w[1]).to_u64()
+        let id = nodes[i]
+        let k = if w.len() > 2 { number(w[2]).to_u64() } else { 0 }
+        let style = t.style(id)
+        let before = style
+        match name {
+            "in" => { let _ = t.insert_child(id, nodes[k], number(w[3]).to_u64()) },
+            "rm" => t.remove_child(id, nodes[k]),
+            "cp" => t.copy_style(id, nodes[k]),
+            "md" => t.mark_dirty(id),
+            "mf" => {
+                hows[i] = op[(name.len() + w[1].len() + 2)..op.len()].clone()
+                t.set_measured(id, true)
+            },
+            "dir" => { style.direction = [opentui.TextDirection.Inherit, opentui.TextDirection.Ltr, opentui.TextDirection.Rtl][k] },
+            "fd" => { style.flex_direction = [opentui.Direction.Column, opentui.Direction.ColumnReverse, opentui.Direction.Row, opentui.Direction.RowReverse][k] },
+            "jc" => { style.justify_content = [opentui.Justify.FlexStart, opentui.Justify.Center, opentui.Justify.FlexEnd, opentui.Justify.SpaceBetween, opentui.Justify.SpaceAround, opentui.Justify.SpaceEvenly][k] },
+            "ac" => { style.align_content = ALIGNS[k] },
+            "ai" => { style.align_items = ALIGNS[k] },
+            "as" => { style.align_self = ALIGNS[k] },
+            "pt" => { style.position = [opentui.Position.Static, opentui.Position.Relative, opentui.Position.Absolute][k] },
+            "fw" => { style.flex_wrap = [opentui.FlexWrap.NoWrap, opentui.FlexWrap.Wrap, opentui.FlexWrap.WrapReverse][k] },
+            "ov" => { style.overflow = [opentui.Overflow.Visible, opentui.Overflow.Hidden, opentui.Overflow.Scroll][k] },
+            "di" => { style.display = [opentui.Display.Flex, opentui.Display.None, opentui.Display.Contents][k] },
+            "bs" => { style.box_sizing = [opentui.BoxSizing.BorderBox, opentui.BoxSizing.ContentBox][k] },
+            "lm" => { style.layout_mode = [opentui.LayoutMode.Flex, opentui.LayoutMode.List][k] },
+            "fl" => t.set_flex(id, float(w[2])),
+            "fg" => t.set_flex_grow(id, float(w[2])),
+            "fs" => t.set_flex_shrink(id, float(w[2])),
+            "ar" => t.set_aspect_ratio(id, float(w[2])),
+            "fb" => t.set_flex_basis(id, length(w[2])),
+            "w" => t.set_width(id, length(w[2])),
+            "h" => t.set_height(id, length(w[2])),
+            "nw" => t.set_min_width(id, length(w[2])),
+            "nh" => t.set_min_height(id, length(w[2])),
+            "xw" => t.set_max_width(id, length(w[2])),
+            "xh" => t.set_max_height(id, length(w[2])),
+            "rb" => t.set_reference_baseline(id, k == 1),
+            "cb" => t.set_forms_containing_block(id, k == 1),
+            "m" => t.set_margin(id, EDGES[k], length(w[3])),
+            "p" => t.set_padding(id, EDGES[k], length(w[3])),
+            "b" => t.set_border(id, EDGES[k], float(w[3])),
+            "at" => t.set_position(id, EDGES[k], length(w[3])),
+            "g" => t.set_gap(id, [opentui.YogaGutter.Column, opentui.YogaGutter.Row, opentui.YogaGutter.All][k], length(w[3])),
+            "go" => {
+                t.calculate_with(id, float(w[2]), float(w[3]), if w[4] == "2" { .Rtl } else { .Ltr }) { node, aw, wm, ah, hm =>
+                    answer(hows[node.index.to_u64()], aw, wm, ah, hm)
+                }
+                for n in nodes {
+                    let p = t.computed(n)
+                    out.push("${thousandth(p.left)},${thousandth(p.top)},${thousandth(p.right)},${thousandth(p.bottom)},${thousandth(p.width)},${thousandth(p.height)};")
+                }
+            },
+            _ => out.push("unknown ${name}"),
+        }
+        if style != before { t.set_style(id, style) }
+    }
+    out
+}

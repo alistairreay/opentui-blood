@@ -1,0 +1,1446 @@
+/// Yoga's layout algorithm (`yoga/algorithm/CalculateLayout.cpp`, `AbsoluteLayout.cpp`, `FlexLine.cpp`, `Baseline.cpp`,
+/// `Cache.cpp` and `PixelGrid.cpp`, version 3) with the changes OpenTUI makes to it, over a `YogaTree`.
+///
+/// Yoga is Copyright (c) Facebook, Inc. and its affiliates, under the MIT License; see LICENSE-YOGA.
+namespace opentui
+
+@inline
+priv fn undef(v: f32) -> bool { std.f32.is_nan(v) }
+
+@inline
+priv fn known(v: f32) -> bool { !std.f32.is_nan(v) }
+
+/// The larger of two numbers, or the one that is a number.
+@inline
+priv fn most(a: f32, b: f32) -> f32 { if undef(a) { b } else if undef(b) || a >= b { a } else { b } }
+
+@inline
+priv fn least(a: f32, b: f32) -> f32 { if undef(a) { b } else if undef(b) || a <= b { a } else { b } }
+
+@inline
+priv fn or_zero(v: f32) -> f32 { if undef(v) { 0.0 } else { v } }
+
+priv fn near(a: f32, b: f32) -> bool {
+    if undef(a) || undef(b) { return undef(a) && undef(b) }
+    let d = a - b
+    d < 0.0001 && d > -0.0001
+}
+
+/// The length in points, NaN for none. Percentages of no length are none.
+@inline
+priv fn YogaValue.of(v: YogaValue, base: f32) -> f32 {
+    match v.unit {
+        .Point => v.value,
+        .Percent => {
+            let n = v.value * base * 0.01
+            if n > 1.0e30 { 1.0e30 } else if n < -1.0e30 { -1.0e30 } else { n }
+        },
+        _ => std.f32.NAN,
+    }
+}
+
+priv fn row_axis(d: Direction) -> bool { d == Direction.Row || d == Direction.RowReverse }
+
+/// The axis as it runs on screen.
+priv fn turned(d: Direction, rtl: bool) -> Direction {
+    if !rtl { return d }
+    match d { .Row => .RowReverse, .RowReverse => .Row, other => other }
+}
+
+priv fn cross_of(d: Direction, rtl: bool) -> Direction { if row_axis(d) { .Column } else { turned(.Row, rtl) } }
+
+/// The side a line of children starts from.
+priv fn start_side(d: Direction) -> u64 { match d { .Row => 0, .Column => 1, .RowReverse => 2, .ColumnReverse => 3 } }
+
+priv fn end_side(d: Direction) -> u64 { match d { .Row => 2, .Column => 3, .RowReverse => 0, .ColumnReverse => 1 } }
+
+/// The side text starts from on that axis.
+priv fn inline_start(d: Direction, rtl: bool) -> u64 { if row_axis(d) { if rtl { 2 } else { 0 } } else { 1 } }
+
+priv fn inline_end(d: Direction, rtl: bool) -> u64 { if row_axis(d) { if rtl { 0 } else { 2 } } else { 3 } }
+
+@inline
+priv fn dim_of(d: Direction) -> u64 { if row_axis(d) { 0 } else { 1 } }
+
+priv fn YogaTree.margin_at(t: YogaTree, i: u64, side: u64, rtl: bool) -> YogaValue {
+    if t.nodes[i].logical { side_of(t.given[i].margin, side, rtl) } else { t.nodes[i].margin[side] }
+}
+
+priv fn YogaTree.inset_at(t: YogaTree, i: u64, side: u64, rtl: bool) -> YogaValue {
+    if t.nodes[i].logical { side_of(t.given[i].inset, side, rtl) } else { t.nodes[i].inset[side] }
+}
+
+priv fn YogaTree.padding_px(t: YogaTree, i: u64, side: u64, rtl: bool, width: f32) -> f32 {
+    let v = if t.nodes[i].logical { side_of(t.given[i].padding, side, rtl) } else { t.nodes[i].padding[side] }
+    std.f32.max(or_zero(v.of(width)), 0.0)
+}
+
+priv fn YogaTree.border_px(t: YogaTree, i: u64, side: u64, rtl: bool) -> f32 {
+    if t.nodes[i].logical { std.f32.max(side_of(t.given[i].border, side, rtl).value, 0.0) } else { t.nodes[i].border[side] }
+}
+
+@inline
+priv fn YogaTree.margin_px(t: YogaTree, i: u64, side: u64, rtl: bool, width: f32) -> f32 { or_zero(t.margin_at(i, side, rtl).of(width)) }
+
+@inline
+priv fn YogaTree.inset_px(t: YogaTree, i: u64, side: u64, rtl: bool, size: f32) -> f32 { or_zero(t.inset_at(i, side, rtl).of(size)) }
+
+/// Both margins on an axis. Which way text runs does not change their sum.
+priv fn YogaTree.margins(t: YogaTree, i: u64, axis: Direction, width: f32) -> f32 {
+    let k: u64 = if row_axis(axis) { 0 } else { 1 }
+    t.margin_px(i, k, false, width) + t.margin_px(i, k + 2, false, width)
+}
+
+/// Padding and border on both sides of an axis.
+priv fn YogaTree.insides(t: YogaTree, i: u64, axis: Direction, rtl: bool, width: f32) -> f32 {
+    let k: u64 = if row_axis(axis) { 0 } else { 1 }
+    t.padding_px(i, k, rtl, width) + t.border_px(i, k, rtl) + (t.padding_px(i, k + 2, rtl, width) + t.border_px(i, k + 2, rtl))
+}
+
+@inline
+priv fn YogaTree.auto_margin(t: YogaTree, i: u64, side: u64, rtl: bool) -> bool { t.margin_at(i, side, rtl).unit == YogaUnit.Auto }
+
+priv fn YogaTree.gap_px(t: YogaTree, i: u64, axis: Direction, size: f32) -> f32 {
+    std.f32.max(or_zero(t.nodes[i].gap[if row_axis(axis) { 0u64 } else { 1 }].of(size)), 0.0)
+}
+
+/// Equal limits are the size.
+priv fn YogaTree.process(mut t: YogaTree, i: u64) {
+    for k in 0..2u64 {
+        let hi = t.nodes[i].max[k]
+        let lo = t.nodes[i].min[k]
+        t.nodes[i].processed[k] = if hi.unit != YogaUnit.Undefined && hi.unit == lo.unit && near(hi.value, lo.value) { hi } else { t.nodes[i].size[k] }
+    }
+}
+
+/// A length of the style as the border box has it.
+priv fn YogaTree.sized(t: YogaTree, i: u64, rtl: bool, k: u64, v: YogaValue, base: f32, owner_w: f32) -> f32 {
+    let n = v.of(base)
+    if t.nodes[i].sizing == BoxSizing.BorderBox || undef(n) { return n }
+    n + t.insides(i, if k == 0 { .Row } else { .Column }, rtl, owner_w)
+}
+
+@inline
+priv fn YogaTree.own_size(t: YogaTree, i: u64, rtl: bool, k: u64, base: f32, owner_w: f32) -> f32 { t.sized(i, rtl, k, t.nodes[i].processed[k], base, owner_w) }
+
+@inline
+priv fn YogaTree.min_size(t: YogaTree, i: u64, rtl: bool, k: u64, base: f32, owner_w: f32) -> f32 { t.sized(i, rtl, k, t.nodes[i].min[k], base, owner_w) }
+
+@inline
+priv fn YogaTree.max_size(t: YogaTree, i: u64, rtl: bool, k: u64, base: f32, owner_w: f32) -> f32 { t.sized(i, rtl, k, t.nodes[i].max[k], base, owner_w) }
+
+@inline
+priv fn YogaTree.definite(t: YogaTree, i: u64, k: u64, base: f32) -> bool {
+    // Also false for NaN.
+    t.nodes[i].processed[k].of(base) >= 0.0
+}
+
+priv fn YogaTree.grow_of(t: YogaTree, i: u64) -> f32 {
+    if t.nodes[i].owner == NO_NODE { return 0.0 }
+    if known(t.nodes[i].grow) { return t.nodes[i].grow }
+    if t.nodes[i].flex > 0.0 { t.nodes[i].flex } else { 0.0 }
+}
+
+priv fn YogaTree.shrink_of(t: YogaTree, i: u64) -> f32 {
+    if t.nodes[i].owner == NO_NODE { return 0.0 }
+    if known(t.nodes[i].shrink) { return t.nodes[i].shrink }
+    if !t.config.web_defaults && t.nodes[i].flex < 0.0 { return 0.0 - t.nodes[i].flex }
+    if t.config.web_defaults { 1.0 } else { 0.0 }
+}
+
+priv fn YogaTree.flexible(t: YogaTree, i: u64) -> bool {
+    t.nodes[i].position != Position.Absolute && (t.grow_of(i) != 0.0 || t.shrink_of(i) != 0.0)
+}
+
+priv fn YogaTree.basis_value(t: YogaTree, i: u64) -> YogaValue {
+    let b = t.nodes[i].basis
+    if b.unit != YogaUnit.Auto && b.unit != YogaUnit.Undefined { return b }
+    if t.nodes[i].flex > 0.0 && !t.config.web_defaults { YogaValue.point(0.0) } else { YOGA_AUTO }
+}
+
+priv fn YogaTree.align_of(t: YogaTree, i: u64, c: u64) -> Align {
+    let a = if t.nodes[c].align_self == Align.Auto { t.nodes[i].align_items } else { t.nodes[c].align_self }
+    if a == Align.Baseline && t.nodes[i].display == Display.Flex && (t.nodes[i].list || !row_axis(t.nodes[i].flex_direction)) { .FlexStart } else { a }
+}
+
+/// Keeps `v` within the limits. Negative limits do not count.
+priv fn YogaTree.within(t: YogaTree, i: u64, rtl: bool, axis: Direction, v: f32, size: f32, width: f32) -> f32 {
+    let k = dim_of(axis)
+    if t.nodes[i].max[k].unit != YogaUnit.Undefined {
+        let hi = t.max_size(i, rtl, k, size, width)
+        if hi >= 0.0 && v > hi { return hi }
+    }
+    if t.nodes[i].min[k].unit != YogaUnit.Undefined {
+        let lo = t.min_size(i, rtl, k, size, width)
+        if lo >= 0.0 && v < lo { return lo }
+    }
+    v
+}
+
+/// `within`, and never under the node's own padding and border.
+priv fn YogaTree.bounded(t: YogaTree, i: u64, axis: Direction, rtl: bool, v: f32, size: f32, width: f32) -> f32 {
+    most(t.within(i, rtl, axis, v, size, width), t.insides(i, axis, rtl, width))
+}
+
+/// Cuts a size to offer a node down to its maximum.
+priv fn YogaTree.cap(t: YogaTree, i: u64, rtl: bool, axis: Direction, owner_axis: f32, owner_w: f32, mut mode: MeasureMode, mut size: f32) {
+    let k = dim_of(axis)
+    if t.nodes[i].max[k].unit == YogaUnit.Undefined { return }
+    let hi = t.max_size(i, rtl, k, owner_axis, owner_w) + t.margins(i, axis, owner_w)
+    if undef(hi) { return }
+    if mode == MeasureMode.Undefined {
+        mode = .AtMost
+        size = hi
+    } else if !(size < hi) {
+        size = hi
+    }
+}
+
+@inline
+priv fn YogaTree.kid_count(t: YogaTree, i: u64) -> u64 { if t.nodes[i].contents { t.nodes[i].flat.len() } else { t.nodes[i].children.len() } }
+
+@inline
+priv fn YogaTree.kid(t: YogaTree, i: u64, k: u64) -> u64 { (if t.nodes[i].contents { t.nodes[i].flat[k] } else { t.nodes[i].children[k] }).to_u64() }
+
+/// Lists the children to lay out when some of them only hand on their own.
+priv fn YogaTree.flatten(mut t: YogaTree, i: u64) {
+    let some = false
+    for c in t.nodes[i].children {
+        if t.nodes[c.to_u64()].display == Display.Contents { some = true }
+    }
+    t.nodes[i].contents = some
+    if !some { return }
+    let flat: Vec<u32> = []
+    let pending: Vec<u32> = []
+    for k in 0..t.nodes[i].children.len() { pending.push(t.nodes[i].children[t.nodes[i].children.len() - 1 - k]) }
+    while (try pending.pop()).ok() is .Some(c) {
+        let j = c.to_u64()
+        if t.nodes[j].display != Display.Contents {
+            flat.push(c)
+            continue
+        }
+        let n = t.nodes[j].children.len()
+        for k in 0..n { pending.push(t.nodes[j].children[n - 1 - k]) }
+    }
+    t.nodes[i].flat = flat
+}
+
+priv fn YogaTree.put_at(mut t: YogaTree, i: u64, side: u64, v: f32) {
+    t.nodes[i].at[side] = v
+    t.nodes[i].raw_at[side] = v
+}
+
+/// Empties the results of a hidden node and all under it.
+priv fn YogaTree.zero_out(mut t: YogaTree, i: u64) {
+    t.nodes[i].at = [0.0; 4]
+    t.nodes[i].raw_at = [0.0; 4]
+    t.nodes[i].got_margin = [0.0; 4]
+    t.nodes[i].got_border = [0.0; 4]
+    t.nodes[i].got_padding = [0.0; 4]
+    t.nodes[i].got_basis = std.f32.NAN
+    t.nodes[i].got = [std.f32.NAN; 2]
+    t.nodes[i].dim = [0.0; 2]
+    t.nodes[i].raw_dim = [0.0; 2]
+    t.nodes[i].had_overflow = false
+    t.nodes[i].owner_rtl = .None
+    t.nodes[i].fresh = true
+    t.nodes[i].dirty = false
+    t.nodes[i].laid = Measured {}
+    t.nodes[i].asked.clear()
+    t.nodes[i].asked_next = 0
+    for k in 0..t.nodes[i].children.len() { t.zero_out(t.nodes[i].children[k].to_u64()) }
+}
+
+/// Empties the results of the children that only hand on their own.
+priv fn YogaTree.clean_contents(mut t: YogaTree, i: u64) {
+    for k in 0..t.nodes[i].children.len() {
+        let c = t.nodes[i].children[k].to_u64()
+        if t.nodes[c].display != Display.Contents { continue }
+        t.nodes[c].at = [0.0; 4]
+        t.nodes[c].raw_at = [0.0; 4]
+        t.nodes[c].got_margin = [0.0; 4]
+        t.nodes[c].got_border = [0.0; 4]
+        t.nodes[c].got_padding = [0.0; 4]
+        t.nodes[c].got = [std.f32.NAN; 2]
+        t.nodes[c].dim = [0.0; 2]
+        t.nodes[c].raw_dim = [0.0; 2]
+        t.nodes[c].fresh = true
+        t.nodes[c].dirty = false
+        t.clean_contents(c)
+    }
+}
+
+/// How far a relative node is moved on an axis.
+priv fn YogaTree.shifted(t: YogaTree, i: u64, axis: Direction, rtl: bool, size: f32) -> f32 {
+    if t.nodes[i].position == Position.Static { return 0.0 }
+    let v = t.inset_at(i, inline_start(axis, rtl), rtl)
+    if v.unit != YogaUnit.Undefined && v.unit != YogaUnit.Auto { return or_zero(v.of(size)) }
+    0.0 - t.inset_px(i, inline_end(axis, rtl), rtl, size)
+}
+
+/// Starts a node's place with its margins and offsets.
+priv fn YogaTree.place_margins(mut t: YogaTree, i: u64, rtl: bool, owner_w: f32, owner_h: f32) {
+    let way = if t.nodes[i].owner == NO_NODE { false } else { rtl }
+    let main = turned(t.nodes[i].flex_direction, way)
+    let cross = cross_of(main, way)
+    let shift_main = t.shifted(i, main, way, if row_axis(main) { owner_w } else { owner_h })
+    let shift_cross = t.shifted(i, cross, way, if row_axis(main) { owner_h } else { owner_w })
+    let a = inline_start(main, rtl)
+    let b = inline_end(main, rtl)
+    let c = inline_start(cross, rtl)
+    let d = inline_end(cross, rtl)
+    t.put_at(i, a, t.margin_px(i, a, rtl, owner_w) + shift_main)
+    t.put_at(i, b, t.margin_px(i, b, rtl, owner_w) + shift_main)
+    t.put_at(i, c, t.margin_px(i, c, rtl, owner_w) + shift_cross)
+    t.put_at(i, d, t.margin_px(i, d, rtl, owner_w) + shift_cross)
+}
+
+/// Which way text runs in a node.
+@inline
+priv fn YogaTree.runs_rtl(t: YogaTree, i: u64, owner_rtl: bool) -> bool {
+    match t.nodes[i].text_direction { .Inherit => owner_rtl, .Ltr => false, .Rtl => true }
+}
+
+priv fn yoga_layout(mut t: YogaTree, root: u64, width: f32, height: f32, rtl: bool, measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32)) {
+    t.pass = t.pass.wrapping_add(1)
+    t.process(root)
+    let own = t.runs_rtl(root, rtl)
+    let w = width
+    let w_mode = if undef(width) { MeasureMode.Undefined } else { MeasureMode.Exactly }
+    if t.definite(root, 0, width) {
+        w = t.own_size(root, own, 0, width, width) + t.margins(root, .Row, width)
+        w_mode = .Exactly
+    } else if known(t.max_size(root, own, 0, width, width)) {
+        w = t.max_size(root, own, 0, width, width)
+        w_mode = .AtMost
+    }
+    let h = height
+    let h_mode = if undef(height) { MeasureMode.Undefined } else { MeasureMode.Exactly }
+    if t.definite(root, 1, height) {
+        h = t.own_size(root, own, 1, height, width) + t.margins(root, .Column, width)
+        h_mode = .Exactly
+    } else if known(t.max_size(root, own, 1, height, width)) {
+        h = t.max_size(root, own, 1, height, width)
+        h_mode = .AtMost
+    }
+    if yoga_visit(mut t, root, w, h, rtl, w_mode, h_mode, width, height, true, 0, measure) {
+        t.place_margins(root, t.nodes[root].rtl, width, height)
+        if t.config.point_scale != 0.0 { round_places(mut t, root, 0.0, 0.0) }
+    }
+}
+
+priv fn same(exact: bool, a: f32, b: f32) -> bool { if exact { a == b || (undef(a) && undef(b)) } else { near(a, b) } }
+
+/// Whether an earlier answer about a node that measures itself still holds on one axis.
+priv fn axis_holds(mode: MeasureMode, size: f32, margin: f32, last_mode: MeasureMode, last: f32, free: f32, config: YogaConfig) -> bool {
+    let exact = config.absolute_edges
+    if mode == last_mode {
+        if config.point_scale != 0.0 && !exact {
+            let scale = config.point_scale.to_f64()
+            let (a, b) = (if undef(size) { size } else { round_to_grid(size.to_f64(), scale, false, false).to_f32() },
+                if undef(last) { last } else { round_to_grid(last.to_f64(), scale, false, false).to_f32() })
+            if near(a, b) { return true }
+        } else if same(exact, size, last) {
+            return true
+        }
+    }
+    let inner = size - margin
+    if mode == MeasureMode.Exactly && same(exact, inner, free) { return true }
+    if mode == MeasureMode.AtMost && last_mode == MeasureMode.Undefined && (inner >= free || same(exact, inner, free)) { return true }
+    let before = last - std.f32.max(margin, 0.0)
+    mode == MeasureMode.AtMost && last_mode == MeasureMode.AtMost && known(before) && known(inner) && known(free) && before > inner
+        && (free <= inner || same(exact, inner, free))
+}
+
+/// Whether an answer for another owner size holds: only if nothing in the style is a percentage of it.
+priv fn YogaTree.owner_holds(t: YogaTree, i: u64, m: Measured, owner_w: f32, owner_h: f32) -> bool {
+    let same_w = near(m.owner_w, owner_w)
+    let same_h = near(m.owner_h, owner_h)
+    if same_w && same_h { return true }
+    if t.leans_on_owner(i, !same_w, !same_h) { return false }
+    for k in 0..t.kid_count(i) {
+        let c = t.kid(i, k)
+        if !same_w && (t.nodes[c].min[0].unit == YogaUnit.Percent || t.nodes[c].max[0].unit == YogaUnit.Percent
+            || (t.nodes[c].sizing == BoxSizing.ContentBox && t.leans_on_owner(c, true, false))) { return false }
+        if !same_h && (t.nodes[c].min[1].unit == YogaUnit.Percent || t.nodes[c].max[1].unit == YogaUnit.Percent) { return false }
+    }
+    true
+}
+
+priv fn YogaTree.leans_on_owner(t: YogaTree, i: u64, width: bool, height: bool) -> bool {
+    let pct = YogaUnit.Percent
+    if width {
+        if t.nodes[i].size[0].unit == pct || t.nodes[i].min[0].unit == pct || t.nodes[i].max[0].unit == pct { return true }
+        for k in 0..4u64 { if t.nodes[i].margin[k].unit == pct || t.nodes[i].padding[k].unit == pct { return true } }
+        if t.nodes[i].logical {
+            for k in 0..9u64 { if t.given[i].margin[k].unit == pct || t.given[i].padding[k].unit == pct { return true } }
+        }
+    }
+    height && (t.nodes[i].size[1].unit == pct || t.nodes[i].min[1].unit == pct || t.nodes[i].max[1].unit == pct)
+}
+
+priv fn YogaTree.leaf_holds(t: YogaTree, i: u64, m: Measured, ask: Measured, margins: (f32, f32)) -> bool {
+    m.w >= 0.0 && m.h >= 0.0 && axis_holds(ask.mode_w, ask.available_w, margins.0, m.mode_w, m.available_w, m.free_w, t.config)
+        && axis_holds(ask.mode_h, ask.available_h, margins.1, m.mode_h, m.available_h, m.free_h, t.config)
+        && t.owner_holds(i, m, ask.owner_w, ask.owner_h)
+}
+
+priv fn YogaTree.box_holds(t: YogaTree, i: u64, m: Measured, ask: Measured) -> bool {
+    let exact = t.config.absolute_edges
+    m.mode_w == ask.mode_w && m.mode_h == ask.mode_h && same(exact, m.available_w, ask.available_w)
+        && same(exact, m.available_h, ask.available_h) && t.owner_holds(i, m, ask.owner_w, ask.owner_h)
+}
+
+/// Lays out a node, or only works out its size, unless an earlier answer still holds. Returns whether it did
+/// any work.
+priv fn yoga_visit(
+    mut t: YogaTree, i: u64, w: f32, h: f32, owner_rtl: bool, w_mode: MeasureMode, h_mode: MeasureMode, owner_w: f32, owner_h: f32,
+    place: bool, depth: u32, measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) -> bool {
+    let must = (t.nodes[i].dirty && t.nodes[i].pass != t.pass) || t.nodes[i].owner_rtl != Option<bool>.Some(owner_rtl)
+    if must {
+        t.nodes[i].asked.clear()
+        t.nodes[i].asked_next = 0
+        t.nodes[i].laid = Measured {}
+    }
+    let found: Option<Measured> = .None
+    if !must {
+        if t.nodes[i].measures {
+            let ask = Measured { available_w: w, available_h: h, mode_w: w_mode, mode_h: h_mode, owner_w, owner_h }
+            let margins = (t.margins(i, .Row, owner_w), t.margins(i, .Column, owner_w))
+            if t.leaf_holds(i, t.nodes[i].laid, ask, margins) { found = .Some(t.nodes[i].laid) }
+            for k in 0..t.nodes[i].asked.len() {
+                if found is .Some(_) { break }
+                if t.leaf_holds(i, t.nodes[i].asked[k], ask, margins) { found = .Some(t.nodes[i].asked[k]) }
+            }
+        } else {
+            let ask = Measured { available_w: w, available_h: h, mode_w: w_mode, mode_h: h_mode, owner_w, owner_h }
+            if place {
+                if t.nodes[i].laid.w >= 0.0 && t.box_holds(i, t.nodes[i].laid, ask) { found = .Some(t.nodes[i].laid) }
+            } else {
+                for k in 0..t.nodes[i].asked.len() {
+                    if found is .Some(_) { break }
+                    if t.box_holds(i, t.nodes[i].asked[k], ask) { found = .Some(t.nodes[i].asked[k]) }
+                }
+            }
+        }
+    }
+    let worked = true
+    if found is .Some(m) {
+        t.nodes[i].got = [m.w, m.h]
+        worked = false
+    } else {
+        let free = yoga_node(mut t, i, w, h, owner_rtl, w_mode, h_mode, owner_w, owner_h, place, depth + 1, measure)
+        t.nodes[i].owner_rtl = .Some(owner_rtl)
+        let m = Measured {
+            available_w: w, available_h: h, mode_w: w_mode, mode_h: h_mode, w: t.nodes[i].got[0], h: t.nodes[i].got[1],
+            owner_w, owner_h, free_w: free.0, free_h: free.1,
+        }
+        if place {
+            t.nodes[i].laid = m
+        } else if t.nodes[i].asked.len() < 8 {
+            t.nodes[i].asked.push(m)
+        } else {
+            t.nodes[i].asked[t.nodes[i].asked_next] = m
+            t.nodes[i].asked_next = (t.nodes[i].asked_next + 1) % 8
+        }
+    }
+    if place {
+        t.nodes[i].dim = t.nodes[i].got
+        t.nodes[i].raw_dim = t.nodes[i].got
+        t.nodes[i].fresh = true
+        t.nodes[i].dirty = false
+    }
+    t.nodes[i].pass = t.pass
+    worked
+}
+
+/// The size of a node that measures itself. Returns it from before the limits, too.
+priv fn yoga_leaf(
+    mut t: YogaTree, i: u64, rtl: bool, w: f32, h: f32, w_mode: MeasureMode, h_mode: MeasureMode, owner_w: f32, owner_h: f32,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) -> (f32, f32) {
+    let inset_w = t.nodes[i].got_padding[0] + t.nodes[i].got_padding[2] + t.nodes[i].got_border[0] + t.nodes[i].got_border[2]
+    let inset_h = t.nodes[i].got_padding[1] + t.nodes[i].got_padding[3] + t.nodes[i].got_border[1] + t.nodes[i].got_border[3]
+    let out_w = w
+    let out_h = h
+    if w_mode != MeasureMode.Exactly || h_mode != MeasureMode.Exactly {
+        let room_w = if w_mode == MeasureMode.Undefined || undef(w) { std.f32.NAN } else { std.f32.max(w - inset_w, 0.0) }
+        let room_h = if h_mode == MeasureMode.Undefined || undef(h) { std.f32.NAN } else { std.f32.max(h - inset_h, 0.0) }
+        let (got_w, got_h) = measure(t.ref_of(i), room_w, w_mode, room_h, h_mode)
+        if w_mode != MeasureMode.Exactly { out_w = or_zero(got_w) + inset_w }
+        if h_mode != MeasureMode.Exactly { out_h = or_zero(got_h) + inset_h }
+    }
+    t.nodes[i].got[0] = t.bounded(i, .Row, rtl, out_w, owner_w, owner_w)
+    t.nodes[i].got[1] = t.bounded(i, .Column, rtl, out_h, owner_h, owner_w)
+    (most(out_w, t.insides(i, .Row, rtl, owner_w)), most(out_h, t.insides(i, .Column, rtl, owner_w)))
+}
+
+/// Whether a node's size on an axis comes from its style, or from a stretch across a parent whose size does.
+priv fn YogaTree.sure(t: YogaTree, i: u64, k: u64) -> bool {
+    if t.styled(i, k) { return true }
+    let p = t.nodes[i].owner.to_u64()
+    t.styled(p, k) && row_axis(t.nodes[p].flex_direction) == (k == 1) && t.nodes[p].wrap == FlexWrap.NoWrap && t.align_of(p, i) == Align.Stretch
+}
+
+priv fn YogaTree.styled(t: YogaTree, i: u64, k: u64) -> bool {
+    let unit = t.nodes[i].processed[k].unit
+    t.nodes[i].owner == NO_NODE || unit == YogaUnit.Point || unit == YogaUnit.Percent
+}
+
+/// Whether the basis of `c` is a share of a size that is known before its content is.
+priv fn YogaTree.leans_on_known(t: YogaTree, i: u64, c: u64, k: u64) -> bool {
+    let padded = false
+    for side in 0..4u64 { if t.nodes[c].padding[side].unit == YogaUnit.Percent { padded = true } }
+    if t.nodes[c].logical {
+        for side in 0..9u64 { if t.given[c].padding[side].unit == YogaUnit.Percent { padded = true } }
+    }
+    if !padded && t.basis_value(c).unit != YogaUnit.Percent { return false }
+    t.sure(i, k) && (!padded || t.sure(i, 0))
+}
+
+/// Works out the main size a child starts from.
+priv fn yoga_basis(
+    mut t: YogaTree, i: u64, c: u64, width: f32, w_mode: MeasureMode, height: f32, h_mode: MeasureMode, rtl: bool, depth: u32,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) {
+    let main = turned(t.nodes[i].flex_direction, rtl)
+    let row = row_axis(main)
+    let size = if row { width } else { height }
+    let k = dim_of(main)
+    let basis = t.sized(c, rtl, k, t.basis_value(c), size, width)
+    if known(basis) && known(size) {
+        // A share of a parent is worked out again in each layout, unless the parent's size came from its content.
+        let again = t.nodes[c].basis_pass != t.pass && (t.config.web_flex_basis || t.leans_on_known(i, c, k))
+        if undef(t.nodes[c].got_basis) || again { t.nodes[c].got_basis = most(basis, t.insides(c, main, rtl, width)) }
+        t.nodes[c].basis_pass = t.pass
+        return
+    }
+    let wide = t.definite(c, 0, width)
+    let high = t.definite(c, 1, height)
+    if (row && wide) || (!row && high) {
+        t.nodes[c].got_basis = most(t.own_size(c, rtl, k, size, width), t.insides(c, main, rtl, width))
+        t.nodes[c].basis_pass = t.pass
+        return
+    }
+    let cw = std.f32.NAN
+    let ch = std.f32.NAN
+    let cw_mode = MeasureMode.Undefined
+    let ch_mode = MeasureMode.Undefined
+    let margin_row = t.margins(c, .Row, width)
+    let margin_column = t.margins(c, .Column, width)
+    if wide {
+        cw = t.own_size(c, rtl, 0, width, width) + margin_row
+        cw_mode = .Exactly
+    }
+    if high {
+        ch = t.own_size(c, rtl, 1, height, width) + margin_column
+        ch_mode = .Exactly
+    }
+    // A scrolling box leaves its content as long as it likes.
+    let scrolls = t.nodes[i].overflow == Overflow.Scroll
+    if (!row || !scrolls) && undef(cw) && known(width) {
+        cw = width
+        cw_mode = .AtMost
+    }
+    if (row || !scrolls) && undef(ch) && known(height) {
+        ch = height
+        ch_mode = .AtMost
+    }
+    let ratio = t.nodes[c].ratio
+    if known(ratio) {
+        if !row && cw_mode == MeasureMode.Exactly {
+            ch = margin_column + (cw - margin_row) / ratio
+            ch_mode = .Exactly
+        } else if row && ch_mode == MeasureMode.Exactly {
+            cw = margin_row + (ch - margin_column) * ratio
+            cw_mode = .Exactly
+        }
+    }
+    let stretch = t.align_of(i, c) == Align.Stretch
+    if !row && !wide && known(width) && w_mode == MeasureMode.Exactly && stretch && cw_mode != MeasureMode.Exactly {
+        cw = width
+        cw_mode = .Exactly
+        if known(ratio) {
+            ch = (cw - margin_row) / ratio
+            ch_mode = .Exactly
+        }
+    }
+    if row && !high && known(height) && h_mode == MeasureMode.Exactly && stretch && ch_mode != MeasureMode.Exactly {
+        ch = height
+        ch_mode = .Exactly
+        if known(ratio) {
+            cw = (ch - margin_column) * ratio
+            cw_mode = .Exactly
+        }
+    }
+    t.cap(c, rtl, .Row, width, width, mut cw_mode, mut cw)
+    t.cap(c, rtl, .Column, height, width, mut ch_mode, mut ch)
+    let _ = yoga_visit(mut t, c, cw, ch, rtl, cw_mode, ch_mode, width, height, false, depth, measure)
+    let got = most(t.nodes[c].got[k], t.insides(c, main, rtl, width))
+    t.nodes[c].got_basis = if t.nodes[c].fill && known(size) { most(got, size) } else { got }
+    t.nodes[c].basis_pass = t.pass
+}
+
+/// Room left inside a box after its padding and border, within its limits.
+priv fn YogaTree.room_inside(t: YogaTree, i: u64, rtl: bool, k: u64, available: f32, inset: f32, owner: f32, owner_w: f32) -> f32 {
+    let room = available - inset
+    if undef(room) { return room }
+    let lo = t.min_size(i, rtl, k, owner, owner_w)
+    let hi = t.max_size(i, rtl, k, owner, owner_w)
+    if known(hi) { room = least(room, hi - inset) }
+    most(room, if known(lo) { lo - inset } else { 0.0 })
+}
+
+/// The children of one line: `from..to` of the kids, without those that are hidden or absolute.
+priv struct YogaLine {
+    from: u64
+    to: u64
+    count: u64 = 0
+    last: u64 = 0
+    used: f32 = 0.0
+    autos: u32 = 0
+    grow: f32 = 0.0
+    /// The sum of shrink factors times basis, negative.
+    shrink: f32 = 0.0
+    spare: f32 = 0.0
+    main: f32 = 0.0
+    cross: f32 = 0.0
+}
+
+@inline
+priv fn YogaTree.in_flow(t: YogaTree, c: u64) -> bool { t.nodes[c].display != Display.None && t.nodes[c].position != Position.Absolute }
+
+priv fn YogaTree.fill_line(mut t: YogaTree, i: u64, rtl: bool, owner_rtl: bool, main: Direction, owner_w: f32, owner_main: f32, inner_w: f32, inner_main: f32, from: u64, index: u32) -> YogaLine {
+    let line = YogaLine { from, to: from }
+    let wraps = t.nodes[i].wrap != FlexWrap.NoWrap
+    let gap = t.gap_px(i, main, inner_main)
+    let n = t.kid_count(i)
+    let a = start_side(main)
+    let b = end_side(main)
+    while line.to < n {
+        let c = t.kid(i, line.to)
+        if !t.in_flow(c) {
+            line.to += 1
+            continue
+        }
+        if t.auto_margin(c, a, owner_rtl) { line.autos += 1 }
+        if t.auto_margin(c, b, owner_rtl) { line.autos += 1 }
+        t.nodes[c].line = index
+        let margin = t.margins(c, main, inner_w)
+        let lead: f32 = if line.count == 0 { 0.0 } else { gap }
+        let size = t.within(c, rtl, main, t.nodes[c].got_basis, owner_main, owner_w)
+        let whole = line.used + size + margin + lead
+        if wraps && line.count > 0 && whole > inner_main && !near(whole, inner_main) { break }
+        line.used += size + margin + lead
+        if t.flexible(c) {
+            line.grow += t.grow_of(c)
+            line.shrink += (0.0 - t.shrink_of(c)) * t.nodes[c].got_basis
+        }
+        line.count += 1
+        line.last = c
+        line.to += 1
+    }
+    // Factors that sum to less than 1 hand out only that share of the room.
+    if line.grow > 0.0 && line.grow < 1.0 { line.grow = 1.0 }
+    if line.shrink > 0.0 && line.shrink < 1.0 { line.shrink = 1.0 }
+    line
+}
+
+/// What one child of a line comes to when the spare room is shared out.
+priv fn YogaTree.flexed(t: YogaTree, c: u64, rtl: bool, main: Direction, line: YogaLine, basis: f32, inner_main: f32, inner_w: f32) -> (f32, f32) {
+    let want = basis
+    if line.spare < 0.0 {
+        let share = (0.0 - t.shrink_of(c)) * basis
+        if share == 0.0 { return (basis, basis) }
+        want = if line.shrink == 0.0 { basis + share } else { basis + line.spare / line.shrink * share }
+    } else if line.spare > 0.0 {
+        let share = t.grow_of(c)
+        if share == 0.0 || undef(share) { return (basis, basis) }
+        want = basis + line.spare / line.grow * share
+    } else {
+        return (basis, basis)
+    }
+    (want, t.bounded(c, main, rtl, want, inner_main, inner_w))
+}
+
+/// Shares the spare room of a line among its children and sizes them.
+priv fn yoga_flex(
+    mut t: YogaTree, i: u64, mut line: YogaLine, rtl: bool, main: Direction, cross: Direction, owner_w: f32, owner_main: f32,
+    inner_main: f32, inner_cross: f32, inner_w: f32, inner_h: f32, overflows: bool, cross_mode: MeasureMode, place: bool, depth: u32,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) {
+    let spare = line.spare
+    // First settle the children that a limit stops, and take them out of the sharing.
+    let delta: f32 = 0.0
+    for k in line.from..line.to {
+        let c = t.kid(i, k)
+        if !t.in_flow(c) { continue }
+        let basis = t.within(c, rtl, main, t.nodes[c].got_basis, owner_main, owner_w)
+        if line.spare < 0.0 {
+            let share = (0.0 - t.shrink_of(c)) * basis
+            if undef(share) || share == 0.0 { continue }
+            let base = basis + line.spare / line.shrink * share
+            let bound = t.bounded(c, main, rtl, base, inner_main, inner_w)
+            if known(base) && known(bound) && base != bound {
+                delta += bound - basis
+                line.shrink -= (0.0 - t.shrink_of(c)) * t.nodes[c].got_basis
+            }
+        } else if line.spare > 0.0 {
+            let share = t.grow_of(c)
+            if undef(share) || share == 0.0 { continue }
+            let base = basis + line.spare / line.grow * share
+            let bound = t.bounded(c, main, rtl, base, inner_main, inner_w)
+            if known(base) && known(bound) && base != bound {
+                delta += bound - basis
+                line.grow -= share
+            }
+        }
+    }
+    line.spare -= delta
+    // What rounding leaves of the sum when every child was taken out is nothing.
+    if line.shrink > -0.000001 { line.shrink = 0.0 }
+
+    let row = row_axis(main)
+    let ck = dim_of(cross)
+    let wraps = t.nodes[i].wrap != FlexWrap.NoWrap
+    let given_out: f32 = 0.0
+    for k in line.from..line.to {
+        let c = t.kid(i, k)
+        if !t.in_flow(c) { continue }
+        let basis = t.within(c, rtl, main, t.nodes[c].got_basis, owner_main, owner_w)
+        let (_, size) = t.flexed(c, rtl, main, line, basis, inner_main, inner_w)
+        given_out += size - basis
+        let margin_main = t.margins(c, main, inner_w)
+        let margin_cross = t.margins(c, cross, inner_w)
+        let main_size = size + margin_main
+        let main_mode = MeasureMode.Exactly
+        let cross_size = std.f32.NAN
+        let mode = MeasureMode.Exactly
+        let sized = t.definite(c, ck, inner_cross)
+        let stretches = t.align_of(i, c) == Align.Stretch && !t.auto_margin(c, start_side(cross), rtl) && !t.auto_margin(c, end_side(cross), rtl)
+        let ratio = t.nodes[c].ratio
+        if known(ratio) {
+            cross_size = (if row { (main_size - margin_main) / ratio } else { (main_size - margin_main) * ratio }) + margin_cross
+        } else if known(inner_cross) && !sized && cross_mode == MeasureMode.Exactly && !(wraps && overflows) && stretches {
+            cross_size = inner_cross
+        } else if !sized {
+            cross_size = inner_cross
+            mode = if undef(inner_cross) { .Undefined } else { .AtMost }
+        } else {
+            cross_size = t.own_size(c, rtl, ck, inner_cross, inner_w) + margin_cross
+            let loose = t.nodes[c].processed[ck].unit == YogaUnit.Percent && cross_mode != MeasureMode.Exactly
+            mode = if undef(cross_size) || loose { .Undefined } else { .Exactly }
+        }
+        t.cap(c, rtl, main, inner_main, inner_w, mut main_mode, mut main_size)
+        t.cap(c, rtl, cross, inner_cross, inner_w, mut mode, mut cross_size)
+        let last_word = place && !(!sized && stretches)
+        let (cw, ch) = if row { (main_size, cross_size) } else { (cross_size, main_size) }
+        let (cw_mode, ch_mode) = if row { (main_mode, mode) } else { (mode, main_mode) }
+        let _ = yoga_visit(mut t, c, cw, ch, t.nodes[i].rtl, cw_mode, ch_mode, inner_w, inner_h, last_word, depth, measure)
+        if t.nodes[c].had_overflow { t.nodes[i].had_overflow = true }
+    }
+    line.spare = spare - given_out
+}
+
+/// Where children go when there is less room than they take.
+priv fn fallback_justify(j: Justify) -> Justify {
+    match j { .SpaceBetween | .SpaceAround | .SpaceEvenly => .FlexStart, other => other }
+}
+
+priv fn fallback_align(a: Align) -> Align {
+    match a { .SpaceBetween | .Stretch | .SpaceAround | .SpaceEvenly => .FlexStart, other => other }
+}
+
+priv fn YogaTree.baseline(t: YogaTree, i: u64) -> f32 {
+    let found: Option<u64> = .None
+    for k in 0..t.kid_count(i) {
+        let c = t.kid(i, k)
+        if t.nodes[c].line > 0 { break }
+        if t.nodes[c].position == Position.Absolute { continue }
+        if t.align_of(i, c) == Align.Baseline || t.nodes[c].reference_baseline {
+            found = .Some(c)
+            break
+        }
+        if found is .None { found = .Some(c) }
+    }
+    let .Some(c) = found else { return t.nodes[i].got[1] }
+    t.baseline(c) + t.nodes[c].raw_at[1]
+}
+
+priv fn YogaTree.by_baseline(t: YogaTree, i: u64) -> bool {
+    if t.nodes[i].list || !row_axis(t.nodes[i].flex_direction) { return false }
+    if t.nodes[i].align_items == Align.Baseline { return true }
+    for k in 0..t.kid_count(i) {
+        let c = t.kid(i, k)
+        if t.nodes[c].position != Position.Absolute && t.nodes[c].align_self == Align.Baseline { return true }
+    }
+    false
+}
+
+/// Spreads a line's children along the main axis, and works out how wide the line is across it.
+priv fn YogaTree.justify_line(
+    mut t: YogaTree, i: u64, mut line: YogaLine, rtl: bool, main: Direction, cross: Direction, main_mode: MeasureMode, cross_mode: MeasureMode,
+    owner_main: f32, owner_w: f32, inner_main: f32, inner_cross: f32, inner_w: f32, place: bool,
+) {
+    let k = dim_of(main)
+    let a = start_side(main)
+    let b = end_side(main)
+    let lead = t.padding_px(i, a, rtl, owner_w) + t.border_px(i, a, rtl)
+    let trail = t.padding_px(i, b, rtl, owner_w) + t.border_px(i, b, rtl)
+    let between = t.gap_px(i, main, inner_main)
+    if main_mode == MeasureMode.AtMost && line.spare > 0.0 {
+        let lo = t.min_size(i, rtl, k, owner_main, owner_w)
+        line.spare = if known(lo) { most(0.0, lo - lead - trail - (inner_main - line.spare)) } else { 0.0 }
+    }
+    let at: f32 = 0.0
+    let n = line.count.to_u32().to_f32()
+    if line.autos == 0 {
+        match if line.spare >= 0.0 { t.nodes[i].justify } else { fallback_justify(t.nodes[i].justify) } {
+            .Center => { at = line.spare / 2.0 },
+            .FlexEnd => { at = line.spare },
+            .SpaceBetween => { if line.count > 1 { between += line.spare / (n - 1.0) } },
+            .SpaceEvenly => {
+                at = line.spare / (n + 1.0)
+                between += at
+            },
+            .SpaceAround => {
+                // Yoga divides by the number of children even when it is 0.
+                at = 0.5 * line.spare / std.f32.max(n, 1.0)
+                between += at * 2.0
+            },
+            .FlexStart => {},
+        }
+    }
+    line.main = lead + at
+    line.cross = 0.0
+    let ascent: f32 = 0.0
+    let descent: f32 = 0.0
+    let level = t.by_baseline(i)
+    let share = if line.autos > 0 && line.spare > 0.0 { line.spare / line.autos.to_f32() } else { 0.0 }
+    let quick = !place && cross_mode == MeasureMode.Exactly
+    for index in line.from..line.to {
+        let c = t.kid(i, index)
+        if !t.in_flow(c) { continue }
+        if share > 0.0 && t.auto_margin(c, a, rtl) { line.main += share }
+        if place { t.put_at(c, a, t.nodes[c].at[a] + line.main) }
+        if c != line.last { line.main += between }
+        if share > 0.0 && t.auto_margin(c, b, rtl) { line.main += share }
+        if quick {
+            line.main += t.margins(c, main, inner_w) + t.within(c, rtl, main, t.nodes[c].got_basis, owner_main, owner_w)
+            line.cross = inner_cross
+            continue
+        }
+        line.main += t.nodes[c].got[k] + t.margins(c, main, inner_w)
+        if level {
+            let up = t.baseline(c) + t.margin_px(c, 1, rtl, inner_w)
+            ascent = most(ascent, up)
+            descent = most(descent, t.nodes[c].got[1] + t.margins(c, .Column, inner_w) - up)
+        } else {
+            line.cross = most(line.cross, t.nodes[c].got[1 - k] + t.margins(c, cross, inner_w))
+        }
+    }
+    line.main += trail
+    if level { line.cross = ascent + descent }
+}
+
+/// Lays out one node and, with `place`, its children. Returns the size a node that measures itself had before its limits.
+priv fn yoga_node(
+    mut t: YogaTree, i: u64, available_w: f32, available_h: f32, owner_rtl: bool, w_mode: MeasureMode, h_mode: MeasureMode, owner_w: f32,
+    owner_h: f32, place: bool, depth: u32, measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) -> (f32, f32) {
+    let rtl = t.runs_rtl(i, owner_rtl)
+    t.nodes[i].rtl = rtl
+    for side in 0..4u64 {
+        t.nodes[i].got_margin[side] = t.margin_px(i, side, rtl, owner_w)
+        t.nodes[i].got_border[side] = t.border_px(i, side, rtl)
+        t.nodes[i].got_padding[side] = t.padding_px(i, side, rtl, owner_w)
+    }
+    let w = available_w - (t.nodes[i].got_margin[0] + t.nodes[i].got_margin[2])
+    let h = available_h - (t.nodes[i].got_margin[1] + t.nodes[i].got_margin[3])
+    if t.nodes[i].measures { return yoga_leaf(mut t, i, rtl, w, h, w_mode, h_mode, owner_w, owner_h, measure) }
+    t.flatten(i)
+    let count = t.kid_count(i)
+    if count == 0 {
+        let inset_w = t.nodes[i].got_padding[0] + t.nodes[i].got_padding[2] + t.nodes[i].got_border[0] + t.nodes[i].got_border[2]
+        let inset_h = t.nodes[i].got_padding[1] + t.nodes[i].got_padding[3] + t.nodes[i].got_border[1] + t.nodes[i].got_border[3]
+        t.nodes[i].got[0] = t.bounded(i, .Row, rtl, if w_mode == MeasureMode.Exactly { w } else { inset_w }, owner_w, owner_w)
+        t.nodes[i].got[1] = t.bounded(i, .Column, rtl, if h_mode == MeasureMode.Exactly { h } else { inset_h }, owner_h, owner_w)
+        if t.nodes[i].contents { t.clean_contents(i) }
+        return (0.0, 0.0)
+    }
+    if !place {
+        // Nothing in the box can change a size that is set.
+        let fixed_w = w_mode == MeasureMode.Exactly || (w_mode == MeasureMode.AtMost && w <= 0.0)
+        let fixed_h = h_mode == MeasureMode.Exactly || (h_mode == MeasureMode.AtMost && h <= 0.0)
+        if fixed_w && fixed_h {
+            t.nodes[i].got[0] = t.bounded(i, .Row, rtl, if undef(w) || (w_mode == MeasureMode.AtMost && w < 0.0) { 0.0 } else { w }, owner_w, owner_w)
+            t.nodes[i].got[1] = t.bounded(i, .Column, rtl, if undef(h) || (h_mode == MeasureMode.AtMost && h < 0.0) { 0.0 } else { h }, owner_h, owner_w)
+            return (0.0, 0.0)
+        }
+    }
+    t.nodes[i].had_overflow = false
+    if t.nodes[i].contents { t.clean_contents(i) }
+
+    let list = t.nodes[i].list
+    let main = if list { Direction.Column } else { turned(t.nodes[i].flex_direction, rtl) }
+    let cross = cross_of(main, rtl)
+    let row = row_axis(main)
+    let mk = dim_of(main)
+    let ck = 1 - mk
+    let wraps = !list && t.nodes[i].wrap != FlexWrap.NoWrap
+    let owner_main = if row { owner_w } else { owner_h }
+    let owner_cross = if row { owner_h } else { owner_w }
+    let inset_row = t.insides(i, .Row, rtl, owner_w)
+    let inset_column = t.insides(i, .Column, rtl, owner_w)
+    let inset_main = if row { inset_row } else { inset_column }
+    let inset_cross = if row { inset_column } else { inset_row }
+    let lead_cross = t.padding_px(i, start_side(cross), rtl, owner_w) + t.border_px(i, start_side(cross), rtl)
+    let main_mode = if row { w_mode } else { h_mode }
+    let cross_mode = if row { h_mode } else { w_mode }
+
+    let inner_w = t.room_inside(i, rtl, 0, w, inset_row, owner_w, owner_w)
+    let inner_h = t.room_inside(i, rtl, 1, h, inset_column, owner_h, owner_w)
+    let inner_main = if row { inner_w } else { inner_h }
+    let inner_cross = if row { inner_h } else { inner_w }
+
+    let widest: f32 = 0.0
+    let crossed: f32 = 0.0
+    let lines: u32 = 0
+    if list {
+        let (long, across, room) = yoga_list(mut t, i, rtl, w_mode, h_mode, inner_w, inner_h, owner_w, owner_h, inset_cross, place, depth, measure)
+        widest = long
+        crossed = across
+        inner_main = room
+        lines = 1
+    } else {
+        // The only child that flexes takes what is left, so its content does not matter.
+        let only: Option<u64> = .None
+        if main_mode == MeasureMode.Exactly {
+            for k in 0..count {
+                let c = t.kid(i, k)
+                if !t.flexible(c) { continue }
+                if only is .Some(_) || near(t.grow_of(c), 0.0) || near(t.shrink_of(c), 0.0) {
+                    only = .None
+                    break
+                }
+                only = .Some(c)
+            }
+        }
+        let total: f32 = 0.0
+        for k in 0..count {
+            let c = t.kid(i, k)
+            t.process(c)
+            if t.nodes[c].display == Display.None {
+                t.zero_out(c)
+                continue
+            }
+            if place { t.place_margins(c, t.runs_rtl(c, rtl), inner_w, inner_h) }
+            if t.nodes[c].position == Position.Absolute { continue }
+            if only == Option<u64>.Some(c) {
+                t.nodes[c].got_basis = 0.0
+                t.nodes[c].basis_pass = t.pass
+            } else {
+                yoga_basis(mut t, i, c, inner_w, w_mode, inner_h, h_mode, rtl, depth, measure)
+            }
+            total += t.nodes[c].got_basis + t.margins(c, main, inner_w)
+        }
+        if count > 1 { total += t.gap_px(i, main, inner_main) * (count - 1).to_u32().to_f32() }
+        let overflows = main_mode != MeasureMode.Undefined && total > inner_main
+        if wraps && overflows && main_mode == MeasureMode.AtMost { main_mode = .Exactly }
+        let cross_gap = t.gap_px(i, cross, inner_cross)
+        let from: u64 = 0
+        while from < count {
+            let line = t.fill_line(i, rtl, owner_rtl, main, owner_w, owner_main, inner_w, inner_main, from, lines)
+            from = line.to
+            let quick = !place && cross_mode == MeasureMode.Exactly
+            let by_content = false
+            if main_mode != MeasureMode.Exactly {
+                let lo = t.min_size(i, rtl, mk, owner_main, owner_w) - inset_main
+                let hi = t.max_size(i, rtl, mk, owner_main, owner_w) - inset_main
+                if line.used < lo {
+                    inner_main = lo
+                } else if line.used > hi {
+                    inner_main = hi
+                } else {
+                    let legacy = t.config.stretch_flex_basis
+                    if !legacy && (line.grow == 0.0 || t.grow_of(i) == 0.0) { inner_main = line.used }
+                    by_content = !legacy
+                }
+            }
+            if !by_content && known(inner_main) { line.spare = inner_main - line.used } else if line.used < 0.0 { line.spare = 0.0 - line.used }
+            if !quick {
+                yoga_flex(mut t, i, mut line, rtl, main, cross, owner_w, owner_main, inner_main, inner_cross, inner_w, inner_h, overflows, cross_mode, place, depth, measure)
+            }
+            if line.spare < 0.0 { t.nodes[i].had_overflow = true }
+            t.justify_line(i, mut line, rtl, main, cross, main_mode, cross_mode, owner_main, owner_w, inner_main, inner_cross, inner_w, place)
+            let container = inner_cross
+            if cross_mode != MeasureMode.Exactly { container = t.bounded(i, cross, rtl, line.cross + inset_cross, owner_cross, owner_w) - inset_cross }
+            if !wraps {
+                if cross_mode == MeasureMode.Exactly { line.cross = inner_cross }
+                line.cross = t.bounded(i, cross, rtl, line.cross + inset_cross, owner_cross, owner_w) - inset_cross
+            }
+            if place {
+                for k in line.from..line.to {
+                    let c = t.kid(i, k)
+                    if !t.in_flow(c) { continue }
+                    yoga_across(mut t, i, c, line, rtl, main, cross, container, lead_cross, crossed, inner_main, inner_cross, inner_w, inner_h, wraps, depth, measure)
+                }
+            }
+            crossed += line.cross + (if lines != 0 { cross_gap } else { 0.0 })
+            widest = most(widest, line.main)
+            lines += 1
+        }
+        if place && (wraps || t.by_baseline(i)) {
+            let whole = if cross_mode == MeasureMode.Exactly { inner_cross + inset_cross }
+                else if t.definite(i, ck, owner_cross) { t.own_size(i, rtl, ck, owner_cross, owner_w) } else { crossed + inset_cross }
+            let room = t.bounded(i, cross, rtl, whole, owner_cross, owner_w) - inset_cross
+            yoga_lines(mut t, i, lines, room - crossed, lead_cross, cross_gap, rtl, main, cross, inner_cross, inner_w, inner_h, depth, measure)
+        }
+    }
+
+    t.nodes[i].got[0] = t.bounded(i, .Row, rtl, w, owner_w, owner_w)
+    t.nodes[i].got[1] = t.bounded(i, .Column, rtl, h, owner_h, owner_w)
+    let scrolls = t.nodes[i].overflow == Overflow.Scroll
+    if main_mode == MeasureMode.Undefined || (!scrolls && main_mode == MeasureMode.AtMost) {
+        t.nodes[i].got[mk] = t.bounded(i, main, rtl, widest, owner_main, owner_w)
+    } else if main_mode == MeasureMode.AtMost {
+        t.nodes[i].got[mk] = most(least(inner_main + inset_main, t.within(i, rtl, main, widest, owner_main, owner_w)), inset_main)
+    }
+    if cross_mode == MeasureMode.Undefined || (!scrolls && cross_mode == MeasureMode.AtMost) {
+        t.nodes[i].got[ck] = t.bounded(i, cross, rtl, crossed + inset_cross, owner_cross, owner_w)
+    } else if cross_mode == MeasureMode.AtMost {
+        t.nodes[i].got[ck] = most(least(inner_cross + inset_cross, t.within(i, rtl, cross, crossed + inset_cross, owner_cross, owner_w)), inset_cross)
+    }
+    if !place { return (0.0, 0.0) }
+
+    if !list && t.nodes[i].wrap == FlexWrap.WrapReverse {
+        let side = start_side(cross)
+        for k in 0..count {
+            let c = t.kid(i, k)
+            if t.nodes[c].position != Position.Absolute { t.put_at(c, side, t.nodes[i].got[ck] - t.nodes[c].at[side] - t.nodes[c].got[ck]) }
+        }
+    }
+    let back_main = main == Direction.RowReverse || main == Direction.ColumnReverse
+    let back_cross = cross == Direction.RowReverse || cross == Direction.ColumnReverse
+    if back_main || back_cross {
+        for k in 0..count {
+            let c = t.kid(i, k)
+            if !t.in_flow(c) { continue }
+            if back_main { t.place_opposite(i, c, main) }
+            if back_cross { t.place_opposite(i, c, cross) }
+        }
+    }
+    if t.nodes[i].position != Position.Static || t.nodes[i].contains || depth == 1 {
+        let _ = yoga_absolutes(mut t, i, i, w_mode, rtl, depth, 0.0, 0.0, inner_w, inner_h, measure)
+    }
+    (0.0, 0.0)
+}
+
+/// Gives a child its place from the other end of an axis, which is the left or top one.
+priv fn YogaTree.place_opposite(mut t: YogaTree, i: u64, c: u64, axis: Direction) {
+    let k = dim_of(axis)
+    t.put_at(c, end_side(axis), t.nodes[i].got[k] - t.nodes[c].got[k] - t.nodes[c].at[start_side(axis)])
+}
+
+/// Aligns a child within its line, which may stretch it.
+priv fn yoga_across(
+    mut t: YogaTree, i: u64, c: u64, line: YogaLine, rtl: bool, main: Direction, cross: Direction, container: f32, lead: f32, crossed: f32,
+    inner_main: f32, inner_cross: f32, inner_w: f32, inner_h: f32, wraps: bool, depth: u32,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) {
+    let row = row_axis(main)
+    let mk = dim_of(main)
+    let ck = 1 - mk
+    let at = lead
+    let align = t.align_of(i, c)
+    let auto_a = t.auto_margin(c, start_side(cross), rtl)
+    let auto_b = t.auto_margin(c, end_side(cross), rtl)
+    if align == Align.Stretch && !auto_a && !auto_b {
+        if !t.definite(c, ck, inner_cross) {
+            let main_size = t.nodes[c].got[mk]
+            let ratio = t.nodes[c].ratio
+            let cross_size = if known(ratio) { t.margins(c, cross, inner_w) + (if row { main_size / ratio } else { main_size * ratio }) } else { line.cross }
+            main_size += t.margins(c, main, inner_w)
+            let main_mode = MeasureMode.Exactly
+            let cross_mode = MeasureMode.Exactly
+            t.cap(c, rtl, main, inner_main, inner_w, mut main_mode, mut main_size)
+            t.cap(c, rtl, cross, inner_cross, inner_w, mut cross_mode, mut cross_size)
+            let keeps = t.nodes[i].align_content != Align.Stretch && wraps
+            let (cw, ch) = if row { (main_size, cross_size) } else { (cross_size, main_size) }
+            let cw_mode = if undef(cw) || (!row && keeps) { MeasureMode.Undefined } else { MeasureMode.Exactly }
+            let ch_mode = if undef(ch) || (row && keeps) { MeasureMode.Undefined } else { MeasureMode.Exactly }
+            let _ = yoga_visit(mut t, c, cw, ch, rtl, cw_mode, ch_mode, inner_w, inner_h, true, depth, measure)
+        }
+    } else {
+        let room = container - (t.nodes[c].got[ck] + t.margins(c, cross, inner_w))
+        if auto_a && auto_b { at += most(0.0, room / 2.0) }
+        else if auto_b {}
+        else if auto_a { at += most(0.0, room) }
+        else if align == Align.FlexStart {}
+        else if align == Align.Center { at += room / 2.0 }
+        else { at += room }
+    }
+    let side = start_side(cross)
+    t.put_at(c, side, t.nodes[c].at[side] + crossed + at)
+}
+
+/// Spreads the lines across a box that wraps, or lines its children up by their baselines.
+priv fn yoga_lines(
+    mut t: YogaTree, i: u64, lines: u32, spare: f32, lead: f32, gap: f32, rtl: bool, main: Direction, cross: Direction, inner_cross: f32,
+    inner_w: f32, inner_h: f32, depth: u32, measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) {
+    let row = row_axis(main)
+    let ck = dim_of(cross)
+    let n = lines.to_f32()
+    let at = lead
+    let step: f32 = 0.0
+    let extra: f32 = 0.0
+    match if spare >= 0.0 { t.nodes[i].align_content } else { fallback_align(t.nodes[i].align_content) } {
+        .FlexEnd => { at += spare },
+        .Center => { at += spare / 2.0 },
+        .Stretch => { extra = spare / n },
+        .SpaceAround => {
+            at += spare / (2.0 * n)
+            step = spare / n
+        },
+        .SpaceEvenly => {
+            at += spare / (n + 1.0)
+            step = spare / (n + 1.0)
+        },
+        .SpaceBetween => { if lines > 1 { step = spare / (n - 1.0) } },
+        _ => {},
+    }
+    let count = t.kid_count(i)
+    let next: u64 = 0
+    let side = start_side(cross)
+    for index in 0..lines {
+        let from = next
+        let high: f32 = 0.0
+        let ascent: f32 = 0.0
+        let descent: f32 = 0.0
+        while next < count {
+            let c = t.kid(i, next)
+            if t.in_flow(c) {
+                if t.nodes[c].line != index { break }
+                if t.nodes[c].got[ck] >= 0.0 { high = most(high, t.nodes[c].got[ck] + t.margins(c, cross, inner_w)) }
+                if t.align_of(i, c) == Align.Baseline {
+                    let up = t.baseline(c) + t.margin_px(c, 1, rtl, inner_w)
+                    ascent = most(ascent, up)
+                    descent = most(descent, t.nodes[c].got[1] + t.margins(c, .Column, inner_w) - up)
+                    high = most(high, ascent + descent)
+                }
+            }
+            next += 1
+        }
+        if index != 0 { at += gap }
+        high += extra
+        for k in from..next {
+            let c = t.kid(i, k)
+            if !t.in_flow(c) { continue }
+            match t.align_of(i, c) {
+                // Yoga adds the offset here, and not the margin.
+                .FlexStart => t.put_at(c, side, at + t.inset_px(c, side, rtl, inner_w)),
+                .FlexEnd => t.put_at(c, side, at + high - t.margin_px(c, end_side(cross), rtl, inner_w) - t.nodes[c].got[ck]),
+                .Center => t.put_at(c, side, at + (high - t.nodes[c].got[ck]) / 2.0),
+                .Stretch => {
+                    t.put_at(c, side, at + t.margin_px(c, side, rtl, inner_w))
+                    if !t.definite(c, ck, inner_cross) {
+                        let cw = if row { t.nodes[c].got[0] + t.margins(c, main, inner_w) } else { step + high }
+                        let ch = if row { step + high } else { t.nodes[c].got[1] + t.margins(c, cross, inner_w) }
+                        if !(near(cw, t.nodes[c].got[0]) && near(ch, t.nodes[c].got[1])) {
+                            let _ = yoga_visit(mut t, c, cw, ch, rtl, .Exactly, .Exactly, inner_w, inner_h, true, depth, measure)
+                        }
+                    }
+                },
+                .Baseline => t.put_at(c, 1, at + ascent - t.baseline(c) + t.inset_px(c, 1, rtl, inner_cross)),
+                _ => {},
+            }
+        }
+        at += step + high
+    }
+}
+
+/// The steps of a column for children that never grow or shrink, which is all that a list has. Returns its length
+/// with padding and border, its width without, and the main size its children had.
+priv fn yoga_list(
+    mut t: YogaTree, i: u64, rtl: bool, w_mode: MeasureMode, h_mode: MeasureMode, inner_w: f32, inner_h: f32, owner_w: f32, owner_h: f32,
+    inset_cross: f32, place: bool, depth: u32, measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) -> (f32, f32, f32) {
+    let none = std.f32.NAN
+    let cross = cross_of(.Column, rtl)
+    let fixed = w_mode == MeasureMode.Exactly
+    let gap = t.gap_px(i, .Column, if h_mode == MeasureMode.Exactly { inner_h } else { none })
+    let count = t.kid_count(i)
+    let used: f32 = 0.0
+    let across: f32 = 0.0
+    let many = false
+    for k in 0..count {
+        let c = t.kid(i, k)
+        t.process(c)
+        if t.nodes[c].display == Display.None {
+            t.zero_out(c)
+            continue
+        }
+        let away = t.nodes[c].position == Position.Absolute
+        if place { t.place_margins(c, t.runs_rtl(c, rtl), inner_w, if away { inner_h } else { none }) }
+        if away { continue }
+        t.nodes[c].line = 0
+        // A row's own basis and flex factors do not count, and its height is not a share of the list's.
+        let margin_row = t.margins(c, .Row, inner_w)
+        let margin_column = t.margins(c, .Column, inner_w)
+        let ratio = t.nodes[c].ratio
+        let inside = t.insides(c, .Column, rtl, inner_w)
+        let wide = t.definite(c, 0, inner_w)
+        let stretches = t.align_of(i, c) == Align.Stretch
+        let pulls = stretches && !t.auto_margin(c, 0, rtl) && !t.auto_margin(c, 2, rtl)
+        let basis: f32 = 0.0
+        if t.definite(c, 1, none) {
+            basis = most(t.own_size(c, rtl, 1, none, inner_w), inside)
+        } else {
+            let cw = inner_w
+            let ch = none
+            let cw_mode = if known(inner_w) { MeasureMode.AtMost } else { MeasureMode.Undefined }
+            let ch_mode = MeasureMode.Undefined
+            if wide {
+                cw = t.own_size(c, rtl, 0, inner_w, inner_w) + margin_row
+                cw_mode = .Exactly
+                if known(ratio) {
+                    ch = margin_column + (cw - margin_row) / ratio
+                    ch_mode = .Exactly
+                }
+            } else if fixed && stretches {
+                cw_mode = .Exactly
+                if known(ratio) {
+                    ch = (cw - margin_row) / ratio
+                    ch_mode = .Exactly
+                }
+            }
+            t.cap(c, rtl, .Row, inner_w, inner_w, mut cw_mode, mut cw)
+            t.cap(c, rtl, .Column, none, inner_w, mut ch_mode, mut ch)
+            let _ = yoga_visit(mut t, c, cw, ch, rtl, cw_mode, ch_mode, inner_w, none, false, depth, measure)
+            basis = most(t.nodes[c].got[1], inside)
+        }
+        let size = t.within(c, rtl, .Column, basis, none, owner_w)
+        used += size + margin_column + (if many { gap } else { 0.0 })
+        many = true
+        if fixed && !place {
+            t.nodes[c].got[1] = size
+            continue
+        }
+        let cw = inner_w
+        let ch = size + margin_column
+        let cw_mode = MeasureMode.Exactly
+        let ch_mode = MeasureMode.Exactly
+        if known(ratio) {
+            cw = size * ratio + margin_row
+        } else if fixed && pulls && !wide {
+        } else if !wide {
+            cw_mode = if undef(inner_w) { .Undefined } else { .AtMost }
+        } else {
+            cw = t.own_size(c, rtl, 0, inner_w, inner_w) + margin_row
+            let loose = t.nodes[c].processed[0].unit == YogaUnit.Percent && !fixed
+            if undef(cw) || loose { cw_mode = .Undefined }
+        }
+        t.cap(c, rtl, .Row, inner_w, inner_w, mut cw_mode, mut cw)
+        t.cap(c, rtl, .Column, none, inner_w, mut ch_mode, mut ch)
+        let _ = yoga_visit(mut t, c, cw, ch, rtl, cw_mode, ch_mode, inner_w, none, place && !(pulls && !wide), depth, measure)
+        across = most(across, t.nodes[c].got[0] + margin_row)
+    }
+    let wide = t.bounded(i, cross, rtl, (if fixed { inner_w } else { across }) + inset_cross, owner_w, owner_w) - inset_cross
+    let at = t.padding_px(i, 1, rtl, owner_w) + t.border_px(i, 1, rtl)
+    let lead = t.padding_px(i, start_side(cross), rtl, owner_w) + t.border_px(i, start_side(cross), rtl)
+    many = false
+    for k in 0..count {
+        let c = t.kid(i, k)
+        if !t.in_flow(c) { continue }
+        if many { at += gap }
+        many = true
+        let size = t.nodes[c].got[1] + t.margins(c, .Column, inner_w)
+        if place {
+            t.put_at(c, 1, t.nodes[c].at[1] + at)
+            let line = YogaLine { from: 0, to: 0, cross: wide }
+            yoga_across(mut t, i, c, line, rtl, .Column, cross, if fixed { inner_w } else { wide }, lead, 0.0, none, inner_w, inner_w, none, false, depth, measure)
+        }
+        at += size
+    }
+    at += t.padding_px(i, 3, rtl, owner_w) + t.border_px(i, 3, rtl)
+    let room = inner_h
+    if h_mode != MeasureMode.Exactly {
+        let inset = t.insides(i, .Column, rtl, owner_w)
+        let lo = t.min_size(i, rtl, 1, owner_h, owner_w) - inset
+        let hi = t.max_size(i, rtl, 1, owner_h, owner_w) - inset
+        room = if used < lo { lo } else if used > hi { hi } else { used }
+    }
+    (at, wide, room)
+}
+
+/// Where a node is from its parent, as far as rounding may have moved it.
+@inline
+priv fn YogaTree.origin(t: YogaTree, i: u64, side: u64) -> f32 { if t.config.absolute_edges { t.nodes[i].raw_at[side] } else { t.nodes[i].at[side] } }
+
+/// Lays out the absolute descendants that go by `block`, looking through static children. Returns whether any was
+/// laid out anew.
+priv fn yoga_absolutes(
+    mut t: YogaTree, block: u64, i: u64, w_mode: MeasureMode, rtl: bool, depth: u32, left: f32, top: f32, inner_w: f32, inner_h: f32,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) -> bool {
+    let fresh = false
+    for k in 0..t.kid_count(i) {
+        let c = t.kid(i, k)
+        if t.nodes[c].display == Display.None { continue }
+        if t.nodes[c].position == Position.Absolute {
+            let inside = t.config.percent_against_inner
+            let bw = if inside { inner_w } else { t.nodes[block].got[0] - t.border_px(block, 0, false) - t.border_px(block, 2, false) }
+            let bh = if inside { inner_h } else { t.nodes[block].got[1] - t.border_px(block, 1, false) - t.border_px(block, 3, false) }
+            yoga_absolute(mut t, block, i, c, bw, bh, w_mode, rtl, depth, measure)
+            if t.nodes[c].fresh { fresh = true }
+            let main = turned(t.nodes[i].flex_direction, rtl)
+            let cross = cross_of(main, rtl)
+            let g = t.nodes[c].inset
+            let set = YogaUnit.Undefined
+            let logical = t.nodes[c].logical && (t.given[c].inset[4].unit != set || t.given[c].inset[5].unit != set)
+            let sideways = g[0].unit != set || g[2].unit != set || logical
+            let upright = g[1].unit != set || g[3].unit != set
+            for axis in [main, cross] {
+                if axis == Direction.RowReverse || axis == Direction.ColumnReverse {
+                    t.place_opposite(if if row_axis(axis) { sideways } else { upright } { block } else { i }, c, axis)
+                }
+            }
+            if sideways { t.put_at(c, 0, t.nodes[c].at[0] - left) }
+            if upright { t.put_at(c, 1, t.nodes[c].at[1] - top) }
+        } else if t.nodes[c].position == Position.Static && !t.nodes[c].contains {
+            let way = t.runs_rtl(c, rtl)
+            if yoga_absolutes(mut t, block, c, w_mode, way, depth + 1, left + t.origin(c, 0), top + t.origin(c, 1), inner_w, inner_h, measure) {
+                fresh = true
+                t.nodes[c].fresh = true
+            }
+        }
+    }
+    fresh
+}
+
+/// The border box size that two offsets on one axis leave, NaN without both.
+priv fn YogaTree.between(t: YogaTree, block: u64, c: u64, rtl: bool, k: u64, size: f32, bw: f32) -> f32 {
+    let a = t.inset_at(c, k, rtl)
+    let b = t.inset_at(c, k + 2, rtl)
+    if a.unit == YogaUnit.Undefined || a.unit == YogaUnit.Auto || b.unit == YogaUnit.Undefined || b.unit == YogaUnit.Auto { return std.f32.NAN }
+    let room = t.nodes[block].got[k] - (t.border_px(block, k, rtl) + t.border_px(block, k + 2, rtl)) - (or_zero(a.of(size)) + or_zero(b.of(size)))
+    t.bounded(c, if k == 0 { .Row } else { .Column }, rtl, room, size, bw)
+}
+
+priv fn yoga_absolute(
+    mut t: YogaTree, block: u64, i: u64, c: u64, bw: f32, bh: f32, w_mode: MeasureMode, rtl: bool, depth: u32,
+    measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
+) {
+    let main = turned(t.nodes[i].flex_direction, rtl)
+    let cross = cross_of(main, rtl)
+    let margin_row = t.margins(c, .Row, bw)
+    let margin_column = t.margins(c, .Column, bw)
+    let cw = if t.definite(c, 0, bw) { t.own_size(c, rtl, 0, bw, bw) + margin_row } else { t.between(block, c, rtl, 0, bw, bw) }
+    let ch = if t.definite(c, 1, bh) { t.own_size(c, rtl, 1, bh, bw) + margin_column } else { t.between(block, c, rtl, 1, bh, bw) }
+    let ratio = t.nodes[c].ratio
+    if known(ratio) && undef(cw) != undef(ch) {
+        if undef(cw) { cw = margin_row + (ch - margin_column) * ratio } else { ch = margin_column + (cw - margin_row) / ratio }
+    }
+    if undef(cw) || undef(ch) {
+        let cw_mode = if undef(cw) { MeasureMode.Undefined } else { MeasureMode.Exactly }
+        let ch_mode = if undef(ch) { MeasureMode.Undefined } else { MeasureMode.Exactly }
+        // Text that is absolute still wraps within the block.
+        if !row_axis(main) && undef(cw) && w_mode != MeasureMode.Undefined && bw > 0.0 {
+            cw = bw
+            cw_mode = .AtMost
+        }
+        let _ = yoga_visit(mut t, c, cw, ch, rtl, cw_mode, ch_mode, bw, bh, false, depth, measure)
+        cw = t.nodes[c].got[0] + margin_row
+        ch = t.nodes[c].got[1] + margin_column
+    }
+    let _ = yoga_visit(mut t, c, cw, ch, rtl, .Exactly, .Exactly, bw, bh, true, depth, measure)
+    t.place_absolute(block, i, c, rtl, main, true, bw, bh)
+    t.place_absolute(block, i, c, rtl, cross, false, bw, bh)
+}
+
+priv fn YogaTree.place_absolute(mut t: YogaTree, block: u64, i: u64, c: u64, rtl: bool, axis: Direction, main: bool, bw: f32, bh: f32) {
+    let k = dim_of(axis)
+    let size = if k == 0 { bw } else { bh }
+    let a = inline_start(axis, rtl)
+    let b = inline_end(axis, rtl)
+    let side = start_side(axis)
+    let first = t.inset_at(c, a, rtl)
+    let last = t.inset_at(c, b, rtl)
+    let far = t.nodes[block].got[k] - t.nodes[c].got[k]
+    if first.unit != YogaUnit.Undefined && first.unit != YogaUnit.Auto {
+        let v = or_zero(first.of(size)) + t.border_px(block, a, rtl) + t.margin_px(c, a, rtl, size)
+        t.put_at(c, side, if a != side { far - v } else { v })
+        return
+    }
+    if last.unit != YogaUnit.Undefined && last.unit != YogaUnit.Auto {
+        let v = far - t.border_px(block, b, rtl) - t.margin_px(c, b, rtl, size) - or_zero(last.of(size))
+        t.put_at(c, side, if a != side { far - v } else { v })
+        return
+    }
+    // With no offsets it goes where the parent would start, centre or end a child.
+    let goes: u8 = 0
+    if main {
+        goes = match t.nodes[i].justify { .FlexStart | .SpaceBetween => 0u8, .FlexEnd => 2, .Center | .SpaceAround | .SpaceEvenly => 1 }
+    } else {
+        let align = t.align_of(i, c)
+        if t.nodes[i].wrap == FlexWrap.WrapReverse {
+            if align == Align.FlexEnd { align = .FlexStart } else if align != Align.Center { align = .FlexEnd }
+        }
+        goes = match align { .FlexEnd => 2, .Center => 1, _ => 0 }
+    }
+    let other = end_side(axis)
+    let pad = if t.config.insets_exclude_padding { 0.0f32 } else { 1.0 }
+    let start = t.nodes[i].got_border[side] + pad * t.nodes[i].got_padding[side]
+    let end = t.nodes[i].got_border[other] + pad * t.nodes[i].got_padding[other]
+    let lead = t.margin_px(c, side, rtl, bw)
+    let own = t.nodes[c].got[k]
+    t.put_at(c, side, match goes {
+        0 => lead + start,
+        2 => t.nodes[i].got[k] - own - (end + t.margin_px(c, other, rtl, bw)),
+        _ => (t.nodes[i].got[k] - start - end - (own + t.margins(c, axis, bw))) / 2.0 + start + lead,
+    })
+}
+
+priv fn all_but(a: f64, b: f64) -> bool { a - b < 0.0001 && b - a < 0.0001 }
+
+priv fn partial(v: f64) -> bool {
+    let part = v - std.f64.floor(v)
+    part >= 0.0001 && part <= 0.9999
+}
+
+/// `v` on the nearest multiple of 1 / `scale`; a number that is all but on one counts as on it.
+fn round_to_grid(v: f64, scale: f64, up: bool, down: bool) -> f64 {
+    let scaled = v * scale
+    let part = scaled - std.f64.floor(scaled)
+    let out = if all_but(part, 0.0) { scaled - part }
+        else if all_but(part, 1.0) || up { scaled - part + 1.0 }
+        else if down { scaled - part }
+        else { scaled - part + (if part > 0.5 || all_but(part, 0.5) { 1.0 } else { 0.0 }) }
+    out / scale
+}
+
+priv fn round_places(mut t: YogaTree, i: u64, left: f64, top: f64) {
+    let scale = t.config.point_scale.to_f64()
+    let edges = t.config.absolute_edges
+    let x = t.origin(i, 0).to_f64()
+    let y = t.origin(i, 1).to_f64()
+    let w = (if edges { t.nodes[i].raw_dim[0] } else { t.nodes[i].dim[0] }).to_f64()
+    let h = (if edges { t.nodes[i].raw_dim[1] } else { t.nodes[i].dim[1] }).to_f64()
+    let from = (left + x, top + y)
+    let to = (from.0 + w, from.1 + h)
+    let text = t.nodes[i].text
+    if edges {
+        t.nodes[i].at[0] = (round_to_grid(from.0, scale, false, text) - round_to_grid(left, scale, false, false)).to_f32()
+        t.nodes[i].at[1] = (round_to_grid(from.1, scale, false, text) - round_to_grid(top, scale, false, false)).to_f32()
+    } else {
+        t.nodes[i].at[0] = round_to_grid(x, scale, false, text).to_f32()
+        t.nodes[i].at[1] = round_to_grid(y, scale, false, text).to_f32()
+    }
+    let cut_w = partial(w * scale)
+    let cut_h = partial(h * scale)
+    if !text || !std.f64.is_nan(from.0) { t.nodes[i].dim[0] = (round_to_grid(to.0, scale, text && cut_w, text && !cut_w) - round_to_grid(from.0, scale, false, text)).to_f32() }
+    if !text || !std.f64.is_nan(from.1) { t.nodes[i].dim[1] = (round_to_grid(to.1, scale, text && cut_h, text && !cut_h) - round_to_grid(from.1, scale, false, text)).to_f32() }
+    for k in 0..t.nodes[i].children.len() { round_places(mut t, t.nodes[i].children[k].to_u64(), from.0, from.1) }
+}
