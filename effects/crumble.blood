@@ -1,16 +1,138 @@
-/// crumble: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/crumble.rs`)
+/// crumble: the characters weaken and fall as dust, a few at a time, are drawn up to the top edge
+/// past the canvas centre, and come back down whole. (`effects/crumble.rs`)
 namespace saver.effects
 
-pub const Crumble.PORTED: bool = false
+const CRUMBLE_WHITE: u32 = 0x1ffffff
 
-@derive(Copy)
-pub struct Crumble {
-    placeholder: Placeholder = .{}
+const CRUMBLE_DUST: [u32; 3] = ['*', '.', ',']
+
+const CRUMBLE_WEAKEN: u32 = 1000
+
+const CRUMBLE_TOP: u32 = 1001
+
+const CRUMBLE_RETURN: u32 = 1002
+
+@derive(Copy, Eq)
+enum CrumbleStage {
+    Falling
+    Vacuuming
+    Resetting
+    Complete
 }
 
-pub fn Crumble.new() -> Crumble { Crumble {} }
+pub const Crumble.PORTED: bool = true
 
-pub fn Crumble.build(mut x: Crumble, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub struct Crumble {
+    ids: Vec<u64>
+    /// The characters in the order they fall, and how many have fallen.
+    falling: Vec<u64>
+    fallen: u64 = 0
+    /// The characters in the order they are drawn up, and how many have been.
+    dust: Vec<u64>
+    vacuumed: u64 = 0
+    delay: i64 = 12
+    max_delay: i64 = 12
+    min_delay: i64 = 9
+    max_group: i64 = 1
+    returning: bool = false
+    stage: CrumbleStage = .Falling
+}
 
-pub fn Crumble.next_frame(mut x: Crumble, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Crumble.new() -> Crumble { Crumble { ids: [], falling: [], dust: [] } }
+
+pub fn Crumble.build(mut c: Crumble, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient([0x15CE1FF, 0x1FF8C00], [12]), .Diagonal)
+    c.ids = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in c.ids {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        let final_colour = finals.at(home)
+        let weak = saver.engine.adjust_brightness(final_colour, 0.65)
+        let dust = saver.engine.adjust_brightness(final_colour, 0.55)
+        ctx.set_visible(id, true)
+        let initial = ctx.chars[id].new_scene()
+        ctx.chars[id].add_frame(initial, symbol, 1, weak)
+        ctx.activate_scene(id, initial)
+        let fall = ctx.chars[id].new_path(speed: 0.65, ease: .Some(.OutBounce))
+        ctx.chars[id].path_to(fall, at(home.column, ctx.canvas.bottom))
+        ctx.chars[id].new_scene(id: CRUMBLE_WEAKEN)
+        ctx.chars[id].apply_gradient(CRUMBLE_WEAKEN, [symbol], 4, saver.engine.gradient([weak, dust], [9]))
+        ctx.chars[id].new_path(id: CRUMBLE_TOP, speed: 1.0, ease: .Some(.OutQuint))
+        ctx.chars[id].path_curve_to(CRUMBLE_TOP, at(home.column, ctx.canvas.top), ctx.canvas.center)
+        ctx.chars[id].new_path(id: CRUMBLE_RETURN, speed: 1.0)
+        ctx.chars[id].path_to(CRUMBLE_RETURN, home)
+        let flash = ctx.chars[id].new_scene()
+        ctx.chars[id].apply_gradient(flash, [symbol], 4, saver.engine.gradient([final_colour, CRUMBLE_WHITE], [6]))
+        let strengthen = ctx.chars[id].new_scene()
+        ctx.chars[id].apply_gradient(strengthen, [symbol], 4, saver.engine.gradient([CRUMBLE_WHITE, final_colour], [9]))
+        let crumbs = ctx.chars[id].new_scene(sync: .Distance)
+        for _ in 0..5 { ctx.chars[id].add_frame(crumbs, ctx.rng.choice(CRUMBLE_DUST), 1, dust) }
+
+        ctx.chars[id].on(.SceneComplete, CRUMBLE_WEAKEN, .ActivatePath(fall))
+        ctx.chars[id].on(.SceneComplete, CRUMBLE_WEAKEN, .SetLayer(1))
+        ctx.chars[id].on(.SceneComplete, CRUMBLE_WEAKEN, .ActivateScene(crumbs))
+        ctx.chars[id].on(.PathComplete, CRUMBLE_RETURN, .ActivateScene(flash))
+        ctx.chars[id].on(.SceneComplete, flash, .ActivateScene(strengthen))
+    }
+    c.falling = c.ids.clone()
+    ctx.rng.shuffle(mut c.falling)
+    c.dust = ctx.input.clone()
+    ctx.rng.shuffle(mut c.dust)
+}
+
+/// Starts the next group of falling characters when its time has come. Groups grow and follow
+/// each other faster as it goes on.
+priv fn Crumble.drop_some(mut c: Crumble, mut ctx: saver.engine.Ctx) {
+    if c.delay != 0 {
+        c.delay -= 1
+        return
+    }
+    for _ in 0..ctx.rng.randint(1, c.max_group) {
+        if c.fallen == c.falling.len() { break }
+        let id = c.falling[c.fallen]
+        c.fallen += 1
+        ctx.activate_scene(id, CRUMBLE_WEAKEN)
+        ctx.active.insert(id)
+    }
+    c.delay = ctx.rng.randint(c.min_delay, c.max_delay)
+    if ctx.rng.randint(1, 10) > 4 {
+        c.max_group += 1
+        c.min_delay = saver.engine.max_of(0, c.min_delay - 1)
+        c.max_delay = saver.engine.max_of(0, c.max_delay - 1)
+    }
+}
+
+pub fn Crumble.next_frame(mut c: Crumble, mut ctx: saver.engine.Ctx) -> bool {
+    match c.stage {
+        .Falling => {
+            if c.fallen < c.falling.len() { c.drop_some(mut ctx) }
+            if c.fallen == c.falling.len() && ctx.active.is_empty() { c.stage = .Vacuuming }
+        },
+        .Vacuuming => {
+            if c.vacuumed < c.dust.len() {
+                for _ in 0..ctx.rng.randint(3, 10) {
+                    if c.vacuumed == c.dust.len() { break }
+                    let id = c.dust[c.vacuumed]
+                    c.vacuumed += 1
+                    ctx.activate_path(id, CRUMBLE_TOP)
+                    ctx.active.insert(id)
+                }
+            }
+            if ctx.active.is_empty() { c.stage = .Resetting }
+        },
+        .Resetting => {
+            if !c.returning {
+                for id in c.ids {
+                    ctx.activate_path(id, CRUMBLE_RETURN)
+                    ctx.active.insert(id)
+                }
+                c.returning = true
+            }
+            if ctx.active.is_empty() { c.stage = .Complete }
+        },
+        .Complete => { return false },
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

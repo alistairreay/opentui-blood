@@ -1,16 +1,70 @@
-/// bouncyballs: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/bouncyballs.rs`)
+/// bouncyballs: the characters drop in as coloured balls, bottom row first, bounce, and turn into
+/// themselves where they land. (`effects/bouncyballs.rs`)
 namespace saver.effects
 
-pub const BouncyBalls.PORTED: bool = false
+const BOUNCYBALLS_COLOURS: [u32; 3] = [0x1d1f4a5, 0x196e2a4, 0x15acda9]
 
-@derive(Copy)
+const BOUNCYBALLS_SYMBOLS: [u32; 5] = ['*', 'o', 'O', '0', '.']
+
+const BOUNCYBALLS_DELAY: i64 = 4
+
+pub const BouncyBalls.PORTED: bool = true
+
 pub struct BouncyBalls {
-    placeholder: Placeholder = .{}
+    /// The rows from the bottom up, and how many have been started on.
+    rows: Vec<Vec<u64>>
+    row: u64 = 0
+    /// What is left of the current row.
+    pending: Vec<u64>
+    delay: i64 = 0
 }
 
-pub fn BouncyBalls.new() -> BouncyBalls { BouncyBalls {} }
+pub fn BouncyBalls.new() -> BouncyBalls { BouncyBalls { rows: [], pending: [] } }
 
-pub fn BouncyBalls.build(mut x: BouncyBalls, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn BouncyBalls.build(mut b: BouncyBalls, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient([0x1f8ffae, 0x143c6ac], [12]), .Diagonal)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        let colour = ctx.rng.choice(BOUNCYBALLS_COLOURS)
+        let ball = ctx.rng.choice(BOUNCYBALLS_SYMBOLS)
+        let bouncing = ctx.chars[id].new_scene()
+        ctx.chars[id].add_frame(bouncing, ball, 1, colour)
+        let landed = ctx.chars[id].new_scene()
+        ctx.chars[id].apply_gradient(landed, [symbol], 6, saver.engine.gradient([colour, finals.at(home)], [10]))
+        let height = (ctx.canvas.top.to_f64() * ctx.rng.uniform(1.0, 1.5)).to_i64()
+        ctx.chars[id].coord = at(home.column, height)
+        let path = ctx.chars[id].new_path(speed: 0.45, ease: .Some(.OutBounce))
+        ctx.chars[id].path_to(path, home)
+        ctx.activate_path(id, path)
+        ctx.activate_scene(id, bouncing)
+        ctx.chars[id].on(.PathComplete, path, .ActivateScene(landed))
+    }
+    b.rows = ctx.get_characters_grouped(.RowBottomToTop)
+}
 
-pub fn BouncyBalls.next_frame(mut x: BouncyBalls, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn BouncyBalls.next_frame(mut b: BouncyBalls, mut ctx: saver.engine.Ctx) -> bool {
+    if b.row == b.rows.len() && b.pending.is_empty() && ctx.active.is_empty() { return false }
+    if b.pending.is_empty() && b.row < b.rows.len() {
+        b.pending = std.mem.take(mut b.rows[b.row])
+        b.row += 1
+    }
+    if !b.pending.is_empty() {
+        if b.delay == 0 {
+            for _ in 0..ctx.rng.randint(2, 6) {
+                if b.pending.is_empty() { break }
+                let index = ctx.rng.randint(0, b.pending.len().to_i64() - 1).to_u64()
+                let id = b.pending[index]
+                let _ = b.pending.try_remove(index)
+                ctx.set_visible(id, true)
+                ctx.active.insert(id)
+            }
+            b.delay = BOUNCYBALLS_DELAY
+        } else {
+            b.delay -= 1
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

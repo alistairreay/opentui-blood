@@ -1,0 +1,42 @@
+/// Taking things out of the middle of a long list, thousands of times over.
+namespace saver.effects
+
+const LEFTOVER_BLOCK: u64 = 128
+
+/// The numbers from 0 up to a count, less those taken. It stands in for a list from which the
+/// original removes random items: `remove` on a `Vec` moves everything behind the item, which for
+/// a full screen adds up to tens of milliseconds.
+pub struct Leftover {
+    /// The numbers in blocks of [[LEFTOVER_BLOCK]], each block's rest moved up to its start.
+    priv items: Vec<u32>
+    priv counts: Vec<u64>
+    priv count: u64
+}
+
+pub fn Leftover.new(count: u64) -> Leftover {
+    let blocks = (count + LEFTOVER_BLOCK - 1) / LEFTOVER_BLOCK
+    let counts: Vec<u64> = Vec.filled(blocks, LEFTOVER_BLOCK)
+    if count % LEFTOVER_BLOCK != 0 { counts[blocks - 1] = count % LEFTOVER_BLOCK }
+    Leftover { items: Vec.from_fn(count) { i => i.to_u32() }, counts, count }
+}
+
+pub fn Leftover.len(l: Leftover) -> u64 { l.count }
+
+pub fn Leftover.is_empty(l: Leftover) -> bool { l.count == 0 }
+
+/// Takes out the number at `index` among those left.
+pub fn Leftover.take(mut l: Leftover, index: u64) -> u64 {
+    assert index < l.count
+    let block: u64 = 0
+    let place = index
+    while place >= l.counts[block] {
+        place -= l.counts[block]
+        block += 1
+    }
+    let at = block * LEFTOVER_BLOCK + place
+    let taken = l.items[at]
+    l.counts[block] -= 1
+    l.count -= 1
+    for i in at..block * LEFTOVER_BLOCK + l.counts[block] { l.items[i] = l.items[i + 1] }
+    taken.to_u64()
+}

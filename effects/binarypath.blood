@@ -1,16 +1,169 @@
-/// binarypath: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/binarypath.rs`)
+/// binarypath: the bits of each character's code point file in from outside along a zigzag and
+/// collapse into it, dimmed; then a diagonal wipe brightens the text. (`effects/binarypath.rs`)
 namespace saver.effects
 
-pub const BinaryPath.PORTED: bool = false
+const BINARYPATH_COLOURS: [u32; 4] = [0x1044E29, 0x1157e38, 0x145bf55, 0x195ed87]
 
+/// The part of all characters that may be on their way at once.
+const BINARYPATH_ACTIVE: f64 = 0.08
+
+const BINARYPATH_COLLAPSE: u32 = 1000
+
+const BINARYPATH_BRIGHTEN: u32 = 1001
+
+/// A character and the `count` characters from id `first` on that show its bits. They set off one
+/// tick after another along the same route at the same speed, so only the first needs a path: every
+/// other one is where the one ahead of it was a tick ago.
 @derive(Copy)
-pub struct BinaryPath {
-    placeholder: Placeholder = .{}
+struct BinaryPathGroup {
+    id: u64
+    first: u64
+    count: u64
+    /// How many bits have set off.
+    sent: u64 = 0
+    done: bool = false
 }
 
-pub fn BinaryPath.new() -> BinaryPath { BinaryPath {} }
+pub const BinaryPath.PORTED: bool = true
 
-pub fn BinaryPath.build(mut x: BinaryPath, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub struct BinaryPath {
+    groups: Vec<BinaryPathGroup>
+    /// The groups still to come.
+    pending: Leftover
+    active: Vec<BinaryPathGroup>
+    max_active: u64 = 1
+    /// The diagonals of the final wipe, and how many have been lit.
+    diagonals: Vec<Vec<u64>>
+    lit: u64 = 0
+    wiping: bool = false
+    complete: bool = false
+    last_frame_shown: bool = false
+}
 
-pub fn BinaryPath.next_frame(mut x: BinaryPath, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn BinaryPath.new() -> BinaryPath { BinaryPath { groups: [], pending: Leftover.new(0), active: [], diagonals: [] } }
+
+/// -1, 0 or 1: which way `to` lies from `from`.
+priv fn binarypath_way(from: i64, to: i64) -> i64 { if from > to { -1 } else if from == to { 0 } else { 1 } }
+
+/// A zigzag from a cell outside the canvas to `home`: turns at random distances, and goes straight
+/// for `home` once the turn it is due would not bring it nearer.
+priv fn binarypath_route(mut ctx: saver.engine.Ctx, home: saver.engine.Coord, mut route: Vec<saver.engine.Coord>) {
+    route.clear()
+    let last = ctx.canvas.random_coord_outside(mut ctx.rng)
+    route.push(last)
+    let was_column = ctx.rng.choice([true, false])
+    let longest = saver.engine.max_of(10, (ctx.canvas.right.to_f64() * 0.2).to_i64())
+    while last != home {
+        let columns = saver.engine.abs_of(last.column - home.column)
+        let rows = saver.engine.abs_of(last.row - home.row)
+        if was_column && rows > 0 {
+            last.row += ctx.rng.randint(1, saver.engine.min_of(rows, longest)) * binarypath_way(last.row, home.row)
+            was_column = false
+        } else if !was_column && columns > 0 {
+            last.column += ctx.rng.randint(1, saver.engine.min_of(columns, 4)) * binarypath_way(last.column, home.column)
+            was_column = true
+        } else {
+            last = home
+        }
+        route.push(last)
+    }
+    // The original adds the end twice more; the path is no longer for it, but has more waypoints.
+    route.push(last)
+    route.push(home)
+}
+
+pub fn BinaryPath.build(mut b: BinaryPath, mut ctx: saver.engine.Ctx) {
+    b.diagonals = ctx.get_characters_grouped(.DiagonalTopRightToBottomLeft)
+    let finals = over_text(ctx, saver.engine.gradient([0x100d500, 0x1007500], [12]), .Radial)
+    let ids = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in ids {
+        let symbol = ctx.chars[id].symbol
+        let bits = 32 - symbol.leading_zeros().to_u64()
+        let count = if bits < 8 { 8 } else { bits }
+        let first = ctx.chars.len()
+        for i in 0..count { ctx.add_character('0' + ((symbol >> (count - 1 - i).to_u32()) & 1), at(0, 0)) }
+        b.groups.push(.{ id, first, count })
+    }
+    b.pending = Leftover.new(b.groups.len())
+    let route: Vec<saver.engine.Coord> = []
+    for group in b.groups {
+        binarypath_route(mut ctx, ctx.chars[group.id].home, mut route)
+        for id in group.first..group.first + group.count {
+            ctx.chars[id].coord = route[0]
+            ctx.chars[id].layer = 1
+            let symbol = ctx.chars[id].symbol
+            ctx.chars[id].set_appearance(symbol, ctx.rng.choice(BINARYPATH_COLOURS))
+        }
+        let path = ctx.chars[group.first].new_path(speed: 1.0)
+        for cell in route { ctx.chars[group.first].path_to(path, cell) }
+        ctx.activate_path(group.first, path)
+    }
+    for id in ids {
+        let symbol = ctx.chars[id].symbol
+        let final_colour = finals.at(ctx.chars[id].home)
+        let dim = saver.engine.adjust_brightness(final_colour, 0.5)
+        ctx.chars[id].new_scene(id: BINARYPATH_COLLAPSE, ease: .Some(.InQuad))
+        ctx.chars[id].apply_gradient(BINARYPATH_COLLAPSE, [symbol], 3, saver.engine.gradient([0x1ffffff, dim], [7]))
+        ctx.chars[id].new_scene(id: BINARYPATH_BRIGHTEN)
+        ctx.chars[id].apply_gradient(BINARYPATH_BRIGHTEN, [symbol], 2, saver.engine.gradient([dim, final_colour], [10]))
+    }
+    b.max_active = saver.engine.max_of(1, (BINARYPATH_ACTIVE * b.pending.len().to_f64()).to_i64()).to_u64()
+}
+
+/// Runs one tick of a group: sends its next bit off and moves the followers up, or, when all have
+/// arrived, swaps them for the character.
+priv fn binarypath_advance(mut group: BinaryPathGroup, mut ctx: saver.engine.Ctx) {
+    if group.sent < group.count {
+        if group.sent == 0 { ctx.active.insert(group.first) }
+        ctx.set_visible(group.first + group.sent, true)
+        group.sent += 1
+    } else if ctx.chars[group.first + group.count - 1].coord == ctx.chars[group.id].home {
+        for bit in group.first..group.first + group.count { ctx.set_visible(bit, false) }
+        group.done = true
+        ctx.set_visible(group.id, true)
+        ctx.activate_scene(group.id, BINARYPATH_COLLAPSE)
+        ctx.active.insert(group.id)
+        return
+    }
+    let bit = group.first + group.sent - 1
+    while bit > group.first {
+        ctx.chars[bit].coord = ctx.chars[bit - 1].coord
+        bit -= 1
+    }
+}
+
+pub fn BinaryPath.next_frame(mut b: BinaryPath, mut ctx: saver.engine.Ctx) -> bool {
+    if b.complete && ctx.active.is_empty() {
+        // The original shows the finished text once more.
+        if b.last_frame_shown { return false }
+        b.last_frame_shown = true
+        ctx.frame()
+        return true
+    }
+    if !b.wiping {
+        while b.active.len() < b.max_active && !b.pending.is_empty() {
+            let index = ctx.rng.randrange(0, b.pending.len().to_i64()).to_u64()
+            b.active.push(b.groups[b.pending.take(index)])
+        }
+        for i in 0..b.active.len() { binarypath_advance(mut b.active[i], mut ctx) }
+        b.active.retain { group => !group.done }
+        if ctx.active.is_empty() && b.active.is_empty() { b.wiping = true }
+    }
+    if b.wiping {
+        for _ in 0..2 {
+            if b.lit == b.diagonals.len() {
+                b.complete = true
+                break
+            }
+            for id in b.diagonals[b.lit] {
+                ctx.activate_scene(id, BINARYPATH_BRIGHTEN)
+                ctx.set_visible(id, true)
+                ctx.active.insert(id)
+            }
+            b.lit += 1
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

@@ -1,16 +1,177 @@
-/// swarm: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/swarm.rs`)
+/// swarm: tenths of the text fly in as swarms, circle through two to four areas, mostly together,
+/// and land. (`effects/swarm.rs`)
 namespace saver.effects
 
-pub const Swarm.PORTED: bool = false
+const SWARM_BASE: u32 = 0x131a0d4
 
+const SWARM_FLASH: u32 = 0x1f2ea79
+
+/// How likely a character follows the first one that leaves for the next area.
+const SWARM_COORDINATION: f64 = 0.8
+
+/// The path to swarm area `n` is `SWARM_AREA + n`; the other paths have small automatic ids.
+const SWARM_AREA: u32 = 1000
+
+/// Swarm `n` is `ids[from..to]`.
 @derive(Copy)
-pub struct Swarm {
-    placeholder: Placeholder = .{}
+struct SwarmRange {
+    from: u64 = 0
+    to: u64 = 0
 }
 
-pub fn Swarm.new() -> Swarm { Swarm {} }
+/// The cells around a focus.
+struct SwarmCells {
+    focus: saver.engine.Coord
+    cells: Vec<saver.engine.Coord>
+}
 
-pub fn Swarm.build(mut x: Swarm, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub const Swarm.PORTED: bool = true
 
-pub fn Swarm.next_frame(mut x: Swarm, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub struct Swarm {
+    ids: Vec<u64>
+    swarms: Vec<SwarmRange>
+    current: SwarmRange = .{}
+    /// The farthest area anyone in the current swarm has set off for.
+    area: u32 = SWARM_AREA
+    call_next: bool = true
+}
+
+pub fn Swarm.new() -> Swarm { Swarm { ids: [], swarms: [] } }
+
+/// Splits the text into swarms of a tenth; a short rest joins the one before it.
+priv fn Swarm.split(mut s: Swarm) {
+    let size = saver.engine.max_of(saver.engine.round_half_even(s.ids.len().to_f64() * 0.1), 1).to_u64()
+    let from: u64 = 0
+    while from < s.ids.len() {
+        let to = if from + size < s.ids.len() { from + size } else { s.ids.len() }
+        s.swarms.push(.{ from, to })
+        from = to
+    }
+    let count = s.swarms.len()
+    if count > 1 && s.swarms[count - 1].to - s.swarms[count - 1].from < size / 2 {
+        s.swarms[count - 2].to = s.swarms[count - 1].to
+        let _ = s.swarms.try_remove(count - 1)
+    }
+}
+
+/// Chooses a swarm's focus points, each on a circle around the last, the first around `spawn`.
+/// Returns the cells around each, beginning with `spawn` and leaving out the last point chosen.
+///
+/// `circles` keeps every circle as it was last shuffled: the original shuffles the very list its
+/// cache holds, so a focus that comes up again starts from the shuffled order.
+priv fn swarm_areas(mut ctx: saver.engine.Ctx, mut circles: Vec<SwarmCells>, spawn: saver.engine.Coord) -> Vec<SwarmCells> {
+    let canvas = ctx.canvas
+    let smaller = saver.engine.min_of(canvas.right, canvas.top)
+    let radius = saver.engine.max_of(smaller / 2, 1)
+    let diameter = saver.engine.max_of(smaller / 6, 1) * 2
+    let areas: Vec<SwarmCells> = []
+    let focus = spawn
+    for _ in 0..ctx.rng.randint(2, 4) {
+        let slot: u64 = 0
+        while slot < circles.len() && circles[slot].focus != focus { slot += 1 }
+        if slot == circles.len() {
+            circles.push(SwarmCells { focus, cells: saver.engine.coords_on_circle(focus, radius, 0, true) })
+        }
+        ctx.rng.shuffle(mut circles[slot].cells)
+        if !areas.any({ a => a.focus == focus }) {
+            areas.push(SwarmCells { focus, cells: saver.engine.coords_in_circle(focus, diameter) })
+        }
+        focus = for cell in circles[slot].cells {
+            if canvas.contains(cell) { break cell }
+        } else {
+            canvas.random_coord(mut ctx.rng)
+        }
+    }
+    areas
+}
+
+/// Gives a character its flight: an easy glide to each area and two slow moves within it, then
+/// the way home.
+priv fn swarm_plan(mut ctx: saver.engine.Ctx, id: u64, areas: [SwarmCells], flashing: [u32], final_colour: u32) {
+    let home = ctx.chars[id].home
+    let symbol = ctx.chars[id].symbol
+    let flash = ctx.chars[id].new_scene(sync: .Distance)
+    for colour in flashing { ctx.chars[id].add_frame(flash, symbol, 1, colour) }
+    for i in 0..areas.len() {
+        let arrival = ctx.rng.choice(areas[i].cells)
+        let path = ctx.chars[id].new_path(id: SWARM_AREA + i.to_u32(), speed: 0.4, ease: .Some(.OutSine))
+        ctx.chars[id].path_to(path, arrival)
+        ctx.chars[id].on(.PathActivated, path, .ActivateScene(flash))
+        ctx.chars[id].on(.PathActivated, path, .SetLayer(1))
+        ctx.chars[id].on(.PathComplete, path, .DeactivateScene(saver.engine.AUTO))
+        for _ in 0..2 {
+            let next = ctx.rng.choice(areas[i].cells)
+            let inner = ctx.chars[id].new_path(speed: 0.18, ease: .Some(.InOutSine))
+            ctx.chars[id].path_to(inner, next)
+        }
+    }
+    let landing = ctx.chars[id].new_path(speed: 0.45, ease: .Some(.InOutQuad))
+    ctx.chars[id].path_to(landing, home)
+    let settle = ctx.chars[id].new_scene()
+    for colour in saver.engine.gradient([SWARM_FLASH, final_colour], [10]) { ctx.chars[id].add_frame(settle, symbol, 3, colour) }
+    ctx.chars[id].on(.PathComplete, landing, .ActivateScene(settle))
+    ctx.chars[id].on(.PathComplete, landing, .SetLayer(0))
+    ctx.chars[id].on(.PathActivated, landing, .ActivateScene(flash))
+    let flight: Vec<u32> = []
+    for path in ctx.chars[id].paths { flight.push(path.id) }
+    ctx.chars[id].chain_paths(flight)
+}
+
+pub fn Swarm.build(mut s: Swarm, mut ctx: saver.engine.Ctx) {
+    s.ids = ctx.get_characters(.TopToBottomLeftToRight)
+    s.split()
+    let finals = over_text(ctx, saver.engine.gradient([0x131b900, 0x1f0ff65], [12]), .Horizontal)
+    // Up to the flash colour, ten frames of it, and back.
+    let rise = saver.engine.gradient([SWARM_BASE, SWARM_FLASH], [7])
+    let flashing = rise.clone()
+    for _ in 0..10 { flashing.push(SWARM_FLASH) }
+    for i in 0..rise.len() { flashing.push(rise[rise.len() - 1 - i]) }
+    let bases: [u32; 1] = [SWARM_BASE]
+    let circles: Vec<SwarmCells> = []
+    for swarm in s.swarms {
+        // One base colour, but choosing it still takes a draw.
+        let _ = ctx.rng.choice(bases)
+        let spawn = ctx.canvas.random_coord_outside(mut ctx.rng)
+        let areas = swarm_areas(mut ctx, mut circles, spawn)
+        for i in swarm.from..swarm.to {
+            let id = s.ids[i]
+            ctx.chars[id].coord = spawn
+            swarm_plan(mut ctx, id, areas, flashing, finals.at(ctx.chars[id].home))
+        }
+    }
+}
+
+/// When someone in the swarm has set off for a further area, sends most of the others after.
+priv fn Swarm.follow(mut s: Swarm, mut ctx: saver.engine.Ctx) {
+    for i in s.current.from..s.current.to {
+        let path = ctx.chars[s.ids[i]].active_path
+        if path == saver.engine.AUTO || path <= s.area { continue }
+        s.area = path
+        for j in s.current.from..s.current.to {
+            if j != i && ctx.rng.random() < SWARM_COORDINATION { ctx.activate_path(s.ids[j], path) }
+        }
+        return
+    }
+}
+
+pub fn Swarm.next_frame(mut s: Swarm, mut ctx: saver.engine.Ctx) -> bool {
+    if s.swarms.is_empty() && ctx.active.is_empty() { return false }
+    if s.call_next && !s.swarms.is_empty() {
+        s.call_next = false
+        s.current = s.swarms[s.swarms.len() - 1]
+        let _ = s.swarms.try_remove(s.swarms.len() - 1)
+        s.area = SWARM_AREA
+        for i in s.current.from..s.current.to {
+            let id = s.ids[i]
+            ctx.activate_path(id, SWARM_AREA)
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        }
+    }
+    // Some of the swarm have landed.
+    if ctx.active.len() < s.current.to - s.current.from { s.call_next = true }
+    s.follow(mut ctx)
+    ctx.update()
+    ctx.frame()
+    true
+}
