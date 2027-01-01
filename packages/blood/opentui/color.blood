@@ -2,6 +2,10 @@
 namespace opentui
 
 /// An 8-bit RGBA colour. `a == 0` is transparent.
+///
+/// Palette entries and the terminal's own colours are kept in the same four bytes, so that a cell stays
+/// small: an `a` of `INDEXED_ALPHA` or `DEFAULT_ALPHA` marks them. Make them with `Rgba.from_index`,
+/// `Rgba.default_foreground` and `Rgba.default_background`, and read them with `intent`, `slot` and `solid`.
 @derive(Copy, Eq, Show)
 pub struct Rgba {
     pub r: u8
@@ -17,7 +21,112 @@ pub const MAGENTA: Rgba = Rgba { r: 255, g: 0, b: 255 }
 
 pub fn rgb(r: u8, g: u8, b: u8) -> Rgba { Rgba { r, g, b } }
 
-pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba { Rgba { r, g, b, a } }
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba { Rgba { r, g, b, a: plain_alpha(a.to_u32()) } }
+
+/// The alphas that mark a palette entry and the terminal's own colour. Nothing is that faint: a real
+/// alpha of 1 counts as 0 and one of 2 as 3.
+pub const INDEXED_ALPHA: u8 = 1
+pub const DEFAULT_ALPHA: u8 = 2
+
+@inline
+priv fn plain_alpha(a: u32) -> u8 { if a == 1 { 0 } else if a == 2 { 3 } else { a.to_u8() } }
+
+/// What a colour stands for: itself, an entry of the terminal's palette, or the terminal's own
+/// foreground or background.
+@derive(Copy, Eq, Show)
+pub enum ColorIntent { Rgb, Indexed, Default }
+
+/// Whether `c` is a palette entry or the terminal's own colour. Both are solid.
+@inline
+pub fn Rgba.is_symbolic(c: Rgba) -> bool { c.a == INDEXED_ALPHA || c.a == DEFAULT_ALPHA }
+
+/// Whether nothing shows through `c`.
+@inline
+pub fn Rgba.is_opaque(c: Rgba) -> bool { c.a == 255 || c.is_symbolic() }
+
+pub fn Rgba.intent(c: Rgba) -> ColorIntent {
+    if c.a == INDEXED_ALPHA { .Indexed } else if c.a == DEFAULT_ALPHA { .Default } else { .Rgb }
+}
+
+/// The palette entry of an indexed colour, and 0 for others.
+pub fn Rgba.slot(c: Rgba) -> u8 { if c.a == INDEXED_ALPHA { c.r } else { 0 } }
+
+/// Five bits of red, six of green and five of blue.
+priv fn pack_565(c: Rgba) -> u32 { ((c.r.to_u32() >> 3) << 11) | ((c.g.to_u32() >> 2) << 5) | (c.b.to_u32() >> 3) }
+
+/// Entry `index` of the terminal's palette. `snapshot` is what it looks like where the palette cannot be
+/// used, as under something see-through; without one it is the entry's standard colour. A snapshot of
+/// your own is kept to 16 bits.
+pub fn Rgba.from_index(index: u8, snapshot: Option<Rgba> = .None) -> Rgba {
+    let look = if snapshot is .Some(s) { s.solid() } else { ansi256_color(index) }
+    if look.a != 255 { return look }
+    let bits = pack_565(look)
+    Rgba { r: index, g: (bits >> 8).to_u8(), b: (bits & 255).to_u8(), a: INDEXED_ALPHA }
+}
+
+priv fn own_color(snapshot: Rgba) -> Rgba {
+    let look = snapshot.solid()
+    if look.a != 255 { return look }
+    Rgba { r: look.r, g: look.g, b: look.b, a: DEFAULT_ALPHA }
+}
+
+/// The colour the terminal writes in when told nothing; `snapshot` as for `from_index`.
+pub fn Rgba.default_foreground(snapshot: Rgba = WHITE) -> Rgba { own_color(snapshot) }
+
+/// The terminal's own background. Unlike `TRANSPARENT` it covers what is under it.
+pub fn Rgba.default_background(snapshot: Rgba = BLACK) -> Rgba { own_color(snapshot) }
+
+/// The colour in red, green and blue, whatever it stands for.
+pub fn Rgba.solid(c: Rgba) -> Rgba {
+    if c.a == DEFAULT_ALPHA { return rgb(c.r, c.g, c.b) }
+    if c.a != INDEXED_ALPHA { return c }
+    let bits = (c.g.to_u32() << 8) | c.b.to_u32()
+    let standard = ansi256_color(c.r)
+    if pack_565(standard) == bits { return standard }
+    let r = bits >> 11
+    let g = (bits >> 5) & 63
+    let b = bits & 31
+    rgb(((r << 3) | (r >> 2)).to_u8(), ((g << 2) | (g >> 4)).to_u8(), ((b << 3) | (b >> 2)).to_u8())
+}
+
+/// A colour as the text that options take: hex, `ansi(3)`, `ansi(3,#ff8800)` with a snapshot,
+/// `default-foreground` or `default-background`, also with one in brackets.
+pub fn Rgba.to_text(c: Rgba) -> str {
+    match c.intent() {
+        .Rgb => rgb_to_hex(c),
+        .Indexed => if c.solid() == ansi256_color(c.r) { "ansi(${c.r})" } else { "ansi(${c.r},${rgb_to_hex(c)})" },
+        .Default => "default(${rgb_to_hex(c)})",
+    }
+}
+
+priv fn hex_byte(v: u8) -> str { std.enc.hex_str([v]) }
+
+/// `#rrggbb`, or `#rrggbbaa` for a see-through colour.
+pub fn rgb_to_hex(color: Rgba) -> str {
+    let c = color.solid()
+    if c.a == 255 { "#${hex_byte(c.r)}${hex_byte(c.g)}${hex_byte(c.b)}" } else { "#${hex_byte(c.r)}${hex_byte(c.g)}${hex_byte(c.b)}${hex_byte(c.a)}" }
+}
+
+priv fn unit_byte(v: f64) -> u8 { if v > 0.0 { (std.f64.min(v, 1.0) * 255.0 + 0.5).to_u8() } else { 0 } }
+
+/// A colour from its hue in degrees, and its saturation and value from 0 to 1.
+pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> Rgba {
+    let sector = std.f64.floor(h / 60.0)
+    let f = h / 60.0 - sector
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - f * s)
+    let t = v * (1.0 - (1.0 - f) * s)
+    let (r, g, b): (f64, f64, f64) = match sector.to_i64() % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        5 => (v, p, q),
+        _ => (0.0, 0.0, 0.0),
+    }
+    rgb(unit_byte(r), unit_byte(g), unit_byte(b))
+}
 
 priv fn hex_digit(c: u8) -> Option<u8> {
     if c >= '0' && c <= '9' { return .Some(c - '0') }
@@ -53,7 +162,7 @@ pub fn Rgba.from_hex(text: str) -> Option<Rgba> {
         let .Some(g) = hex_pair(text, at + 2) else { return .None }
         let .Some(b) = hex_pair(text, at + 4) else { return .None }
         let a: u8 = if n == 8 { hex_pair(text, at + 6) ?? return .None } else { 255 }
-        return .Some(Rgba { r, g, b, a })
+        return .Some(rgba(r, g, b, a))
     }
     .None
 }
@@ -89,11 +198,33 @@ priv fn named_color(name: str) -> Option<Rgba> {
     }
 }
 
-/// A CSS colour name, `transparent`, or hex. Anything else is magenta, as in OpenTUI.
+/// Reads what `Rgba.to_text` writes for colours of the terminal's.
+priv fn symbolic_color(text: str) -> Option<Rgba> {
+    if text == "default-foreground" { return .Some(Rgba.default_foreground()) }
+    if text == "default-background" { return .Some(Rgba.default_background()) }
+    if !text.ends_with(")") { return .None }
+    if text.starts_with("default(") {
+        let inner: str = text[8..text.len() - 1].clone()
+        let .Some(snapshot) = Rgba.from_hex(inner) else { return .None }
+        return .Some(own_color(snapshot))
+    }
+    if !text.starts_with("ansi(") { return .None }
+    let inner: str = text[5..text.len() - 1].clone()
+    let parts = inner.split(",")
+    let index = parts[0].parse_u64() ?? 999
+    if index > 255 { return .None }
+    if parts.len() == 1 { return .Some(Rgba.from_index(index.to_u8())) }
+    let .Some(snapshot) = Rgba.from_hex(parts[1]) else { return .None }
+    .Some(Rgba.from_index(index.to_u8(), .Some(snapshot)))
+}
+
+/// A CSS colour name, `transparent`, hex, or what `Rgba.to_text` gives for a colour of the terminal's.
+/// Anything else is magenta, as in OpenTUI.
 pub fn parse_color(text: str) -> Rgba {
     let lower = std.text.ascii_lower_str(text)
     if lower == "transparent" { return TRANSPARENT }
     if named_color(lower) is .Some(c) { return c }
+    if symbolic_color(lower) is .Some(c) { return c }
     Rgba.from_hex(text) ?? MAGENTA
 }
 
@@ -113,7 +244,8 @@ priv fn mul_div_255(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
 pub fn blend_colors(src: Rgba, dst0: Rgba, backdrop: Rgba) -> Rgba {
     let sa: u32 = src.a.to_u32()
     if sa == 0 { return dst0 }
-    let dst = if dst0.a == 0 { backdrop } else { dst0 }
+    if sa <= 2 { return src }
+    let dst = if dst0.a == 0 { backdrop } else if dst0.a <= 2 { dst0.solid() } else { dst0 }
     if sa == 255 { return Rgba { r: src.r, g: src.g, b: src.b, a: 255 } }
     let da: u32 = dst.a.to_u32()
     let inv: u32 = 255 - sa
@@ -137,5 +269,7 @@ pub fn blend_colors(src: Rgba, dst0: Rgba, backdrop: Rgba) -> Rgba {
 
 /// `c` with its alpha scaled by `opacity / 255`.
 pub fn apply_opacity(c: Rgba, opacity: u8) -> Rgba {
-    Rgba { r: c.r, g: c.g, b: c.b, a: mul_div_255(c.a.to_u32(), opacity.to_u32()).to_u8() }
+    if opacity == 255 { return c }
+    let look = if c.is_symbolic() { c.solid() } else { c }
+    Rgba { r: look.r, g: look.g, b: look.b, a: plain_alpha(mul_div_255(look.a.to_u32(), opacity.to_u32())) }
 }

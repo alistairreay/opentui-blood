@@ -85,6 +85,13 @@ priv fn push_color(mut out: std.bytes.Bytes, c: Rgba, base: u8) {
         out.push_byte('9')
         return
     }
+    if c.a <= DEFAULT_ALPHA {
+        if c.a == DEFAULT_ALPHA { out.push_byte('9') } else {
+            out.push_str("8;5;")
+            push_number(mut out, c.r.to_u32())
+        }
+        return
+    }
     out.push_byte('8')
     out.push_byte(';')
     out.push_byte('2')

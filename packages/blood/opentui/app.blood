@@ -28,12 +28,17 @@ pub struct RunOptions {
 }
 
 fn terminal_color(c: Rgba) -> terminal.Color {
-    if c.a == 0 { terminal.Color.Default } else { terminal.Color.Rgb { r: c.r, g: c.g, b: c.b } }
+    match c.a {
+        0 | 2 => terminal.Color.Default,
+        1 => if c.r < 16 { terminal.Color.Ansi { idx: c.r } } else { terminal.Color.Palette { idx: c.r } },
+        _ => terminal.Color.Rgb { r: c.r, g: c.g, b: c.b },
+    }
 }
 
 @inline
 priv fn packed_color(c: Rgba) -> u32 {
-    if c.a == 0 { ui.tokens.PackedColor.default().raw() } else { ui.tokens.PackedColor.rgb(c.r, c.g, c.b).raw() }
+    if c.a > DEFAULT_ALPHA { return ui.tokens.PackedColor.rgb(c.r, c.g, c.b).raw() }
+    if c.a == INDEXED_ALPHA { ui.tokens.PackedColor.indexed(c.r).raw() } else { ui.tokens.PackedColor.default().raw() }
 }
 
 fn terminal_attr(attrs: u16) -> terminal.Attr {

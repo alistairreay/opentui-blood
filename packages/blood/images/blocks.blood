@@ -2,63 +2,10 @@
 /// `renderQuadrantBlock` in `packages/native/src/buffer.zig`.
 namespace opentui.images
 
-/// Bits, high to low: top left, top right, bottom left, bottom right.
-priv const QUADRANTS: [u32; 16] = [
-    0x20, 0x2597, 0x2596, 0x2584, 0x259d, 0x2590, 0x259e, 0x259f,
-    0x2598, 0x259a, 0x258c, 0x2599, 0x2580, 0x259c, 0x259b, 0x2588,
-]
-
-priv fn distance(a: opentui.Rgba, b: opentui.Rgba) -> i32 {
-    let r = a.r.to_i32() - b.r.to_i32()
-    let g = a.g.to_i32() - b.g.to_i32()
-    let l = a.b.to_i32() - b.b.to_i32()
-    r * r + g * g + l * l
-}
-
-priv fn luminance(c: opentui.Rgba) -> f64 { 0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64() }
-
-priv fn average(p: [opentui.Rgba; 4]) -> opentui.Rgba {
-    let r: u32 = 2
-    let g: u32 = 2
-    let b: u32 = 2
-    let a: u32 = 2
-    for c in p {
-        r += c.r.to_u32()
-        g += c.g.to_u32()
-        b += c.b.to_u32()
-        a += c.a.to_u32()
-    }
-    opentui.rgba((r / 4).to_u8(), (g / 4).to_u8(), (b / 4).to_u8(), (a / 4).to_u8())
-}
-
 /// The block character and two colours that come closest to a cell's four pixels, given top left,
 /// top right, bottom left, bottom right.
-pub fn quadrant_cell(p: [opentui.Rgba; 4]) -> opentui.Cell {
-    let one = p[0]
-    let two = p[1]
-    let most = distance(one, two)
-    for i in 0..4u64 {
-        for j in i + 1..4u64 {
-            let d = distance(p[i], p[j])
-            if d > most {
-                most = d
-                one = p[i]
-                two = p[j]
-            }
-        }
-    }
-    let one_is_dark = luminance(one) <= luminance(two)
-    let dark = if one_is_dark { one } else { two }
-    let light = if one_is_dark { two } else { one }
-    let bits: u64 = 0
-    for i in 0..4u64 {
-        bits = bits * 2
-        if distance(p[i], dark) <= distance(p[i], light) { bits += 1 }
-    }
-    if bits == 0 { return opentui.Cell { ch: 0x20, fg: dark, bg: average(p) } }
-    if bits == 15 { return opentui.Cell { ch: QUADRANTS[15], fg: average(p), bg: light } }
-    opentui.Cell { ch: QUADRANTS[bits], fg: dark, bg: light }
-}
+@inline
+pub fn quadrant_cell(p: [opentui.Rgba; 4]) -> opentui.Cell { opentui.quadrant_cell(p) }
 
 priv fn faded(c: opentui.Rgba, opacity: u32) -> opentui.Rgba {
     if opacity == 255 { return c }
@@ -95,4 +42,17 @@ pub fn draw_blocks(mut b: opentui.Buffer, p: Picture, part: Region, at: opentui.
 @inline
 priv fn pixel(p: Picture, at: u64) -> opentui.Rgba {
     opentui.rgba(p.pixels[at], p.pixels[at + 1], p.pixels[at + 2], p.pixels[at + 3])
+}
+
+/// Draws a picture, or `part` of it, over the cells of `at` in any buffer, as quadrant blocks. Unlike
+/// `draw_blocks` it keeps to the buffer's clip and opacity and blends with what is there. Returns false,
+/// drawing nothing, for a part that the picture does not have.
+pub fn draw_image(mut b: opentui.Buffer, p: Picture, at: opentui.Rect, part: Option<Region> = .None) -> bool {
+    let from = part ?? Region { left: 0, top: 0, width: p.width, height: p.height }
+    if at.is_empty() || !from.fits(p.width, p.height) { return false }
+    let cells = opentui.Buffer.new(at.w.to_u32(), at.h.to_u32())
+    draw_blocks(mut cells, p, from, opentui.Rect { x: 0, y: 0, w: at.w, h: at.h })
+    cells.respect_alpha = true
+    b.draw_frame_buffer(at.x, at.y, cells)
+    true
 }

@@ -1,0 +1,151 @@
+namespace opentui
+
+priv fn sheet(w: u32, h: u32) -> Buffer { Buffer.new(w, h) }
+
+test "a grid joins its lines" {
+    let b = sheet(9, 5)
+    b.draw_grid(.{ columns: [0, 4, 8], rows: [0, 2, 4] })
+    assert b.char_frame() == "┌───┬───┐\n│   │   │\n├───┼───┤\n│   │   │\n└───┴───┘\n"
+    let inner = sheet(9, 5)
+    // Without the lines around it, a table's first ones lie just off it.
+    inner.draw_grid(.{ columns: [-1, 4, 8], rows: [-1, 2, 4], outer: false })
+    assert inner.char_frame() == "    │    \n    │    \n────┼────\n    │    \n    │    \n"
+    let shifted = sheet(4, 3)
+    shifted.draw_grid(.{ columns: [-2, 2, 6], rows: [-1, 1, 3], style: .Double })
+    assert shifted.char_frame() == "  ║ \n══╬═\n  ║ \n"
+}
+
+test "a box goes into any buffer" {
+    let b = sheet(8, 3)
+    b.draw_box(Rect { x: 0, y: 0, w: 8, h: 3 }, .{ border: true, title: "Hi", background_color: "#102030" })
+    assert b.char_frame() == "┌─Hi───┐\n│      │\n└──────┘\n"
+    assert b.get(3, 1).bg == rgb(16, 32, 48)
+}
+
+test "another buffer is copied, or blended where it asks" {
+    let under = sheet(6, 2)
+    under.fill_rect(Rect { x: 0, y: 0, w: 6, h: 2 }, rgb(0, 0, 200))
+    let _ = under.draw_text(0, 0, "abcdef", WHITE, TRANSPARENT, 0)
+    let over = sheet(4, 1)
+    let _ = over.draw_text(0, 0, "x日", WHITE, TRANSPARENT, 0)
+    let first = under.clone()
+    first.draw_frame_buffer(1, 0, over)
+    assert first.char_frame() == "ax日 f\n      \n"
+    assert first.get(1, 0).bg == TRANSPARENT
+    over.respect_alpha = true
+    let second = under.clone()
+    second.draw_frame_buffer(1, 0, over)
+    assert second.char_frame() == "ax日ef\n      \n"
+    assert second.get(1, 0).bg == rgb(0, 0, 200)
+    // Only a part, and only as much of it as there is. A wide character that is cut is a space.
+    over.respect_alpha = false
+    let third = under.clone()
+    third.draw_frame_buffer(0, 1, over, .Some(Rect { x: 0, y: 0, w: 2, h: 9 }))
+    assert third.char_frame() == "abcdef\nx     \n"
+    let fourth = under.clone()
+    fourth.draw_frame_buffer(0, 0, over, .Some(Rect { x: 2, y: 0, w: 2, h: 1 }))
+    assert fourth.char_frame() == "  cdef\n      \n"
+}
+
+test "text is fitted with an ellipsis" {
+    let b = sheet(12, 3)
+    assert b.draw_text_fit(0, 0, "a long line", 6, WHITE, TRANSPARENT, true) == 6
+    assert b.draw_text_fit(0, 1, "a long line", 6, WHITE) == 6
+    assert b.draw_text_fit(0, 2, "日本語", 4, WHITE, TRANSPARENT, true) == 3
+    assert b.char_frame() == "a lon…      \na long      \n日…         \n"
+    assert b.draw_text_fit(0, 2, "fits", 0, WHITE) == 0
+}
+
+test "text is drawn with a selection" {
+    let b = sheet(6, 2)
+    let blue = rgb(0, 0, 255)
+    assert b.draw_text_selected(0, 0, "abcdef", WHITE, BLACK, 0, 1, 3) == 6
+    assert b.get(0, 0).fg == WHITE && b.get(1, 0).fg == BLACK && b.get(1, 0).bg == WHITE && b.get(3, 0).bg == BLACK
+    let _ = b.draw_text_selected(0, 1, "abcdef", WHITE, BLACK, 0, 0, 2, .Some(blue))
+    assert b.get(1, 1).bg == blue && b.get(1, 1).fg == WHITE && b.get(2, 1).bg == BLACK
+}
+
+test "shades become characters" {
+    let b = sheet(4, 1)
+    b.draw_grayscale(0, 0, [0.0f32, 0.5, 1.0, std.f32.NAN], 4, 1)
+    assert b.char_frame() == " n$ \n"
+    let c = sheet(2, 1)
+    c.draw_grayscale(0, 0, [1.0f32, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0], 4, 2, WHITE, TRANSPARENT, true)
+    assert c.char_frame() == "$ \n"
+}
+
+test "pixels become quadrant blocks" {
+    // Two red pixels over two blue ones, as BGRA.
+    let pixels: Vec<u8> = [0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255]
+    let b = sheet(2, 1)
+    assert b.draw_super_sample(0, 0, pixels, .Bgra, 8)
+    assert b.get(0, 0).ch == 0x2584 && b.get(0, 0).fg == rgb(0, 0, 255) && b.get(0, 0).bg == rgb(255, 0, 0)
+    assert !b.draw_super_sample(0, 0, pixels, .Bgra, 6)
+}
+
+test "packed cells are drawn whole or not at all" {
+    let data = std.bytes.Bytes.new()
+    for v in [0.0f32, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] { for k in 0..4u32 { data.push_byte(((v.to_bits() >> (k * 8)) & 255).to_u8()) } }
+    for k in [0x41u8, 0, 0, 0] { data.push_byte(k) }
+    for _ in 0..12 { data.push_byte(0) }
+    let b = sheet(2, 1)
+    assert b.draw_packed(0, 0, data.view_of(), 1, 1)
+    assert b.get(0, 0).ch == 'A' && b.get(0, 0).bg == rgb(0, 128, 255)
+    assert !b.draw_packed(0, 0, data.view_of(), 2, 1)
+}
+
+test "opacity and clips can be dropped at once" {
+    let b = sheet(4, 1)
+    b.push_opacity(0.5)
+    b.push_opacity(0.5)
+    b.push_scissor(Rect { x: 0, y: 0, w: 1, h: 1 })
+    assert b.current_opacity() > 0.24 && b.current_opacity() < 0.26
+    b.clear_opacity()
+    b.clear_scissors()
+    let _ = b.draw_text(0, 0, "abcd", WHITE, BLACK, 0)
+    assert b.char_frame() == "abcd\n" && b.get(3, 0).fg == WHITE
+}
+
+test "cells are lent and spans are cut by look" {
+    let b = sheet(4, 1)
+    let _ = b.draw_text(0, 0, "日b", WHITE, BLACK, BOLD)
+    b.edit_cells() { mut cells => cells[3] = Cell { ch: '!', fg: WHITE, bg: BLACK } }
+    let line = b.span_lines()[0].clone()
+    assert line.len() == 2 && line[0].text == "日b" && line[0].width == 3 && line[0].attributes == BOLD && line[1].text == "!"
+}
+
+test "palette colours keep their entry and blend by their look" {
+    let red = Rgba.from_index(196)
+    assert red.intent() == ColorIntent.Indexed && red.slot() == 196 && red.solid() == rgb(255, 0, 0)
+    for i in 0..256u32 { assert Rgba.from_index(i.to_u8()).solid() == ansi256_color(i.to_u8()) }
+    let own = Rgba.from_index(3, .Some(rgb(8, 252, 16)))
+    assert own.slot() == 3 && own.solid() == rgb(8, 255, 16)
+    let text = Rgba.default_foreground()
+    assert text.intent() == ColorIntent.Default && text.solid() == WHITE
+    for c in [red, own, text, Rgba.default_background(), rgb(1, 2, 3), rgba(1, 2, 3, 100)] { assert parse_color(c.to_text()) == c }
+    let b = sheet(2, 1)
+    b.fill_rect(Rect { x: 0, y: 0, w: 2, h: 1 }, red)
+    let _ = b.draw_text(0, 0, "a", Rgba.from_index(4), TRANSPARENT, 0)
+    assert b.get(0, 0).bg == red && b.get(0, 0).fg == Rgba.from_index(4) && b.get(1, 0).bg == red
+    b.set_cell(1, 0, Cell { ch: 'x', fg: WHITE, bg: rgba(0, 0, 255, 128) })
+    assert b.get(1, 0).bg == rgb(127, 0, 128)
+    b.push_opacity(0.5)
+    b.set_cell(0, 0, Cell { ch: 'x', fg: red, bg: red })
+    assert b.get(0, 0).bg.intent() == ColorIntent.Rgb
+}
+
+test "colours are written and read" {
+    assert rgb_to_hex(rgb(1, 171, 255)) == "#01abff" && rgb_to_hex(rgba(1, 2, 3, 128)) == "#01020380"
+    assert hsv_to_rgb(0.0, 1.0, 1.0) == rgb(255, 0, 0) && hsv_to_rgb(120.0, 1.0, 1.0) == rgb(0, 255, 0) && hsv_to_rgb(300.0, 0.5, 0.8) == rgb(204, 102, 204)
+    assert parse_color("ansi(300)") == MAGENTA && parse_color("ansi(7)").slot() == 7 && parse_color("default-background").solid() == BLACK
+}
+
+test "the terminal is sent palette entries and its own colours" {
+    let view = Ui.new(6, 1)
+    let _ = view.text(view.root(), .{ content: "a", fg: "ansi(196)", bg: "default-background" })
+    let _ = view.text(view.root(), .{ content: "b", fg: "default-foreground", bg: "ansi(4)", layout: .{ position: .Absolute, left: .Cells(2.0), top: .Cells(0.0) } })
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), ui.tokens.Theme.Dark, 6, 1)
+    let n = view.frame(mut screen, 1)
+    let out = std.text.from_utf8_lossy(screen.out.view_of()[0..n])
+    assert out.contains("38;5;196;49m") && out.contains("39;48;5;4m")
+}

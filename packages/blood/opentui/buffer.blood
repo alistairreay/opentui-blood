@@ -61,8 +61,12 @@ pub struct Buffer {
     opacities: Vec<u8>
     /// The URLs that cells link to, by slot. `clear` empties it.
     links: Vec<str> = []
-    /// What see-through colours blend with over an unpainted cell: the renderer's background.
-    pub backdrop: Rgba = BLACK
+    /// What see-through colours blend with over an unpainted cell: the renderer's background on the screen.
+    /// Without one they stay see-through, to blend when the buffer is laid over another.
+    pub backdrop: Rgba = TRANSPARENT
+    /// Whether `draw_frame_buffer` blends this buffer's cells when it is the one drawn. Without it they are
+    /// copied as they are, see-through ones too.
+    pub respect_alpha: bool = false
     /// Set by every write, so that `Ui.render` knows when something else drew on its buffer.
     scribbled: bool = true
 }
@@ -250,7 +254,7 @@ pub fn Buffer.pop_scissor(mut b: Buffer) {
     if b.scissors.len() > 0 { b.scissors.truncate(b.scissors.len() - 1) }
 }
 
-priv fn Buffer.opacity(b: Buffer) -> u8 {
+fn Buffer.opacity(b: Buffer) -> u8 {
     if b.opacities.len() == 0 { 255 } else { b.opacities[b.opacities.len() - 1] }
 }
 
@@ -261,13 +265,22 @@ pub fn Buffer.push_opacity(mut b: Buffer, opacity: f64) {
     b.opacities.push(next.to_u8())
 }
 
+/// Drops every clip, so that drawing reaches the whole buffer.
+pub fn Buffer.clear_scissors(mut b: Buffer) { b.scissors.clear() }
+
+/// What the opacities pushed so far multiply to, from 0 to 1.
+pub fn Buffer.current_opacity(b: Buffer) -> f64 { b.opacity().to_f64() / 255.0 }
+
+/// Drops every opacity, so that drawing is solid again.
+pub fn Buffer.clear_opacity(mut b: Buffer) { b.opacities.clear() }
+
 pub fn Buffer.pop_opacity(mut b: Buffer) {
     if b.opacities.len() > 0 { b.opacities.truncate(b.opacities.len() - 1) }
 }
 
 priv fn blend_cells(over: Cell, dest: Cell, backdrop: Rgba) -> Cell {
-    let bg_alpha = over.bg.a < 255
-    let fg_alpha = over.fg.a < 255
+    let bg_alpha = !over.bg.is_opaque()
+    let fg_alpha = !over.fg.is_opaque()
     if !bg_alpha && !fg_alpha { return over }
     let bg = if bg_alpha { blend_colors(over.bg, dest.bg, backdrop) } else { over.bg }
     // A see-through space tints the glyph under it and leaves it in place.
@@ -312,7 +325,7 @@ pub fn Buffer.set_cell(mut b: Buffer, x: i32, y: i32, cell: Cell) {
     if opacity == 255 && cell.fg.a == 255 && (cell.bg.a == 255 || cell.bg.a == 0) && surely_narrow(cell.ch) {
         if b.write_narrow(ux, index_of(b.width, ux, uy), cell) { return }
     }
-    if opacity == 255 && cell.fg.a == 255 && cell.bg.a == 255 {
+    if opacity == 255 && cell.fg.is_opaque() && cell.bg.is_opaque() {
         b.set_raw(ux, uy, cell)
         return
     }
@@ -339,7 +352,7 @@ pub fn Buffer.fill_rect(mut b: Buffer, r: Rect, bg: Rgba) {
     let clip = Rect.intersect(b.scissor(), r)
     if clip.is_empty() || bg.a == 0 || b.opacity() == 0 { return }
     let cell = Cell { ch: ' ', fg: WHITE, bg, attrs: 0 }
-    if bg.a == 255 && b.opacity() == 255 {
+    if bg.is_opaque() && b.opacity() == 255 {
         // Only the two ends of a row can cut a wide cell in half.
         let left = clip.x.to_u32()
         let right = (clip.x + clip.w - 1).to_u32()

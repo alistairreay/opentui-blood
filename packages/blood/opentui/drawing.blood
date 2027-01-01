@@ -1,0 +1,345 @@
+/// Drawing on any `Buffer` beyond cells, text and rectangles: boxes, grids, other buffers, fitted and
+/// selected text, pixels and shades. Ported from `OptimizedBuffer` in `packages/native/src/buffer.zig`.
+namespace opentui
+
+/// Draws a box, as `Ui.box` with these options paints one. What is about layout in them counts for nothing.
+pub fn Buffer.draw_box(mut b: Buffer, at: Rect, options: BoxOptions) { paint_box(mut b, at, box_state(options), false) }
+
+/// The lines of a table. The offsets are those of the lines themselves, so there is one more of them than
+/// of columns or rows, and a cell is what lies between two.
+pub struct GridOptions {
+    pub columns: Vec<i32> = []
+    pub rows: Vec<i32> = []
+    pub style: BorderStyle = BorderStyle.Single
+    /// Characters to draw with, in place of the style's.
+    pub characters: Option<BorderCharacters> = Option<BorderCharacters>.None
+    pub fg: Rgba = WHITE
+    pub bg: Rgba = TRANSPARENT
+    /// The lines between cells, and those around them all.
+    pub inner: bool = true
+    pub outer: bool = true
+}
+
+/// Draws the lines of a table in one go.
+pub fn Buffer.draw_grid(mut b: Buffer, options: GridOptions) {
+    if options.columns.len() < 2 || options.rows.len() < 2 || (!options.inner && !options.outer) { return }
+    let chars = options.characters.clone() ?? border_characters(options.style)
+    let horizontal = border_char(chars.horizontal)
+    let vertical = border_char(chars.vertical)
+    let cols = options.columns.len() - 1
+    let rows = options.rows.len() - 1
+    let fg = options.fg
+    let bg = options.bg
+    let clip = b.scissor()
+    for row in 0..rows + 1 {
+        let y = options.rows[row]
+        if y >= clip.y + clip.h { break }
+        let outer_row = row == 0 || row == rows
+        if y >= clip.y && (if outer_row { options.outer } else { options.inner }) {
+            for col in 0..cols + 1 {
+                if !(if col == 0 || col == cols { options.outer } else { options.inner }) { continue }
+                let ch = crossing(chars, row > 0, row < rows, col > 0, col < cols)
+                b.set_cell(options.columns[col], y, Cell { ch, fg, bg })
+            }
+            for col in 0..cols {
+                // Where no line follows, this one runs on over its place.
+                let on = if if col + 1 < cols { options.inner } else { options.outer } { 0 } else { 1 }
+                for x in std.num.max(options.columns[col] + 1, clip.x)..std.num.min(options.columns[col + 1] + on, clip.x + clip.w) {
+                    b.set_cell(x, y, Cell { ch: horizontal, fg, bg })
+                }
+            }
+        }
+        if row == rows { break }
+        let on = if if row + 1 < rows { options.inner } else { options.outer } { 0 } else { 1 }
+        for line in std.num.max(y + 1, clip.y)..std.num.min(options.rows[row + 1] + on, clip.y + clip.h) {
+            for col in 0..cols + 1 {
+                if if col == 0 || col == cols { options.outer } else { options.inner } {
+                    b.set_cell(options.columns[col], line, Cell { ch: vertical, fg, bg })
+                }
+            }
+        }
+    }
+}
+
+/// The character where lines go to these sides.
+priv fn crossing(c: BorderCharacters, up: bool, down: bool, left: bool, right: bool) -> u32 {
+    let text = match (up, down, left, right) {
+        (false, true, false, true) => c.top_left,
+        (false, true, true, false) => c.top_right,
+        (true, false, false, true) => c.bottom_left,
+        (true, false, true, false) => c.bottom_right,
+        (true, true, false, true) => c.left_t,
+        (true, true, true, false) => c.right_t,
+        (false, true, true, true) => c.top_t,
+        (true, false, true, true) => c.bottom_t,
+        _ => c.cross,
+    }
+    border_char(text)
+}
+
+/// Lays `part` of another buffer, or all of it, over this one with its corner at `(x, y)`. Its cells are
+/// copied as they are, see-through ones too, unless it has `respect_alpha` or this buffer's opacity is
+/// not whole: then they blend.
+pub fn Buffer.draw_frame_buffer(mut b: Buffer, x: i32, y: i32, from: Buffer, part: Option<Rect> = .None) {
+    if b.opacity() == 0 { return }
+    let whole = Rect { x: 0, y: 0, w: from.width.to_i32(), h: from.height.to_i32() }
+    let source = part ?? whole
+    if source.x < 0 || source.y < 0 { return }
+    let area = Rect.intersect(source, whole)
+    let shown = Rect.intersect(b.scissor(), Rect { x, y, w: area.w, h: area.h })
+    if area.is_empty() || shown.is_empty() { return }
+    let copies = b.opacity() == 255 && !from.respect_alpha
+    // Each link and cluster is looked up once.
+    let slots: Vec<u16> = []
+    for url in from.links { slots.push(b.link_slot(url)) }
+    for ty in shown.y..shown.y + shown.h {
+        let at = index_of(from.width, (area.x + shown.x - x).to_u32(), (area.y + ty - y).to_u32())
+        for k in 0..shown.w {
+            let cell = from.cells[at + k.to_u64()]
+            let tx = shown.x + k
+            if cell.ch == CH_CONT {
+                // The left half is out of sight: a space stands in for the whole.
+                if k > 0 { continue }
+                cell.ch = ' '
+            } else if cell.ch >= 0x300 && from.ch_width(cell.ch) == 2 && k + 1 >= shown.w {
+                cell.ch = ' '
+            } else if (cell.ch & CH_CLUSTER) != 0 {
+                let (code, _) = b.encode(from.cell_text(cell))
+                cell.ch = code
+            }
+            if cell.link > 0 { cell.link = if cell.link.to_u64() <= slots.len() { slots[cell.link.to_u64() - 1] } else { 0 } }
+            if copies { b.set_raw(tx.to_u32(), ty.to_u32(), cell) } else { b.set_cell(tx, ty, cell) }
+        }
+    }
+}
+
+/// Draws `text` in at most `max_width` columns, cut between characters, with an ellipsis in place of what
+/// does not fit if `ellipsis` is on. Returns the columns it covered.
+pub fn Buffer.draw_text_fit(mut b: Buffer, x: i32, y: i32, text: str, max_width: i32, fg: Rgba, bg: Rgba = TRANSPARENT, ellipsis: bool = false) -> i32 {
+    if max_width < 1 { return 0 }
+    if !ellipsis || text_width(text) <= max_width { return b.draw_text(x, y, text, fg, bg, 0, max_width) }
+    let kept = take_columns(text, max_width - 1, false)
+    kept.push("…")
+    b.draw_text(x, y, kept, fg, bg, 0, max_width)
+}
+
+/// Draws `text` with its columns `start..end` selected: in `selected_bg` and `selected_fg`, or without
+/// them in the text's own colours the other way round. Returns the columns it covered.
+pub fn Buffer.draw_text_selected(
+    mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, start: i32, end: i32,
+    selected_bg: Option<Rgba> = .None, selected_fg: Option<Rgba> = .None,
+) -> i32 {
+    draw_selected(mut b, x, y, text, fg, bg, attrs, 0, Highlight { start, end, bg: selected_bg, fg: selected_fg })
+}
+
+/// Darkest to lightest.
+priv const SHADES: [u8] = b" .'^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"
+
+/// Draws shades from 0 to 1, `width` to a row, as characters. With `supersampled` each cell is the mean of
+/// two by two of them. Cells under 0.01 are left alone.
+pub fn Buffer.draw_grayscale(
+    mut b: Buffer, x: i32, y: i32, shades: [f32], width: u32, height: u32,
+    fg: Rgba = WHITE, bg: Rgba = TRANSPARENT, supersampled: bool = false,
+) {
+    let row = width.to_u64()
+    if shades.len < row * height.to_u64() { return }
+    let scale: u64 = if supersampled { 2 } else { 1 }
+    let cols = (row / scale).to_u32().to_i32()
+    let rows = (height.to_u64() / scale).to_u32().to_i32()
+    let shown = Rect.intersect(b.scissor(), Rect { x, y, w: cols, h: rows })
+    let ink = fg.solid()
+    for ty in shown.y..shown.y + shown.h {
+        for tx in shown.x..shown.x + shown.w {
+            let at = ((ty - y).to_u64() * row + (tx - x).to_u64()) * scale
+            let shade = shades[at]
+            if supersampled { shade = (shade + shades[at + 1] + shades[at + row] + shades[at + row + 1]) / 4.0 }
+            // A value that is not a number is not drawn either.
+            if !(shade >= 0.01) { continue }
+            let level = std.f32.min(shade, 1.0)
+            let ch = SHADES[(level * (SHADES.len - 1).to_f32()).to_u64()].to_u32()
+            b.set_cell(tx, ty, Cell { ch, fg: apply_opacity(ink, (level * 255.0 + 0.5).to_u8()), bg })
+        }
+    }
+}
+
+/// The order of a pixel's bytes.
+@derive(Copy, Eq, Show)
+pub enum PixelOrder { Bgra, Rgba }
+
+/// Draws pixels of four bytes at two by two to a cell, as quadrant blocks. `stride` is the bytes from one
+/// row to the next. Returns false, drawing nothing, for a size that does not add up.
+pub fn Buffer.draw_super_sample(mut b: Buffer, x: i32, y: i32, pixels: [u8], order: PixelOrder, stride: u32) -> bool {
+    let row = stride.to_u64()
+    if row == 0 || row % 4 != 0 || pixels.len % row != 0 { return false }
+    let width = row / 4
+    let size = Rect { x, y, w: ((width + 1) / 2).to_u32().to_i32(), h: ((pixels.len / row + 1) / 2).to_u32().to_i32() }
+    let shown = Rect.intersect(b.scissor(), size)
+    for ty in shown.y..shown.y + shown.h {
+        for tx in shown.x..shown.x + shown.w {
+            let px = (tx - x).to_u64() * 2
+            let top = (ty - y).to_u64() * 2 * row + px * 4
+            let low = top + row
+            let right = px + 1 < width
+            b.set_cell(tx, ty, quadrant_cell([
+                pixel_at(pixels, top, order, true), pixel_at(pixels, top + 4, order, right),
+                pixel_at(pixels, low, order, true), pixel_at(pixels, low + 4, order, right),
+            ]))
+        }
+    }
+    true
+}
+
+/// The pixel at byte `at`; nothing where there is none.
+@inline
+priv fn pixel_at(pixels: [u8], at: u64, order: PixelOrder, there: bool) -> Rgba {
+    if !there || at + 3 >= pixels.len { return Rgba { r: 255, g: 0, b: 255, a: 0 } }
+    let first = pixels[at]
+    let third = pixels[at + 2]
+    if order == PixelOrder.Bgra { rgba(third, pixels[at + 1], first, pixels[at + 3]) } else { rgba(first, pixels[at + 1], third, pixels[at + 3]) }
+}
+
+/// The bytes of one cell in `Buffer.draw_packed`.
+priv const PACKED_CELL: u64 = 48
+
+/// Draws cells that a compute shader worked out. Each is 48 bytes: the background and the foreground as
+/// four 32-bit floats from 0 to 1, the character as 32 bits, and 12 bytes that do not count. Returns
+/// false, drawing nothing, where there are too few bytes or a visible colour is not a number.
+pub fn Buffer.draw_packed(mut b: Buffer, x: i32, y: i32, data: [u8], width: u32, height: u32) -> bool {
+    let row = width.to_u64() * PACKED_CELL
+    if data.len < row * height.to_u64() || data.len % PACKED_CELL != 0 { return false }
+    let shown = Rect.intersect(b.scissor(), Rect { x, y, w: width.to_i32(), h: height.to_i32() })
+    for pass in 0..2u64 {
+        for ty in shown.y..shown.y + shown.h {
+            for tx in shown.x..shown.x + shown.w {
+                let at = (ty - y).to_u64() * row + (tx - x).to_u64() * PACKED_CELL
+                if pass == 0 {
+                    for k in 0..8u64 {
+                        // All ones in the exponent: an infinity or not a number.
+                        if (word_at(data, at + k * 4) & 0x7f80_0000) == 0x7f80_0000 { return false }
+                    }
+                    continue
+                }
+                let ch = word_at(data, at + 32)
+                if ch == 0 || ch > 0x10_ffff || (ch >= 0xd800 && ch < 0xe000) {
+                    ch = ' '
+                } else if ch < 0x20 || (ch > 0x7e && ch < 0x2580) || (ch >= 0x25a0 && ui.tokens.scalar_width(ch) != 1) {
+                    ch = 0x2588
+                }
+                b.set_cell(tx, ty, Cell { ch, fg: float_color(data, at + 16), bg: float_color(data, at) })
+            }
+        }
+    }
+    true
+}
+
+@inline
+priv fn word_at(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn float_color(data: [u8], at: u64) -> Rgba {
+    let c: [u8; 4] = [0; 4]
+    for k in 0..4u64 {
+        let v = std.f32.from_bits(word_at(data, at + k * 4))
+        c[k] = if v > 0.0 { (std.f32.min(v, 1.0) * 255.0 + 0.5).to_u8() } else { 0 }
+    }
+    rgba(c[0], c[1], c[2], c[3])
+}
+
+/// Bits, high to low: top left, top right, bottom left, bottom right.
+priv const QUADRANTS: [u32; 16] = [
+    0x20, 0x2597, 0x2596, 0x2584, 0x259d, 0x2590, 0x259e, 0x259f,
+    0x2598, 0x259a, 0x258c, 0x2599, 0x2580, 0x259c, 0x259b, 0x2588,
+]
+
+priv fn color_distance(a: Rgba, b: Rgba) -> i32 {
+    let r = a.r.to_i32() - b.r.to_i32()
+    let g = a.g.to_i32() - b.g.to_i32()
+    let l = a.b.to_i32() - b.b.to_i32()
+    r * r + g * g + l * l
+}
+
+priv fn color_luminance(c: Rgba) -> f64 { 0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64() }
+
+priv fn average_color(p: [Rgba; 4]) -> Rgba {
+    let r: u32 = 2
+    let g: u32 = 2
+    let b: u32 = 2
+    let a: u32 = 2
+    for c in p {
+        r += c.r.to_u32()
+        g += c.g.to_u32()
+        b += c.b.to_u32()
+        a += c.a.to_u32()
+    }
+    rgba((r / 4).to_u8(), (g / 4).to_u8(), (b / 4).to_u8(), (a / 4).to_u8())
+}
+
+/// The block character and two colours that come closest to a cell's four pixels, given top left,
+/// top right, bottom left, bottom right.
+pub fn quadrant_cell(p: [Rgba; 4]) -> Cell {
+    let one = p[0]
+    let two = p[1]
+    let most = color_distance(one, two)
+    for i in 0..4u64 {
+        for j in i + 1..4u64 {
+            let d = color_distance(p[i], p[j])
+            if d > most {
+                most = d
+                one = p[i]
+                two = p[j]
+            }
+        }
+    }
+    let one_is_dark = color_luminance(one) <= color_luminance(two)
+    let dark = if one_is_dark { one } else { two }
+    let light = if one_is_dark { two } else { one }
+    let bits: u64 = 0
+    for i in 0..4u64 {
+        bits = bits * 2
+        if color_distance(p[i], dark) <= color_distance(p[i], light) { bits += 1 }
+    }
+    if bits == 0 { return Cell { ch: 0x20, fg: dark, bg: average_color(p) } }
+    if bits == 15 { return Cell { ch: QUADRANTS[15], fg: average_color(p), bg: light } }
+    Cell { ch: QUADRANTS[bits], fg: dark, bg: light }
+}
+
+/// Lends the cells themselves, row by row, to read or write in place: the quickest way to change many, as
+/// a post-processing filter does. A wide character is its cell and then one of `CH_CONT`; keep such pairs
+/// together. Codes with `CH_CLUSTER` and the `link` slots belong to this buffer.
+@inline
+pub fn Buffer.edit_cells(mut b: Buffer, edit: (mut [Cell]) -> ()) {
+    b.scribbled = true
+    edit(mut b.cells)
+}
+
+/// Cells of a row that look alike.
+pub struct CapturedSpan {
+    pub text: str
+    pub fg: Rgba
+    pub bg: Rgba
+    pub attributes: u16
+    /// In cells.
+    pub width: u32
+}
+
+/// The buffer row by row, each row cut where the colours or attributes change.
+pub fn Buffer.span_lines(b: Buffer) -> Vec<Vec<CapturedSpan>> {
+    let lines: Vec<Vec<CapturedSpan>> = []
+    for y in 0..b.height {
+        let spans: Vec<CapturedSpan> = []
+        for x in 0..b.width {
+            let cell = b.get(x, y)
+            let text: str = b.cell_text(cell)
+            let n = spans.len()
+            if n > 0 && spans[n - 1].fg == cell.fg && spans[n - 1].bg == cell.bg && spans[n - 1].attributes == cell.attrs {
+                spans[n - 1].text.push(text)
+                spans[n - 1].width += 1
+            } else {
+                spans.push(CapturedSpan { text, fg: cell.fg, bg: cell.bg, attributes: cell.attrs, width: 1 })
+            }
+        }
+        lines.push(spans)
+    }
+    lines
+}

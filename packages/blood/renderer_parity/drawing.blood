@@ -1,0 +1,145 @@
+/// Random drawing on buffers, the same as `drawing.ts` does with the original.
+namespace renderer_parity.drawing
+
+priv struct Dice { state: u32 }
+
+priv fn Dice.roll(mut d: Dice, n: u32) -> i32 {
+    d.state = d.state.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff
+    ((d.state >> 8) % n).to_i32()
+}
+
+priv const WORDS: [str; 7] = ["hello", "a longer line of text", "日本語 text", "x", "e\u{301}clair", "tab le", "👩‍🚀 up"]
+
+priv fn style(k: i32) -> opentui.BorderStyle { match k { 0 => .Single, 1 => .Double, 2 => .Rounded, _ => .Heavy } }
+
+priv fn Dice.color(mut d: Dice, see: bool) -> opentui.Rgba {
+    let r = d.roll(256).to_u8()
+    let g = d.roll(256).to_u8()
+    let b = d.roll(256).to_u8()
+    let alphas: [u8; 4] = [255, 255, 128, 0]
+    opentui.rgba(r, g, b, if see { alphas[d.roll(4).to_u64()] } else { 255 })
+}
+
+priv fn hex(c: opentui.Rgba) -> str { if c.a == 0 { "none" } else { std.enc.hex_str([c.r, c.g, c.b, c.a]) } }
+
+priv fn draw(mut b: opentui.Buffer, mut d: Dice, depth: u32) -> i32 {
+    let op = d.roll(if depth > 0 { 11 } else { 10 })
+    let x = d.roll(24) - 4
+    let y = d.roll(10) - 2
+    match op {
+        0 => {
+            let text: str = WORDS[d.roll(7).to_u64()].clone()
+            let most = d.roll(12)
+            let fg = d.color(false)
+            let bg = d.color(true)
+            let _ = b.draw_text_fit(x, y, text, most, fg, bg, d.roll(2) == 1)
+        },
+        1 => {
+            let columns: Vec<i32> = [x]
+            let rows: Vec<i32> = [y]
+            for i in 0..2u64 {
+                columns.push(columns[i] + 2 + d.roll(5))
+                rows.push(rows[i] + 1 + d.roll(3))
+            }
+            let line = style(d.roll(4))
+            let fg = d.color(false)
+            let bg = d.color(true)
+            let shape = d.roll(3)
+            b.draw_grid(.{ columns: move columns, rows: move rows, style: line, fg, bg, inner: shape != 1, outer: shape != 2 })
+        },
+        2 => {
+            let w = 1 + d.roll(12)
+            let h = 1 + d.roll(6)
+            let border = style(d.roll(4))
+            let title: str = WORDS[d.roll(4).to_u64()].clone()
+            let fg = d.color(false).to_text()
+            let bg = d.color(true).to_text()
+            b.draw_box(opentui.Rect { x, y, w, h }, .{ border: true, border_style: border, title, border_color: fg, background_color: bg })
+        },
+        3 => {
+            let w = d.roll(12)
+            let h = d.roll(6)
+            b.fill_rect(opentui.Rect { x, y, w, h }, d.color(true))
+        },
+        4 | 5 => {
+            let w = (1 + d.roll(9)).to_u32()
+            let h = (1 + d.roll(5)).to_u32()
+            let values: Vec<f32> = []
+            for _ in 0..w * h { values.push(d.roll(20).to_f32() / 16.0) }
+            let fg = d.color(false)
+            let bg = d.color(true)
+            b.draw_grayscale(x, y, values, w, h, fg, bg, op == 5)
+        },
+        6 => {
+            let w = (1 + d.roll(9)).to_u32()
+            let h = (1 + d.roll(7)).to_u32()
+            let data: Vec<u8> = []
+            let alphas: [u8; 4] = [255, 255, 90, 0]
+            for i in 0..w * h * 4 { data.push(if i % 4 == 3 { alphas[d.roll(4).to_u64()] } else { d.roll(256).to_u8() }) }
+            let _ = b.draw_super_sample(x, y, data, if d.roll(2) == 1 { .Rgba } else { .Bgra }, w * 4)
+        },
+        7 => {
+            let w = (1 + d.roll(6)).to_u32()
+            let h = (1 + d.roll(4)).to_u32()
+            let data = std.bytes.Bytes.new()
+            let codes: [u32; 6] = [0, 65, 0x2580, 0x2588, 0x65e5, 10]
+            for _ in 0..w * h {
+                for _ in 0..8 { push_word(mut data, (d.roll(17).to_f32() / 16.0).to_bits()) }
+                push_word(mut data, codes[d.roll(6).to_u64()])
+                for _ in 0..3 { push_word(mut data, 0) }
+            }
+            let _ = b.draw_packed(x, y, data.view_of(), w, h)
+        },
+        8 => {
+            let w = d.roll(16)
+            let h = d.roll(8)
+            b.push_scissor(opentui.Rect { x, y, w, h })
+            for _ in 0..2 { let _ = draw(mut b, mut d, 0) }
+            b.pop_scissor()
+        },
+        9 => {
+            b.push_opacity(d.roll(5).to_f64() / 4.0)
+            for _ in 0..2 { let _ = draw(mut b, mut d, 0) }
+            b.pop_opacity()
+        },
+        _ => {
+            let w = (1 + d.roll(12)).to_u32()
+            let h = (1 + d.roll(5)).to_u32()
+            let other = opentui.Buffer.new(w, h)
+            other.clear(d.color(true))
+            for _ in 0..2 { let _ = draw(mut other, mut d, 0) }
+            other.respect_alpha = d.roll(2) == 1
+            if d.roll(2) == 1 {
+                b.draw_frame_buffer(x, y, other)
+            } else {
+                let sx = d.roll(6)
+                let sy = d.roll(3)
+                let sw = 1 + d.roll(6)
+                let sh = 1 + d.roll(3)
+                b.draw_frame_buffer(x, y, other, .Some(opentui.Rect { x: sx, y: sy, w: sw, h: sh }))
+            }
+        },
+    }
+    op
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, v: u32) { for k in 0..4u32 { out.push_byte(((v >> (k * 8)) & 255).to_u8()) } }
+
+pub fn run(cases: u32) -> str {
+    let out = ""
+    for n in 1..cases + 1 {
+        let d = Dice { state: n * 7919 }
+        let b = opentui.Buffer.new(20, 8)
+        b.clear(d.color(true))
+        let ops: Vec<str> = []
+        for _ in 0..4 { ops.push("${draw(mut b, mut d, 1)}") }
+        let y: u32 = 0
+        for line in b.span_lines() {
+            let spans: Vec<str> = []
+            for s in line { spans.push("${s.text.replace("\0", " ")}|${hex(s.fg)}|${hex(s.bg)}|${s.attributes}") }
+            out.push("$n/${std.text.join(ops, ",")} $y: ${std.text.join(spans, " ~ ")}\n")
+            y += 1
+        }
+    }
+    out
+}
