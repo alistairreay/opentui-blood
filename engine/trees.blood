@@ -92,10 +92,10 @@ pub struct PrimsWeighted {
     priv waiting_count: u64 = 0
 }
 
-/// Starts from `start`, or with [[NO_CHARACTER]] from a random character (two draws), then draws
-/// one weight for every canvas cell, top row first.
-pub fn PrimsWeighted.new(mut ctx: Ctx, start: u64, in_text: bool) -> PrimsWeighted {
-    let first = if start == NO_CHARACTER { ctx.random_character(in_text) } else { start }
+/// Starts from a random character (two draws), then draws one weight for every canvas cell, top
+/// row first.
+pub fn PrimsWeighted.new(mut ctx: Ctx, in_text: bool) -> PrimsWeighted {
+    let first = ctx.random_character(in_text)
     let weights: Vec<u64> = Vec.filled(ctx.chars.len(), 0)
     let cells = ctx.get_characters(.TopToBottomLeftToRight, inner_fill: true, outer_fill: true)
     for id in cells { weights[id] = ctx.rng.below(100) }
@@ -193,12 +193,11 @@ pub struct BreadthFirst {
     priv explored: Vec<bool>
 }
 
-/// Starts from `start`, or with [[NO_CHARACTER]] from a random character (two draws).
-pub fn BreadthFirst.new(mut ctx: Ctx, start: u64, in_text: bool) -> BreadthFirst {
-    let first = if start == NO_CHARACTER { ctx.random_character(in_text) } else { start }
+/// Floods from `start`; the original picks it with [[Ctx.random_character]].
+pub fn BreadthFirst.new(ctx: Ctx, start: u64) -> BreadthFirst {
     let explored: Vec<bool> = Vec.filled(ctx.chars.len(), false)
-    explored[first] = true
-    BreadthFirst { start: first, frontier: [first], explored: move explored }
+    explored[start] = true
+    BreadthFirst { start, frontier: [start], explored: move explored }
 }
 
 pub fn BreadthFirst.step(mut t: BreadthFirst, ctx: Ctx) {

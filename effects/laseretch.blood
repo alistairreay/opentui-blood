@@ -1,16 +1,121 @@
-/// laseretch: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/laseretch.rs`)
+/// laseretch: a slanted laser beam wanders over the text box along a random walk, etching one
+/// character every other tick and throwing off a spark each time. (`effects/laseretch.rs`)
 namespace saver.effects
 
-pub const LaserEtch.PORTED: bool = false
+const COOL_STOPS: [u32; 2] = [0x1ffe680, 0x1ff7b00]
 
-@derive(Copy)
+const SPARK_STOPS: [u32; 4] = [0x1ffffff, 0x1ffe680, 0x1ff7b00, 0x11a0900]
+
+const ETCH: u32 = 1000
+
+const SPARK: u32 = 1001
+
+const LASER: u32 = 1002
+
+pub const LaserEtch.PORTED: bool = true
+
 pub struct LaserEtch {
-    placeholder: Placeholder = .{}
+    /// The cells in the order the laser visits them, and how many it has visited.
+    order: Vec<u64>
+    etched: u64 = 0
+    delay: i64 = 0
+    /// The beam, from its tip upwards.
+    beam: Vec<u64>
+    sparks: saver.engine.ParticlePool
+    spark_colours: Vec<u32>
 }
 
-pub fn LaserEtch.new() -> LaserEtch { LaserEtch {} }
+pub fn LaserEtch.new() -> LaserEtch {
+    LaserEtch { order: [], beam: [], sparks: saver.engine.ParticlePool.new(['.', ',', '*']), spark_colours: [] }
+}
 
-pub fn LaserEtch.build(mut x: LaserEtch, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// Gives a new spark its scene and layer.
+priv fn prepare_spark(mut ctx: saver.engine.Ctx, id: u64, colours: [u32]) {
+    let symbol = ctx.chars[id].symbol
+    ctx.chars[id].layer = 2
+    ctx.chars[id].new_scene(id: SPARK)
+    for colour in colours { ctx.chars[id].add_frame(SPARK, symbol, 7, colour) }
+}
 
-pub fn LaserEtch.next_frame(mut x: LaserEtch, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn LaserEtch.build(mut l: LaserEtch, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [8]), .Vertical)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].new_scene(id: ETCH)
+        ctx.chars[id].add_frame(ETCH, '^', 3, 0x1ffe680)
+        for colour in saver.engine.gradient([COOL_STOPS[0], COOL_STOPS[1], finals.at(ctx.chars[id].home)], [8]) {
+            ctx.chars[id].add_frame(ETCH, symbol, 3, colour)
+        }
+        ctx.activate_scene(id, ETCH)
+    }
+    let walk = saver.engine.RecursiveBacktracker.new(mut ctx, true)
+    while !walk.complete { walk.step(mut ctx) }
+    l.order = walk.order.clone()
+
+    l.spark_colours = saver.engine.gradient(SPARK_STOPS, [3, 8])
+    for _ in 0..2000 {
+        let id = l.sparks.preallocate(mut ctx)
+        prepare_spark(mut ctx, id, l.spark_colours)
+        // Sparks made later never come back, as in the original.
+        ctx.chars[id].on(.SceneComplete, SPARK, .Call(.{ id: 0 }))
+    }
+    let glow = saver.engine.gradient([0x1ffffff, 0x1376cff], [6], true)
+    for row in 0..=ctx.canvas.top {
+        let id = ctx.add_character(if row == 0 { '*' } else { '/' }, at(row, row))
+        ctx.chars[id].layer = 2
+        ctx.set_visible(id, true)
+        l.beam.push(id)
+        // Each piece starts one colour further into the same cycle.
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].new_scene(id: LASER, looping: true)
+        for i in 0..glow.len() { ctx.chars[id].add_frame(LASER, symbol, 3, glow[(i + row.to_u64()) % glow.len()]) }
+        ctx.activate_scene(id, LASER)
+        ctx.active.insert(id)
+    }
+}
+
+/// Points the beam at a cell and throws one spark from it.
+priv fn LaserEtch.aim(mut l: LaserEtch, mut ctx: saver.engine.Ctx, target: saver.engine.Coord) {
+    for i in 0..l.beam.len() { ctx.chars[l.beam[i]].coord = at(target.column + i.to_i64(), target.row + i.to_i64()) }
+    let .Some(spark) = l.sparks.emit(mut ctx, target) else { return }
+    let id = spark.id
+    if spark.fresh { prepare_spark(mut ctx, id, l.spark_colours) }
+    let path = ctx.chars[id].new_path(speed: 0.3, ease: .Some(.OutSine))
+    let landing = at(ctx.rng.randint(target.column - 20, target.column + 20), ctx.canvas.bottom)
+    let control = at(landing.column, target.row + ctx.rng.randint(-10, 20))
+    ctx.chars[id].path_curve_to(path, landing, control)
+    ctx.activate_path_with(mut l, id, path)
+    ctx.activate_scene_with(mut l, id, SPARK)
+}
+
+impl saver.engine.Hooks for LaserEtch {
+    fn on_callback(mut l: LaserEtch, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        l.sparks.reclaim(mut ctx, character)
+    }
+}
+
+pub fn LaserEtch.next_frame(mut l: LaserEtch, mut ctx: saver.engine.Ctx) -> bool {
+    if l.etched == l.order.len() && ctx.active.is_empty() { return false }
+    if l.delay == 0 {
+        if l.etched < l.order.len() {
+            // Skip blanks, though the very last cell is etched even if it is one.
+            while ctx.chars[l.order[l.etched]].symbol == ' ' && l.etched + 1 < l.order.len() { l.etched += 1 }
+            let id = l.order[l.etched]
+            l.etched += 1
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+            l.aim(mut ctx, ctx.chars[id].home)
+        }
+        l.delay = 1
+    } else {
+        l.delay -= 1
+    }
+    if l.etched < l.order.len() {
+        ctx.active.extend(l.beam)
+    } else {
+        for id in l.beam { ctx.set_visible(id, false) }
+    }
+    ctx.update_with(mut l)
+    ctx.frame()
+    true
+}

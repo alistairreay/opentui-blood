@@ -1,16 +1,63 @@
-/// smoke: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/smoke.rs`)
+/// smoke: a wave of smoke floods the text box along a random spanning tree and colours the grey
+/// text it passes. (`effects/smoke.rs`)
 namespace saver.effects
 
-pub const Smoke.PORTED: bool = false
+const SMOKE_START: u32 = 0x17A7A7A
 
-@derive(Copy)
+const SMOKE_SYMBOLS: [u32; 5] = ['░', '▒', '▓', '▒', '░']
+
+/// The smoke's own two colours, then the final gradient backwards.
+const SMOKE_STOPS: [u32; 5] = [0x1242424, 0x1FFFFFF, 0x1FFFFFF, 0x100D1FF, 0x18A008A]
+
+const SMOKE: u32 = 1000
+
+const PAINT: u32 = 1001
+
+pub const Smoke.PORTED: bool = true
+
 pub struct Smoke {
-    placeholder: Placeholder = .{}
+    flood: Option<saver.engine.BreadthFirst>
 }
 
-pub fn Smoke.new() -> Smoke { Smoke {} }
+pub fn Smoke.new() -> Smoke { Smoke { flood: .None } }
 
-pub fn Smoke.build(mut x: Smoke, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Smoke.build(mut s: Smoke, mut ctx: saver.engine.Ctx) {
+    let tree = saver.engine.PrimsWeighted.new(mut ctx, true)
+    let start = ctx.random_character(true)
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    let smoke = saver.engine.gradient(SMOKE_STOPS, [3, 4])
+    for id in ctx.get_characters(.TopToBottomLeftToRight, inner_fill: true, outer_fill: true) {
+        let symbol = ctx.chars[id].symbol
+        let mapped = finals.at(ctx.chars[id].home)
+        let final = if mapped == 0 { 0x1000000 } else { mapped }
+        ctx.set_visible(id, true)
+        ctx.chars[id].new_scene(id: PAINT)
+        ctx.chars[id].apply_gradient(PAINT, [symbol], 5,
+            saver.engine.gradient([PURPLE_TO_WHITE[0], PURPLE_TO_WHITE[1], PURPLE_TO_WHITE[2], final], [5]))
+        ctx.chars[id].new_scene(id: SMOKE)
+        ctx.chars[id].apply_gradient(SMOKE, SMOKE_SYMBOLS, 3, smoke)
+        ctx.chars[id].on(.SceneComplete, SMOKE, .ActivateScene(PAINT))
+        ctx.chars[id].set_appearance(symbol, SMOKE_START)
+    }
+    while !tree.complete { tree.step(mut ctx) }
+    // The flood never reports its starting character.
+    ctx.activate_scene(start, SMOKE)
+    ctx.active.insert(start)
+    s.flood = .Some(saver.engine.BreadthFirst.new(ctx, start))
+}
 
-pub fn Smoke.next_frame(mut x: Smoke, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Smoke.next_frame(mut s: Smoke, mut ctx: saver.engine.Ctx) -> bool {
+    let .Some(flood) = std.mem.replace(mut s.flood, .None) else { return false }
+    if flood.complete && ctx.active.is_empty() { return false }
+    if !flood.complete {
+        flood.step(ctx)
+        for id in flood.reached {
+            ctx.activate_scene(id, SMOKE)
+            ctx.active.insert(id)
+        }
+    }
+    s.flood = .Some(move flood)
+    ctx.update()
+    ctx.frame()
+    true
+}

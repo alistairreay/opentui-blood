@@ -111,14 +111,17 @@ pub fn Character.new(id: u64, symbol: u32, home: Coord) -> Character {
     Character { id, symbol, home, coord: home, visual: .{ ch: symbol, fg: 0, bg: 0 } }
 }
 
-priv fn scene_slot(c: Character, id: u32) -> u64 {
+/// The index of a scene in `scenes`, for changing one in place. An unknown id gives an index that
+/// traps when used.
+pub fn Character.scene_slot(c: Character, id: u32) -> u64 {
     for i in 0..c.scenes.len() {
         if c.scenes[i].id == id { return i }
     }
     NO_CHARACTER // no such scene: the caller's index traps
 }
 
-priv fn path_slot(c: Character, id: u32) -> u64 {
+/// The index of a path in `paths`; like [[Character.scene_slot]].
+pub fn Character.path_slot(c: Character, id: u32) -> u64 {
     for i in 0..c.paths.len() {
         if c.paths[i].id == id { return i }
     }
@@ -139,7 +142,7 @@ pub fn Character.new_scene(mut c: Character, o: SceneOptions = .{}) -> u32 {
     }
     let scene = Scene { id, looping: o.looping, sync: o.sync, ease: o.ease, frames: [] }
     if c.has_scene(id) {
-        let slot = scene_slot(c, id)
+        let slot = c.scene_slot(id)
         c.scenes[slot] = scene
     } else {
         c.scenes.push(scene)
@@ -149,19 +152,19 @@ pub fn Character.new_scene(mut c: Character, o: SceneOptions = .{}) -> u32 {
 
 /// `scenes[id].add_frame`: see [[Scene.add_frame]].
 pub fn Character.add_frame(mut c: Character, scene: u32, symbol: u32, duration: i64, fg: u32 = 0, bg: u32 = 0) {
-    let slot = scene_slot(c, scene)
+    let slot = c.scene_slot(scene)
     c.scenes[slot].add_frame(symbol, duration, fg, bg)
 }
 
 /// `scenes[id].apply_gradient_to_symbols`: see [[Scene.apply_gradient]].
 pub fn Character.apply_gradient(mut c: Character, scene: u32, symbols: [u32], duration: i64, fg: [u32], bg: [u32] = []) {
-    let slot = scene_slot(c, scene)
+    let slot = c.scene_slot(scene)
     c.scenes[slot].apply_gradient(symbols, duration, fg, bg)
 }
 
 /// `scenes[id].reset_scene`.
 pub fn Character.reset_scene(mut c: Character, scene: u32) {
-    let slot = scene_slot(c, scene)
+    let slot = c.scene_slot(scene)
     c.scenes[slot].reset()
 }
 
@@ -176,7 +179,7 @@ pub fn Character.set_appearance(mut c: Character, symbol: u32, fg: u32 = 0, bg: 
 /// `animation.active_scene_is_complete`: true with no active scene, and always for a looping one.
 pub fn Character.scene_is_complete(c: Character) -> bool {
     if c.active_scene == AUTO { return true }
-    let s = scene_slot(c, c.active_scene)
+    let s = c.scene_slot(c.active_scene)
     c.scenes[s].looping || c.scenes[s].is_spent()
 }
 
@@ -210,18 +213,18 @@ pub fn Character.new_path(mut c: Character, o: PathOptions = .{}) -> u32 {
 
 /// `paths[id].new_waypoint(coord)`: see [[Path.to]].
 pub fn Character.path_to(mut c: Character, path: u32, coord: Coord, id: u32 = AUTO) -> u32 {
-    let slot = path_slot(c, path)
+    let slot = c.path_slot(path)
     c.paths[slot].to(coord, id)
 }
 
 /// `paths[id].new_waypoint(coord, bezier_control=control)`: see [[Path.curve_to]].
 pub fn Character.path_curve_to(mut c: Character, path: u32, coord: Coord, control: Coord, id: u32 = AUTO) -> u32 {
-    let slot = path_slot(c, path)
+    let slot = c.path_slot(path)
     c.paths[slot].curve_to(coord, control, id)
 }
 
 /// `paths[id].waypoints[index].coord`.
-pub fn Character.waypoint(c: Character, path: u32, index: u64) -> Coord { c.paths[path_slot(c, path)].waypoints[index].coord }
+pub fn Character.waypoint(c: Character, path: u32, index: u64) -> Coord { c.paths[c.path_slot(path)].waypoints[index].coord }
 
 /// `paths.remove(id)`, which does nothing when there is no such path.
 pub fn Character.remove_path(mut c: Character, path: u32) { c.paths.retain { p => p.id != path } }
@@ -275,7 +278,7 @@ priv fn waypoint_caller(w: Waypoint) -> Caller {
 /// waypoint number `index` of `path`.
 pub fn Character.on_segment(mut c: Character, event: Event, path: u32, index: u64, action: Action) {
     assert event is .SegmentEntered | .SegmentExited
-    let caller = waypoint_caller(c.paths[path_slot(c, path)].waypoints[index])
+    let caller = waypoint_caller(c.paths[c.path_slot(path)].waypoints[index])
     register(mut c, event, caller, action)
 }
 

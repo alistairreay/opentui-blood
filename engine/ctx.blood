@@ -227,7 +227,7 @@ priv fn fire<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, event: Event, caller
 
 /// `activate_path`: starts a path from where the character stands now.
 pub fn Ctx.activate_path_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32) {
-    let slot = path_slot(ctx.chars[id], path)
+    let slot = ctx.chars[id].path_slot(path)
     let from = ctx.chars[id].coord
     path_activate(mut ctx.chars[id].paths[slot], from)
     ctx.chars[id].active_path = path
@@ -242,7 +242,7 @@ pub fn Ctx.activate_path(mut ctx: Ctx, id: u64, path: u32) {
 
 /// Marks a segment entered or left, firing the event the first time.
 priv fn cross<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32, segment: u64, event: Event) {
-    let slot = path_slot(ctx.chars[id], path)
+    let slot = ctx.chars[id].path_slot(path)
     let point = ctx.chars[id].paths[slot].waypoints[segment]
     if event is .SegmentEntered {
         if point.entered { return }
@@ -256,7 +256,7 @@ priv fn cross<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32, segment:
 
 /// `Path.step`: one tick along the path. Returns where the character is now.
 priv fn step_path<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32) -> Coord {
-    let slot = path_slot(ctx.chars[id], path)
+    let slot = ctx.chars[id].path_slot(path)
     let count = ctx.chars[id].paths[slot].waypoints.len()
     let max_steps = ctx.chars[id].paths[slot].max_steps
     let total = ctx.chars[id].paths[slot].total_distance
@@ -271,7 +271,7 @@ priv fn step_path<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32) -> C
 
     let segment: u64 = 0
     loop {
-        slot = path_slot(ctx.chars[id], path)
+        slot = ctx.chars[id].path_slot(path)
         count = ctx.chars[id].paths[slot].waypoints.len()
         if segment >= count {
             // Eased past the end: travel on beyond the last waypoint.
@@ -287,7 +287,7 @@ priv fn step_path<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32) -> C
         segment += 1
     }
 
-    slot = path_slot(ctx.chars[id], path)
+    slot = ctx.chars[id].path_slot(path)
     let end = ctx.chars[id].paths[slot].waypoints[segment]
     let start = if segment == 0 { ctx.chars[id].paths[slot].origin } else { ctx.chars[id].paths[slot].waypoints[segment - 1].coord }
     let t = if end.distance == 0.0 { 0.0 } else { remaining / end.distance }
@@ -304,13 +304,13 @@ pub fn Ctx.move_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64) {
 
     // Segment events may have switched paths. (With no path left the original crashes too.)
     let path = ctx.chars[id].active_path
-    let slot = path_slot(ctx.chars[id], path)
+    let slot = ctx.chars[id].path_slot(path)
     if ctx.chars[id].paths[slot].current_step != ctx.chars[id].paths[slot].max_steps { return }
     let hold = ctx.chars[id].paths[slot].hold
     let left = ctx.chars[id].paths[slot].hold_remaining
     if hold != 0 && left == hold {
         fire(mut ctx, mut hooks, id, .PathHolding, Caller { id: path })
-        slot = path_slot(ctx.chars[id], path)
+        slot = ctx.chars[id].path_slot(path)
         ctx.chars[id].paths[slot].hold_remaining -= 1
         return
     }
@@ -335,7 +335,7 @@ pub fn Ctx.move_one(mut ctx: Ctx, id: u64) {
 
 /// `activate_scene`: shows the scene's next frame. Does **not** rewind a partly played scene.
 pub fn Ctx.activate_scene_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, scene: u32) {
-    let slot = scene_slot(ctx.chars[id], scene)
+    let slot = ctx.chars[id].scene_slot(scene)
     let head = ctx.chars[id].scenes[slot].head
     ctx.chars[id].visual = ctx.chars[id].scenes[slot].frames[head].visual
     ctx.chars[id].active_scene = scene
@@ -355,7 +355,7 @@ priv fn synced_visual(mut c: Character, slot: u64) -> saver.frame.Cell {
         c.scenes[slot].head = last + 1
         return c.scenes[slot].frames[last].visual
     }
-    let p = path_slot(c, c.active_path)
+    let p = c.path_slot(c.active_path)
     let ratio = if c.scenes[slot].sync is .Step {
         max_of(c.paths[p].current_step, 1).to_f64() / max_of(c.paths[p].max_steps, 1).to_f64()
     } else {
@@ -387,7 +387,7 @@ priv fn eased_visual(mut s: Scene, ease: Easing) -> saver.frame.Cell {
 pub fn Ctx.animate_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64) {
     let scene = ctx.chars[id].active_scene
     if scene == AUTO { return }
-    let slot = scene_slot(ctx.chars[id], scene)
+    let slot = ctx.chars[id].scene_slot(scene)
     if ctx.chars[id].scenes[slot].is_spent() { return }
     let synced = !(ctx.chars[id].scenes[slot].sync is .Off)
     let ease = ctx.chars[id].scenes[slot].ease

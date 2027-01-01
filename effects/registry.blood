@@ -99,7 +99,7 @@ pub fn is_ported(index: u64) -> bool {
 }
 
 /// Room for one effect of every kind, of which `current` is running. (Blood has no trait objects,
-/// and a `match` cannot change an enum's payload in place.) Idle effects hold no heap memory.
+/// and a `match` cannot change an enum's payload in place.) Idle effects hold next to no memory.
 pub struct Stage {
     pub current: u64
     priv beams: Beams

@@ -98,12 +98,12 @@ test "spanning trees cover the text box" {
     let simple = PrimsSimple.new(mut ctx, true)
     while !simple.complete { simple.step(mut ctx) }
     check_tree(ctx, simple.order)
-    let flood = BreadthFirst.new(mut ctx, simple.order[0], true)
+    let flood = BreadthFirst.new(ctx, simple.order[0])
     while !flood.complete { flood.step(ctx) }
     assert flood.order.len() == simple.order.len() - 1
 
     let other = query_world()?
-    let weighted = PrimsWeighted.new(mut other, NO_CHARACTER, true)
+    let weighted = PrimsWeighted.new(mut other, true)
     while !weighted.complete { weighted.step(mut other) }
     check_tree(other, weighted.order)
 

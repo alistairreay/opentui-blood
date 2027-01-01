@@ -1,16 +1,109 @@
-/// burn: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/burn.rs`)
+/// burn: fire spreads over grey text along a random spanning tree and leaves it coloured, with a
+/// wisp of smoke from about half the characters. (`effects/burn.rs`)
 namespace saver.effects
 
-pub const Burn.PORTED: bool = false
+const BURN_COLOURS: [u32; 5] = [0x1ffffff, 0x1fff75d, 0x1fe650d, 0x18A003C, 0x1510100]
 
-@derive(Copy)
+const BURN_SYMBOLS: [u32; 9] = ['\'', '.', '▖', '▙', '█', '▜', '▀', '▝', '.']
+
+const BURN_START: u32 = 0x1837373
+
+const BURN: u32 = 1000
+
+const SMOKE_RISE: u32 = 1001
+
+/// Callbacks: a character finished burning; a smoke particle finished.
+const EMIT_SMOKE: u32 = 0
+
+const RECLAIM_SMOKE: u32 = 1
+
+pub const Burn.PORTED: bool = true
+
 pub struct Burn {
-    placeholder: Placeholder = .{}
+    /// The characters in the order the fire reaches them, and how many it has reached.
+    order: Vec<u64>
+    lit: u64 = 0
+    smoke: saver.engine.ParticlePool
+    smoke_colours: Vec<u32>
+    /// Numbers the emissions, so that each registration differs.
+    emissions: i64 = 0
 }
 
-pub fn Burn.new() -> Burn { Burn {} }
+pub fn Burn.new() -> Burn {
+    Burn { order: [], smoke: saver.engine.ParticlePool.new(['.', ',', '\'', '`', '#', '*'], .Some(2000)), smoke_colours: [] }
+}
 
-pub fn Burn.build(mut x: Burn, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// Gives a new smoke particle its scene and layer.
+priv fn prepare_smoke(mut ctx: saver.engine.Ctx, id: u64, colours: [u32]) {
+    let symbol = ctx.chars[id].symbol
+    ctx.chars[id].new_scene(id: SMOKE_RISE)
+    for colour in colours { ctx.chars[id].add_frame(SMOKE_RISE, symbol, 10, colour) }
+    ctx.chars[id].layer = 2
+}
 
-pub fn Burn.next_frame(mut x: Burn, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Burn.build(mut b: Burn, mut ctx: saver.engine.Ctx) {
+    let tree = saver.engine.PrimsSimple.new(mut ctx, true)
+    b.smoke_colours = saver.engine.gradient([0x1504F4F, 0x1C7C7C7], [9])
+    for _ in 0..2000 {
+        let id = b.smoke.preallocate(mut ctx)
+        prepare_smoke(mut ctx, id, b.smoke_colours)
+    }
+    let finals = over_text(ctx, saver.engine.gradient([0x100c3ff, 0x1ffff1c], [12]), .Vertical)
+    let fire = saver.engine.gradient(BURN_COLOURS, [10])
+    while !tree.complete { tree.step(mut ctx) }
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        ctx.set_visible(id, true)
+        ctx.chars[id].set_appearance(symbol, BURN_START)
+        ctx.chars[id].new_scene(id: BURN)
+        ctx.chars[id].apply_gradient(BURN, BURN_SYMBOLS, 4, fire)
+        let cooling = ctx.chars[id].new_scene()
+        for colour in saver.engine.gradient([fire[fire.len() - 1], finals.at(ctx.chars[id].home)], [8]) {
+            ctx.chars[id].add_frame(cooling, symbol, 4, colour)
+        }
+        ctx.chars[id].on(.SceneComplete, BURN, .ActivateScene(cooling))
+        ctx.chars[id].on(.SceneComplete, BURN, .Call(.{ id: EMIT_SMOKE }))
+    }
+    b.order = tree.order.clone()
+}
+
+/// Half the time, sends a particle from `origin` to a point above the canvas.
+priv fn Burn.emit_smoke(mut b: Burn, mut ctx: saver.engine.Ctx, origin: saver.engine.Coord) {
+    if ctx.rng.random() > 0.5 { return }
+    b.emissions += 1
+    let .Some(particle) = b.smoke.emit(mut ctx, origin) else { return }
+    let id = particle.id
+    if particle.fresh { prepare_smoke(mut ctx, id, b.smoke_colours) }
+    ctx.chars[id].reset_scene(SMOKE_RISE)
+    let path = ctx.chars[id].new_path(speed: 0.5)
+    let column = ctx.rng.randint(origin.column - 4, origin.column + 4)
+    ctx.chars[id].path_to(path, at(column, ctx.canvas.top + 1))
+    ctx.activate_path_with(mut b, id, path)
+    ctx.activate_scene_with(mut b, id, SMOKE_RISE)
+    ctx.chars[id].on(.SceneComplete, SMOKE_RISE, .Call(.{ id: RECLAIM_SMOKE, arg: b.emissions }))
+}
+
+impl saver.engine.Hooks for Burn {
+    fn on_callback(mut b: Burn, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        match callback.id {
+            EMIT_SMOKE => b.emit_smoke(mut ctx, ctx.chars[character].home),
+            _ => b.smoke.reclaim(mut ctx, character),
+        }
+    }
+}
+
+pub fn Burn.next_frame(mut b: Burn, mut ctx: saver.engine.Ctx) -> bool {
+    if b.lit == b.order.len() && ctx.active.is_empty() { return false }
+    for _ in 0..ctx.rng.randint(2, 4) {
+        if b.lit == b.order.len() { continue }
+        let id = b.order[b.lit]
+        b.lit += 1
+        // Blanks take their turn without burning.
+        if ctx.chars[id].symbol == ' ' { continue }
+        ctx.activate_scene_with(mut b, id, BURN)
+        ctx.active.insert(id)
+    }
+    ctx.update_with(mut b)
+    ctx.frame()
+    true
+}
