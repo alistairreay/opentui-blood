@@ -1,0 +1,181 @@
+namespace opentui
+
+priv fn on_clock(ms: u64) -> Ui {
+    let ui = Ui.new(20, 3)
+    ui.clock = .Some(ms)
+    ui
+}
+
+/// Draws a frame the way `run` does.
+priv fn frame_at(mut ui: Ui, ms: u64) {
+    ui.clock = .Some(ms)
+    let delta = ui.begin_frame()
+    ui.render()
+    ui.finish_frame(delta)
+    ui.frame_sent()
+}
+
+priv fn note_tick(mut ui: Ui, t: AnimationTick) { ui.set_title_note("${t.context}:${t.ticks}:${t.delta_ms.to_u64()}") }
+
+/// Somewhere for a callback to write: the dump, which nothing else uses here.
+priv fn Ui.set_title_note(mut ui: Ui, text: str) { ui.term.dump.push("$text ") }
+
+priv fn notes(mut ui: Ui) -> str { std.mem.replace(mut ui.term.dump, "") }
+
+test "frames come no faster than max_fps, and only for changes" {
+    let ui = on_clock(0)
+    let text = ui.text(ui.root(), .{ content: "a" })
+    assert ui.next_frame_ms() is .Some(_)
+    frame_at(mut ui, 100)
+    assert ui.next_frame_ms() is .None && ui.is_idle()
+    ui.set_text(text, "b")
+    assert ui.next_frame_ms() is .Some(ms) && ms > 116.6 && ms < 116.7
+    ui.set_max_fps(10.0)
+    assert ui.next_frame_ms() is .Some(later) && later == 200.0 && !ui.is_idle() && ui.scheduler_state().has_scheduled_render
+}
+
+test "the loop runs while started or live" {
+    let ui = on_clock(0)
+    frame_at(mut ui, 0)
+    assert ui.control_state() == .Idle && !ui.is_running()
+    ui.request_live()
+    ui.request_live()
+    ui.drop_live()
+    assert ui.control_state() == .AutoStarted && ui.next_frame_ms() is .Some(ms) && ms > 33.3 && ms < 33.4
+    ui.pause()
+    assert ui.control_state() == .ExplicitPaused && ui.next_frame_ms() is .None
+    ui.auto()
+    ui.drop_live()
+    ui.drop_live()
+    assert ui.control_state() == .Idle && ui.live_count() == 0
+    ui.start()
+    ui.set_target_fps(10.0)
+    assert ui.control_state() == .ExplicitStarted && ui.next_frame_ms() is .Some(at) && at == 100.0
+    ui.stop()
+    assert ui.control_state() == .ExplicitStopped && !ui.is_running()
+}
+
+test "a live node counts while it shows" {
+    let ui = on_clock(0)
+    let box = ui.box(ui.root(), .{})
+    let inner = ui.box(box, .{})
+    ui.set_live(inner, true)
+    ui.set_live(inner, true)
+    assert ui.is_live(inner) && ui.live_count() == 1 && ui.is_running()
+    ui.set_visible(box, false)
+    assert ui.live_count() == 0
+    ui.set_visible(box, true)
+    ui.remove(box)
+    assert ui.live_count() == 0 && !ui.is_live(inner)
+}
+
+test "ticks of one rate run together, late ones count what they missed" {
+    let ui = on_clock(0)
+    frame_at(mut ui, 0)
+    assert ui.on_animation_tick(0.0, note_tick) == 0 && ui.on_animation_tick(10.0, note_tick, 1, .Some(100.0)) == 0
+    let a = ui.on_animation_tick(10.0, note_tick, 1)
+    ui.clock = .Some(30)
+    let _ = ui.on_animation_tick(10.0, note_tick, 2)
+    assert ui.next_frame_ms() is .Some(ms) && ms == 100.0
+    frame_at(mut ui, 40)
+    assert notes(mut ui) == ""
+    frame_at(mut ui, 100)
+    assert notes(mut ui) == "1:1:100 2:1:70 "
+    frame_at(mut ui, 110)
+    assert notes(mut ui) == ""
+    frame_at(mut ui, 400)
+    assert notes(mut ui) == "1:3:300 2:3:300 "
+    ui.remove_animation_tick(a)
+    frame_at(mut ui, 500)
+    assert notes(mut ui) == "2:1:100 "
+}
+
+test "a slow tick waits for the frame of a fast one" {
+    let ui = on_clock(0)
+    frame_at(mut ui, 0)
+    let _ = ui.on_animation_tick(10.0, note_tick, 1)
+    let _ = ui.on_animation_tick(4.0, note_tick, 2)
+    for at in [100u64, 200] { frame_at(mut ui, at) }
+    // 250 ms is within half an interval of 200.
+    assert notes(mut ui) == "1:1:100 1:1:100 2:1:200 "
+}
+
+test "a node's ticks stop while it is hidden and end with it" {
+    let ui = on_clock(0)
+    frame_at(mut ui, 0)
+    let box = ui.box(ui.root(), .{})
+    ui.set_animation_fps(box, 10.0, note_tick, 7)
+    assert ui.animation_fps(box) == 10.0
+    frame_at(mut ui, 100)
+    ui.set_visible(box, false)
+    frame_at(mut ui, 200)
+    assert ui.next_frame_ms() is .None && notes(mut ui) == "7:1:100 "
+    ui.set_visible(box, true)
+    frame_at(mut ui, 1000)
+    frame_at(mut ui, 1100)
+    assert notes(mut ui) == "7:1:100 "
+    ui.set_animation_fps(box, 0.0, note_tick)
+    assert ui.animation_fps(box) == 0.0
+    ui.set_animation_fps(box, 10.0, note_tick, 7)
+    ui.remove(box)
+    frame_at(mut ui, 2000)
+    assert ui.sched.tickers.len() == 0
+}
+
+priv fn again(mut ui: Ui, delta: f64, context: u64) {
+    ui.set_title_note("$context@${delta.to_u64()}")
+    if context < 3 { let _ = ui.request_animation_frame(again, context + 1) }
+}
+
+test "animation frames run once each, and one asked for in a frame waits for the next" {
+    let ui = on_clock(0)
+    frame_at(mut ui, 0)
+    let gone = ui.request_animation_frame(again, 9)
+    let _ = ui.request_animation_frame(again, 2)
+    ui.cancel_animation_frame(gone)
+    assert ui.is_running()
+    frame_at(mut ui, 33)
+    assert notes(mut ui) == "2@33 " && ui.is_running()
+    frame_at(mut ui, 66)
+    assert notes(mut ui) == "3@33 " && !ui.is_running()
+}
+
+test "frame callbacks run with every frame and ask for none" {
+    let ui = on_clock(0)
+    let id = ui.add_frame_callback(again, 5)
+    frame_at(mut ui, 10)
+    assert ui.has_frame_callback(id) && ui.next_frame_ms() is .None && notes(mut ui) == "5@0 "
+    ui.remove_frame_callback(id)
+    frame_at(mut ui, 20)
+    assert notes(mut ui) == "" && !ui.has_frame_callback(id)
+}
+
+priv fn stamp(mut b: Buffer, delta: f64, context: u64) {
+    let _ = b.draw_text(context.to_i64().to_i32(), 0, "$context", WHITE, TRANSPARENT, 0)
+}
+
+test "post-processing draws in order over the frame, and leaves no trace when it goes" {
+    let ui = on_clock(0)
+    let _ = ui.text(ui.root(), .{ content: "abcd" })
+    let first = ui.add_post_process(stamp, 1)
+    let _ = ui.add_post_process(stamp, 3)
+    frame_at(mut ui, 0)
+    assert ui.buffer.char_frame().starts_with("a1c3") && ui.next_frame_ms() is .None
+    ui.remove_post_process(first)
+    frame_at(mut ui, 50)
+    assert ui.buffer.char_frame().starts_with("abc3")
+    ui.clear_post_processes()
+    frame_at(mut ui, 100)
+    assert ui.buffer.char_frame().starts_with("abcd")
+}
+
+test "idle is told once" {
+    let ui = on_clock(0)
+    ui.notify_idle()
+    ui.tell_idle()
+    assert ui.take_events().len() == 0
+    frame_at(mut ui, 0)
+    ui.tell_idle()
+    ui.tell_idle()
+    assert ui.take_events().len() == 1
+}

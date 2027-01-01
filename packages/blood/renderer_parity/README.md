@@ -15,6 +15,14 @@ python3 renderer_parity/footer.py /tmp/parity/bin <that folder>
 One difference is meant: when the shell's prompt is on the terminal's last row, the original draws the footer over the line
 above it, and that line is lost. This port scrolls it up first.
 
+**The run loop** (`loop.blood`, `loop.py`): an app in a pseudo-terminal that counts frames and wake-ups (none while nothing
+happens), and goes through frame rates, modes, late answers, sizes, signals, the `OTUI_` variables, pipes in place of a
+terminal and a terminal that stops reading. It has no counterpart to compare with.
+
+```bash
+python3 renderer_parity/loop.py /tmp/parity/bin
+```
+
 **Extmarks** (`extmarks.blood`, `extmarks.ts`): random edits, moves, undo and redo in a textarea with marks.
 
 ```bash

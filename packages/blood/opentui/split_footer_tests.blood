@@ -79,3 +79,54 @@ test "the footer keeps its place when it shrinks and scrolls rows away when it g
     ui.set_footer_height(2)
     assert above(mut ui).contains("\x1b[7;1H\x1b[2K") && ui.split.offset == 4
 }
+
+test "a snapshot of a fixed size" {
+    let ui = footer(20, 10, 2)
+    assert ui.write_to_scrollback(.{ width: 8, height: 3 }) { mut own, root => { let _ = own.text(root, .{ content: "one\ntwo" }) } }
+    let rows = ui.split.queue[0].rows
+    assert rows.width == 8 && rows.height == 3 && rows.char_frame().contains("two")
+}
+
+test "settling waits for what loads, and gives up" {
+    let ui = footer(20, 10, 2)
+    let s = ui.scrollback_surface()
+    let text = s.ui.text(s.root, .{ content: "loading" })
+    let turns: u32 = 0
+    provide { MediaSys } {
+        assert s.settle(ui, 1000) { mut own =>
+            turns += 1
+            if turns == 3 { own.set_text(text, "two\nrows") }
+            turns < 3
+        }
+        assert s.height == 2 && !s.settle(ui, 10) { _ => true }
+    }
+}
+
+test "a picture is drawn from its corner once its rows are there" {
+    let ui = footer(20, 10, 2)
+    assert ui.write_to_scrollback(.{ height: 3 }) { _, _ => {} }
+    ui.attach_picture(RowPicture { cells: Rect { x: 4, y: 0, w: 5, h: 2 }, sequence: "<picture>" })
+    assert above(mut ui).contains("\x1b7\x1b[1A\r\x1b[4C<picture>\x1b8\r\n")
+}
+
+test "what the app writes at a place moves down with the footer" {
+    assert lower("\x1b[3;5Ha\x1b[Hb\x1b[2Jc\x1b[12H", 10) == "\x1b[13;5Ha\x1b[11Hb\x1b[2Jc\x1b[22H"
+    assert lower("x\x1b[1", 4) == "x\x1b[1" && lower("\x1b[3;5H", 0) == "\x1b[3;5H"
+}
+
+test "the app hears that its pictures moved" {
+    let ui = footer(20, 10, 2)
+    ui.note_graphics(true)
+    let _ = ui.print("a\n")
+    let _ = above(mut ui)
+    ui.tell_moved()
+    let seen = ui.take_events()
+    assert ui.graphics_moves() == 1 && seen.len() == 1 && seen[0] is .Graphics
+}
+
+test "captured output and passing it through" {
+    let ui = footer(20, 10, 2)
+    assert ui.external_output_mode() == .CaptureStdout
+    ui.set_external_output_mode(.Passthrough)
+    assert ui.external_output_mode() == .Passthrough && ui.print("still\n")
+}

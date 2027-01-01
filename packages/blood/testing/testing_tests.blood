@@ -185,3 +185,25 @@ test "capabilities and highlights are what the test says" {
     let spans = highlighted_spans("let x", result.highlights, [("keyword", "#ff0000")])
     assert spans.len() == 2 && spans[0].fg == "#ff0000" && spans[1].text == " x"
 }
+
+priv fn write_time(mut ui: opentui.Ui, t: opentui.AnimationTick) { if t.node is .Some(id) { ui.set_text(id, "at ${t.time_ms.to_u64()}") } }
+
+priv fn quiet(mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action { .Continue }
+
+test "animation ticks and a running loop go by the test's clock" {
+    let t = TestRenderer.new(.{ width: 10, height: 1 })
+    let text = t.ui.text(t.ui.root(), .{ content: "-" })
+    t.render(quiet)
+    t.advance(1000, quiet)
+    assert t.frame_count() == 1
+    t.ui.set_animation_fps(text, 10.0, write_time)
+    t.advance(1000, quiet)
+    assert t.char_frame().starts_with("at 2000") && t.frame_count() == 11
+    t.ui.set_animation_fps(text, 0.0, write_time)
+    t.ui.request_live()
+    t.advance(1000, quiet)
+    assert t.frame_count() >= 39 && t.frame_count() <= 42
+    t.ui.drop_live()
+    t.advance(1000, quiet)
+    assert t.frame_count() <= 42
+}

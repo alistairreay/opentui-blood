@@ -1,0 +1,63 @@
+namespace opentui.images
+
+/// An app in a footer of 4 rows under 16, with cells of 10 by 20 pixels.
+priv fn footer_ui(graphics: bool) -> opentui.Ui {
+    let ui = opentui.Ui.new(40, 4)
+    ui.split.mode = .SplitFooter
+    ui.split.footer = 4
+    ui.split.cols = 40
+    ui.split.rows = 20
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    caps.kitty_graphics = graphics
+    ui.caps = .Some(caps)
+    ui.pixel_width = 400
+    ui.pixel_height = 80
+    ui
+}
+
+priv fn plain_picture() -> Picture fails { PictureError } { Picture.from_rgba(Vec.filled(40 * 40 * 4, 200), 40, 40)? }
+
+priv fn send_up(mut ui: opentui.Ui, rows: f64, to: u32) -> bool fails { PictureError } {
+    let s = ui.scrollback_surface()
+    let images = Images.new()
+    let node = images.image(mut s.ui, s.root, .{ fit: .Fill, layout: .{ width: .Cells(10.0), height: .Cells(rows) } })
+    images.set_picture(node, plain_picture()?)
+    images.commit_rows(mut s, mut ui, 0, to)
+}
+
+test "a picture goes to the scrollback as the terminal's own, under an id of its own" {
+    let ui = footer_ui(true)
+    assert send_up(mut ui, 5.0, 5)? && send_up(mut ui, 5.0, 5)?
+    assert ui.split.queue.len() == 2 && ui.split.queue[0].pictures.len() == 1
+    let first = ui.split.queue[0].pictures[0]
+    assert first.cells == opentui.Rect { x: 0, y: 0, w: 10, h: 5 }
+    assert first.sequence.contains("a=t,") && first.sequence.contains("a=p,i=${HISTORY_ID_BASE + 1},p=1,c=10,r=5") && !first.sequence.contains("H\u{1b}_Ga=p")
+    assert ui.split.queue[1].pictures[0].sequence.contains("i=${HISTORY_ID_BASE + 2},")
+}
+
+test "it goes as blocks where the terminal has no pictures, or only part of it goes" {
+    let plain = footer_ui(false)
+    assert send_up(mut plain, 5.0, 5)? && plain.split.queue[0].pictures.len() == 0
+    let cell = plain.split.queue[0].rows.get(3, 2)
+    assert cell.bg.r > 100 || cell.fg.r > 100
+    let part = footer_ui(true)
+    assert send_up(mut part, 5.0, 3)? && part.split.queue[0].pictures.len() == 0 && part.split.queue[0].rows.height == 3
+    // Higher than the 16 rows above the footer.
+    let tall = footer_ui(true)
+    assert send_up(mut tall, 17.0, 17)? && tall.split.queue[0].pictures.len() == 0
+}
+
+test "pictures in a footer are put in place again when it has moved" {
+    let ui = footer_ui(true)
+    let images = Images.new()
+    let node = images.image(mut ui, ui.root(), .{ fit: .Fill, layout: .{ width: .Cells(10.0), height: .Cells(4.0) } })
+    images.set_picture(node, plain_picture()?)
+    images.sync(mut ui)
+    assert ui.take_raw().contains("a=p,")
+    images.sync(mut ui)
+    assert ui.take_raw() == ""
+    ui.split.moves += 1
+    images.sync(mut ui)
+    let raw = ui.take_raw()
+    assert raw.contains("a=p,") && !raw.contains("a=t,")
+}

@@ -31,6 +31,13 @@ let _ = opentui.run(mut ui, .{}) { mut ui, ev =>
 
 `blood run gallery.main -- photo.png` is an example.
 
+## Above a split footer
+
+`Images.commit_rows` sends the rows of a `Ui.scrollback_surface` to the scrollback with the pictures in them, which then
+scroll away with the text. They go as the terminal's own, whole and in the escape codes, or as blocks where only part of one
+is sent, it is higher than the rows above the footer, or something lies over it. Pictures in the footer itself follow it when
+it moves, as long as `sync` runs on `Event.Graphics` too. `blood run footer_pictures.main` shows both.
+
 ## Loading without waiting
 
 `Images.set_source` takes a path, bytes, or an `http:`, `https:`, `file:` or `data:` URL. The picture before stays until the new

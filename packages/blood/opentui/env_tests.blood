@@ -1,0 +1,48 @@
+namespace opentui
+
+priv fn env_of(pairs: Vec<(str, str)>) -> std.sys.EnvMap { try { std.sys.EnvMap.from(pairs)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() } }
+
+test "variables read as what they are registered as" {
+    let r = EnvRegistry.new()
+    r.register(EnvVar { name: "APP_KEY", description: "A key." })?
+    r.register(EnvVar { name: "APP_KEY", description: "The same key." })?
+    r.register(EnvVar { name: "APP_HINT", description: "", required: false })?
+    r.register(EnvVar { name: "APP_PORT", description: "", kind: .Number, required: false })?
+    let clash = try {
+        r.register(EnvVar { name: "APP_KEY", description: "", kind: .Flag })?
+        false
+    } catch { EnvError.Conflict { .. } => true, _ => false }
+    assert clash
+}
+
+test "what is set, missing and wrong" {
+    let r = EnvRegistry.new()
+    r.register(EnvVar { name: "APP_KEY", description: "A key." })?
+    r.register(EnvVar { name: "APP_HINT", description: "", required: false })?
+    r.register(EnvVar { name: "APP_PORT", description: "", kind: .Number, required: false })?
+    assert r.has("OTUI_SHOW_STATS") && !r.has("NOPE")
+    provide { std.sys.Env.Fixed(env_of([("OTUI_SHOW_STATS", "Yes"), ("APP_PORT", "80x")])) } {
+        assert r.get("OTUI_SHOW_STATS")? == Option<EnvValue>.Some(EnvValue.Flag { value: true })
+        assert r.get("OTUI_PALETTE_IDLE_TIMEOUT_MS")? == Option<EnvValue>.Some(EnvValue.Number { value: 300.0 })
+        assert r.get("APP_HINT")? is .None
+        let what: Vec<str> = []
+        for name in ["APP_KEY", "APP_PORT", "NOPE"] {
+            what.push(try {
+                let _ = r.get(name)?
+                "fine"
+            } catch { EnvError.Missing { .. } => "missing", EnvError.NotNumber { .. } => "not a number", EnvError.Unregistered { .. } => "unknown", EnvError.Conflict { .. } => "conflict" })
+        }
+        assert what == ["missing", "not a number", "unknown"]
+    }
+    assert r.markdown().contains("## APP_KEY\n\nA key.\n\n**Type:** `string`  \n**Default:** *Required*") && r.colored().contains("Required")
+}
+
+test "an app's folders" {
+    provide { std.sys.Env.Fixed(env_of([("HOME", "/home/me"), ("XDG_DATA_HOME", "/data"), ("PWD", "/work")])) } {
+        let p = data_paths("notes", "blood") ?? DataPaths { global_config_path: "", global_config_file: "", local_config_file: "", global_data_path: "" }
+        assert p.global_config_path == "/home/me/.config/notes" && p.global_config_file == "/home/me/.config/notes/init.blood"
+        assert p.local_config_file == "/work/.notes.blood" && p.global_data_path == "/data/notes"
+        assert data_paths("a/b") is .None
+    }
+    assert is_valid_directory_name("notes") && !is_valid_directory_name("COM1") && !is_valid_directory_name("a.") && !is_valid_directory_name(" ")
+}

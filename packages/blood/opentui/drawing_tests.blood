@@ -149,3 +149,14 @@ test "the terminal is sent palette entries and its own colours" {
     let out = std.text.from_utf8_lossy(screen.out.view_of()[0..n])
     assert out.contains("38;5;196;49m") && out.contains("39;48;5;4m")
 }
+
+test "a frame buffer without respect_alpha puts its see-through cells in place of what is under it" {
+    for blends in [true, false] {
+        let ui = Ui.new(6, 1)
+        ui.background = rgb(16, 32, 48)
+        let node = ui.frame_buffer(ui.root(), .{ width: 2, height: 1, respect_alpha: blends })
+        ui.draw(node) { mut b => b.set_raw(0, 0, Cell { ch: 'x', fg: WHITE, bg: TRANSPARENT }) }
+        ui.render()
+        assert ui.buffer.get(0, 0).ch == 'x' && (ui.buffer.get(0, 0).bg.a == 255) == blends
+    }
+}

@@ -1,0 +1,98 @@
+namespace opentui
+
+test "the Kitty keyboard's flags, and changes that are due" {
+    assert KittyKeyboard {}.flags() == 5 && every_key() is .Some(k) && k.flags() == 31
+    let ui = Ui.new(10, 2)
+    ui.set_kitty_keyboard(.Some(KittyKeyboard { events: true }))
+    ui.term.kitty_due = false
+    ui.set_kitty_keyboard(.Some(KittyKeyboard { events: true }))
+    assert !ui.term.kitty_due && ui.kitty_keyboard_flags() == 7
+    ui.set_kitty_keyboard(.None)
+    assert ui.term.kitty_due && !ui.uses_kitty_keyboard()
+}
+
+test "the mouse off, without movement, and with it" {
+    let ui = Ui.new(10, 2)
+    ui.term.mouse = true
+    ui.term.mouse_due = false
+    ui.set_use_mouse(true)
+    assert !ui.term.mouse_due
+    ui.set_mouse_movement(!ui.mouse_movement())
+    assert ui.term.mouse_due
+    assert mouse_mode(true, true).contains("?1003h") && mouse_mode(true, false).contains("?1003l\x1b[?1000h\x1b[?1002h") && mouse_mode(false, true) == "\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+}
+
+test "synchronized output follows the setting, then the terminal" {
+    let ui = Ui.new(10, 2)
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    assert ui.wraps_frames(caps, true) && !ui.wraps_frames(caps, false)
+    ui.set_synchronized_output(.Always)
+    assert ui.wraps_frames(caps, false)
+    ui.set_synchronized_output(.Never)
+    assert !ui.wraps_frames(caps, true)
+}
+
+test "the terminal's own background is set and given back" {
+    let ui = Ui.new(10, 2)
+    ui.set_terminal_background("#0a141e")
+    assert ui.take_raw().contains("\x1b]11;rgb:0a/14/1e\x07")
+    ui.set_terminal_background("")
+    assert ui.take_raw().contains("\x1b]111\x07")
+    ui.set_terminal_background("")
+    assert !ui.take_raw().contains("\x1b]111")
+}
+
+test "questions to the terminal end by time" {
+    let ui = Ui.new(10, 2)
+    ui.wait_for_theme_mode(50)
+    ui.detect_osc_support(20)
+    assert ui.take_raw().contains("\x1b]4;0;?")
+    let due = ui.answers_due()
+    ui.expire_answers(due - 1)
+    assert ui.take_events().len() == 0
+    ui.expire_answers(due)
+    let early = ui.take_events()
+    assert early.len() == 1 && early[0] is .OscSupport(false)
+    ui.expire_answers(ui.answers_due())
+    let late = ui.take_events()
+    assert late.len() == 1 && late[0] is .ThemeKnown(.None) && ui.answers_due() == 0
+}
+
+test "a resume command needs a token, and is sent once it is due" {
+    let ui = Ui.new(10, 2)
+    assert !ui.report_program_resume(["app"], "/") && !ui.clear_program_resume()
+    ui.set_program_resume_token("secret")
+    assert ui.report_program_resume(["app", "-c"], "/home") && !ui.report_program_resume([], "/")
+    ui.send_resume(42, 1000)
+    assert ui.take_raw().contains("\x1b]7577;pid=42:time=1000:")
+    ui.send_resume(42, 1001)
+    assert !ui.take_raw().contains("7577")
+    assert ui.clear_program_resume()
+    ui.send_resume(42, 1002)
+    assert ui.take_raw().contains("7577")
+}
+
+test "a palette without answers has the standard colours, and a signature tells palettes apart" {
+    let plain = normalize_palette(.None)
+    assert plain.palette.len() == 256 && plain.default_foreground == WHITE && plain.default_background == BLACK
+    let colors = TerminalColors {}
+    assert palette_signature(.Some(colors.clone())) == palette_signature(.None)
+    colors.default_background = .Some(rgb(1, 2, 3))
+    assert palette_signature(.Some(colors)) != palette_signature(.None)
+}
+
+test "errors reach the handler" {
+    let ui = Ui.new(10, 2)
+    ui.report_error("no", .Render)
+    ui.report_error("nor this")
+    let seen = ui.take_events()
+    assert seen.len() == 2 && seen[0] is .RenderError { .. } && seen[1] is .HandlerError { .. }
+}
+
+test "raw input is kept while asked to" {
+    let ui = Ui.new(10, 2)
+    ui.keep_debug_inputs(true)
+    ui.note_input("\x1b[A")
+    let kept = ui.debug_inputs()
+    assert kept.len() == 1 && kept[0].sequence == "\x1b[A" && kept[0].timestamp.contains("T")
+}

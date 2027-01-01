@@ -43,6 +43,9 @@ What the program, a library or a child process writes to standard output or stan
 landing on the screen, unless `OTUI_USE_CONSOLE` is off. `claim` gives it as it was written. Output while `Ui.suspend`
 holds goes to the terminal.
 
+`out.set_mode(mut log, .Disabled)` lets output go to the terminal again and keeps the console hidden, until `.Overlay`. With
+`OTUI_DUMP_CAPTURES` on, `run` prints the log when the app ends.
+
 - `dbg(value)` writes to standard error, so in a `--dev` build its line comes with its file and line, which debug mode
   (`start_in_debug_mode`) shows.
 - A crash writes its report to standard error too, where a dead program cannot show it: `Outputs.open(.{ stderr: false })`

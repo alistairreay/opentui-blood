@@ -37,6 +37,7 @@ blood run shell.main      # two shells side by side, in embedded terminals
 blood run review.main     # a text field with line numbers, and a diff that follows it
 blood run selecting.main  # select and copy text, with a console overlay
 blood run footer.main     # a prompt at the bottom, with its answers in the terminal's scrollback
+blood run footer_pictures.main -- picture.png  # a live picture in such a footer, and pictures in the scrollback
 blood run plugins_demo.main  # a status bar that plugins fill
 blood build notes_plugin --emit cdylib -o notes.so
 blood run plugin_host.main -- notes.so   # loads, reloads and unloads that plugin while it runs
@@ -106,8 +107,20 @@ Package {
   as Blood functions or WGSL. `physics2d/`: rigid bodies, for its physics explosions. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - [`ssh/`](ssh/README.md): a server that gives each SSH client its own `Ui`, like `@opentui/ssh`, with middleware.
+- Frames: `run` draws when something changed, at most `max_fps` (60) times a second, and sleeps in between. It runs at
+  `target_fps` (30) after `Ui.start` and while something is live (`request_live`, `set_live` on a node,
+  `request_animation_frame`). `on_animation_tick` and `set_animation_fps` tick at a rate of their own on one clock, so equal
+  rates share frames. `add_frame_callback` and `add_post_process` run with each frame, in order.
+- `Ui.buffer` and `Ui.draw` take OpenTUI's drawing calls (`opentui/drawing.blood`): boxes, grids, part of another buffer, text
+  cut with an ellipsis or partly selected, shades and pixels as characters, direct access to the cells.
+- Colours of the terminal's own: `Rgba.from_index(4)`, `Rgba.default_foreground()`, or `ansi(4)` and `default-background` where
+  a colour is a text.
 - The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
-  (`Ui.theme_mode`), palette (`Ui.request_palette`), window focus, and `Ui.suspend` to lend the terminal to another program.
+  (`Ui.theme_mode`), palette (`Ui.request_palette`), window focus, and `Ui.suspend` to lend the terminal to another program. While the app runs: the mouse
+  (`set_use_mouse`, `set_mouse_movement`), what the Kitty keyboard reports (`set_kitty_keyboard`), synchronized output and the
+  terminal's own background (`set_terminal_background`).
+- A terminal that reads slowly never holds the app up: what it has not taken waits, no new frame is made until then, and keys
+  are handled all the while.
 - `RunOptions.screen_mode`: the alternate screen, the main one, or `.SplitFooter`: the app keeps some rows at the bottom, and
   `Ui.print`, `Ui.write_to_scrollback`, `Ui.scrollback_surface` and captured standard output go above it into the
   terminal's scrollback.
@@ -121,7 +134,7 @@ Package {
   others through Blood's `terminal` package.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; [`bench/`](bench/README.md) times both.
   `core_parity/` compares wrapping and layout over random cases, and runs Yoga's own layout tests.
-  `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
+  `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer, extmarks and drawing.
 
 ## Not ported
 
@@ -130,9 +143,38 @@ Package {
   ([its README](three/README.md) lists them).
 - Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
-- Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
-- Scroll acceleration, `detectLinks`, setting the terminal's own background colour,
-  and images in scrollback.
+- Scroll acceleration and `detectLinks`.
+
+Where `run` differs from `createCliRenderer` on purpose: the Kitty keyboard is asked for everything unless
+`kitty_keyboard` says otherwise, `resize_debounce_ms` is 0 and not 100, and errors in hooks reach `Event.HandlerError` or
+`Event.RenderError` through `Ui.report_error`, as Blood does not build a program with an error that nobody handles.
+
+## Signals, streams and the environment
+
+`run` ends when `RunOptions.stop_fd` can be read, and puts the terminal right. Signals are a use for that; they need the
+`.Process` capability, which the library does without:
+
+```blood
+let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+let fd = if std.sys.Signals.poll_fd(signals) is .Some(f) { f.raw_fd() } else { -1 }
+let status = opentui.run(mut ui, .{ stop_fd: fd }) { mut ui, ev => app.on(mut ui, ev) }
+signals.close()?
+```
+
+`input_fd` and `output_fd` take other descriptors, and with `width` and `height` they need not be a terminal. `remote`,
+`environment` and `forward_env_keys` then say what the other end is like.
+
+These variables count for more than the options. `EnvRegistry.new().markdown()` prints them, and takes an app's own.
+
+| Variable | What it does |
+| --- | --- |
+| `OTUI_USE_ALTERNATE_SCREEN` | the alternate screen, or the main one |
+| `OTUI_OVERRIDE_STDOUT` | whether standard output goes above a split footer |
+| `OTUI_SHOW_STATS` | the debug overlay from the start |
+| `OTUI_DEBUG`, `OTUI_STDIN_LOG` | keep raw input for `Ui.debug_inputs`, or write it to a file |
+| `OTUI_DUMP_CAPTURES` | print the console's log and captured output at the end |
+| `OTUI_STDOUT_THREAD` | off: wait for the terminal at each write |
+| `OTUI_PALETTE_IDLE_TIMEOUT_MS` | how long to wait for an old tmux's colours |
 
 One limit of the compiler shows in apps: a function that takes `ui` and a closure, such as `Keymap.tick`, cannot be given a
 closure that captures a loop's variable, or something you move away later (`UseUninit`). Copy it to a variable outside the

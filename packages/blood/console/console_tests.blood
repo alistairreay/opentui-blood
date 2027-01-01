@@ -141,3 +141,16 @@ test "caught output becomes lines, with std.dbg's place as the caller" {
         assert lines[3].ends_with("[ERROR] [stderr] oops") && lines[4].ends_with("[DEBUG] [app.blood:12] Point { x: 1 }")
     }
 }
+
+test "a disabled console stays hidden and keeps its log" {
+    let ui = opentui.Ui.new(40, 10)
+    let c = opened(mut ui, .{})
+    c.set_mode(.Disabled)
+    assert !c.is_visible() && c.mode() == ConsoleMode.Disabled
+    c.add(.Log, "00:00:00", "quiet")
+    c.toggle()
+    assert !c.is_visible()
+    c.set_mode(.Overlay)
+    c.toggle()
+    assert c.is_visible() && c.logs().contains("quiet")
+}
