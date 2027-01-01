@@ -72,15 +72,15 @@ temporary file, which is here too.
 
 Measured in Kitty 0.32.2 on Linux x64 under Xvfb with software rendering and its repaint and input delays turned down,
 142x44 cells, median of 60 new pictures, from
-`sync` until the terminal answers a question sent after the picture. Software rendering puts a floor of about 28 ms
+`sync` until the terminal answers a question sent after the picture. Software rendering puts a floor of about 27 ms
 under every number.
 
 | Picture | `.Raw` | `.Zlib` | `.File` | `.SharedMemory` |
 | --- | --- | --- | --- | --- |
-| 320x240 | 33 ms | 34 ms | 28 ms | 29 ms |
-| 640x480 | 55 ms | 57 ms | 28 ms | 27 ms |
-| 1280x720 | 95 ms | 121 ms | 31 ms | 30 ms |
-| 1920x1080 | 214 ms | 260 ms | 34 ms | 39 ms |
+| 320x240 | 33 ms | 34 ms | 27 ms | 27 ms |
+| 640x480 | 53 ms | 58 ms | 27 ms | 28 ms |
+| 1280x720 | 94 ms | 112 ms | 28 ms | 30 ms |
+| 1920x1080 | 171 ms | 215 ms | 31 ms | 31 ms |
 
 Run `blood run bench_images.main -- shm 1920 1080 60 out.txt` inside your terminal to measure your own.
 

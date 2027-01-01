@@ -225,4 +225,5 @@ loop first. `Ui.draw`, `feed` and `dispatch_key` are free of this.
 Each package's README lists its own smaller gaps.
 
 The Blood API is new code that follows OpenTUI's names; it does not call the Zig core's C API. It has been built and
-tested on Linux x64 only.
+tested on Linux x64 only. The macOS paths (shared-memory pictures, the clipboard) have never been run, and the Windows
+clipboard has been compiled and never run.

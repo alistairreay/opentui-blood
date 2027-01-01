@@ -12,6 +12,20 @@ cd /tmp/bench && bun add @opentui/core@0.9.19 && bun run.ts /tmp/bench-blood
 
 ## Results
 
+After the rest of OpenTUI's features were added (1 January 2027, same machine, middle of three runs):
+
+| Median time per frame           | Blood 80x24 | Original 80x24 |       | Blood 200x60 | Original 200x60 |       |
+| ------------------------------- | ----------- | -------------- | ----- | ------------ | --------------- | ----- |
+| Nothing changed                 | under 1 µs  | 59 µs          | 59x+  | under 1 µs   | 184 µs          | 184x+ |
+| One line changed                | 2 µs        | 77 µs          | 38x   | 3 µs         | 272 µs          | 90x   |
+| Log scrolled by a line          | 17 µs       | 104 µs         | 6.1x  | 66 µs        | 361 µs          | 5.5x  |
+| A title changed size            | 24 µs       | 78 µs          | 3.2x  | 71 µs        | 251 µs          | 3.5x  |
+| Every cell changed (background) | 31 µs       | 74 µs          | 2.4x  | 98 µs        | 283 µs          | 2.9x  |
+
+Launch to first frame is 2 to 3 ms against 123 to 128 ms, and peak memory 28 to 33 MiB against 70 to 111 MiB.
+
+### When the writer was ported
+
 31 December 2026, after porting OpenTUI's terminal writer: 4-core Intel Xeon 2.10 GHz cloud VM, Linux x64, Blood
 0.0.28 `--release`, Bun 1.4.5, `@opentui/core` 0.9.19. Frames are drawn to memory, so no terminal's speed is included.
 Each figure is the middle of three runs, both sides run one after the other.
