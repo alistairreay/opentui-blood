@@ -5,12 +5,19 @@ namespace opentui
 pub struct FrameBufferOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
     pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     /// The size to ask layout for when `layout` sets none.
     pub width: u32 = 0
     pub height: u32 = 0
-    /// Whether it can take focus, as an embedded terminal or a game does.
-    pub focusable: bool = false
     /// Mouse events on it only reach the app: they neither move the focus nor touch the selection.
     pub overlay: bool = false
 }
@@ -22,7 +29,8 @@ pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) 
     if options.height > 0 && layout.height == Size.Auto { layout.height = cells(options.height.to_i32()) }
     let pixels = Buffer.new(options.width, options.height)
     ui.attach(parent, Node {
-        name: options.id.clone(), layout, parent: 0, focusable: options.focusable, overlay: options.overlay, z_index: options.z_index,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, overlay: options.overlay,
         widget: Widget.Canvas(CanvasState { pixels: move pixels }),
     })
 }

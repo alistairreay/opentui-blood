@@ -1,0 +1,198 @@
+/// Moving nodes around the tree, finding them, and looking at the tree from outside.
+namespace opentui
+
+/// Whether `above` is `i` or one of its ancestors.
+priv fn Ui.holds(ui: Ui, above: u64, i: u64) -> bool {
+    let at = i
+    loop {
+        if at == above { return true }
+        let p = ui.nodes[at].parent
+        if p == NO_NODE { return false }
+        at = p.to_u64()
+    }
+    false
+}
+
+/// Takes `i` out of its parent's children.
+priv fn Ui.unlink(mut ui: Ui, i: u64) {
+    let p = ui.nodes[i].parent
+    if p == NO_NODE { return }
+    ui.nodes[p.to_u64()].children.retain { c => c.to_u64() != i }
+    ui.nodes[i].parent = NO_NODE
+}
+
+/// Puts an existing node under `parent` at `index` among its children, or last, wherever it was before. Returns
+/// false, and changes nothing, if either is gone or `parent` is the node or inside it.
+pub fn Ui.add(mut ui: Ui, parent: NodeId, id: NodeId, index: Option<u64> = .None) -> bool {
+    let .Some(p) = ui.slot(ui.host_of(parent)) else { return false }
+    let .Some(i) = ui.slot(id) else { return false }
+    if i == 0 || ui.holds(i, p) { return false }
+    ui.touch()
+    ui.unlink(i)
+    ui.nodes[i].parent = p.to_u32()
+    ui.nodes[p].children.push(i.to_u32())
+    let at = ui.nodes[p].children.len() - 1
+    let to = index ?? at
+    while at > to {
+        ui.nodes[p].children[at] = ui.nodes[p].children[at - 1]
+        ui.nodes[p].children[at - 1] = i.to_u32()
+        at -= 1
+    }
+    true
+}
+
+/// Puts an existing node right before `anchor`, under the same parent.
+pub fn Ui.insert_before(mut ui: Ui, id: NodeId, anchor: NodeId) -> bool {
+    let .Some(a) = ui.slot(anchor) else { return false }
+    let .Some(i) = ui.slot(id) else { return false }
+    if a == 0 || i == a || ui.nodes[a].parent == NO_NODE { return false }
+    let p = ui.nodes[a].parent.to_u64()
+    let at: u64 = 0
+    for c in ui.nodes[p].children {
+        if c.to_u64() == a { break }
+        // The node leaves its place first, so it does not count.
+        if c.to_u64() != i { at += 1 }
+    }
+    ui.add(id_of(ui, p), id, .Some(at))
+}
+
+/// Takes a node out of the tree but keeps it and all under it, to `add` again later.
+pub fn Ui.detach(mut ui: Ui, id: NodeId) {
+    let .Some(i) = ui.slot(id) else { return }
+    if i == 0 || ui.nodes[i].parent == NO_NODE { return }
+    ui.touch()
+    if ui.focused is .Some(f) && ui.exists(f) && ui.holds(i, f.index.to_u64()) { ui.blur() }
+    ui.unlink(i)
+}
+
+/// The node `id` was added to; `None` for the root, or a detached node.
+pub fn Ui.parent_of(ui: Ui, id: NodeId) -> Option<NodeId> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let p = ui.nodes[i].parent
+    if p == NO_NODE { return .None }
+    let above = ui.nodes[p.to_u64()].parent
+    // The content of a scroll box is not for the app to see.
+    if above != NO_NODE && ui.nodes[above.to_u64()].widget is .ScrollBox(s) && s.content == p.to_u64() { return .Some(id_of(ui, above.to_u64())) }
+    .Some(id_of(ui, p.to_u64()))
+}
+
+/// The child of `id` with this `id` option.
+pub fn Ui.child_named(ui: Ui, id: NodeId, name: str) -> Option<NodeId> {
+    for c in ui.children_of(id) {
+        if ui.nodes[c.index.to_u64()].name == name { return .Some(c) }
+    }
+    .None
+}
+
+/// The first node under `id` with this `id` option, each child's own before the next child.
+pub fn Ui.find_under(ui: Ui, id: NodeId, name: str) -> Option<NodeId> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let pending: Vec<u64> = []
+    pending.push(i)
+    while (try pending.pop()).ok() is .Some(k) {
+        if k != i && ui.nodes[k].name == name { return .Some(id_of(ui, k)) }
+        let n = ui.nodes[k].children.len()
+        for c in 0..n { pending.push(ui.nodes[k].children[n - 1 - c].to_u64()) }
+    }
+    .None
+}
+
+/// The node's `id` option.
+pub fn Ui.name_of(ui: Ui, id: NodeId) -> str {
+    let .Some(i) = ui.slot(id) else { return "" }
+    ui.nodes[i].name.clone()
+}
+
+pub fn Ui.set_name(mut ui: Ui, id: NodeId, name: str) {
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].name = name.clone()
+}
+
+/// Whether the node is shown. Its ancestors may still be hidden.
+pub fn Ui.is_visible(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    ui.nodes[i].visible
+}
+
+pub fn Ui.is_focusable(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    ui.nodes[i].focusable
+}
+
+pub fn Ui.opacity_of(ui: Ui, id: NodeId) -> f64 {
+    let .Some(i) = ui.slot(id) else { return 1.0 }
+    ui.nodes[i].opacity
+}
+
+pub fn Ui.z_index_of(ui: Ui, id: NodeId) -> i32 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    ui.nodes[i].z_index
+}
+
+/// Whether the focus is on a node inside `id`.
+pub fn Ui.has_focused_descendant(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let .Some(f) = ui.focused else { return false }
+    f != id && ui.exists(f) && ui.holds(i, f.index.to_u64())
+}
+
+priv fn Ui.label_of(ui: Ui, i: u64) -> str {
+    if i == 0 && ui.nodes[i].name.len() == 0 { return "root" }
+    if ui.nodes[i].name.len() > 0 { return ui.nodes[i].name.clone() }
+    let kind = match ui.nodes[i].widget {
+        .Canvas(_) => "frame_buffer", .Group => "group", .Box(_) => "box", .Text(_) => "text", .Editor(s) => if s.editor.multiline { "textarea" } else { "input" },
+        .Select(_) => "select", .Tabs(_) => "tab_select", .Slider(_) => "slider", .ScrollBox(_) => "scroll_box", .Font(_) => "ascii_font",
+        .Code(_) => "code", .Table(_) => "text_table", .Lines(_) => "line_numbers", .Gutter(_) => "gutter", .FirstDraw(_) => "time_to_first_draw",
+    }
+    "$kind-$i"
+}
+
+priv fn Ui.tree_lines(ui: Ui, i: u64, lead: str, indent: str, last: bool, depth: u32, most: u32, mut out: str) {
+    if depth >= most {
+        out.push("$lead${ui.label_of(i)} ... (max depth reached)\n")
+        return
+    }
+    out.push("$lead${ui.label_of(i)}\n")
+    let host = if ui.nodes[i].widget is .ScrollBox(s) { s.content } else { i }
+    let n = ui.nodes[host].children.len()
+    for k in 0..n {
+        let inner = "$indent${if last { "    " } else { "│   " }}"
+        let end = k + 1 == n
+        ui.tree_lines(ui.nodes[host].children[k].to_u64(), "$inner${if end { "└── " } else { "├── " }}", inner, end, depth + 1, most, mut out)
+    }
+}
+
+/// The tree under `id` as text, for looking at it while building an app: each node by its `id` option, or by its
+/// kind and a number.
+pub fn Ui.tree_text(ui: Ui, id: NodeId, max_depth: u32 = 10) -> str {
+    let out = "Renderable Tree:\n"
+    if ui.slot(id) is .Some(i) { ui.tree_lines(i, "", "", true, 0, max_depth, mut out) }
+    out
+}
+
+/// What the mouse would meet in each cell of the last frame: a letter for each node, `.` for none, and under it
+/// what the letters stand for.
+pub fn Ui.hit_grid_text(ui: Ui) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let seen: Vec<u32> = []
+    let out = ""
+    for y in 0..ui.buffer.height {
+        for x in 0..ui.buffer.width {
+            let .Some(id) = ui.hit(x.to_i32(), y.to_i32()) else {
+                out.push(".")
+                continue
+            }
+            let at = seen.len()
+            for k in 0..seen.len() { if seen[k] == id.index { at = k } }
+            if at == seen.len() { seen.push(id.index) }
+            let k = at % letters.len()
+            out.push(letters[k..k + 1])
+        }
+        out.push("\n")
+    }
+    for k in 0..seen.len() {
+        let l = k % letters.len()
+        out.push("${letters[l..l + 1]} ${ui.label_of(seen[k].to_u64())}\n")
+    }
+    out
+}

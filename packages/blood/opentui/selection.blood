@@ -533,7 +533,7 @@ priv fn Ui.within(ui: Ui, id: NodeId, container: NodeId) -> bool {
     false
 }
 
-priv fn Ui.parent_of(ui: Ui, id: NodeId) -> NodeId {
+priv fn Ui.outer_of(ui: Ui, id: NodeId) -> NodeId {
     let .Some(i) = ui.slot(id) else { return ui.root() }
     if ui.nodes[i].parent == NO_NODE { ui.root() } else { id_of(ui, ui.nodes[i].parent.to_u64()) }
 }
@@ -552,13 +552,13 @@ pub fn Ui.update_selection(mut ui: Ui, under: Option<NodeId>, x: i32, y: i32, fi
         let inside = if under is .Some(u) { ui.within(u, held) } else { false }
         if !inside {
             loop {
-                held = ui.parent_of(held)
+                held = ui.outer_of(held)
                 s.containers.push(held)
                 if held == ui.root() || (under is .Some(u) && ui.within(u, held)) { break }
             }
         } else if under is .Some(u) && last > 1 {
             // Back inside an earlier parent: narrow to it.
-            let home = ui.parent_of(u)
+            let home = ui.outer_of(u)
             let found: Option<u64> = .None
             for k in 0..last {
                 if found is .None && s.containers[k] == u { found = .Some(k) }
@@ -757,7 +757,7 @@ fn Ui.follow_editor(mut ui: Ui, id: NodeId, moved: KeySelection) {
         ui.drop_others(id)
         ui.spread(Selection {
             origin: id, rel_x, rel_y, anchor: (r.x + rel_x, r.y + rel_y), focus: (x, y),
-            behavior: .Cell, dragging: false, containers: [ui.parent_of(id)], picks: [pick],
+            behavior: .Cell, dragging: false, containers: [ui.outer_of(id)], picks: [pick],
         }, false)
     }
     ui.selecting.typed = .None

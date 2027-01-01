@@ -5,9 +5,51 @@ namespace opentui
 @derive(Copy, Eq, Show)
 pub enum BorderStyle { Unset, Single, Double, Rounded, Heavy }
 
+@derive(Copy, Eq, Show)
+pub enum BorderSide { Top, Right, Bottom, Left }
+
+/// The characters of a border, one cell wide each; an empty one draws a blank.
+pub struct BorderCharacters {
+    pub top_left: str = ""
+    pub top_right: str = ""
+    pub bottom_left: str = ""
+    pub bottom_right: str = ""
+    pub horizontal: str = ""
+    pub vertical: str = ""
+    pub top_t: str = ""
+    pub bottom_t: str = ""
+    pub left_t: str = ""
+    pub right_t: str = ""
+    pub cross: str = ""
+}
+
+/// The characters of a style, to change some of.
+pub fn border_characters(style: BorderStyle) -> BorderCharacters {
+    let all = match style {
+        .Double => "╔╗╚╝═║╦╩╠╣╬",
+        .Rounded => "╭╮╰╯─│┬┴├┤┼",
+        .Heavy => "┏┓┗┛━┃┳┻┣┫╋",
+        _ => "┌┐└┘─│┬┴├┤┼",
+    }
+    BorderCharacters {
+        top_left: all[0..3].clone(), top_right: all[3..6].clone(), bottom_left: all[6..9].clone(), bottom_right: all[9..12].clone(), horizontal: all[12..15].clone(), vertical: all[15..18].clone(),
+        top_t: all[18..21].clone(), bottom_t: all[21..24].clone(), left_t: all[24..27].clone(), right_t: all[27..30].clone(), cross: all[30..33].clone(),
+    }
+}
+
 pub struct BoxOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     pub background_color: str = ""
     pub border: bool = false
     /// Naming any side draws only the named sides.
@@ -17,21 +59,40 @@ pub struct BoxOptions {
     pub border_left: bool = false
     pub border_style: BorderStyle = BorderStyle.Unset
     pub border_color: str = ""
+    /// Colours every side while the box has the focus.
     pub focused_border_color: str = ""
+    /// One side's own style and colour. They draw no side: the fields above choose those.
+    pub border_top_style: BorderStyle = BorderStyle.Unset
+    pub border_right_style: BorderStyle = BorderStyle.Unset
+    pub border_bottom_style: BorderStyle = BorderStyle.Unset
+    pub border_left_style: BorderStyle = BorderStyle.Unset
+    pub border_top_color: str = ""
+    pub border_right_color: str = ""
+    pub border_bottom_color: str = ""
+    pub border_left_color: str = ""
+    /// Characters to draw the border with, in place of any style's.
+    pub custom_border_chars: Option<BorderCharacters> = Option<BorderCharacters>.None
     pub title: str = ""
     pub title_color: str = ""
     pub title_alignment: TextAlign = TextAlign.Left
     pub bottom_title: str = ""
     pub bottom_title_alignment: TextAlign = TextAlign.Left
     pub should_fill: bool = true
-    pub focusable: bool = false
-    pub z_index: i32 = 0
-    pub opacity: f64 = 1.0
 }
 
 pub struct TextOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     pub content: str = ""
     /// Styled spans, drawn after `content`.
     pub spans: Vec<Span> = []
@@ -41,8 +102,6 @@ pub struct TextOptions {
     pub wrap_mode: WrapMode = WrapMode.Word
     pub text_align: TextAlign = TextAlign.Left
     pub truncate: bool = false
-    pub z_index: i32 = 0
-    pub opacity: f64 = 1.0
     /// Whether the mouse can select its text. Empty selection colours take the `Ui`'s, or swap the
     /// text's own.
     pub selectable: bool = true
@@ -53,6 +112,16 @@ pub struct TextOptions {
 pub struct InputOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
     pub value: str = ""
     pub placeholder: str = ""
     pub max_length: u64 = 1000
@@ -69,6 +138,16 @@ pub struct InputOptions {
 pub struct TextareaOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
     pub initial_value: str = ""
     pub placeholder: str = ""
     pub wrap_mode: WrapMode = WrapMode.Word
@@ -92,6 +171,16 @@ pub struct Choice {
 pub struct SelectOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
     pub options: Vec<Choice> = []
     pub selected_index: u64 = 0
     pub background_color: str = ""
@@ -113,6 +202,16 @@ pub struct SelectOptions {
 pub struct TabSelectOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
     pub options: Vec<Choice> = []
     pub tab_width: i32 = 20
     pub background_color: str = ""
@@ -134,6 +233,16 @@ pub enum Orientation { Horizontal, Vertical }
 pub struct SliderOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     pub orientation: Orientation = Orientation.Horizontal
     pub value: f64 = 0.0
     pub min: f64 = 0.0
@@ -150,6 +259,16 @@ pub enum StickyStart { Off, Top, Bottom }
 pub struct ScrollBoxOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = true
     pub background_color: str = ""
     pub border: bool = false
     pub border_style: BorderStyle = BorderStyle.Unset
@@ -163,6 +282,16 @@ pub struct ScrollBoxOptions {
 pub struct AsciiFontOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     pub text: str = ""
     pub font: Font = Font.Tiny
     pub color: str = ""
@@ -177,6 +306,16 @@ pub struct AsciiFontOptions {
 pub struct CodeOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     pub content: str = ""
     /// A language name such as `"blood"`, `"rust"` or `"ts"`; empty draws plain text.
     pub filetype: str = ""

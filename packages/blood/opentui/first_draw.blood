@@ -5,6 +5,16 @@ namespace opentui
 pub struct TimeToFirstDrawOptions {
     pub id: str = ""
     pub layout: Layout = Layout { width: percent(100.0), height: Size.Cells(1.0), flex_shrink: 0.0, align_self: Align.Center }
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     pub fg: str = "#AAAAAA"
     pub label: str = "Time to first draw"
     /// Decimals of a millisecond.
@@ -23,7 +33,8 @@ priv struct FirstDrawState {
 pub fn Ui.time_to_first_draw(mut ui: Ui, parent: NodeId, options: TimeToFirstDrawOptions) -> NodeId {
     ui.touch()
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
         widget: Widget.FirstDraw(FirstDrawState { fg: parse_color(options.fg), label: options.label.clone(), precision: options.precision }),
     })
 }

@@ -1,12 +1,21 @@
 /// The state each kind of renderable keeps, with colours already resolved.
 namespace opentui
 
+/// What each side does its own way: top, right, bottom and left.
+@derive(Copy)
+priv struct BorderSides {
+    styles: [BorderStyle; 4] = [BorderStyle.Unset; 4]
+    colors: [Option<Rgba>; 4] = [Option<Rgba>.None; 4]
+}
+
 priv struct BoxState {
     bg: Rgba = TRANSPARENT
     border_color: Rgba = WHITE
     focused_border_color: Rgba = WHITE
     title_color: Option<Rgba> = Option<Rgba>.None
     style: BorderStyle = BorderStyle.Single
+    sides: Option<BorderSides> = Option<BorderSides>.None
+    custom: Option<BorderChars> = Option<BorderChars>.None
     top: bool = false
     right: bool = false
     bottom: bool = false

@@ -415,6 +415,71 @@ priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
     }
 }
 
+/// The one cell wide character that `text` starts with.
+priv fn border_char(text: str) -> u32 {
+    if text.len() == 0 { return 0x20 }
+    let d = std.text.decode_char(text, 0)
+    let c: u32 = d.c
+    if c < 0x20 || cluster_width(split_clusters(text)[0]) != 1 { 0x20 } else { c }
+}
+
+fn chars_of(c: BorderCharacters) -> BorderChars {
+    BorderChars {
+        tl: border_char(c.top_left), tr: border_char(c.top_right), bl: border_char(c.bottom_left), br: border_char(c.bottom_right),
+        horizontal: border_char(c.horizontal), vertical: border_char(c.vertical),
+    }
+}
+
+/// What a border is drawn with: its lines and colours on top, right, bottom and left, and its corners.
+@derive(Copy)
+priv struct BorderLook {
+    lines: [u32; 4]
+    corners: [u32; 4]
+    colors: [Rgba; 4]
+}
+
+priv fn stroke(style: BorderStyle) -> u64 { match style { .Double => 1, .Heavy => 2, _ => 0 } }
+
+/// Unicode's corners between light, double and heavy lines, by corner (top left, top right, bottom left, bottom
+/// right), the horizontal side's stroke and the vertical side's. 0 where it has none.
+const MIXED_CORNERS: [u32; 36] = [
+    0, 0x2553, 0x250e, 0x2552, 0, 0, 0x250d, 0, 0,
+    0, 0x2556, 0x2512, 0x2555, 0, 0, 0x2511, 0, 0,
+    0, 0x2559, 0x2516, 0x2558, 0, 0, 0x2515, 0, 0,
+    0, 0x255c, 0x251a, 0x255b, 0, 0, 0x2519, 0, 0,
+]
+
+priv fn mixed_corner(corner: u64, horizontal: BorderStyle, vertical: BorderStyle) -> u32 {
+    let mixed = MIXED_CORNERS[corner * 9 + stroke(horizontal) * 3 + stroke(vertical)]
+    if mixed != 0 { return mixed }
+    let chars = border_chars(horizontal)
+    match corner { 0 => chars.tl, 1 => chars.tr, 2 => chars.bl, _ => chars.br }
+}
+
+priv fn border_look(s: BoxState, focused: bool) -> BorderLook {
+    let color = if focused { s.focused_border_color } else { s.border_color }
+    let chars = s.custom ?? border_chars(s.style)
+    let look = BorderLook {
+        lines: [chars.horizontal, chars.vertical, chars.horizontal, chars.vertical],
+        corners: [chars.tl, chars.tr, chars.bl, chars.br],
+        colors: [color; 4],
+    }
+    let .Some(own) = s.sides else { return look }
+    if !focused {
+        for k in 0..4u64 { look.colors[k] = own.colors[k] ?? color }
+    }
+    if s.custom is .Some(_) { return look }
+    let styles = [s.style; 4]
+    for k in 0..4u64 {
+        if own.styles[k] != BorderStyle.Unset { styles[k] = own.styles[k] }
+        let side = border_chars(styles[k])
+        look.lines[k] = if k % 2 == 0 { side.horizontal } else { side.vertical }
+    }
+    for k in 0..4u64 { look.corners[k] = mixed_corner(k, styles[if k < 2 { 0u64 } else { 2 }], styles[if k % 2 == 0 { 3u64 } else { 1 }]) }
+    look
+}
+
+@derive(Copy)
 priv struct BorderChars { tl: u32, tr: u32, bl: u32, br: u32, horizontal: u32, vertical: u32 }
 
 priv fn border_chars(style: BorderStyle) -> BorderChars {
@@ -452,7 +517,6 @@ priv fn title_span(title: str, side: bool, x: i32, width: i32, align: TextAlign)
 
 priv fn paint_box(mut b: Buffer, r: Rect, s: BoxState, focused: bool) {
     if r.w <= 0 || r.h <= 0 { return }
-    let color = if focused { s.focused_border_color } else { s.border_color }
     let bg = s.bg
     let any_side = s.top || s.right || s.bottom || s.left
     if s.should_fill && bg.a > 0 {
@@ -465,7 +529,7 @@ priv fn paint_box(mut b: Buffer, r: Rect, s: BoxState, focused: bool) {
         b.fill_rect(inner, bg)
     }
     if !any_side { return }
-    let chars = border_chars(s.style)
+    let look = border_look(s, focused)
     let top_title = title_span(s.title, s.top, r.x, r.w, s.title_alignment)
     let bottom_title = title_span(s.bottom_title, s.bottom, r.x, r.w, s.bottom_title_alignment)
     let right = r.x + r.w - 1
@@ -478,15 +542,15 @@ priv fn paint_box(mut b: Buffer, r: Rect, s: BoxState, focused: bool) {
     if s.top {
         for x in from_x..to_x + 1 {
             if top_title is .Some((a, z)) && x >= a && x <= z { continue }
-            let ch = if x == r.x && s.left { chars.tl } else if x == right && s.right { chars.tr } else { chars.horizontal }
-            b.set_cell(x, r.y, Cell { ch, fg: color, bg })
+            let ch = if x == r.x && s.left { look.corners[0] } else if x == right && s.right { look.corners[1] } else { look.lines[0] }
+            b.set_cell(x, r.y, Cell { ch, fg: look.colors[0], bg })
         }
     }
     if s.bottom {
         for x in from_x..to_x + 1 {
             if bottom_title is .Some((a, z)) && x >= a && x <= z { continue }
-            let ch = if x == r.x && s.left { chars.bl } else if x == right && s.right { chars.br } else { chars.horizontal }
-            b.set_cell(x, bottom, Cell { ch, fg: color, bg })
+            let ch = if x == r.x && s.left { look.corners[2] } else if x == right && s.right { look.corners[3] } else { look.lines[2] }
+            b.set_cell(x, bottom, Cell { ch, fg: look.colors[2], bg })
         }
     }
     // A lone side, or a side beside only one horizontal edge, runs to the far end.
@@ -498,13 +562,12 @@ priv fn paint_box(mut b: Buffer, r: Rect, s: BoxState, focused: bool) {
     let last = if lone_left || lone_right || top_with_sides { bottom } else { bottom - (if s.bottom { 1 } else { 0 }) }
     if s.left || s.right {
         for y in std.num.max(first, from_y)..std.num.min(last, to_y) + 1 {
-            if s.left { b.set_cell(r.x, y, Cell { ch: chars.vertical, fg: color, bg }) }
-            if s.right { b.set_cell(right, y, Cell { ch: chars.vertical, fg: color, bg }) }
+            if s.left { b.set_cell(r.x, y, Cell { ch: look.lines[3], fg: look.colors[3], bg }) }
+            if s.right { b.set_cell(right, y, Cell { ch: look.lines[1], fg: look.colors[1], bg }) }
         }
     }
-    let title_color = s.title_color ?? color
-    if top_title is .Some((a, _)) { let _ = b.draw_text(a, r.y, s.title, title_color, bg, 0) }
-    if bottom_title is .Some((a, _)) { let _ = b.draw_text(a, bottom, s.bottom_title, title_color, bg, 0) }
+    if top_title is .Some((a, _)) { let _ = b.draw_text(a, r.y, s.title, s.title_color ?? look.colors[0], bg, 0) }
+    if bottom_title is .Some((a, _)) { let _ = b.draw_text(a, bottom, s.bottom_title, s.title_color ?? look.colors[2], bg, 0) }
 }
 
 priv fn align_offset(align: TextAlign, width: i32, line: i32) -> i32 {

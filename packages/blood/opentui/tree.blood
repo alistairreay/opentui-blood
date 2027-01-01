@@ -25,6 +25,7 @@ priv struct Node {
     opacity: f64 = 1.0
     translate_x: i32 = 0
     translate_y: i32 = 0
+    buffered: bool = false
     selectable: bool = false
     selection_bg: Option<Rgba> = Option<Rgba>.None
     selection_fg: Option<Rgba> = Option<Rgba>.None
@@ -200,7 +201,7 @@ fn Ui.slot(ui: Ui, id: NodeId) -> Option<u64> {
     if ui.exists(id) { .Some(id.index.to_u64()) } else { .None }
 }
 
-priv fn id_of(ui: Ui, i: u64) -> NodeId { NodeId { index: i.to_u32(), generation: ui.nodes[i].generation } }
+fn id_of(ui: Ui, i: u64) -> NodeId { NodeId { index: i.to_u32(), generation: ui.nodes[i].generation } }
 
 /// Adds `node` as the last child of `parent`, or of the root if `parent` is gone.
 fn Ui.attach(mut ui: Ui, parent: NodeId, move node: Node) -> NodeId {
@@ -224,8 +225,7 @@ pub fn Ui.remove(mut ui: Ui, id: NodeId) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
     if i == 0 { return }
-    let p = ui.nodes[i].parent.to_u64()
-    ui.nodes[p].children.retain { c => c.to_u64() != i }
+    if ui.nodes[i].parent != NO_NODE { ui.nodes[ui.nodes[i].parent.to_u64()].children.retain { c => c.to_u64() != i } }
     let pending: Vec<u64> = []
     pending.push(i)
     while (try pending.pop()).ok() is .Some(n) {
@@ -253,7 +253,7 @@ pub fn Ui.children_of(ui: Ui, id: NodeId) -> Vec<NodeId> {
 pub fn Ui.move_to(mut ui: Ui, id: NodeId, at: u64) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
-    if i == 0 { return }
+    if i == 0 || ui.nodes[i].parent == NO_NODE { return }
     let p = ui.nodes[i].parent.to_u64()
     ui.nodes[p].children.retain { c => c.to_u64() != i }
     let n = ui.nodes[p].children.len()
@@ -282,13 +282,20 @@ priv fn border_style_of(s: BorderStyle) -> BorderStyle {
 
 priv fn box_state(o: BoxOptions) -> BoxState {
     let any_side = o.border_top || o.border_right || o.border_bottom || o.border_left
-    let all = !any_side && (o.border || o.border_style != BorderStyle.Unset || o.border_color.len() > 0 || o.focused_border_color.len() > 0)
+    let all = !any_side && (o.border || o.border_style != BorderStyle.Unset || o.border_color.len() > 0 || o.focused_border_color.len() > 0
+        || o.custom_border_chars is .Some(_))
+    let styles = [o.border_top_style, o.border_right_style, o.border_bottom_style, o.border_left_style]
+    let colors = [color_opt(o.border_top_color), color_opt(o.border_right_color), color_opt(o.border_bottom_color), color_opt(o.border_left_color)]
+    let sided = false
+    for k in 0..4u64 { if styles[k] != BorderStyle.Unset || colors[k] is .Some(_) { sided = true } }
     BoxState {
         bg: color_or(o.background_color, TRANSPARENT),
         border_color: color_or(o.border_color, WHITE),
         focused_border_color: color_or(o.focused_border_color, rgb(0, 170, 255)),
         title_color: if o.title_color.len() > 0 { Option<Rgba>.Some(parse_color(o.title_color)) } else { Option<Rgba>.None },
         style: border_style_of(o.border_style),
+        sides: if sided { Option<BorderSides>.Some(BorderSides { styles, colors }) } else { Option<BorderSides>.None },
+        custom: if o.custom_border_chars is .Some(c) { Option<BorderChars>.Some(chars_of(c)) } else { Option<BorderChars>.None },
         top: all || o.border_top,
         right: all || o.border_right,
         bottom: all || o.border_bottom,
@@ -325,8 +332,9 @@ pub fn Ui.group(mut ui: Ui, parent: NodeId, layout: Layout) -> NodeId {
 pub fn Ui.box(mut ui: Ui, parent: NodeId, options: BoxOptions) -> NodeId {
     ui.touch()
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0, focusable: options.focusable,
-        z_index: options.z_index, opacity: options.opacity, widget: Widget.Box(box_state(options)),
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
+        widget: Widget.Box(box_state(options)),
     })
 }
 
@@ -347,7 +355,9 @@ pub fn Ui.update_box(mut ui: Ui, id: NodeId, options: BoxOptions) {
     ui.nodes[i].layout = options.layout
     ui.nodes[i].z_index = options.z_index
     ui.nodes[i].opacity = options.opacity
-    ui.nodes[i].focusable = options.focusable
+    ui.nodes[i].buffered = options.buffered
+    ui.set_focusable(id, options.focusable)
+    ui.set_visible(id, options.visible)
     ui.nodes[i].widget = Widget.Box(box_state(options))
 }
 
@@ -359,6 +369,9 @@ pub fn Ui.update_text(mut ui: Ui, id: NodeId, options: TextOptions) {
     ui.nodes[i].layout = options.layout
     ui.nodes[i].z_index = options.z_index
     ui.nodes[i].opacity = options.opacity
+    ui.nodes[i].buffered = options.buffered
+    ui.set_focusable(id, options.focusable)
+    ui.set_visible(id, options.visible)
     ui.nodes[i].selectable = options.selectable
     ui.nodes[i].selection_bg = color_opt(options.selection_bg)
     ui.nodes[i].selection_fg = color_opt(options.selection_fg)
@@ -369,9 +382,10 @@ pub fn Ui.text(mut ui: Ui, parent: NodeId, options: TextOptions) -> NodeId {
     ui.touch()
     let state = text_state(options)
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0, z_index: options.z_index,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
         selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
-        opacity: options.opacity, widget: Widget.Text(move state),
+        widget: Widget.Text(move state),
     })
 }
 
@@ -392,7 +406,8 @@ pub fn Ui.input(mut ui: Ui, parent: NodeId, options: InputOptions) -> NodeId {
     let layout = options.layout
     layout.height = Size.Cells(1.0)
     ui.attach(parent, Node {
-        name: options.id.clone(), layout, parent: 0, focusable: true,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0,
         selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
         widget: Widget.Editor(move state),
     })
@@ -415,7 +430,8 @@ pub fn Ui.textarea(mut ui: Ui, parent: NodeId, options: TextareaOptions) -> Node
         committed,
     }
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0, focusable: true,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
         selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
         widget: Widget.Editor(move state),
     })
@@ -446,7 +462,8 @@ priv fn select_state(o: SelectOptions) -> SelectState {
 pub fn Ui.select(mut ui: Ui, parent: NodeId, options: SelectOptions) -> NodeId {
     ui.touch()
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0, focusable: true,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
         widget: Widget.Select(select_state(options)),
     })
 }
@@ -472,7 +489,8 @@ pub fn Ui.tab_select(mut ui: Ui, parent: NodeId, options: TabSelectOptions) -> N
     let rows = 1 + (if options.show_underline { 1 } else { 0 }) + (if options.show_description { 1 } else { 0 })
     layout.height = cells(rows)
     ui.attach(parent, Node {
-        name: options.id.clone(), layout, parent: 0, focusable: true, widget: Widget.Tabs(move state),
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Tabs(move state),
     })
 }
 
@@ -495,7 +513,8 @@ pub fn Ui.slider(mut ui: Ui, parent: NodeId, options: SliderOptions) -> NodeId {
     }
     let layout = options.layout
     if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
-    ui.attach(parent, Node { name: options.id.clone(), layout, parent: 0, widget: Widget.Slider(move state) })
+    ui.attach(parent, Node { name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Slider(move state) })
 }
 
 /// A scrolling container. Children added to the returned node scroll; give it a height or
@@ -529,7 +548,8 @@ pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> N
     outer.row_gap = UNSET
     outer.column_gap = UNSET
     let id = ui.attach(parent, Node {
-        name: options.id.clone(), layout: outer, parent: 0, focusable: true, widget: Widget.Group,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: outer, parent: 0, widget: Widget.Group,
     })
     let inner = ui.attach(id, Node { layout: content, parent: 0, widget: Widget.Group })
     ui.nodes[id.index.to_u64()].widget = Widget.ScrollBox(ScrollState {
@@ -539,7 +559,7 @@ pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> N
 }
 
 /// The node new children of `id` go under: a scroll box's content, else `id`.
-priv fn Ui.host_of(ui: Ui, id: NodeId) -> NodeId {
+fn Ui.host_of(ui: Ui, id: NodeId) -> NodeId {
     let .Some(i) = ui.slot(id) else { return id }
     if ui.nodes[i].widget is .ScrollBox(s) { return id_of(ui, s.content) }
     id
@@ -560,7 +580,8 @@ pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> N
     if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
     let state = FontState { text: options.text.clone(), font: options.font, colors, bg: color_or(options.background_color, TRANSPARENT) }
     ui.attach(parent, Node {
-        name: options.id.clone(), layout, parent: 0,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0,
         selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
         widget: Widget.Font(move state),
     })
@@ -575,7 +596,8 @@ pub fn Ui.code(mut ui: Ui, parent: NodeId, options: CodeOptions) -> NodeId {
         theme: options.theme.clone(), runs: highlight(options.content, options.filetype, plain, options.theme),
     }
     ui.attach(parent, Node {
-        name: options.id.clone(), layout: options.layout, parent: 0,
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
         selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg),
         widget: Widget.Code(move state),
     })
@@ -597,6 +619,21 @@ pub fn Ui.set_visible(mut ui: Ui, id: NodeId, visible: bool) {
     let .Some(i) = ui.slot(id) else { return }
     ui.nodes[i].visible = visible
     if !visible && ui.focused is .Some(f) && f == id { ui.blur() }
+}
+
+/// Whether the node can take focus. One that no longer can loses it.
+pub fn Ui.set_focusable(mut ui: Ui, id: NodeId, focusable: bool) {
+    let .Some(i) = ui.slot(id) else { return }
+    if ui.nodes[i].focusable == focusable { return }
+    ui.nodes[i].focusable = focusable
+    if !focusable && ui.is_focused(id) { ui.blur() }
+}
+
+/// Draws the node and its hooks into cells of its own first: see `BoxOptions.buffered`.
+pub fn Ui.set_buffered(mut ui: Ui, id: NodeId, buffered: bool) {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].buffered = buffered
 }
 
 pub fn Ui.set_opacity(mut ui: Ui, id: NodeId, opacity: f64) {
@@ -647,6 +684,40 @@ priv fn Ui.replace_text(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run
     }
     // Past a few rows it is cheaper to paint the lot.
     if ui.damaged.len() < 4 { ui.damaged.push(node) } else { ui.repaint() }
+}
+
+priv fn Ui.edit_box(mut ui: Ui, i: u64, change: (mut BoxState) -> ()) {
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Box(state) => {
+            let s = move state
+            change(mut s)
+            Widget.Box(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Gives one side of a box its own style or colour; `Unset` and an empty colour take the box's again.
+pub fn Ui.set_border_side(mut ui: Ui, id: NodeId, side: BorderSide, style: BorderStyle = .Unset, color: str = "") {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    let k: u64 = match side { .Top => 0, .Right => 1, .Bottom => 2, .Left => 3 }
+    let own = color_opt(color)
+    ui.edit_box(i) { mut s =>
+        let sides = s.sides ?? BorderSides {}
+        sides.styles[k] = style
+        sides.colors[k] = own
+        s.sides = .Some(sides)
+    }
+}
+
+/// Draws a box's border with these characters, or with its style's again.
+pub fn Ui.set_border_characters(mut ui: Ui, id: NodeId, characters: Option<BorderCharacters>) {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    let chars = if characters is .Some(c) { Option<BorderChars>.Some(chars_of(c)) } else { Option<BorderChars>.None }
+    ui.edit_box(i) { mut s => s.custom = chars }
 }
 
 /// Replaces the text of a `Text`, `Code`, `Input`, `Textarea` or `AsciiFont`.

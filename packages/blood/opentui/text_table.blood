@@ -13,6 +13,16 @@ pub enum ColumnFitter { Proportional, Balanced }
 pub struct TextTableOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}
+    /// Hidden nodes take no room.
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    /// Siblings with a higher one paint later and get the mouse first.
+    pub z_index: i32 = 0
+    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
+    /// leaves its box.
+    pub buffered: bool = false
+    /// Whether it can take focus.
+    pub focusable: bool = false
     /// Rows of cells of styled spans. Short rows are filled with empty cells.
     pub content: Vec<Vec<Vec<Span>>> = []
     pub wrap_mode: WrapMode = WrapMode.Word
@@ -454,7 +464,8 @@ pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> N
     fill_table(mut state, options.content)
     let layout = options.layout
     if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
-    ui.attach(parent, Node { name: options.id.clone(), layout, parent: 0, widget: Widget.Table(move state) })
+    ui.attach(parent, Node { name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Table(move state) })
 }
 
 /// Replaces a table's rows. Cells that stay the same keep their measurements.
