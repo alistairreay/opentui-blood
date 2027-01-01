@@ -15,6 +15,8 @@ pub enum AudioError {
     Decode
     /// No sound system or no device.
     Device
+    /// A capture stream has the recorder, or it runs with other settings.
+    Busy
 }
 
 @derive(Copy, Eq, Show)
@@ -38,18 +40,50 @@ pub struct AudioOptions {
     pub channels: u32 = 2
     /// Opens the default device now rather than at `start`.
     pub auto_start: bool = false
+    /// What `auto_start` opens the device with.
+    pub start: StartOptions = StartOptions {}
     /// Plays to a clocked device that makes no sound, for tests.
     pub silent: bool = false
 }
 
-/// 0 leaves a choice to the device.
+/// How to open a device. 0 leaves a choice to it. The rest turns off one thing each that miniaudio does by itself.
+@derive(Copy, Eq, Show)
 pub struct StartOptions {
     pub period_frames: u32 = 0
     pub period_ms: u32 = 0
     pub periods: u32 = 0
+    /// Steady rather than quick to respond.
     pub conservative: bool = false
     pub exclusive: bool = false
+    pub no_pre_silenced_output: bool = false
+    pub no_clip: bool = false
+    pub no_disable_denormals: bool = false
+    pub no_fixed_sized_callback: bool = false
+    pub wasapi_no_auto_convert: bool = false
+    pub wasapi_no_default_quality: bool = false
+    pub alsa_no_mmap: bool = false
+    pub alsa_no_auto_format: bool = false
+    pub alsa_no_auto_channels: bool = false
+    pub alsa_no_auto_resample: bool = false
 }
+
+/// `StartOptions` as the C side reads it.
+@repr(C) @derive(Copy)
+priv struct RawStart { words: [u32; 15] }
+
+priv fn on(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+priv fn StartOptions.raw(o: StartOptions) -> RawStart {
+    RawStart { words: [
+        o.period_frames, o.period_ms, o.periods, on(o.conservative), on(o.exclusive), on(o.no_pre_silenced_output), on(o.no_clip),
+        on(o.no_disable_denormals), on(o.no_fixed_sized_callback), on(o.wasapi_no_auto_convert), on(o.wasapi_no_default_quality),
+        on(o.alsa_no_mmap), on(o.alsa_no_auto_format), on(o.alsa_no_auto_channels), on(o.alsa_no_auto_resample),
+    ] }
+}
+
+/// What happened to the devices, for an app that shows it.
+@derive(Copy, Eq, Show)
+pub enum AudioEvent { Started, MixerStarted, Stopped, CaptureStarted, CaptureStopped }
 
 pub struct PlayOptions {
     pub volume: f64 = 1.0
@@ -73,13 +107,24 @@ pub struct StreamOptions {
     /// How much to have before starting, and before going on after running dry.
     pub startup_ms: u32 = 250
     pub resume_ms: u32 = 250
+    /// How much of the input to search for the start of MP3 or FLAC.
+    pub max_probe_bytes: u32 = 1_048_576
     pub volume: f64 = 1.0
     pub pan: f64 = 0.0
     pub group: Group = Group { id: 0 }
 }
 
 @derive(Copy, Eq, Show)
-pub enum StreamState { Initializing, Buffering, Playing, Ended, Failed, Cancelled }
+pub enum StreamState {
+    Initializing
+    Buffering
+    Playing
+    /// After `restart_stream`: what was buffered plays on until a decoder is ready again.
+    Reconnecting
+    Ended
+    Failed
+    Cancelled
+}
 
 @repr(C) @derive(Copy, Show)
 pub struct StreamStats {
@@ -91,7 +136,20 @@ pub struct StreamStats {
     pub buffered_frames: u32
     pub capacity_frames: u32
     pub underruns: u32
+    /// Goes up each time the input turned out to be what `format` says.
+    pub ready: u32
+    error_code: i32
     reserved: u32
+}
+
+/// Why a stream failed.
+pub fn StreamStats.error(s: StreamStats) -> Option<AudioError> {
+    match s.error_code {
+        0 => .None,
+        -3 => .Some(.NoSpace),
+        -5 => .Some(.Device),
+        _ => .Some(.Decode),
+    }
 }
 
 pub fn StreamStats.state(s: StreamStats) -> StreamState {
@@ -99,8 +157,9 @@ pub fn StreamStats.state(s: StreamStats) -> StreamState {
         0 => .Initializing,
         1 => .Buffering,
         2 => .Playing,
-        3 => .Ended,
-        4 => .Failed,
+        3 => .Reconnecting,
+        4 => .Ended,
+        5 => .Failed,
         _ => .Cancelled,
     }
 }
@@ -142,8 +201,11 @@ pub extern service Mixer {
     priv fn create(rate: u32, channels: u32, silent: i32) -> u64 = "otb_audio_create"
     priv fn destroy(h: u64) = "otb_audio_destroy"
     priv fn rate(h: u64) -> u32 = "otb_audio_rate"
-    priv fn start(h: u64, frames: u32, ms: u32, periods: u32, conservative: i32, exclusive: i32) -> i32 = "otb_audio_start"
+    priv fn start(h: u64, options: RawStart) -> i32 = "otb_audio_start"
     priv fn start_mixer(h: u64, on: i32) -> i32 = "otb_audio_start_mixer"
+    priv fn is(h: u64, what: u32) -> i32 = "otb_audio_is"
+    priv fn events(h: u64, mut out: [u8]) -> u32 = "otb_audio_events"
+    priv fn own_capture(h: u64, what: u32) -> i32 = "otb_audio_own_capture"
     priv fn stop(h: u64) -> i32 = "otb_audio_stop"
     priv fn backend(h: u64, mut out: [u8]) -> u32 = "otb_audio_backend"
     priv fn load(h: u64, data: [u8], mut id: u32) -> i32 = "otb_audio_load"
@@ -161,13 +223,14 @@ pub extern service Mixer {
     priv fn refresh(h: u64, kind: u32) -> i32 = "otb_audio_refresh"
     priv fn device(h: u64, kind: u32, index: u32, mut out: [u8], mut is_default: u32) -> i32 = "otb_audio_device"
     priv fn select(h: u64, kind: u32, index: i32) -> i32 = "otb_audio_select"
-    priv fn start_capture(h: u64, channels: u32, frames: u32) -> i32 = "otb_audio_start_capture"
+    priv fn start_capture(h: u64, channels: u32, frames: u32, options: RawStart) -> i32 = "otb_audio_start_capture"
     priv fn stop_capture(h: u64) -> i32 = "otb_audio_stop_capture"
     priv fn read_capture(h: u64, mut out: [f32]) -> u32 = "otb_audio_read_capture"
     priv fn capture_stats(h: u64, mut out: CaptureStats) = "otb_audio_capture_stats"
-    priv fn open_stream(h: u64, format: u32, rate: u32, channels: u32, capacity: u32, startup: u32, resume_at: u32, volume: f32, pan: f32, group: u32, mut id: u32) -> i32 = "otb_audio_open_stream"
+    priv fn open_stream(h: u64, format: u32, rate: u32, channels: u32, capacity: u32, startup: u32, resume_at: u32, probe: u32, volume: f32, pan: f32, group: u32, mut id: u32) -> i32 = "otb_audio_open_stream"
     priv fn write_stream(h: u64, id: u32, data: [u8]) -> i32 = "otb_audio_write_stream"
     priv fn end_stream(h: u64, id: u32) -> i32 = "otb_audio_end_stream"
+    priv fn restart_stream(h: u64, id: u32) -> i32 = "otb_audio_restart_stream"
     priv fn close_stream(h: u64, id: u32) -> i32 = "otb_audio_close_stream"
     priv fn set_stream(h: u64, id: u32, what: u32, value: f32) -> i32 = "otb_audio_set_stream"
     priv fn hold_stream(h: u64, id: u32, hold: i32) -> i32 = "otb_audio_hold_stream"
@@ -188,6 +251,7 @@ priv fn ok(status: i32) -> i32 fails { AudioError } {
         -3 => fail .NoSpace,
         -4 => fail .Decode,
         -5 => fail .Device,
+        -6 => fail .Busy,
         n => n,
     }
 }
@@ -199,7 +263,7 @@ pub fn Audio.open(options: AudioOptions) -> Audio needs { Mixer } fails { AudioE
     if handle == 0 { fail .Invalid }
     let a = Audio { handle, sample_rate: Mixer.rate(handle) }
     if options.auto_start {
-        try { a.start(.{})? } catch { e => { a.close(); fail e } }
+        try { a.start(options.start)? } catch { e => { a.close(); fail e } }
     }
     a
 }
@@ -210,14 +274,14 @@ pub fn Audio.close(mut a: Audio) needs { Mixer } {
     a.handle = 0
 }
 
-priv fn Audio.live(a: Audio) -> u64 fails { AudioError } {
+fn Audio.live(a: Audio) -> u64 fails { AudioError } {
     if a.handle == 0 { fail .Invalid }
     a.handle
 }
 
 /// Opens the playback device and starts mixing.
 pub fn Audio.start(a: Audio, options: StartOptions) needs { Mixer } fails { AudioError } {
-    let _ = ok(Mixer.start(a.live()?, options.period_frames, options.period_ms, options.periods, flag(options.conservative), flag(options.exclusive)))?
+    let _ = ok(Mixer.start(a.live()?, options.raw()))?
 }
 
 /// Starts mixing with no device, for `mix`.
@@ -228,6 +292,26 @@ pub fn Audio.suspend_mixer(a: Audio) needs { Mixer } fails { AudioError } { let 
 
 /// Closes the playback device.
 pub fn Audio.stop(a: Audio) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.stop(a.live()?))? }
+
+/// Whether a device plays the mix.
+pub fn Audio.is_started(a: Audio) -> bool needs { Mixer } { a.handle != 0 && Mixer.is(a.handle, 0) != 0 }
+
+/// Whether sounds move on, with or without a device.
+pub fn Audio.is_mixer_started(a: Audio) -> bool needs { Mixer } { a.handle != 0 && Mixer.is(a.handle, 1) != 0 }
+
+pub fn Audio.is_capturing(a: Audio) -> bool needs { Mixer } { a.handle != 0 && Mixer.is(a.handle, 2) != 0 }
+
+/// What happened to the devices since the last call, oldest first. At most the last 64 are kept.
+pub fn Audio.take_events(a: Audio) -> Vec<AudioEvent> needs { Mixer } {
+    let out: Vec<AudioEvent> = []
+    if a.handle == 0 { return out }
+    let codes: [u8; 64] = [0; 64]
+    let n = Mixer.events(a.handle, mut codes).to_u64()
+    for c in codes[0..n] {
+        out.push(match c { 0 => AudioEvent.Started, 1 => AudioEvent.MixerStarted, 2 => AudioEvent.Stopped, 3 => AudioEvent.CaptureStarted, _ => AudioEvent.CaptureStopped })
+    }
+    out
+}
 
 /// The sound system in use, such as `PulseAudio`; empty before a device is opened.
 pub fn Audio.backend(a: Audio) -> str needs { Mixer } fails { AudioError } {
@@ -292,6 +376,9 @@ pub fn Audio.mix(a: Audio, frames: u64, channels: u32) -> Vec<f32> needs { Mixer
 /// Keeps the last `frames` frames of the mix for `read_tap`; 0 stops.
 pub fn Audio.enable_tap(a: Audio, frames: u32) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.tap(a.live()?, frames))? }
 
+/// Frees what `enable_tap` keeps.
+pub fn Audio.disable_tap(a: Audio) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.tap(a.live()?, 0))? }
+
 /// The newest frames of the mix, in stereo, for meters and visualizers.
 pub fn Audio.read_tap(a: Audio, frames: u64) -> Vec<f32> needs { Mixer } fails { AudioError } {
     let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
@@ -323,22 +410,49 @@ pub fn Audio.devices(a: Audio, kind: DeviceKind) -> Vec<Device> needs { Mixer } 
 
 /// Picks a device for the next `start` or `start_capture`; `None` is the default one.
 pub fn Audio.select_device(a: Audio, kind: DeviceKind, index: Option<u32>) needs { Mixer } fails { AudioError } {
+    if kind == DeviceKind.Capture { a.recorder_is_free()? }
     let i = if index is .Some(n) { n.to_i32() } else { -1 }
     let _ = ok(Mixer.select(a.live()?, kind_code(kind), i))?
 }
 
-/// Starts recording into a buffer of `capacity_frames`, at the engine's sample rate.
-pub fn Audio.start_capture(mut a: Audio, channels: u32 = 1, capacity_frames: u32 = 48000) needs { Mixer } fails { AudioError } {
-    let _ = ok(Mixer.start_capture(a.live()?, channels, capacity_frames))?
+/// Fails while a `CaptureStream` or a `Recorder` has the recorder.
+priv fn Audio.recorder_is_free(a: Audio) needs { Mixer } fails { AudioError } {
+    if Mixer.own_capture(a.live()?, 2) != 0 { fail .Busy }
+}
+
+/// Starts recording into a buffer of `capacity_frames`, at the engine's sample rate. Fails with `.Busy` when it records
+/// already with other settings.
+pub fn Audio.start_capture(mut a: Audio, channels: u32 = 1, capacity_frames: u32 = 48000, options: StartOptions = .{ no_fixed_sized_callback: true })
+    needs { Mixer } fails { AudioError }
+{
+    a.recorder_is_free()?
+    a.begin_capture(channels, capacity_frames, options)?
     a.capture_channels = channels
 }
 
+fn Audio.begin_capture(a: Audio, channels: u32, capacity_frames: u32, options: StartOptions) needs { Mixer } fails { AudioError } {
+    let _ = ok(Mixer.start_capture(a.live()?, channels, capacity_frames, options.raw()))?
+}
+
+/// Lends the recorder to one stream, or takes it back.
+fn Audio.own_capture(a: Audio, on: bool) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.own_capture(a.live()?, if on { 1 } else { 0 }))? }
+
 /// Stops recording. What was recorded can still be read.
-pub fn Audio.stop_capture(a: Audio) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.stop_capture(a.live()?))? }
+pub fn Audio.stop_capture(a: Audio) needs { Mixer } fails { AudioError } {
+    a.recorder_is_free()?
+    a.end_capture()?
+}
+
+fn Audio.end_capture(a: Audio) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.stop_capture(a.live()?))? }
 
 /// Takes up to `frames` recorded frames, interleaved.
 pub fn Audio.read_capture(a: Audio, frames: u64) -> Vec<f32> needs { Mixer } fails { AudioError } {
-    let channels = a.capture_channels.to_u64()
+    a.recorder_is_free()?
+    a.read_captured(frames, a.capture_channels)?
+}
+
+fn Audio.read_captured(a: Audio, frames: u64, count: u32) -> Vec<f32> needs { Mixer } fails { AudioError } {
+    let channels = count.to_u64()
     let out: Vec<f32> = Vec.filled(frames * channels, 0.0)
     let n = Mixer.read_capture(a.live()?, mut out).to_u64()
     out.truncate(n * channels)
@@ -359,7 +473,7 @@ pub fn Audio.open_stream(a: Audio, options: StreamOptions) -> Stream needs { Mix
         .Flac => (2u32, 0u32, 0u32),
         .Pcm { sample_rate, channels } => (3u32, sample_rate, channels),
     }
-    let _ = ok(Mixer.open_stream(a.live()?, format, rate, channels, options.capacity_ms, options.startup_ms, options.resume_ms,
+    let _ = ok(Mixer.open_stream(a.live()?, format, rate, channels, options.capacity_ms, options.startup_ms, options.resume_ms, options.max_probe_bytes,
         options.volume.to_f32(), options.pan.to_f32(), options.group.id, mut id))?
     Stream { id }
 }
@@ -371,6 +485,10 @@ pub fn Audio.write_stream(a: Audio, stream: Stream, data: [u8]) -> u64 needs { M
 
 /// Says that no more input comes. The rest plays out.
 pub fn Audio.end_stream(a: Audio, stream: Stream) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.end_stream(a.live()?, stream.id))? }
+
+/// Drops the input that has not been decoded and expects the stream from its start, or from any place an MP3 or FLAC can
+/// begin. What was decoded plays on meanwhile. Not for raw samples.
+pub fn Audio.restart_stream(a: Audio, stream: Stream) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.restart_stream(a.live()?, stream.id))? }
 
 /// Stops a stream at once and frees it.
 pub fn Audio.close_stream(a: Audio, stream: Stream) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.close_stream(a.live()?, stream.id))? }
@@ -385,7 +503,7 @@ pub fn Audio.set_stream_group(a: Audio, stream: Stream, group: Group) needs { Mi
 pub fn Audio.pause_stream(a: Audio, stream: Stream, paused: bool) needs { Mixer } fails { AudioError } { let _ = ok(Mixer.hold_stream(a.live()?, stream.id, flag(paused)))? }
 
 pub fn Audio.stream_stats(a: Audio, stream: Stream) -> StreamStats needs { Mixer } fails { AudioError } {
-    let s = StreamStats { bytes_received: 0, frames_decoded: 0, frames_played: 0, state_code: 0, sample_rate: 0, buffered_frames: 0, capacity_frames: 0, underruns: 0, reserved: 0 }
+    let s = StreamStats { bytes_received: 0, frames_decoded: 0, frames_played: 0, state_code: 0, sample_rate: 0, buffered_frames: 0, capacity_frames: 0, underruns: 0, ready: 0, error_code: 0, reserved: 0 }
     let _ = ok(Mixer.stream_stats(a.live()?, stream.id, mut s))?
     s
 }

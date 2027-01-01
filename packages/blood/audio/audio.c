@@ -23,9 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { OK = 0, INVALID = -1, NOT_FOUND = -2, NO_SPACE = -3, DECODE = -4, DEVICE = -5 };
+enum { OK = 0, INVALID = -1, NOT_FOUND = -2, NO_SPACE = -3, DECODE = -4, DEVICE = -5, BUSY = -6 };
+enum { E_STARTED, E_MIXER_STARTED, E_STOPPED, E_CAPTURE_STARTED, E_CAPTURE_STOPPED, MAX_EVENTS = 64 };
 enum { MAX_VOICES = 32, SLOT_BITS = 6, INPUT_BYTES = 256 * 1024, CHUNK = 2048 };
-enum { S_INITIALIZING, S_BUFFERING, S_PLAYING, S_ENDED, S_FAILED, S_CANCELLED };
+enum { S_INITIALIZING, S_BUFFERING, S_PLAYING, S_RECONNECTING, S_ENDED, S_FAILED, S_CANCELLED };
 enum { F_MP3 = 1, F_FLAC = 2, F_PCM = 3 };
 
 typedef struct { float *samples; ma_uint64 frames; ma_uint32 channels, rate; int loaded; } Sound;
@@ -52,6 +53,13 @@ struct Stream {
     uint8_t *input;
     size_t read, write, count;
     _Atomic int ended, cancel, finished, state, started;
+    /* `stop` ends a worker that `restart` replaces; `error` says why the state is S_FAILED. */
+    _Atomic int stop, error;
+    /* Goes up each time a worker has found a decoder for its input. */
+    _Atomic uint32_t ready;
+    /* Under `lock`: how much input a decoder may look at before it must be satisfied. */
+    int probing, has_worker;
+    size_t probed, probe_max;
     _Atomic uint64_t received, decoded, played;
     _Atomic uint32_t underruns;
     uint32_t format, in_rate, in_channels, rate, capacity, startup, resume, id;
@@ -59,8 +67,18 @@ struct Stream {
 
 typedef struct {
     uint64_t received, decoded, played;
-    uint32_t state, sample_rate, buffered, capacity, underruns, reserved;
+    uint32_t state, sample_rate, buffered, capacity, underruns, ready;
+    int32_t error;
+    uint32_t reserved;
 } StreamStats;
+
+/* One byte or word for each of the original's start options; 0 is the device's choice. */
+typedef struct {
+    uint32_t period_frames, period_ms, periods, conservative, exclusive;
+    uint32_t no_pre_silence, no_clip, no_disable_denormals, no_fixed_callback;
+    uint32_t wasapi_no_auto_convert, wasapi_no_default_quality;
+    uint32_t alsa_no_mmap, alsa_no_auto_format, alsa_no_auto_channels, alsa_no_auto_resample;
+} StartOptions;
 
 typedef struct { uint64_t frames_mixed; uint32_t sounds, voices; float peak, rms; } Stats;
 typedef struct { uint64_t received, read, dropped; uint32_t rate, channels, buffered, capacity; } CaptureStats;
@@ -89,7 +107,16 @@ typedef struct {
     int has_capture;
     uint32_t capture_channels, capture_capacity;
     _Atomic uint64_t capture_received, capture_read, capture_dropped;
+    /* What happened since the app last asked, and whether a capture stream has the recorder. */
+    uint8_t events[MAX_EVENTS];
+    uint32_t event_count;
+    int capture_owned;
 } Engine;
+
+static void note(Engine *e, uint8_t event) {
+    if (e->event_count == MAX_EVENTS) memmove(e->events, e->events + 1, --e->event_count);
+    e->events[e->event_count++] = event;
+}
 
 static float clampf(float v, float low, float high) { return v != v ? low : v < low ? low : v > high ? high : v; }
 
@@ -137,6 +164,13 @@ static void finish_state(Stream *s, int to) {
     while (from < S_ENDED && !atomic_compare_exchange_weak(&s->state, &from, to)) {}
 }
 
+static void fail_stream(Stream *s, int error) {
+    atomic_store(&s->error, error);
+    finish_state(s, S_FAILED);
+}
+
+static int leaving(Stream *s) { return atomic_load(&s->cancel) || atomic_load(&s->stop); }
+
 static ma_result stream_read(ma_data_source *source, void *out, ma_uint64 frames, ma_uint64 *done) {
     Stream *s = ((StreamSource *)source)->stream;
     float *to = out;
@@ -158,7 +192,9 @@ static ma_result stream_read(ma_data_source *source, void *out, ma_uint64 frames
             return MA_AT_END;
         }
     }
-    if (state != S_PLAYING) { *done = frames; return MA_SUCCESS; }
+    /* What is buffered plays on while the source comes back. */
+    int between = state == S_RECONNECTING && atomic_load(&s->started);
+    if (state != S_PLAYING && !between) { *done = frames; return MA_SUCCESS; }
     uint32_t total = 0;
     while (total < frames) {
         uint32_t n = (uint32_t)(frames - total);
@@ -169,7 +205,7 @@ static ma_result stream_read(ma_data_source *source, void *out, ma_uint64 frames
         total += n;
     }
     atomic_fetch_add(&s->played, total);
-    if (finished && ma_pcm_rb_available_read(&s->ring) == 0) {
+    if (!between && finished && ma_pcm_rb_available_read(&s->ring) == 0) {
         finish_state(s, S_ENDED);
         *done = total;
         return total == 0 ? MA_AT_END : MA_SUCCESS;
@@ -199,17 +235,24 @@ static size_t take_input(Stream *s, void *out, size_t want) {
     size_t least = s->format == F_PCM ? 1 : want < 2048 ? want : 2048;
     ma_mutex_lock(&s->lock);
     while (total < least) {
-        while (s->count == 0 && !atomic_load(&s->ended) && !atomic_load(&s->cancel)) {
+        while (s->count == 0 && !atomic_load(&s->ended) && !leaving(s) && (!s->probing || s->probed < s->probe_max)) {
             ma_mutex_unlock(&s->lock);
             ma_event_wait(&s->wake);
             ma_mutex_lock(&s->lock);
         }
-        if (atomic_load(&s->cancel) || s->count == 0) break;
+        if (leaving(s)) break;
         size_t n = want - total < s->count ? want - total : s->count;
+        if (s->probing && n > s->probe_max - s->probed) n = s->probe_max - s->probed;
+        if (n == 0) {
+            /* A decoder that looked at all it may and wants more has found nothing. */
+            if (s->probing && s->probed == s->probe_max && total == 0) fail_stream(s, DECODE);
+            break;
+        }
         if (n > INPUT_BYTES - s->read) n = INPUT_BYTES - s->read;
         memcpy((uint8_t *)out + total, s->input + s->read, n);
         s->read = (s->read + n) % INPUT_BYTES;
         s->count -= n;
+        if (s->probing) s->probed += n;
         total += n;
     }
     ma_mutex_unlock(&s->lock);
@@ -220,7 +263,7 @@ static ma_result decoder_read(ma_decoder *d, void *out, size_t want, size_t *got
     Stream *s = d->pUserData;
     size_t n = want == 0 ? 0 : take_input(s, out, want);
     if (got) *got = n;
-    return n > 0 || want == 0 ? MA_SUCCESS : atomic_load(&s->cancel) ? MA_CANCELLED : MA_AT_END;
+    return n > 0 || want == 0 ? MA_SUCCESS : leaving(s) ? MA_CANCELLED : MA_AT_END;
 }
 
 static ma_result decoder_seek(ma_decoder *d, ma_int64 offset, ma_seek_origin origin) {
@@ -253,17 +296,29 @@ static ma_thread_result MA_THREADCALL stream_worker(void *data) {
         r = ma_decoder_init(decoder_read, decoder_seek, s, &c, &decoder);
     }
     if (r != MA_SUCCESS) {
-        if (!atomic_load(&s->cancel)) finish_state(s, S_FAILED);
+        if (!leaving(s)) fail_stream(s, DECODE);
         return (ma_thread_result)0;
     }
-    int from = S_INITIALIZING;
-    atomic_compare_exchange_strong(&s->state, &from, S_BUFFERING);
-    while (!atomic_load(&s->cancel)) {
+    ma_mutex_lock(&s->lock);
+    s->probing = 0;
+    if (!leaving(s)) {
+        int from = S_INITIALIZING;
+        if (!atomic_compare_exchange_strong(&s->state, &from, S_BUFFERING)) {
+            from = S_RECONNECTING;
+            atomic_compare_exchange_strong(&s->state, &from, S_BUFFERING);
+        }
+        if (atomic_load(&s->state) < S_ENDED) {
+            uint32_t ready = atomic_load(&s->ready);
+            atomic_store(&s->ready, ready == UINT32_MAX ? 1 : ready + 1);
+        }
+    }
+    ma_mutex_unlock(&s->lock);
+    while (!leaving(s) && atomic_load(&s->state) != S_FAILED) {
         uint32_t room = ma_pcm_rb_available_write(&s->ring);
         if (room == 0) { ma_sleep(1); continue; }
         uint32_t n = room < CHUNK ? room : CHUNK;
         void *to;
-        if (ma_pcm_rb_acquire_write(&s->ring, &n, &to) != MA_SUCCESS || n == 0) { finish_state(s, S_FAILED); break; }
+        if (ma_pcm_rb_acquire_write(&s->ring, &n, &to) != MA_SUCCESS || n == 0) { fail_stream(s, DECODE); break; }
         ma_uint64 made = 0;
         int end = 0;
         if (is_pcm) {
@@ -271,7 +326,11 @@ static ma_thread_result MA_THREADCALL stream_worker(void *data) {
                 size_t got = take_input(s, (uint8_t *)pcm + have, CHUNK * frame - have);
                 if (got == 0) draining = 1;
                 have += got;
+                /* Half a frame at the end, or a sample that is no number, is no PCM. */
+                if (draining && have > 0) r = MA_INVALID_DATA;
+                for (size_t i = (have - got) / sizeof(float); i < have / sizeof(float); i++) if (!isfinite(pcm[i])) r = MA_INVALID_DATA;
             }
+            if (r != MA_SUCCESS) { fail_stream(s, DECODE); break; }
             ma_uint64 in = have / frame, out = n;
             if (in > 0) {
                 r = ma_data_converter_process_pcm_frames(&converter, pcm, &in, to, &out);
@@ -296,10 +355,10 @@ static ma_thread_result MA_THREADCALL stream_worker(void *data) {
             ma_pcm_rb_commit_write(&s->ring, (uint32_t)made);
             atomic_fetch_add(&s->decoded, made);
         }
-        if (atomic_load(&s->cancel)) break;
-        if (r != MA_SUCCESS) { finish_state(s, S_FAILED); break; }
+        if (leaving(s)) break;
+        if (r != MA_SUCCESS) { fail_stream(s, DECODE); break; }
         if (end) {
-            if (atomic_load(&s->ended)) atomic_store(&s->finished, 1); else finish_state(s, S_FAILED);
+            if (atomic_load(&s->ended)) atomic_store(&s->finished, 1); else fail_stream(s, DECODE);
             break;
         }
     }
@@ -466,20 +525,46 @@ uint64_t otb_audio_create(uint32_t rate, uint32_t channels, int32_t silent) {
 
 uint32_t otb_audio_rate(uint64_t h) { ENGINE(h); return e->rate; }
 
-int32_t otb_audio_start(uint64_t h, uint32_t period_frames, uint32_t period_ms, uint32_t periods, int32_t conservative, int32_t exclusive) {
+static void apply_start(ma_device_config *c, const StartOptions *o) {
+    c->periodSizeInFrames = o->period_frames;
+    c->periodSizeInMilliseconds = o->period_ms;
+    c->periods = o->periods;
+    c->performanceProfile = o->conservative ? ma_performance_profile_conservative : ma_performance_profile_low_latency;
+    c->playback.shareMode = c->capture.shareMode = o->exclusive ? ma_share_mode_exclusive : ma_share_mode_shared;
+    c->noPreSilencedOutputBuffer = o->no_pre_silence != 0;
+    c->noClip = o->no_clip != 0;
+    c->noDisableDenormals = o->no_disable_denormals != 0;
+    c->noFixedSizedCallback = o->no_fixed_callback != 0;
+    c->wasapi.noAutoConvertSRC = o->wasapi_no_auto_convert != 0;
+    c->wasapi.noDefaultQualitySRC = o->wasapi_no_default_quality != 0;
+    c->alsa.noMMap = o->alsa_no_mmap != 0;
+    c->alsa.noAutoFormat = o->alsa_no_auto_format != 0;
+    c->alsa.noAutoChannels = o->alsa_no_auto_channels != 0;
+    c->alsa.noAutoResample = o->alsa_no_auto_resample != 0;
+}
+
+/* What: 0 a device plays, 1 the mixer runs, 2 a device records. */
+int32_t otb_audio_is(uint64_t h, uint32_t what) {
     ENGINE(h);
-    if (e->has_device) { ma_mutex_lock(&e->lock); e->started = 1; ma_mutex_unlock(&e->lock); return OK; }
+    if (what == 0) return e->has_device && e->started;
+    if (what == 1) return e->started != 0;
+    return e->has_input && ma_device_is_started(&e->input);
+}
+
+int32_t otb_audio_start(uint64_t h, const StartOptions *options) {
+    ENGINE(h);
+    if (e->has_device) {
+        if (!e->started) note(e, E_STARTED);
+        ma_mutex_lock(&e->lock); e->started = 1; ma_mutex_unlock(&e->lock);
+        return OK;
+    }
     int r = open_context(e);
     if (r != OK) return r;
     ma_device_config c = ma_device_config_init(ma_device_type_playback);
     c.sampleRate = e->rate;
-    c.periodSizeInFrames = period_frames;
-    c.periodSizeInMilliseconds = period_ms;
-    c.periods = periods;
-    c.performanceProfile = conservative ? ma_performance_profile_conservative : ma_performance_profile_low_latency;
+    apply_start(&c, options);
     c.playback.format = ma_format_f32;
     c.playback.channels = e->channels;
-    c.playback.shareMode = exclusive ? ma_share_mode_exclusive : ma_share_mode_shared;
     c.playback.pDeviceID = e->selected[0] >= 0 ? &e->devices[0][e->selected[0]].id : NULL;
     c.dataCallback = on_playback;
     c.pUserData = e;
@@ -492,11 +577,13 @@ int32_t otb_audio_start(uint64_t h, uint32_t period_frames, uint32_t period_ms, 
         return DEVICE;
     }
     e->has_device = 1;
+    note(e, E_STARTED);
     return OK;
 }
 
 int32_t otb_audio_start_mixer(uint64_t h, int32_t on) {
     ENGINE(h);
+    if (on && !e->started) note(e, E_MIXER_STARTED);
     ma_mutex_lock(&e->lock);
     e->started = on;
     ma_mutex_unlock(&e->lock);
@@ -505,6 +592,7 @@ int32_t otb_audio_start_mixer(uint64_t h, int32_t on) {
 
 int32_t otb_audio_stop(uint64_t h) {
     ENGINE(h);
+    if (e->started || e->has_device) note(e, E_STOPPED);
     otb_audio_start_mixer(h, 0);
     if (e->has_device) ma_device_uninit(&e->device);
     e->has_device = 0;
@@ -738,7 +826,7 @@ int32_t otb_audio_select(uint64_t h, uint32_t kind, int32_t index) {
 
 int32_t otb_audio_stop_capture(uint64_t h) {
     ENGINE(h);
-    if (e->has_input) ma_device_uninit(&e->input);
+    if (e->has_input) { ma_device_uninit(&e->input); note(e, E_CAPTURE_STOPPED); }
     e->has_input = 0;
     return OK;
 }
@@ -748,10 +836,12 @@ static void free_capture(Engine *e) {
     e->has_capture = 0;
 }
 
-int32_t otb_audio_start_capture(uint64_t h, uint32_t channels, uint32_t capacity) {
+int32_t otb_audio_start_capture(uint64_t h, uint32_t channels, uint32_t capacity, const StartOptions *options) {
     ENGINE(h);
     if (channels == 0 || channels > MA_MAX_CHANNELS || capacity == 0) return INVALID;
-    if (e->has_input) return OK;
+    /* A device that went away by itself is opened again. */
+    if (e->has_input && ma_device_is_started(&e->input)) return channels == e->capture_channels && capacity == e->capture_capacity ? OK : BUSY;
+    otb_audio_stop_capture(h);
     int r = open_context(e);
     if (r != OK) return r;
     free_capture(e);
@@ -764,6 +854,7 @@ int32_t otb_audio_start_capture(uint64_t h, uint32_t channels, uint32_t capacity
     atomic_store(&e->capture_dropped, 0);
     ma_device_config c = ma_device_config_init(ma_device_type_capture);
     c.sampleRate = e->rate;
+    apply_start(&c, options);
     c.capture.format = ma_format_f32;
     c.capture.channels = channels;
     c.capture.pDeviceID = e->selected[1] >= 0 ? &e->devices[1][e->selected[1]].id : NULL;
@@ -772,7 +863,29 @@ int32_t otb_audio_start_capture(uint64_t h, uint32_t channels, uint32_t capacity
     if (ma_device_init(&e->context, &c, &e->input) != MA_SUCCESS) return DEVICE;
     if (ma_device_start(&e->input) != MA_SUCCESS) { ma_device_uninit(&e->input); return DEVICE; }
     e->has_input = 1;
+    note(e, E_CAPTURE_STARTED);
     return OK;
+}
+
+/* Gives the recorder to a capture stream (1), takes it back (0), or asks who has it (2). */
+int32_t otb_audio_own_capture(uint64_t h, uint32_t what) {
+    ENGINE(h);
+    if (what == 2) return e->capture_owned;
+    if (what == 1 && (e->capture_owned || otb_audio_is(h, 2))) return BUSY;
+    e->capture_owned = (int)what;
+    return OK;
+}
+
+/* What happened, oldest first. */
+uint32_t otb_audio_events(uint64_t h, uint8_t *out, size_t cap) {
+    ENGINE(h);
+    /* A device that was unplugged stops without a call. */
+    if (e->has_input && !ma_device_is_started(&e->input)) otb_audio_stop_capture(h);
+    uint32_t n = e->event_count < cap ? e->event_count : (uint32_t)cap;
+    memcpy(out, e->events, n);
+    memmove(e->events, e->events + n, e->event_count - n);
+    e->event_count -= n;
+    return n;
 }
 
 /* Returns frames; what was captured stays readable after a stop. */
@@ -799,9 +912,10 @@ void otb_audio_capture_stats(uint64_t h, CaptureStats *out) {
 }
 
 int32_t otb_audio_open_stream(uint64_t h, uint32_t format, uint32_t rate, uint32_t channels, uint32_t capacity_ms,
-    uint32_t startup_ms, uint32_t resume_ms, float volume, float pan, uint32_t group, uint32_t *id) {
+    uint32_t startup_ms, uint32_t resume_ms, uint32_t probe_bytes, float volume, float pan, uint32_t group, uint32_t *id) {
     ENGINE(h);
     if (format < F_MP3 || format > F_PCM || group >= e->group_count) return INVALID;
+    if (format != F_PCM && probe_bytes == 0) return INVALID;
     if (format == F_PCM && (channels < 1 || channels > 2 || rate < 8000 || rate > 192000)) return INVALID;
     if (capacity_ms == 0 || capacity_ms > 60000 || startup_ms > capacity_ms || resume_ms > capacity_ms) return INVALID;
     int slot = -1;
@@ -821,6 +935,8 @@ int32_t otb_audio_open_stream(uint64_t h, uint32_t format, uint32_t rate, uint32
     s->startup = to_frames(startup_ms, e->rate);
     s->resume = to_frames(resume_ms, e->rate);
     s->source.stream = s;
+    s->probing = format != F_PCM;
+    s->probe_max = probe_bytes;
     if (!s->input || ma_pcm_rb_init(ma_format_f32, 2, s->capacity, NULL, NULL, &s->ring) != MA_SUCCESS) { free(s->input); free(s); return NO_SPACE; }
     ma_mutex_init(&s->lock);
     ma_event_init(&s->wake);
@@ -837,6 +953,7 @@ int32_t otb_audio_open_stream(uint64_t h, uint32_t format, uint32_t rate, uint32
             ma_sound_uninit(&s->node);
             r = MA_ERROR;
         } else {
+            s->has_worker = 1;
             ma_sound_start(&s->node);
             e->stream_generation = e->stream_generation == UINT32_MAX ? 1 : e->stream_generation + 1;
             *id = s->id = e->stream_generation;
@@ -895,8 +1012,48 @@ int32_t otb_audio_close_stream(uint64_t h, uint32_t id) {
     atomic_store(&s->cancel, 1);
     ma_mutex_unlock(&s->lock);
     ma_event_signal(&s->wake);
-    ma_thread_wait(&s->worker);
+    if (s->has_worker) ma_thread_wait(&s->worker);
     free_stream(s);
+    return OK;
+}
+
+/* Forgets the input and looks for a decoder again, while what was decoded plays on. */
+int32_t otb_audio_restart_stream(uint64_t h, uint32_t id) {
+    ENGINE(h);
+    Stream **slot = find_stream(e, id);
+    if (!slot) return NOT_FOUND;
+    Stream *s = *slot;
+    ma_mutex_lock(&s->lock);
+    int state = atomic_load(&s->state);
+    /* Plays on between the check and the change, so take whatever it is by then. */
+    while (state != S_FAILED && state != S_CANCELLED && s->format != F_PCM && s->has_worker
+        && !atomic_compare_exchange_weak(&s->state, &state, S_RECONNECTING)) {}
+    if (state == S_FAILED || state == S_CANCELLED || s->format == F_PCM || !s->has_worker) { ma_mutex_unlock(&s->lock); return INVALID; }
+    atomic_store(&s->stop, 1);
+    ma_mutex_unlock(&s->lock);
+    ma_event_signal(&s->wake);
+    ma_thread_wait(&s->worker);
+    s->has_worker = 0;
+    ma_mutex_lock(&s->lock);
+    s->read = s->write = s->count = s->probed = 0;
+    s->probing = 1;
+    atomic_store(&s->ended, 0);
+    atomic_store(&s->finished, 0);
+    atomic_store(&s->error, 0);
+    atomic_store(&s->stop, 0);
+    ma_mutex_unlock(&s->lock);
+    if (state == S_ENDED) {
+        /* The sound has noted that its source ended; only a stop and a start clear that. */
+        ma_mutex_lock(&e->lock);
+        int ok = ma_sound_stop(&s->node) == MA_SUCCESS && ma_sound_start(&s->node) == MA_SUCCESS;
+        ma_mutex_unlock(&e->lock);
+        if (!ok) { fail_stream(s, DEVICE); return DEVICE; }
+    }
+    if (ma_thread_create(&s->worker, ma_thread_priority_normal, 0, stream_worker, s, NULL) != MA_SUCCESS) {
+        fail_stream(s, NO_SPACE);
+        return NO_SPACE;
+    }
+    s->has_worker = 1;
     return OK;
 }
 
@@ -930,7 +1087,8 @@ int32_t otb_audio_stream_stats(uint64_t h, uint32_t id, StreamStats *out) {
     if (!slot) return NOT_FOUND;
     Stream *s = *slot;
     *out = (StreamStats){ atomic_load(&s->received), atomic_load(&s->decoded), atomic_load(&s->played), (uint32_t)atomic_load(&s->state),
-        s->rate, ma_pcm_rb_available_read(&s->ring), s->capacity, atomic_load(&s->underruns), 0 };
+        s->rate, ma_pcm_rb_available_read(&s->ring), s->capacity, atomic_load(&s->underruns), atomic_load(&s->ready),
+        atomic_load(&s->error), 0 };
     return OK;
 }
 

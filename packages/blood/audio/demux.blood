@@ -1,0 +1,218 @@
+/// Taking the titles out of a radio stream, as `packages/core/src/audio-stream` does, and demuxers of your own.
+namespace opentui.audio
+
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub value: str }
+
+/// What a station says about itself and what it plays.
+@derive(Eq, Show)
+pub struct StreamMetadata {
+    /// The answer's `icy-` headers, such as `icy-name`, in lower case.
+    pub headers: Vec<Field> = []
+    /// What came between the sound, such as `StreamTitle`.
+    pub fields: Vec<Field> = []
+}
+
+priv fn value_of(list: [Field], name: str) -> Option<str> {
+    for f in list { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+/// A field such as `StreamTitle`.
+pub fn StreamMetadata.field(m: StreamMetadata, name: str) -> Option<str> { value_of(m.fields, name) }
+
+pub fn StreamMetadata.header(m: StreamMetadata, name: str) -> Option<str> { value_of(m.headers, name) }
+
+/// What a demuxer finds in its input.
+pub enum DemuxOutput {
+    Audio(Vec<u8>)
+    Metadata(StreamMetadata)
+}
+
+/// How titles are written. Stations rarely say; most old ones mean `Latin1`.
+@derive(Copy, Eq, Show)
+pub enum TextEncoding { Latin1, Utf8 }
+
+/// What Windows puts where Latin-1 has control characters, which web browsers call Latin-1 too.
+priv const WINDOWS: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8d, 0x017d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178,
+]
+
+priv fn decode_text(bytes: [u8], encoding: TextEncoding) -> str {
+    if encoding == TextEncoding.Utf8 { return std.text.from_utf8_lossy(bytes) }
+    let out: Vec<u8> = []
+    for b in bytes {
+        let c = if b >= 0x80 && b < 0xa0 { WINDOWS[(b - 0x80).to_u64()] } else { b.to_u32() }
+        if c < 0x80 { out.push(c.to_u8()) }
+        else if c < 0x800 { out.push((0xc0 | (c >> 6)).to_u8()); out.push((0x80 | (c & 63)).to_u8()) }
+        else { out.push((0xe0 | (c >> 12)).to_u8()); out.push((0x80 | ((c >> 6) & 63)).to_u8()); out.push((0x80 | (c & 63)).to_u8()) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `name='value';` pairs up to the first zero byte. Stops at what does not look like one; `None` without any.
+fn parse_icy(block: [u8], encoding: TextEncoding) -> Option<Vec<Field>> {
+    let end = std.bytes.find_byte(block, 0, block.len(), 0)
+    let text = decode_text(block[0..end], encoding)
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..text.len()].clone()
+        let middle = rest.find("='") ?? break
+        let name = rest[0..middle].clone()
+        if name == "" || name.contains(";") || name.contains("'") || name.contains("=") { break }
+        let tail = rest[middle + 2..rest.len()].clone()
+        let stop = tail.find("';") ?? break
+        let value = tail[0..stop].clone()
+        let known = false
+        for f in mut out { if f.name == name { f.value = value.clone(); known = true } }
+        if !known { out.push(Field { name, value }) }
+        at += middle + 2 + stop + 2
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Splits sound from titles that come every `interval` bytes.
+pub struct IcyDemuxer {
+    interval: u64
+    encoding: TextEncoding
+    headers: Vec<Field>
+    fields: Vec<Field> = []
+    /// Sound left until the next title.
+    left: u64
+    /// The title being read, and how long it will be.
+    block: Vec<u8> = []
+    want: u64 = 0
+}
+
+/// `interval` is the answer's `icy-metaint`; 0 when no titles come.
+pub fn IcyDemuxer.new(interval: u64, headers: Vec<Field> = [], encoding: TextEncoding = .Latin1) -> IcyDemuxer {
+    IcyDemuxer { interval, encoding, headers: headers.clone(), left: interval }
+}
+
+/// What is known before any sound.
+pub fn IcyDemuxer.metadata(d: IcyDemuxer) -> StreamMetadata { StreamMetadata { headers: d.headers.clone(), fields: d.fields.clone() } }
+
+pub fn IcyDemuxer.push(mut d: IcyDemuxer, chunk: [u8], mut out: Vec<DemuxOutput>) {
+    if d.interval == 0 {
+        if chunk.len() > 0 { out.push(.Audio(chunk.to_vec())) }
+        return
+    }
+    let at: u64 = 0
+    while at < chunk.len() {
+        if d.left > 0 {
+            let n = std.num.min(d.left, chunk.len() - at)
+            out.push(.Audio(chunk[at..at + n].to_vec()))
+            at += n
+            d.left -= n
+            continue
+        }
+        if d.want == 0 {
+            d.want = chunk[at].to_u64() * 16
+            at += 1
+            if d.want == 0 { d.left = d.interval }
+            continue
+        }
+        let n = std.num.min(d.want - d.block.len(), chunk.len() - at)
+        d.block.push_bytes(chunk[at..at + n])
+        at += n
+        if d.block.len() < d.want { continue }
+        if parse_icy(d.block, d.encoding) is .Some(fields) && !same_fields(fields, d.fields) {
+            d.fields = fields
+            out.push(.Metadata(d.metadata()))
+        }
+        d.block = []
+        d.want = 0
+        d.left = d.interval
+    }
+}
+
+priv fn same_fields(a: [Field], b: [Field]) -> bool {
+    if a.len() != b.len() { return false }
+    for f in a { if !(value_of(b, f.name) is .Some(v) && v == f.value) { return false } }
+    true
+}
+
+/// Whether the input may end here: not inside a title.
+pub fn IcyDemuxer.may_end(d: IcyDemuxer) -> bool { d.interval == 0 || (d.left > 0 && d.want == 0) }
+
+/// What a demuxer of your own keeps between calls.
+pub struct DemuxState {
+    pub bytes: Vec<u8> = []
+    pub numbers: [u64; 8] = [0; 8]
+    /// For finding state you keep elsewhere.
+    pub token: u64 = 0
+}
+
+/// A demuxer of your own. Blood stores only functions that capture nothing, so its state comes as an argument. Each
+/// answers what went wrong, or `None`.
+@derive(Copy)
+pub struct CustomDemuxer {
+    /// Called with the answer's headers on every connection, with fresh state. Pushes metadata known from the start.
+    pub start: Option<fn(mut DemuxState, [Field], mut Vec<DemuxOutput>) -> Option<str>> = Option<fn(mut DemuxState, [Field], mut Vec<DemuxOutput>) -> Option<str>>.None
+    pub push: fn(mut DemuxState, [u8], mut Vec<DemuxOutput>) -> Option<str>
+    /// Called where the input ended. An error there counts as a broken connection.
+    pub flush: Option<fn(mut DemuxState, mut Vec<DemuxOutput>) -> Option<str>> = Option<fn(mut DemuxState, mut Vec<DemuxOutput>) -> Option<str>>.None
+    pub token: u64 = 0
+}
+
+/// What takes a stream apart.
+@derive(Copy)
+pub enum DemuxerChoice {
+    /// ICY when the headers announce it, else nothing.
+    Auto { encoding: TextEncoding }
+    /// The input is only sound.
+    Plain
+    Custom { demuxer: CustomDemuxer }
+}
+
+/// The demuxer of one connection: a custom one when `push` is there, and else ICY, which lets sound through as it is
+/// when its interval is 0.
+struct Demuxer {
+    icy: IcyDemuxer = IcyDemuxer { interval: 0, encoding: TextEncoding.Latin1, headers: [], left: 0 }
+    push: Option<fn(mut DemuxState, [u8], mut Vec<DemuxOutput>) -> Option<str>> = Option<fn(mut DemuxState, [u8], mut Vec<DemuxOutput>) -> Option<str>>.None
+    flush: Option<fn(mut DemuxState, mut Vec<DemuxOutput>) -> Option<str>> = Option<fn(mut DemuxState, mut Vec<DemuxOutput>) -> Option<str>>.None
+    state: DemuxState = DemuxState {}
+}
+
+/// Starts a connection's demuxer. `why` is what was wrong, if anything.
+fn DemuxerChoice.open(c: DemuxerChoice, headers: [Field], mut out: Vec<DemuxOutput>, mut why: str) -> Demuxer {
+    let d = Demuxer {}
+    match c {
+        .Plain => {},
+        .Auto { encoding } => {
+            let icy: Vec<Field> = []
+            for h in headers {
+                let name = h.name.lower()
+                if name.starts_with("icy-") { icy.push(Field { name, value: h.value.clone() }) }
+            }
+            if icy.len() == 0 { return d }
+            let every: u64 = 0
+            if value_of(icy, "icy-metaint") is .Some(raw) {
+                let n: Option<u64> = try std.num.parse_u64(raw.trim())
+                if n is .Some(v) { every = v } else { why = "Invalid icy-metaint response header: $raw".clone() }
+            }
+            d.icy = IcyDemuxer.new(every, icy, encoding)
+            out.push(.Metadata(d.icy.metadata()))
+        },
+        .Custom { demuxer } => {
+            d.state.token = demuxer.token
+            d.push = .Some(demuxer.push)
+            d.flush = demuxer.flush
+            if demuxer.start is .Some(start) && start(mut d.state, headers, mut out) is .Some(text) { why = text.clone() }
+        },
+    }
+    d
+}
+
+fn Demuxer.feed(mut d: Demuxer, chunk: [u8], mut out: Vec<DemuxOutput>) -> Option<str> {
+    if d.push is .Some(push) { return push(mut d.state, chunk, mut out).clone() }
+    d.icy.push(chunk, mut out)
+    .None
+}
+
+fn Demuxer.end(mut d: Demuxer, mut out: Vec<DemuxOutput>) -> Option<str> {
+    if d.push.is_some() { return if d.flush is .Some(flush) { flush(mut d.state, mut out).clone() } else { .None } }
+    if d.icy.may_end() { .None } else { .Some("ICY stream ended inside a metadata block") }
+}
