@@ -1,0 +1,10 @@
+Package {
+    name: "easing"
+    caps: [.Env]
+    entry: "easing.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "animation" },
+    ]
+}

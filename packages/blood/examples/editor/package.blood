@@ -1,0 +1,10 @@
+Package {
+    name: "editor"
+    caps: [.Env, .Process]
+    entry: "editor.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.clipboard", caps: [.Env, .Process], allow_ffi: true },
+    ]
+}

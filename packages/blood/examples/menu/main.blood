@@ -1,0 +1,202 @@
+/// Every example in one list: type to filter, Enter runs one and comes back here when it ends. Run it in `packages/blood`:
+///
+///     blood run menu.main
+///
+/// The first run of an example builds it. Those that want a file ask for its name first. Ctrl-C leaves.
+namespace menu
+
+struct Entry {
+    /// What `blood run` takes, without its `.main`.
+    name: str
+    about: str
+    /// What it wants to be given, if anything.
+    wants: str = ""
+}
+
+fn entries() -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in [
+        ("layout_demo", "Flexbox arrangements, wrapping and absolute places", ""),
+        ("layers", "z-index, opacity, see-through boxes over wide characters", ""),
+        ("mouse_demo", "Trails, dragging and dropping, pointer shapes", ""),
+        ("sticky", "A log that sticks to its end, scroll bars, a dialog over it", ""),
+        ("words", "Wrapping, cutting off, styles, text trees, links", ""),
+        ("table_demo", "A text table and its options", ""),
+        ("controls", "Sliders, lists, tabs and every large font", ""),
+        ("form", "Inputs, a select, and Enter to send", ""),
+        ("editor", "A text field with units, undo and the clipboard", ""),
+        ("selecting", "Selecting and copying text, and the console overlay", ""),
+        ("todo", "A to-do list as a view of its state", ""),
+        ("components", "Components, signals, a portal and an error boundary", ""),
+        ("blocks", "A code block of your own inside Markdown", ""),
+        ("reader", "Markdown that streams in", ""),
+        ("review", "A diff that follows an editor", ""),
+        ("viewer", "A file in the colours of its grammar", "a source file"),
+        ("showcase", "A tour: fonts, tabs, code, a log", ""),
+        ("keys", "Key sequences, a leader key, a QR code", ""),
+        ("keylog", "Every key as it was sent and as it is read", ""),
+        ("live_demo", "Who keeps frames coming", ""),
+        ("desktop", "Notifications, title, program status, window focus", ""),
+        ("palette_demo", "The colours of this terminal", ""),
+        ("easing", "Timelines and every easing function", ""),
+        ("canvas", "Shades, pixels and grids drawn by hand", ""),
+        ("gallery", "Pictures", "picture files"),
+        ("cinema", "Video (needs ffmpeg)", "a video file"),
+        ("puzzle", "A sliding puzzle of a video (needs ffmpeg)", "a video file"),
+        ("jukebox", "WAV, MP3 and FLAC", "sound files"),
+        ("radio", "Internet radio", "a stream's URL"),
+        ("recorder", "A level meter for the microphone", ""),
+        ("cube", "A 3D cube with effects over the screen", ""),
+        ("lights", "Teapots under moving lights", ""),
+        ("star", "OpenTUI's golden star", ""),
+        ("model", "A viewer for glTF, OBJ and STL", "a model file, or nothing"),
+        ("sprites", "Animated sprites, a burst, a fountain", ""),
+        ("physics", "Crates that fall and burst", ""),
+        ("fractal", "Shaders", ""),
+        ("shell", "Two shells side by side", ""),
+        ("plugins_demo", "Slots that plugins fill", ""),
+        ("plugin_host", "Plugins from shared libraries", "a plugin's .so file"),
+        ("footer", "A prompt with its answers in the scrollback", ""),
+        ("footer_pictures", "Pictures in a footer and in the scrollback", "picture files"),
+        ("ssh_hello", "A guest book over SSH (needs libssh)", "nothing, or a file of allowed keys"),
+        ("ssh_lobby", "Middleware and logins over SSH", ""),
+        ("hello", "The smallest app", ""),
+    ] { out.push(Entry { name: e.0.clone(), about: e.1.clone(), wants: e.2.clone() }) }
+    out
+}
+
+struct State {
+    all: Vec<Entry>
+    filter: str = ""
+    at: u64 = 0
+    /// Asking for the arguments of the chosen one.
+    asking: bool = false
+    arguments: str = ""
+    said: str = ""
+    /// What to run while the terminal is the shell's.
+    run: Option<(str, Vec<str>)> = .None
+}
+
+/// The entries that the filter leaves, those that begin with it first.
+fn State.found(s: State) -> Vec<u64> {
+    let want = s.filter.lower()
+    let out: Vec<u64> = []
+    for k in 0..s.all.len() { if want.len() > 0 && s.all[k].name.starts_with(want) { out.push(k) } }
+    for k in 0..s.all.len() { if !out.contains(k) && (want.len() == 0 || s.all[k].name.contains(want) || s.all[k].about.lower().contains(want)) { out.push(k) } }
+    out
+}
+
+fn draw(s: State) -> opentui.view.Element {
+    let found = s.found()
+    let choices: Vec<opentui.Choice> = []
+    for k in found { choices.push(opentui.Choice { name: s.all[k].name.clone(), description: s.all[k].about.clone() }) }
+    let body: Vec<opentui.view.Element> = []
+    body.push(opentui.view.box(.{ border: true, title: "filter", layout: .{ flex_shrink: 0.0 } },
+        opentui.view.one(opentui.view.input(.{ value: s.filter.clone(), placeholder: "Type to filter" }, "filter").focused(!s.asking))))
+    body.push(opentui.view.select(.{ options: move choices, selected_index: s.at, show_scroll_indicator: true, layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } }, "list"))
+    if s.asking {
+        body.push(opentui.view.box(.{ border: true, border_color: "#facc15", title: "${s.all[found[s.at]].name} wants ${s.all[found[s.at]].wants}", layout: .{ flex_shrink: 0.0 } },
+            opentui.view.one(opentui.view.input(.{ value: s.arguments.clone(), placeholder: "Enter runs it, Escape goes back" }, "arguments").focused())))
+    }
+    body.push(opentui.view.text(.{ content: if s.said.len() > 0 { s.said.clone() } else { "${found.len()} examples  ↑↓ choose  Enter runs  Ctrl-C leaves" }, fg: "#94a3b8", layout: .{ flex_shrink: 0.0 } }))
+    opentui.view.box(.{ border: true, border_style: .Rounded, title: "OpenTUI for Blood", layout: .{ flex_grow: 1.0, padding_x: 1 } }, move body)
+}
+
+/// Gets the chosen example ready, or asks for what it wants.
+fn State.choose(mut s: State, mut ui: opentui.Ui) {
+    let found = s.found()
+    if s.at >= found.len() { return }
+    let k = found[s.at]
+    if s.all[k].wants.len() > 0 && !s.asking {
+        s.asking = true
+        return
+    }
+    let args: Vec<str> = []
+    for a in s.arguments.split(" ") { if s.asking && a.len() > 0 { args.push(a.clone()) } }
+    s.run = .Some((s.all[k].name.clone(), args))
+    s.asking = false
+    s.arguments = ""
+    ui.suspend()
+}
+
+fn on(mut ui: opentui.Ui, mut tree: opentui.view.Tree, mut s: State, ev: opentui.Event) -> opentui.Action {
+    let action = opentui.Action.Continue
+    let key = tree.key_in(ui, ev)
+    match ev {
+        .Input { value, .. } => if key == "filter" {
+            s.filter = value.clone()
+            s.at = 0
+            s.said = ""
+        } else if key == "arguments" { s.arguments = value.clone() },
+        .Submit { .. } => s.choose(mut ui),
+        .SelectionChanged { index, .. } => s.at = index,
+        .ItemSelected { .. } => s.choose(mut ui),
+        .Key(k) => {
+            let count = s.found().len()
+            let by: i64 = match k.name { "down" => 1, "up" => -1, "pagedown" => 10, "pageup" => -10, _ => 0 }
+            if by != 0 && !s.asking && count > 0 {
+                s.at = std.num.clamp(s.at.to_i64() + by, 0, count.to_i64() - 1).to_u64()
+                action = .Handled
+            } else if k.name == "escape" {
+                if s.asking { s.asking = false } else { s.filter = "" }
+                action = .Handled
+            }
+        },
+        _ => {},
+    }
+    tree.render(mut ui, draw(s))
+    action
+}
+
+/// Runs an example on the terminal that the menu gave back, and says how it ended.
+fn launch(name: str, args: [str]) -> str needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Starting $name. The first time, it is built first.")
+    let words: Vec<str> = ["blood", "run", "$name.main"]
+    if args.len > 0 {
+        words.push("--")
+        for a in args { words.push(a.clone()) }
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(w)
+        argv.push(move bytes)
+    }
+    try {
+        let exit = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        if exit is .Code(0) { "$name is done" } else { "$name ended with an error" }
+    } catch { std.sys.IoError { .. } => "blood could not be started: is it on the PATH?" }
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State { all: entries() }
+    tree.render(mut ui, draw(state))
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { mut ui, ev =>
+            if ev is .Suspended && state.run is .Some((name, args)) {
+                let chosen = name.clone()
+                let given = args.clone()
+                state.run = .None
+                state.said = launch(chosen, given)
+                .Continue
+            } else { on(mut ui, mut tree, mut state, ev) }
+        }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "typing filters, and Enter picks one and asks for its file" {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State { all: entries() }
+    tree.render(mut ui, draw(state))
+    ui.render()
+    for c in ["v", "i", "d", "e", "o"] { let _ = ui.dispatch_key(opentui.KeyEvent { name: c.clone(), text: c.clone() }) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    assert state.found().len() == 2
+    for name in ["down", "return"] { let _ = ui.dispatch_key(opentui.KeyEvent.named(name)) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    assert state.asking && ui.capture_char_frame().contains("puzzle wants a video file")
+    for name in ["x", "return"] { let _ = ui.dispatch_key(opentui.KeyEvent { name: name.clone(), text: if name == "x" { "x" } else { "" } }) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    assert state.run is .Some((name, args)) && name == "puzzle" && args.len() == 1
+}

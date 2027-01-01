@@ -1,0 +1,78 @@
+/// Timelines: a row for every easing function, run together and back, a second timeline that plays inside the first, and a
+/// call at a set time (`timeline-example.ts`). Space pauses, `r` starts over, `+` and `-` change the speed, `q` quits.
+namespace easing
+
+struct App {
+    engine: animation.Engine
+    main: animation.TimelineId
+    rows: Vec<(opentui.NodeId, animation.TargetId)>
+    color: animation.TargetId
+    box: opentui.NodeId
+    status: opentui.NodeId
+    calls: u64 = 0
+    speed: f64 = 1.0
+}
+
+fn build(mut ui: opentui.Ui) -> App fails { animation.Error } {
+    let engine = animation.Engine.new()
+    let status = ui.text(ui.root(), .{ content: "", layout: .{ flex_shrink: 0.0 } })
+    let main = engine.timeline(.{ duration: 4000.0, loops: true })?
+    let list = ui.scroll_box(ui.root(), .{ border: true, title: "every ease", layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
+    let rows: Vec<(opentui.NodeId, animation.TargetId)> = []
+    for pair in animation.eases() {
+        let row = ui.group(list, .{ flex_direction: .Row, flex_shrink: 0.0, height: .Cells(1.0) })
+        let _ = ui.text(row, .{ content: pair.0.clone(), fg: "#94a3b8", layout: .{ width: .Cells(16.0), flex_shrink: 0.0 } })
+        let ball = ui.text(row, .{ content: "●", fg: "#38bdf8" })
+        let target = engine.target([("x", 0.0)])
+        // There in the first half, and back in the second.
+        let _ = engine.add(main, [target], [("x", 45.0)], .{ duration: 1800.0, ease: pair.1, repeat: .Times(2), loop_delay: 200.0, alternate: true })
+        rows.push((ball, target))
+    }
+    let box = ui.box(ui.root(), .{ border: true, title: "a timeline inside", layout: .{ height: .Cells(3.0), flex_shrink: 0.0 } })
+    let color = engine.target([("r", 30.0), ("b", 80.0), ("opacity", 0.3)])
+    let inner = engine.timeline(.{ duration: 1500.0, autoplay: false })?
+    let _ = engine.add(inner, [color], [("r", 220.0), ("opacity", 1.0)], .{ duration: 700.0, ease: .InOutQuad })
+    let _ = engine.add(inner, [color], [("b", 255.0), ("r", 40.0)], .{ duration: 700.0 }, 700.0)
+    engine.sync(main, inner, 1000.0)?
+    engine.call(main, "half way", 2000.0)
+    App { engine, main, rows, color, box, status }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick(now) => {
+            if !app.engine.tick((now.to_f64() * app.speed).to_u64()) { return .Continue }
+            for row in app.rows { ui.set_translate(row.0, app.engine.value(row.1, "x").to_i32(), 0) }
+            for e in app.engine.take_events() { if e is .Call { .. } { app.calls += 1 } }
+            ui.set_box(app.box, .None, .None, .Some("rgb(${app.engine.value(app.color, "r").to_i64()}, 40, ${app.engine.value(app.color, "b").to_i64()})"))
+            ui.set_opacity(app.box, app.engine.value(app.color, "opacity"))
+        },
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "space" => if app.engine.is_playing(app.main) { app.engine.pause(app.main) } else { app.engine.play(app.main) },
+            "r" => app.engine.restart(app.main),
+            "+" | "=" => app.speed = std.num.min(app.speed * 2.0, 4.0),
+            "-" => app.speed = std.num.max(app.speed / 2.0, 0.25),
+            _ => return .Continue,
+        },
+        _ => return .Continue,
+    }
+    ui.set_text(app.status, "${app.engine.current_time(app.main).to_i64()} ms  passed the middle ${app.calls} times  speed ${app.speed}  space pause  r restart  +/- speed  q quit")
+    .Continue
+}
+
+pub fn main() -> u8 fails { animation.Error } {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)?
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: 16 }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "everything is at the far side half way" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)?
+    for t in 0..115u64 { let _ = app.on(mut ui, .Tick(t * 16)) }
+    for row in app.rows { assert std.f64.abs(app.engine.value(row.1, "x") - 45.0) < 0.5 }
+    for t in 115..130u64 { let _ = app.on(mut ui, .Tick(t * 16)) }
+    assert app.calls == 1
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "mouse_demo"
+    caps: [.Env]
+    entry: "mouse_demo.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+}

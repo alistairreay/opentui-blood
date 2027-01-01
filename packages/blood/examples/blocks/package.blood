@@ -1,0 +1,11 @@
+Package {
+    name: "blocks"
+    caps: [.Env]
+    entry: "blocks.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "markdown", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+    ]
+}

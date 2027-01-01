@@ -1,0 +1,90 @@
+/// What an app tells the terminal around it: a notification, its title, what it is doing (OSC 7501), and its own cursor;
+/// and what the terminal tells it: whether its window has the keyboard, and whether it is dark (`notification-demo.ts`,
+/// `program-status-demo.ts`, `terminal-title.ts`, `focus-restore-demo.ts`). Terminals that do not know one ignore it.
+namespace desktop
+
+struct App {
+    log: opentui.NodeId
+    facts: opentui.NodeId
+    focused: bool = true
+    /// How often the window lost the keyboard.
+    left: u64 = 0
+    clicks: u64 = 0
+    progress: u8 = 0
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let _ = ui.text(root, .{ content: "n notify  t title  i idle  w working  b blocked  d done  e error  c cursor  q quit\nSwitch to another window and back: the mouse still works.", layout: .{ flex_shrink: 0.0 } })
+    let facts = ui.box(root, .{ border: true, title: "terminal", layout: .{ flex_shrink: 0.0 } })
+    let words = ui.text(facts, .{ content: "" })
+    let log = ui.scroll_box(root, .{ border: true, title: "events", sticky_start: .Bottom, layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
+    let app = App { log, facts: words }
+    app.show(mut ui)
+    app
+}
+
+fn App.note(app: App, mut ui: opentui.Ui, line: str) { let _ = ui.text(ui.content_of(app.log), .{ content: line.clone() }) }
+
+fn App.show(app: App, mut ui: opentui.Ui) {
+    let notifies = if ui.caps is .Some(caps) { caps.notify != terminal.NotifyProto.None } else { false }
+    let theme: str = match ui.theme_mode() { .Some(mode) => "$mode", .None => "not known" }
+    ui.set_text(app.facts, "keyboard ${if app.focused { "here" } else { "elsewhere" }} (left ${app.left} times)   clicks ${app.clicks}   theme $theme   notifications ${if notifies { "yes" } else { "no" }}")
+}
+
+fn App.status(mut app: App, mut ui: opentui.Ui, state: terminal.ProgramStatus.State, message: str) {
+    let report = terminal.ProgramStatus { state, app: .Some("desktop"), message: if message.len() > 0 { .Some(message.clone()) } else { .None } }
+    if state == .Working {
+        app.progress = (app.progress + 20) % 120
+        report.progress = .Some(app.progress)
+    }
+    if state == .Blocked { report.kind = .Some(.Question) }
+    let sent = ui.set_program_status(report)
+    app.note(mut ui, "status $state ${if sent { "sent" } else { "refused" }}")
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "n" => {
+                let sent = ui.trigger_notification("The build is done", .Some("OpenTUI for Blood"))
+                app.note(mut ui, if sent { "notification sent" } else { "this terminal takes no notifications" })
+            },
+            "t" => { ui.set_terminal_title("desktop: ${app.clicks} clicks"); app.note(mut ui, "title set") },
+            "i" => app.status(mut ui, .Idle, ""),
+            "w" => app.status(mut ui, .Working, "compiling"),
+            "b" => app.status(mut ui, .Blocked, "Overwrite the file?"),
+            "d" => app.status(mut ui, .Done, "all tests pass"),
+            "e" => app.status(mut ui, .Error, "no disk"),
+            "c" => { ui.set_cursor_style(.Underline, true); ui.set_cursor_color("#f97316"); app.note(mut ui, "cursor is an orange line") },
+            _ => {},
+        },
+        .TerminalFocus(gained) => {
+            app.focused = gained
+            if !gained { app.left += 1 }
+            app.note(mut ui, if gained { "the window has the keyboard again" } else { "the window lost the keyboard" })
+        },
+        .ThemeMode(mode) => app.note(mut ui, "the terminal is $mode"),
+        .Mouse { kind, .. } => if kind == .Press { app.clicks += 1 },
+        _ => {},
+    }
+    app.show(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the window's focus is counted" {
+    let ui = opentui.Ui.new(80, 14)
+    let app = build(mut ui)
+    let _ = app.on(mut ui, .TerminalFocus(false))
+    assert ui.capture_char_frame().contains("elsewhere (left 1 times)")
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("w")))
+    assert ui.capture_char_frame().contains("sent") && ui.take_raw().contains("7501")
+}

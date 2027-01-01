@@ -1,0 +1,64 @@
+/// A code block of a language of our own inside Markdown, shown as a widget, in a view (`markdown-code-block-renderer-demo.ts`).
+/// `n` finishes the next step: the source changes, and only that block is drawn again. A click on the link sends a message.
+namespace blocks
+
+const STEPS: [str; 4] = ["Parse the language", "Draw the widget", "Take a picture", "Open a pull request"]
+
+struct State { done: u64 = 1, followed: str = "" }
+
+fn source(s: State) -> str {
+    let out = "# A block of our own\n\nThe fence below holds plain text, which shows as a widget.\n\n```taskflow\n"
+    for k in 0..STEPS.len() { out.push("${if k < s.done { "done" } else if k == s.done { "active" } else { "queued" }} ${STEPS[k]}\n") }
+    out.push("```\n\nAll else is **ordinary** Markdown, with [a link](https://github.com/anomalyco/opentui) and code:\n\n```ts\nconst renderers = { taskflow }\n```\n")
+    out
+}
+
+/// Draws one `taskflow` block.
+priv fn taskflow(mut ui: opentui.Ui, mut r: markdown.BlockRender, context: u64) -> Option<opentui.NodeId> {
+    let frame = ui.box(r.parent, .{ border: true, border_style: .Rounded, border_color: "#67e8f9", title: "taskflow", layout: .{ padding_x: 1 } })
+    for line in r.block.text.split("\n") {
+        let words = line.splitn(" ", 2)
+        if words.len() < 2 { continue }
+        let (sign, color) = match words[0] { "done" => ("✓", "#86efac"), "active" => ("▶", "#fde68a"), _ => ("·", "#94a3b8") }
+        let _ = ui.text(frame, .{ content: "$sign ${words[1]}", fg: color })
+    }
+    .Some(frame)
+}
+
+fn draw(s: State) -> opentui.view.Element {
+    let all: Vec<opentui.view.Element> = []
+    all.push(opentui.view.scroll_box(.{ layout: .{ flex_grow: 1.0, flex_shrink: 1.0, padding_x: 1 } }, opentui.view.one(
+        opentui.view.markdown(.{ content: source(s), code_renderers: [markdown.CodeRenderer { lang: "taskflow", render: taskflow }] }, "doc"))))
+    all.push(opentui.view.text(.{ content: if s.followed.len() > 0 { "The link goes to ${s.followed}" } else { "n next step  click the link  q quit" }, fg: "#94a3b8" }))
+    opentui.view.group(.{ flex_grow: 1.0 }, move all)
+}
+
+fn on(mut ui: opentui.Ui, mut tree: opentui.view.Tree, mut s: State, ev: opentui.Event) -> opentui.Action {
+    let action = tree.on(mut ui, ev)
+    if ev is .Key(key) {
+        if key.name == "q" { return .Quit }
+        if key.name == "n" { s.done = (s.done + 1) % (STEPS.len() + 1) }
+    }
+    for m in tree.take_messages() { if m.key == "doc" && m.name == "link" { s.followed = m.text.clone() } }
+    tree.render(mut ui, draw(s))
+    action
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    tree.render(mut ui, draw(state))
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the widget follows the source" {
+    let ui = opentui.Ui.new(60, 30)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    tree.render(mut ui, draw(state))
+    assert ui.capture_char_frame().contains("│ ▶ Draw the widget")
+    let _ = on(mut ui, mut tree, mut state, .Key(opentui.KeyEvent.named("n")))
+    assert ui.capture_char_frame().contains("│ ✓ Draw the widget")
+}

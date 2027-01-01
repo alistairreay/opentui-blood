@@ -1,0 +1,72 @@
+/// Who keeps frames coming: `s` starts a loop that always runs, `p` pauses it, `x` stops it, `a` goes back to frames only
+/// when something changes, `l` makes the box live, `r` asks for one animation frame, `o` shows the debug overlay and `q`
+/// quits (`live-state-demo.ts`).
+namespace live_demo
+
+struct App {
+    box: opentui.NodeId
+    status: opentui.NodeId
+    live: bool = false
+}
+
+/// Counts each frame on the box's own row.
+priv fn count(mut ui: opentui.Ui, delta_ms: f64, context: u64) {
+    if ui.find("frames") is .Some(id) { ui.set_text(id, "frame ${ui.frame_id()}") }
+}
+
+/// Moves the box while it is live.
+priv fn slide(mut ui: opentui.Ui, id: opentui.NodeId, delta_ms: f64, context: u64) {
+    if ui.is_live(id) { ui.set_translate(id, (ui.now_ms() / 50 % 40).to_i64().to_i32(), 0) }
+}
+
+priv fn once(mut ui: opentui.Ui, delta_ms: f64, context: u64) {
+    if ui.find("once") is .Some(id) { ui.set_text(id, "animation frame in frame ${ui.frame_id()}") }
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let _ = ui.text(root, .{ content: "s start  p pause  x stop  a auto  l live box  r one frame  o overlay  q quit" })
+    let _ = ui.text(root, .{ id: "frames", content: "", fg: "#22c55e" })
+    let _ = ui.text(root, .{ id: "once", content: "", fg: "#f59e0b" })
+    let status = ui.text(root, .{ content: "" })
+    let box = ui.box(root, .{ border: true, title: "box", background_color: "#1d4ed8", layout: .{ width: .Cells(12.0), height: .Cells(4.0) } })
+    ui.set_hooks(box, opentui.Hooks { on_update: .Some(slide) })
+    let _ = ui.add_frame_callback(count)
+    App { box, status }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    let .Key(key) = ev else { return .Continue }
+    match key.name {
+        "q" => return .Quit,
+        "s" => ui.start(),
+        "p" => ui.pause(),
+        "x" => ui.stop(),
+        "a" => ui.auto(),
+        "l" => {
+            app.live = !app.live
+            ui.set_live(app.box, app.live)
+        },
+        "r" => { let _ = ui.request_animation_frame(once) },
+        "o" => { let _ = ui.toggle_debug_overlay() },
+        _ => {},
+    }
+    ui.set_text(app.status, "${ui.control_state()}  running ${ui.is_running()}  live renderables ${ui.live_count()}  ${ui.target_fps()} frames a second wanted")
+    .Handled
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "a live box counts" {
+    let ui = opentui.Ui.new(80, 12)
+    let app = build(mut ui)
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("l")))
+    assert ui.live_count() == 1 && ui.capture_char_frame().contains("live renderables 1")
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("l")))
+    assert ui.live_count() == 0
+}

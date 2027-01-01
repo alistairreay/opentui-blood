@@ -1,0 +1,172 @@
+/// Components with states of their own (`opentui.view`), as in the original's React and Solid bindings: two counters that
+/// share a signal, a clock that ticks, a bar on a timeline, a dialog in a portal, and a part that can fail without
+/// taking the rest along. Tab moves, Enter and the mouse press, `d` opens the dialog, `f` breaks a part, `q` quits.
+namespace components
+
+/// A button, and what it says when it is pressed.
+struct Button { name: str, color: str = "#334155" }
+
+impl opentui.view.Component for Button {
+    fn take_props(mut c: Button, move next: Button) -> bool {
+        let changed = c.name != next.name || c.color != next.color
+        c = move next
+        changed
+    }
+    fn render(mut c: Button, mut cx: opentui.view.Scope) -> opentui.view.Element {
+        let inside: Vec<opentui.view.Element> = []
+        inside.push(opentui.view.text(.{ content: c.name.clone(), selectable: false }))
+        opentui.view.box(.{ focusable: true, border: true, border_style: .Rounded, background_color: c.color.clone(), focused_border_color: "#facc15", layout: .{ padding_x: 1, align_self: .FlexStart } }, move inside, "face")
+    }
+    fn on(mut c: Button, mut ui: opentui.Ui, mut cx: opentui.view.Scope, ev: opentui.Event) -> opentui.Action {
+        let pressed = match ev {
+            .Mouse { kind, .. } => kind == opentui.MouseKind.Press,
+            .Key(key) => key.name == "return" && cx.node("face") == ui.focused(),
+            _ => false,
+        }
+        if !pressed { return .Continue }
+        cx.emit("press")
+        .Handled
+    }
+}
+
+/// Counts presses, and adds them to a total that others read.
+struct Counter { title: str, total: opentui.view.Signal<i64>, count: i64 = 0 }
+
+impl opentui.view.Component for Counter {
+    fn take_props(mut c: Counter, move next: Counter) -> bool { false }
+    fn render(mut c: Counter, mut cx: opentui.view.Scope) -> opentui.view.Element {
+        let row: Vec<opentui.view.Element> = []
+        row.push(opentui.view.component(Button { name: "-" }, "less"))
+        row.push(opentui.view.box(.{ layout: .{ padding: 1, width: .Cells(14.0) } }, opentui.view.one(opentui.view.label("${c.title}: ${c.count}"))))
+        row.push(opentui.view.component(Button { name: "+" }, "more"))
+        opentui.view.group(.{ flex_direction: .Row, gap: 1 }, move row)
+    }
+    fn on_message(mut c: Counter, mut ui: opentui.Ui, mut cx: opentui.view.Scope, m: opentui.view.Message) -> bool {
+        let by: i64 = if m.key == "more" { 1 } else { -1 }
+        c.count += by
+        cx.store.change(c.total) { mut t => t += by }
+        true
+    }
+}
+
+/// Only this is drawn again when the total changes.
+struct Total { total: opentui.view.Signal<i64> }
+
+impl opentui.view.Component for Total {
+    fn take_props(mut c: Total, move next: Total) -> bool { false }
+    fn render(mut c: Total, mut cx: opentui.view.Scope) -> opentui.view.Element {
+        let words: Vec<opentui.view.Element> = []
+        words.push(opentui.view.words("Both together: "))
+        words.push(opentui.view.span(.{ fg: "#4ade80", attributes: opentui.BOLD }, opentui.view.one(opentui.view.words("${cx.get(c.total)}"))))
+        opentui.view.rich_text(.{}, move words)
+    }
+}
+
+/// Ticks twice a second, and slides a bar with its own timeline.
+struct Clock { ticks: u64 = 0, bar: Option<animation.TargetId> = .None }
+
+impl opentui.view.Component for Clock {
+    fn take_props(mut c: Clock, move next: Clock) -> bool { false }
+    fn on_mount(mut c: Clock, mut ui: opentui.Ui, mut cx: opentui.view.Scope) {
+        cx.set_tick(2.0)
+        let bar = cx.motion.target([("width", 0.0)])
+        if (try cx.motion.timeline(.{ duration: 2000.0, loops: true, frame_rate: .Some(20.0) })).ok() is .Some(line) {
+            let _ = cx.motion.add(line, [bar], [("width", 30.0)], .{ duration: 1000.0, ease: .InOutSine, repeat: .Times(2), alternate: true })
+        }
+        c.bar = .Some(bar)
+        cx.refresh()
+    }
+    fn render(mut c: Clock, mut cx: opentui.view.Scope) -> opentui.view.Element {
+        let width = if c.bar is .Some(bar) { cx.motion.value(bar, "width").to_u64() } else { 0 }
+        let (w, h) = cx.dimensions()
+        opentui.view.text(.{ content: "${c.ticks} ticks on ${w}x$h\n${"▬".repeat(width)}", fg: "#a78bfa", layout: .{ height: .Cells(2.0) } })
+    }
+    fn on(mut c: Clock, mut ui: opentui.Ui, mut cx: opentui.view.Scope, ev: opentui.Event) -> opentui.Action {
+        if ev is .Tick(_) {
+            c.ticks += 1
+            cx.refresh()
+        }
+        .Continue
+    }
+}
+
+struct Fragile { broken: bool }
+
+impl opentui.view.Component for Fragile {
+    fn take_props(mut c: Fragile, move next: Fragile) -> bool { c.broken = next.broken; true }
+    fn render(mut c: Fragile, mut cx: opentui.view.Scope) -> opentui.view.Element {
+        if c.broken { cx.fail("out of paper") }
+        opentui.view.label("The printer works")
+    }
+}
+
+priv fn mended(move message: str) -> opentui.view.Element { opentui.view.text(.{ content: "The printer failed: $message. Press f.", fg: "#f87171" }) }
+
+struct App { total: opentui.view.Signal<i64>, dialog: bool = false, broken: bool = false }
+
+impl opentui.view.Component for App {
+    fn take_props(mut c: App, move next: App) -> bool { false }
+    fn render(mut c: App, mut cx: opentui.view.Scope) -> opentui.view.Element {
+        let all: Vec<opentui.view.Element> = []
+        all.push(opentui.view.component(Counter { title: "Apples", total: c.total }))
+        all.push(opentui.view.component(Counter { title: "Pears", total: c.total }))
+        all.push(opentui.view.component(Total { total: c.total }))
+        all.push(opentui.view.component(Clock {}))
+        all.push(opentui.view.boundary(opentui.view.one(opentui.view.component(Fragile { broken: c.broken })), .Some(mended), "${c.broken}"))
+        if c.dialog {
+            let inside: Vec<opentui.view.Element> = []
+            inside.push(opentui.view.label("This stands at the root, over everything."))
+            inside.push(opentui.view.component(Button { name: "Close", color: "#b91c1c" }, "close"))
+            all.push(opentui.view.portal(.Root, .{ position: .Absolute, left: .Cells(12.0), top: .Cells(5.0) },
+                opentui.view.one(opentui.view.box(.{ border: true, border_style: .Double, title: "dialog", background_color: "#1e293b", layout: .{ padding: 1 } }, move inside)), "dialog"))
+        }
+        all.push(opentui.view.text(.{ content: "Tab moves  Enter presses  d dialog  f break the printer  q quit", fg: "#94a3b8" }))
+        opentui.view.group(.{ padding: 1, row_gap: 1 }, move all)
+    }
+    fn on(mut c: App, mut ui: opentui.Ui, mut cx: opentui.view.Scope, ev: opentui.Event) -> opentui.Action {
+        let .Key(key) = ev else { return .Continue }
+        match key.name {
+            "q" => return .Quit,
+            "tab" => if key.shift { ui.focus_prev() } else { ui.focus_next() },
+            "d" => c.dialog = !c.dialog,
+            "f" => c.broken = !c.broken,
+            _ => return .Continue,
+        }
+        .Handled
+    }
+    fn on_message(mut c: App, mut ui: opentui.Ui, mut cx: opentui.view.Scope, m: opentui.view.Message) -> bool {
+        if m.key == "close" { c.dialog = false }
+        true
+    }
+}
+
+fn start(mut tree: opentui.view.Tree) -> opentui.view.Element { opentui.view.component(App { total: tree.scope.store.signal(0i64) }) }
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    tree.render(mut ui, start(mut tree))
+    let status = provide { opentui.Live } { tree.run(mut ui) }
+    tree.unmount(mut ui)
+    if status == 0 { 0 } else { 1 }
+}
+
+test "counters share a total, and a dialog and a failure come and go" {
+    let v = opentui.view.test_render(opentui.view.label(""), .{ width: 70, height: 24 })
+    v.render(start(mut v.tree))
+    v.press("tab")
+    v.press("tab")
+    v.press("return")
+    v.press("return")
+    assert v.frame().contains("Apples: 2") && v.frame().contains("Both together: 2")
+    v.press("d")
+    assert v.frame().contains("╔═dialog")
+    v.press("f")
+    assert v.frame().contains("out of paper")
+    v.press("f")
+    assert v.frame().contains("The printer works")
+    v.press("d")
+    v.advance(1100)
+    assert v.frame().contains("2 ticks on 70x24")
+    v.unmount()
+}

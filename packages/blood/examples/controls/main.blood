@@ -1,0 +1,107 @@
+/// Sliders, lists, tabs and large letters, with their options to switch while they run (`slider-demo.ts`,
+/// `select-demo.ts`, `tab-select-demo.ts`, `fonts.ts`), written as a view of its state. Tab moves, the arrows and the
+/// mouse change what has the focus, `d`, `i`, `s` and `w` switch options of the list, and `q` quits.
+namespace controls
+
+const FONTS: [(str, opentui.Font); 7] = [("Tiny", .Tiny), ("Block", .Block), ("Shade", .Shade), ("Slick", .Slick), ("Huge", .Huge), ("Grid", .Grid), ("Pallet", .Pallet)]
+
+struct State {
+    red: f64 = 120.0
+    green: f64 = 160.0
+    blue: f64 = 255.0
+    font: u64 = 0
+    tab: u64 = 0
+    descriptions: bool = true
+    indicator: bool = true
+    wraps: bool = false
+}
+
+priv fn choices() -> Vec<opentui.Choice> {
+    let out: Vec<opentui.Choice> = []
+    for f in FONTS { out.push(opentui.Choice { name: f.0.clone(), description: "${opentui.measure_font("A", f.1).1} rows high" }) }
+    out
+}
+
+priv fn channel(name: str, value: f64, color: str) -> opentui.view.Element {
+    let row: Vec<opentui.view.Element> = []
+    row.push(opentui.view.text(.{ content: "$name ${value.to_i64()}", layout: .{ width: .Cells(10.0) } }))
+    row.push(opentui.view.slider(.{ value, max: 255.0, focusable: true, foreground_color: color.clone(), layout: .{ flex_grow: 1.0, height: .Cells(1.0) } }, name))
+    opentui.view.group(.{ flex_direction: .Row, flex_shrink: 0.0 }, move row)
+}
+
+priv fn css(s: State) -> str { "rgb(${s.red.to_i64()}, ${s.green.to_i64()}, ${s.blue.to_i64()})" }
+
+fn draw(s: State) -> opentui.view.Element {
+    let left: Vec<opentui.view.Element> = []
+    left.push(opentui.view.select(.{
+        options: choices(), show_description: s.descriptions, show_selection_indicator: s.indicator, wrap_selection: s.wraps, show_scroll_indicator: true,
+        layout: .{ flex_grow: 1.0 },
+    }, "fonts"))
+    let right: Vec<opentui.view.Element> = []
+    right.push(opentui.view.tab_select(.{ options: [opentui.Choice { name: "Letters", description: "A word" }, opentui.Choice { name: "Digits", description: "Some numbers" }, opentui.Choice { name: "Marks", description: "And the rest" }], tab_width: 12 }, "tabs"))
+    right.push(channel("red", s.red, "#ef4444"))
+    right.push(channel("green", s.green, "#22c55e"))
+    right.push(channel("blue", s.blue, "#3b82f6"))
+    let word = ["Blood", "0123", "!?+-"][s.tab].clone()
+    right.push(opentui.view.ascii_font(.{ text: word, font: FONTS[s.font].1, color: css(s) }, "sample"))
+    let body: Vec<opentui.view.Element> = []
+    body.push(opentui.view.box(.{ border: true, title: "fonts", layout: .{ width: .Cells(26.0) } }, move left))
+    body.push(opentui.view.box(.{ border: true, title: css(s), border_color: css(s), layout: .{ flex_grow: 1.0, padding_x: 1, row_gap: 1 } }, move right))
+    let all: Vec<opentui.view.Element> = []
+    all.push(opentui.view.group(.{ flex_direction: .Row, flex_grow: 1.0 }, move body))
+    all.push(opentui.view.text(.{ content: "Tab moves  d descriptions  i indicator  w wrap around  q quit", fg: "#94a3b8", layout: .{ flex_shrink: 0.0 } }))
+    opentui.view.group(.{ flex_grow: 1.0 }, move all)
+}
+
+fn on(mut ui: opentui.Ui, mut tree: opentui.view.Tree, mut s: State, ev: opentui.Event) -> opentui.Action {
+    let key = tree.key_in(ui, ev)
+    match ev {
+        .Key(k) => match k.name {
+            "q" => return .Quit,
+            "tab" => if k.shift { ui.focus_prev() } else { ui.focus_next() },
+            "d" => s.descriptions = !s.descriptions,
+            "i" => s.indicator = !s.indicator,
+            "w" => s.wraps = !s.wraps,
+            "left" | "right" => {
+                // A slider takes no keys of its own, as in the original.
+                let by = if k.name == "left" { -5.0 } else { 5.0 }
+                match if ui.focused() is .Some(id) { tree.key_of(id) } else { "" } {
+                    "red" => s.red = std.num.clamp(s.red + by, 0.0, 255.0),
+                    "green" => s.green = std.num.clamp(s.green + by, 0.0, 255.0),
+                    "blue" => s.blue = std.num.clamp(s.blue + by, 0.0, 255.0),
+                    _ => return .Continue,
+                }
+            },
+            _ => return .Continue,
+        },
+        .SliderChange { value, .. } => match key { "red" => s.red = value, "green" => s.green = value, _ => s.blue = value },
+        .SelectionChanged { index, .. } => if key == "fonts" { s.font = index } else { s.tab = index },
+        _ => return .Continue,
+    }
+    tree.render(mut ui, draw(s))
+    if ev is .Key(_) { .Handled } else { .Continue }
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    tree.render(mut ui, draw(state))
+    if tree.node_of("fonts") is .Some(id) { ui.focus(id) }
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the list keeps its place when its options change" {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    tree.render(mut ui, draw(state))
+    if tree.node_of("fonts") is .Some(id) { ui.focus(id) }
+    for name in ["down", "down", "d", "i"] { let _ = ui.dispatch_key(opentui.KeyEvent.named(name)) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    assert state.font == 2 && !state.descriptions
+    let .Some(list) = tree.node_of("fonts") else { return }
+    assert ui.selected(list) == 2
+    for name in ["tab", "tab", "right"] { let _ = ui.dispatch_key(opentui.KeyEvent.named(name)) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    assert state.red == 125.0 && ui.capture_char_frame().contains("rgb(125, 160, 255)")
+}

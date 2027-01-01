@@ -1,0 +1,77 @@
+/// A table of styled text whose options switch while it shows (`text-table-demo.ts`). Select in it with the mouse: a drag
+/// takes cells by column. `w` wraps, `f` fits the columns to their text, `b` the outer border, `i` the inner one, `s`
+/// its style, `p` pads, and `q` quits.
+namespace table_demo
+
+struct State {
+    wrap: opentui.WrapMode = opentui.WrapMode.Word
+    full: bool = true
+    outer: bool = true
+    inner: bool = true
+    style: u64 = 0
+    padding: i32 = 0
+    selected: str = ""
+}
+
+const STYLES: [opentui.BorderStyle; 4] = [.Single, .Rounded, .Double, .Heavy]
+
+priv fn cell(text: str, fg: str = "", attrs: u16 = 0) -> Vec<opentui.Span> { [opentui.Span { text: text.clone(), fg: fg.clone(), attrs }] }
+
+priv fn rows() -> Vec<Vec<Vec<opentui.Span>>> {
+    let out: Vec<Vec<Vec<opentui.Span>>> = []
+    out.push([cell("City", "#7dd3fc", opentui.BOLD), cell("In its own words", "#7dd3fc", opentui.BOLD), cell("People", "#7dd3fc", opentui.BOLD)])
+    out.push([cell("Tokyo"), cell("東京都は日本の首都であり、世界最大の都市圏のひとつです。"), cell("14.2M", "#86efac")])
+    out.push([cell("São Paulo"), cell("A maior cidade do Brasil, com uma cena cultural enorme 🎭"), cell("11.5M", "#86efac")])
+    out.push([cell("Brighton"), cell("By the sea, with a pier, a pavilion and a great many gulls."), cell("0.3M", "#fca5a5")])
+    out
+}
+
+fn draw(s: State) -> opentui.view.Element {
+    let all: Vec<opentui.view.Element> = []
+    all.push(opentui.view.text_table(.{
+        content: rows(), wrap_mode: s.wrap, column_width_mode: if s.full { .Full } else { .Content }, outer_border: .Some(s.outer), border: s.inner,
+        border_style: STYLES[s.style], border_color: "#64748b", cell_padding_x: s.padding, column_alignments: [.Left, .Left, .Right], column_gap: 2,
+    }, "table"))
+    all.push(opentui.view.label("wrap ${s.wrap}  columns ${if s.full { "fill" } else { "fit" }}  outer ${s.outer}  inner ${s.inner}  ${STYLES[s.style]}  padding ${s.padding}"))
+    all.push(opentui.view.text(.{ content: "w wrap  f fit  b outer  i inner  s style  p padding  q quit", fg: "#94a3b8" }))
+    all.push(opentui.view.text(.{ content: s.selected.clone(), fg: "#fde047" }))
+    opentui.view.group(.{ row_gap: 1 }, move all)
+}
+
+fn on(mut ui: opentui.Ui, mut tree: opentui.view.Tree, mut s: State, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Selection(text) => s.selected = text.clone(),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "w" => s.wrap = match s.wrap { .Word => .Char, .Char => .None, .None => .Word },
+            "f" => s.full = !s.full,
+            "b" => s.outer = !s.outer,
+            "i" => s.inner = !s.inner,
+            "s" => s.style = (s.style + 1) % STYLES.len(),
+            "p" => s.padding = (s.padding + 1) % 3,
+            _ => return .Continue,
+        },
+        _ => return .Continue,
+    }
+    tree.render(mut ui, draw(s))
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    tree.render(mut ui, draw(state))
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => on(mut ui, mut tree, mut state, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the table takes another border" {
+    let ui = opentui.Ui.new(70, 24)
+    let tree = opentui.view.Tree.new()
+    let state = State {}
+    tree.render(mut ui, draw(state))
+    assert ui.capture_char_frame().starts_with("┌")
+    let _ = on(mut ui, mut tree, mut state, .Key(opentui.KeyEvent.named("s")))
+    assert ui.capture_char_frame().starts_with("╭")
+}

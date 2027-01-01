@@ -1,0 +1,9 @@
+Package {
+    name: "layout_demo"
+    caps: [.Env]
+    entry: "layout_demo.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+}

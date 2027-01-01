@@ -1,0 +1,84 @@
+/// The colours of the terminal itself: asks for its palette and shows it, each number in its own colour
+/// (`terminal.ts` of the examples). `r` asks again, `b` gives the terminal a background of our own, `q` quits.
+namespace palette_demo
+
+struct App {
+    status: opentui.NodeId
+    grid: opentui.NodeId
+    asked: u64 = 0
+    own: bool = false
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let status = ui.text(root, .{ content: "r ask again  b background  q quit", layout: .{ flex_shrink: 0.0 } })
+    let grid = ui.frame_buffer(root, .{ width: 64, height: 16 })
+    App { status, grid }
+}
+
+fn App.ask(mut app: App, mut ui: opentui.Ui) {
+    app.asked += 1
+    ui.clear_palette_cache()
+    ui.request_palette(256, 1500)
+    ui.set_text(app.status, "asking the terminal for 256 colours…")
+}
+
+priv fn hex(c: Option<opentui.Rgba>) -> str {
+    let .Some(v) = c else { return "?" }
+    let out = "#"
+    for part in [v.r, v.g, v.b] { for digit in [part / 16, part % 16] { out.push(if digit < 10 { "$digit" } else { ["a", "b", "c", "d", "e", "f"][(digit - 10).to_u64()].clone() }) } }
+    out
+}
+
+fn App.show(app: App, mut ui: opentui.Ui) {
+    let known: u64 = 0
+    let colors = ui.palette() ?? opentui.TerminalColors {}
+    for c in colors.palette { if c is .Some(_) { known += 1 } }
+    ui.set_text(app.status, "${ui.palette_status()}: $known of 256  text ${hex(colors.default_foreground)}  background ${hex(colors.default_background)}  cursor ${hex(colors.cursor_color)}\nr ask again  b background  q quit")
+    ui.draw(app.grid) { mut b =>
+        for k in 0..256u64 {
+            let x = (k % 16 * 4).to_i64().to_i32()
+            let y = (k / 16).to_i64().to_i32()
+            // By number, so that it is right even for a terminal that does not answer.
+            let color = opentui.Rgba.from_index(k.to_u8())
+            b.fill_rect(opentui.Rect { x, y, w: 4, h: 1 }, color)
+            let light = k == 7 || (k > 8 && k < 16) || (k > 15 && (k - 16) % 36 >= 18) || k > 243
+            let _ = b.draw_text(x, y, "$k", if light { opentui.BLACK } else { opentui.WHITE }, color, 0)
+        }
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Capabilities => if app.asked == 0 { app.ask(mut ui) },
+        .Palette => app.show(mut ui),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "r" => app.ask(mut ui),
+            "b" => {
+                app.own = !app.own
+                ui.set_terminal_background(if app.own { "#1e1b4b" } else { "" })
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    app.show(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the grid shows every number" {
+    let ui = opentui.Ui.new(80, 20)
+    let app = build(mut ui)
+    app.show(mut ui)
+    let frame = ui.capture_char_frame()
+    assert frame.contains("255") && frame.contains("0 of 256")
+    assert hex(.Some(opentui.parse_color("#0af1ff"))) == "#0af1ff"
+}

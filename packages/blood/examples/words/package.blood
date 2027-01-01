@@ -1,0 +1,9 @@
+Package {
+    name: "words"
+    caps: [.Env]
+    entry: "words.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+}

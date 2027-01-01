@@ -1,0 +1,89 @@
+/// Every key as the terminal sent it and as OpenTUI reads it, with keys coming up where the terminal reports them, and
+/// what the terminal says it can do (`keypress-debug-demo.ts`). `c` clears the list, `k` switches the Kitty keyboard
+/// off and on, and Ctrl-C quits.
+namespace keylog
+
+struct App {
+    log: opentui.NodeId
+    caps: opentui.NodeId
+    kitty: bool = true
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let caps = ui.text(root, .{ content: "", fg: "#94a3b8", layout: .{ flex_shrink: 0.0 } })
+    let log = ui.scroll_box(root, .{ border: true, title: "keys: c clear, k Kitty keyboard, Ctrl-C quit", sticky_start: .Bottom, layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
+    let app = App { log, caps }
+    app.show_caps(mut ui)
+    app
+}
+
+fn App.show_caps(app: App, mut ui: opentui.Ui) {
+    let .Some(c) = ui.caps else {
+        ui.set_text(app.caps, "The terminal has not said what it can do")
+        return
+    }
+    ui.set_text(app.caps, "Kitty keyboard ${c.kitty_keyboard}  truecolor ${c.color == std.sys.ColorDepth.Truecolor}  hyperlinks ${c.osc8}  Kitty graphics ${c.kitty_graphics}  Sixel ${c.sixel}")
+}
+
+/// Control characters as the names a manual would use.
+priv fn visible(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        let code: u32 = c
+        if code == 27 { out.push("ESC ") } else if code < 32 {
+            out.push("^")
+            out.push_byte((code + 64).to_u8())
+            out.push(" ")
+        } else if code == 127 { out.push("DEL ") } else { out.push_char(c) }
+    }
+    out
+}
+
+fn describe(key: opentui.KeyEvent) -> Vec<opentui.Span> {
+    let mods = ""
+    for pair in [(key.ctrl, "ctrl "), (key.meta, "alt "), (key.shift, "shift "), (key.super_key, "super "), (key.hyper, "hyper "), (key.caps_lock, "caps "), (key.num_lock, "num ")] {
+        if pair.0 { mods.push(pair.1) }
+    }
+    let state: str = if key.released { "up    " } else if key.repeated { "repeat" } else { "down  " }
+    opentui.styled("{} {}  text {}  raw {}  {}", [
+        opentui.dim(state), opentui.bold(opentui.cyan("$mods${key.name}")), opentui.green(visible(key.text)), opentui.yellow(visible(key.raw)),
+        opentui.dim(if key.base_code is .Some(code) { "key $code" } else { "${key.source}" }),
+    ])
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Key(key) | .KeyRelease(key) => {
+            let plain = !key.ctrl && !key.meta && !key.released
+            if key.name == "c" && plain {
+                for line in ui.children_of(app.log) { ui.remove(line) }
+                return .Handled
+            }
+            if key.name == "k" && plain {
+                app.kitty = !app.kitty
+                ui.set_kitty_keyboard(if app.kitty { opentui.every_key() } else { .None })
+            }
+            let _ = ui.text(ui.content_of(app.log), .{ spans: describe(key), wrap_mode: .None })
+        },
+        .PasteStart(p) => { let _ = ui.text(ui.content_of(app.log), .{ content: "paste of ${p.text().len()} bytes: ${visible(p.text())}", wrap_mode: .None }) },
+        .Capabilities => app.show_caps(mut ui),
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ key_releases: true }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "a key shows with its modifiers and bytes" {
+    let ui = opentui.Ui.new(80, 8)
+    let app = build(mut ui)
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent { name: "a", ctrl: true, raw: "\u{1}" }))
+    let frame = ui.capture_char_frame()
+    assert frame.contains("ctrl a") && frame.contains("raw ^A")
+}

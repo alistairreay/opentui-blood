@@ -1,0 +1,140 @@
+/// Pictures with frames in a 3D scene: a walker that plays and turns, one that bursts and comes back, and a fountain of
+/// small ones (`sprite-animation-demo.ts`, `static-sprite-demo.ts`, `sprite-particle-generator-demo.ts`). Space stops the
+/// walker, `f` turns it, `e` bursts the coin and `r` puts it together, `p` stops the fountain, `q` quits.
+namespace sprites
+
+const TICK_MS: u64 = 33
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    animator: three.SpriteAnimator
+    walker: Option<three.SpriteId>
+    coin: Option<three.SpriteId>
+    bursts: three.ExplosionManager
+    burst: Option<three.ExplosionId> = .None
+    fountain: three.SpriteParticleGenerator
+    status: opentui.NodeId
+    flipped: bool = false
+    time: f64 = 0.0
+}
+
+/// A strip of eight frames, drawn here so that the example needs no file: a figure whose legs swing, or a coin that turns.
+priv fn strip(coin: bool) -> Option<three.Texture> {
+    let size: u32 = 16
+    let pixels: Vec<u8> = []
+    for y in 0..size {
+        for x in 0..size * 8 {
+            let frame = (x / size).to_f64()
+            let px = (x % size).to_f64() - 7.5
+            let py = y.to_f64() - 7.5
+            let swing = std.f64.sin(frame / 8.0 * 6.283) * 4.0
+            let inside = if coin {
+                let wide = std.num.max(std.f64.abs(std.f64.cos(frame / 8.0 * 3.1416)) * 7.0, 1.0)
+                px * px / (wide * wide) + py * py / 49.0 < 1.0
+            } else {
+                // A head, a body and two legs.
+                px * px + (py + 5.0) * (py + 5.0) < 6.0 || (std.f64.abs(px) < 2.0 && py > -3.0 && py < 3.0)
+                    || (py >= 3.0 && (std.f64.abs(px - swing * (py - 2.0) / 6.0) < 1.0 || std.f64.abs(px + swing * (py - 2.0) / 6.0) < 1.0))
+            }
+            let color: [u8; 4] = if !inside { [0, 0, 0, 0] } else if coin { [250, 204, 21, 255] } else if py < -2.5 { [251, 207, 232, 255] } else { [56, 189, 248, 255] }
+            for c in color { pixels.push(c) }
+        }
+    }
+    let .Ok(png) = (try opentui.images.Picture.from_rgba(pixels, size * 8, size)) else { return .None }
+    let .Ok(bytes) = (try png.encode_png()) else { return .None }
+    try three.Texture.decode(bytes)
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    ui.background = opentui.parse_color("#0b1120")
+    let status = ui.text(ui.root(), .{ content: "", layout: .{ flex_shrink: 0.0 } })
+    let view = three.View.new(mut ui, ui.root(), opentui.Layout { flex_grow: 1.0 }, .{ background_color: ui.background })
+    let scene = three.Scene.new()
+    let animator = three.SpriteAnimator.new()
+    let plain = three.Texture.checkerboard(16)
+    let walk = scene.add_texture(strip(false) ?? plain.clone())
+    let gold = scene.add_texture(strip(true) ?? plain.clone())
+    let walk_sheet = scene.sprite_sheet(walk, 8)
+    let gold_sheet = scene.sprite_sheet(gold, 8)
+    let walker = animator.create_sprite(mut scene, three.SpriteDefinition {
+        animations: [
+            three.Animation { name: "right", sheet: walk_sheet, frame_duration: 90.0 },
+            three.Animation { name: "left", sheet: walk_sheet, frame_duration: 90.0, flip_x: true },
+        ],
+        scale: 1.8,
+    })
+    let coin = animator.create_sprite(mut scene, three.SpriteDefinition { animations: [three.Animation { name: "turn", sheet: gold_sheet }], scale: 1.4 })
+    if coin is .Some(id) { animator.set_position(mut scene, id, math.Vec3.new(1.9, 0.4, 0.0)) }
+    let fountain = three.SpriteParticleGenerator.new(mut scene, three.ParticleOptions {
+        sheet: gold_sheet, scale: 0.35, origins: [math.Vec3.new(-2.2, -1.3, 0.0)], velocity_min: math.Vec3.new(-0.6, 2.5, 0.0), velocity_max: math.Vec3.new(0.6, 4.0, 0.0),
+        gravity: math.Vec3.new(0.0, -5.0, 0.0), fade_out: true,
+    })
+    fountain.set_auto_spawn(10.0)
+    let _ = scene.add_ambient_light(math.Vec3.ONE, 3.0)
+    let camera = three.Camera.perspective(45.0)
+    camera.position = math.Vec3.new(0.0, 0.0, 5.0)
+    camera.look_at(math.Vec3.ZERO)
+    App { view, scene: move scene, camera, animator: move animator, walker, coin, bursts: three.ExplosionManager.new(), fountain: move fountain, status }
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui) {
+    let delta = TICK_MS.to_f64()
+    app.time += delta / 1000.0
+    app.animator.update(mut app.scene, delta)
+    app.bursts.update(mut app.scene, delta)
+    app.fountain.update(mut app.scene, delta)
+    if app.walker is .Some(id) && app.animator.is_playing(id) {
+        let way = if app.flipped { -1.0 } else { 1.0 }
+        app.animator.set_position(mut app.scene, id, math.Vec3.new((std.f64.sin(app.time * 0.8) * 0.8 * way).to_f32(), -0.3, 0.1))
+    }
+    app.view.draw(mut ui, app.scene, mut app.camera)
+    ui.set_text(app.status, "${app.fountain.active_count()} coins in the air  space stop  f turn  e burst  r restore  p fountain  q quit")
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "space" => if app.walker is .Some(id) { if app.animator.is_playing(id) { app.animator.stop(id) } else { app.animator.play(id) } },
+            "f" => if app.walker is .Some(id) {
+                app.flipped = !app.flipped
+                let _ = app.animator.set_animation(mut app.scene, id, if app.flipped { "left" } else { "right" })
+            },
+            "e" => if app.coin is .Some(id) {
+                app.burst = app.bursts.explode(mut app.scene, mut app.animator, id)
+                app.coin = .None
+            },
+            "r" => if app.burst is .Some(id) {
+                app.coin = app.bursts.restore(mut app.scene, mut app.animator, id)
+                app.burst = .None
+            },
+            "p" => app.fountain.set_auto_spawn(if app.fountain.has_auto_spawn() { 0.0 } else { 10.0 }),
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the coin bursts and comes back" {
+    let ui = opentui.Ui.new(60, 20)
+    let app = build(mut ui)
+    ui.render()
+    for _ in 0..10 { app.step(mut ui) }
+    ui.render()
+    assert ui.buffer.char_frame().contains("▀") || ui.buffer.char_frame().contains("█")
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("e")))
+    assert app.coin is .None && app.burst is .Some(_)
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("r")))
+    assert app.coin is .Some(_)
+}

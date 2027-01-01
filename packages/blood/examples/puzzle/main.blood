@@ -1,0 +1,134 @@
+/// A sliding puzzle whose tiles are one video, each showing its part (`video-puzzle-demo.ts`):
+/// `blood run puzzle.main -- film.mp4`. The arrows slide a tile into the gap, `s` shuffles, `q` quits. Needs ffmpeg.
+namespace puzzle
+
+const SIDE: u64 = 3
+
+struct App {
+    tiles: Vec<opentui.NodeId>
+    /// Which part each place shows; the last part is the gap.
+    board: Vec<u64>
+    status: opentui.NodeId
+    moves: u64 = 0
+    random: u64 = 88172645463325252
+}
+
+fn build(mut ui: opentui.Ui, mut images: opentui.images.Images) -> App {
+    let status = ui.text(ui.root(), .{ content: "arrows slide  s shuffle  q quit", layout: .{ flex_shrink: 0.0 } })
+    let board: Vec<u64> = []
+    let tiles: Vec<opentui.NodeId> = []
+    for y in 0..SIDE {
+        let row = ui.group(ui.root(), .{ flex_direction: .Row, flex_grow: 1.0, flex_basis: .Cells(0.0), gap: 1, padding_bottom: if y + 1 < SIDE { 1 } else { 0 } })
+        for x in 0..SIDE {
+            tiles.push(images.image(mut ui, row, .{ fit: .Fill, layout: .{ flex_grow: 1.0, flex_basis: .Cells(0.0) } }))
+            board.push(y * SIDE + x)
+        }
+    }
+    App { tiles, board, status }
+}
+
+fn App.gap(app: App) -> u64 {
+    for k in 0..app.board.len() { if app.board[k] == SIDE * SIDE - 1 { return k } }
+    0
+}
+
+/// Slides the tile next to the gap that moves in this direction. Returns false where there is none.
+fn App.slide(mut app: App, way: str) -> bool {
+    let gap = app.gap()
+    let (x, y) = (gap % SIDE, gap / SIDE)
+    let from = match way {
+        "left" => if x + 1 < SIDE { gap + 1 } else { gap },
+        "right" => if x > 0 { gap - 1 } else { gap },
+        "up" => if y + 1 < SIDE { gap + SIDE } else { gap },
+        "down" => if y > 0 { gap - SIDE } else { gap },
+        _ => gap,
+    }
+    if from == gap { return false }
+    app.board[gap] = app.board[from]
+    app.board[from] = SIDE * SIDE - 1
+    true
+}
+
+/// Slides at random, so that it can always be solved.
+fn App.shuffle(mut app: App) {
+    for _ in 0..200 {
+        app.random ^= app.random << 13
+        app.random ^= app.random >> 7
+        app.random ^= app.random << 17
+        let _ = app.slide(["left", "right", "up", "down"][app.random % 4])
+    }
+    app.moves = 0
+}
+
+fn App.solved(app: App) -> bool {
+    for k in 0..app.board.len() { if app.board[k] != k { return false } }
+    true
+}
+
+/// Gives every tile its part of a frame.
+fn App.show(app: App, mut images: opentui.images.Images, frame: opentui.images.Picture) {
+    let (w, h) = (frame.width / SIDE.to_u32(), frame.height / SIDE.to_u32())
+    for k in 0..app.tiles.len() {
+        let part = app.board[k]
+        if part == SIDE * SIDE - 1 && !app.solved() {
+            images.clear_picture(app.tiles[k])
+            continue
+        }
+        let at = opentui.images.Region { left: (part % SIDE).to_u32() * w, top: (part / SIDE).to_u32() * h, width: w, height: h }
+        if (try frame.extract(at)).ok() is .Some(tile) { images.set_picture(app.tiles[k], tile) }
+    }
+}
+
+fn App.key(mut app: App, mut ui: opentui.Ui, name: str) -> bool {
+    if name == "s" { app.shuffle() } else if app.slide(name) { app.moves += 1 } else { return false }
+    ui.set_text(app.status, "${app.moves} moves${if app.solved() { ", and done" } else { "" }}   arrows slide  s shuffle  q quit")
+    true
+}
+
+pub fn main() -> u8 {
+    provide { opentui.Live, opentui.audio.Mixer } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: puzzle <video>")
+            return 2
+        }
+        let ui = opentui.Ui.new(80, 24)
+        let images = opentui.images.Images.new()
+        // The film itself is decoded for a picture that is never seen, and the tiles take their parts from it.
+        let hidden = opentui.Ui.new(64, 24)
+        let source = opentui.images.Images.new()
+        try {
+            let film = opentui.video.Video.open(mut hidden, mut source, hidden.root(), args[0], .{ autoplay: true, loop_video: true, audio: false, image: .{ fit: .Fill, layout: .{ flex_grow: 1.0 } } })?
+            let app = build(mut ui, mut images)
+            app.shuffle()
+            let frame: Option<opentui.images.Picture> = .None
+            let status = opentui.run(mut ui, .{ tick_ms: 15 }) { mut ui, ev =>
+                let next = opentui.Action.Continue
+                if ev is .Key(key) { if key.name == "q" { next = opentui.Action.Quit } else { let _ = app.key(mut ui, key.name) } }
+                if next == opentui.Action.Quit { images.close(mut ui) } else {
+                    source.sync(mut hidden)
+                    if film.update(hidden, mut source) == opentui.video.Progress.Frame && blank() is .Some(none) { frame = source.exchange(film.node, none) }
+                    if frame is .Some(p) { app.show(mut images, p) }
+                    images.sync(mut ui)
+                }
+                next
+            }
+            film.close()
+            if status == 0 { 0u8 } else { 1 }
+        } catch { e => { std.sys.Stdio.eprintln("puzzle: $e"); 1u8 } }
+    }
+}
+
+/// What takes the place of a frame that the tiles get.
+priv fn blank() -> Option<opentui.images.Picture> { try opentui.images.Picture.from_rgba([0u8, 0, 0, 255], 1, 1) }
+
+test "tiles slide into the gap and a shuffled board is not solved" {
+    let ui = opentui.Ui.new(60, 24)
+    let images = opentui.images.Images.new()
+    let app = build(mut ui, mut images)
+    assert app.solved() && !app.key(mut ui, "left")
+    assert app.key(mut ui, "right") && !app.solved() && app.gap() == 7
+    assert app.key(mut ui, "left") && app.solved()
+    app.shuffle()
+    assert !app.solved()
+}

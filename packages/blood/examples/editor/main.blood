@@ -1,0 +1,109 @@
+/// A text field with everything: undo, selecting, words, and ranges that behave as one character, such as `@ada` and a
+/// pasted picture (`editor-demo.ts`, `extmarks-demo.ts`, `clipboard-paste-demo.ts`). Ctrl-G adds a mention, Ctrl-Y takes
+/// a picture or text from this machine's clipboard, F2 wraps, F3 marks the word under the cursor, Ctrl-C quits.
+namespace editor
+
+struct App {
+    field: opentui.NodeId
+    status: opentui.NodeId
+    wraps: bool = true
+    said: str = ""
+    pictures: u64 = 0
+}
+
+const START: str = "Ask @ada about this.\n\nThe arrows step over a mention in one go, and one backspace deletes it.\nCtrl-Z undoes, and Alt with the arrows goes by words.\n"
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let frame = ui.box(root, .{ border: true, title: "editor", layout: .{ flex_grow: 1.0 } })
+    let lines = ui.line_numbers(frame, .{ layout: .{ flex_grow: 1.0 } })
+    let field = ui.textarea(lines, .{ initial_value: START, layout: .{ flex_grow: 1.0 }, tab_indicator: "→", tab_indicator_color: "#475569" })
+    let status = ui.text(root, .{ content: "", fg: "#94a3b8", layout: .{ flex_shrink: 0.0 } })
+    let app = App { field, status }
+    app.mark(mut ui, 4, 8, "#67e8f9", "mention")
+    ui.focus(field)
+    app.show(mut ui)
+    app
+}
+
+/// Makes a stretch of the text one unit.
+fn App.mark(app: App, mut ui: opentui.Ui, start: u32, end: u32, fg: str, data: str) {
+    let _ = ui.create_extmark(app.field, .{ start, end, virtual: true, fg: fg.clone(), attributes: opentui.BOLD, data: data.clone() })
+}
+
+/// Types a word at the cursor and makes it one unit.
+fn App.insert_unit(app: App, mut ui: opentui.Ui, word: str, fg: str, data: str) {
+    let start = ui.cursor_offset(app.field) ?? 0
+    if ui.insert_text(app.field, word) { app.mark(mut ui, start.to_u32(), start.to_u32() + opentui.text_width(word).to_u32(), fg, data) }
+}
+
+fn App.show(app: App, mut ui: opentui.Ui) {
+    let at = ui.logical_cursor(app.field) ?? opentui.TextCursor {}
+    ui.set_text(app.status, "line ${at.line + 1} column ${at.column + 1}  ${ui.extmarks(app.field).len()} units  undo ${ui.can_undo(app.field)}  ${app.said}\n^G mention  ^Y paste from this machine  F2 wrap  F3 mark word  ^C quit")
+}
+
+/// A picture on the clipboard becomes a chip, and text is typed.
+fn App.take_clipboard(mut app: App, mut ui: opentui.Ui) needs { std.sys.Process, std.sys.Env } {
+    match opentui.clipboard.read(["image/png", "text/plain;charset=utf-8", "text/plain"]) {
+        .Read { mime, bytes } => {
+            if mime.starts_with("image/") {
+                app.pictures += 1
+                app.insert_unit(mut ui, "[picture ${app.pictures}, ${bytes.len() / 1024} KB]", "#f9a8d4", mime)
+            } else { let _ = ui.insert_text(app.field, std.text.from_utf8_lossy(bytes.view_of())) }
+            app.said = "took $mime"
+        },
+        .Empty => app.said = "the clipboard is empty",
+        .Unsupported => app.said = "no clipboard on this machine",
+        .TimedOut => app.said = "the clipboard did not answer",
+        .TooLarge => app.said = "that is too much",
+        .Failed { message } => app.said = message.clone(),
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    if ev is .Key(key) {
+        if key.ctrl && key.name == "g" {
+            app.insert_unit(mut ui, "@grace", "#67e8f9", "mention")
+        } else if key.name == "f2" {
+            app.wraps = !app.wraps
+            ui.set_wrap_mode(app.field, if app.wraps { .Word } else { .None })
+        } else if key.name == "f3" {
+            let from = ui.previous_word_boundary(app.field)
+            let to = ui.next_word_boundary(app.field)
+            if from is .Some(a) && to is .Some(b) && ui.offset_of(app.field, a.line, a.column) is .Some(start) && ui.offset_of(app.field, b.line, b.column) is .Some(end) && end > start {
+                let _ = ui.create_extmark(app.field, .{ start: start.to_u32(), end: end.to_u32(), bg: "#713f12" })
+            }
+        } else {
+            app.show(mut ui)
+            return .Continue
+        }
+        app.show(mut ui)
+        return .Handled
+    }
+    app.show(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } {
+        opentui.run(mut ui, .{}) { mut ui, ev =>
+            if ev is .Key(key) && key.ctrl && key.name == "y" {
+                app.take_clipboard(mut ui)
+                app.show(mut ui)
+                .Handled
+            } else { app.on(mut ui, ev) }
+        }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "a mention goes in and out as one" {
+    let ui = opentui.Ui.new(80, 12)
+    let app = build(mut ui)
+    let _ = ui.dispatch_key(opentui.KeyEvent { name: "g", ctrl: true }) { mut ui, ev => app.on(mut ui, ev) }
+    assert ui.value(app.field).starts_with("@graceAsk @ada") && ui.extmarks(app.field).len() == 2
+    let _ = ui.dispatch_key(opentui.KeyEvent.named("backspace")) { mut ui, ev => app.on(mut ui, ev) }
+    assert ui.value(app.field).starts_with("Ask @ada") && ui.extmarks(app.field).len() == 1
+}

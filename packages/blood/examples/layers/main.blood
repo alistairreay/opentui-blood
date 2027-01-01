@@ -1,0 +1,104 @@
+/// What lies over what: see-through boxes to drag over text in several scripts, a dialog above its neighbours although
+/// its parent is below them, and a scrim (`nested-zindex-demo.ts`, `opacity-example.ts`, `transparency-demo.ts`,
+/// `wide-grapheme-overlay-demo.ts`). `z` swaps the two families, `+` and `-` fade, `d` dims everything, `q` quits.
+namespace layers
+
+const LINE: str = "漢字かな交じり文  한국어 텍스트  👨‍👩‍👧 🇬🇧 👍🏽  Ελληνικά  "
+
+struct App {
+    first: opentui.NodeId
+    second: opentui.NodeId
+    boxes: Vec<opentui.NodeId>
+    scrim: opentui.NodeId
+    status: opentui.NodeId
+    opacity: f64 = 0.7
+    swapped: bool = false
+    dim: bool = false
+    /// The box that is dragged, and where it was taken hold of.
+    held: Option<(opentui.NodeId, i32, i32)> = .None
+}
+
+priv fn place(x: i32, y: i32, w: i32, h: i32) -> opentui.Layout {
+    opentui.Layout { position: .Absolute, left: opentui.cells(x), top: opentui.cells(y), width: opentui.cells(w), height: opentui.cells(h) }
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    ui.background = opentui.parse_color("#0f172a")
+    let root = ui.root()
+    for _ in 0..30 { let _ = ui.text(root, .{ content: LINE.repeat(4), fg: "#64748b", wrap_mode: .None, selectable: false, layout: .{ flex_shrink: 0.0 } }) }
+    // Each family has layers of its own: a child never leaves that of its parent.
+    let first = ui.box(root, .{ border: true, title: "family one", background_color: "#1e3a8a", z_index: 10, layout: place(4, 2, 30, 9) })
+    let second = ui.box(root, .{ border: true, title: "family two", background_color: "#14532d", z_index: 20, layout: place(22, 6, 30, 9) })
+    let boxes: Vec<opentui.NodeId> = [first, second]
+    for k in 0..3i32 {
+        boxes.push(ui.box(first, .{ border: true, border_style: .Rounded, title: "z ${30 - k * 10}", background_color: "#3b82f6b0", z_index: 30 - k * 10, layout: place(2 + k * 7, 1 + k, 12, 4) }))
+    }
+    boxes.push(ui.box(second, .{ border: true, border_style: .Double, title: "z 1000", background_color: "#22c55eb0", z_index: 1000, layout: place(4, 2, 20, 4) }))
+    boxes.push(ui.box(root, .{ border: true, title: "see-through", background_color: "#ef444480", z_index: 30, opacity: 0.7, layout: place(48, 3, 22, 7) }))
+    let scrim = ui.box(root, .{ background_color: "#000000a0", z_index: 40, visible: false, layout: .{ position: .Absolute, width: .Percent(100.0), height: .Percent(100.0) } })
+    let status = ui.text(root, .{ content: "", bg: "#0f172a", z_index: 50, layout: .{ position: .Absolute, left: .Cells(0.0), bottom: .Cells(0.0) } })
+    let app = App { first, second, boxes, scrim, status }
+    app.show(mut ui)
+    app
+}
+
+fn App.show(app: App, mut ui: opentui.Ui) {
+    ui.set_text(app.status, " drag a box  z swap families  +/- opacity ${(app.opacity * 100.0 + 0.5).to_i64()}%  d dim  q quit ")
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Key(key) => {
+            match key.name {
+                "q" => return .Quit,
+                "z" => {
+                    app.swapped = !app.swapped
+                    ui.set_z_index(app.first, if app.swapped { 25 } else { 10 })
+                },
+                "+" | "=" => app.opacity = std.num.min(app.opacity + 0.1, 1.0),
+                "-" => app.opacity = std.num.max(app.opacity - 0.1, 0.0),
+                "d" => {
+                    app.dim = !app.dim
+                    ui.set_visible(app.scrim, app.dim)
+                },
+                _ => return .Continue,
+            }
+            ui.set_opacity(app.boxes[app.boxes.len() - 1], app.opacity)
+            app.show(mut ui)
+        },
+        .Mouse { node, kind, x, y, .. } => match kind {
+            .Press => if app.boxes.contains(node) {
+                let l = ui.layout_of(node)
+                if l.left is .Cells(left) && l.top is .Cells(top) { app.held = .Some((node, x - left.to_i32(), y - top.to_i32())) }
+            },
+            .Drag => if app.held is .Some((box, dx, dy)) {
+                let l = ui.layout_of(box)
+                l.left = opentui.cells(x - dx)
+                l.top = opentui.cells(y - dy)
+                ui.set_layout(box, l)
+            },
+            .Release => app.held = .None,
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the families change places" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    ui.render()
+    // Where both are, the second one is on top until they are swapped.
+    assert ui.hit(33, 8) == .Some(app.second)
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("z")))
+    ui.render()
+    assert ui.hit(33, 8) == .Some(app.first)
+}

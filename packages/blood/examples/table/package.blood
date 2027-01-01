@@ -1,0 +1,10 @@
+Package {
+    name: "table_demo"
+    caps: [.Env]
+    entry: "table_demo.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+    ]
+}

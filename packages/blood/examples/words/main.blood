@@ -1,0 +1,117 @@
+/// Text of every kind in a window you can narrow: wrapping, cutting off with an ellipsis, styles in a template, a tree of
+/// nodes that take over each other's colours, links, and a syntax tree (`text-wrap.ts`, `text-truncation-demo.ts`,
+/// `styled-text-demo.ts`, `text-node-demo.ts`, `link-demo.ts`, `hast-syntax-highlighting-demo.ts`, `full-unicode-demo.ts`).
+/// Left and right change the width, `w` the wrapping, `a` the alignment, `t` cuts, and `q` quits.
+namespace words
+
+struct App {
+    column: opentui.NodeId
+    texts: Vec<opentui.NodeId>
+    tree: opentui.NodeId
+    status: opentui.NodeId
+    width: f64 = 60.0
+    wrap: opentui.WrapMode = opentui.WrapMode.Word
+    align: opentui.TextAlign = opentui.TextAlign.Left
+    cut: bool = false
+    beats: u64 = 0
+}
+
+const PROSE: str = "Wrapping breaks a line between words, or between any two characters, and never inside one of these: 👩‍🚀 é 漢字 🇬🇧. A very long word such as https://example.com/a/path/that/goes/on/and/on is broken only when it has to be."
+
+priv fn part(class: str, value: str) -> opentui.HastNode {
+    .Element { tag_name: "span", class_name: class.clone(), children: [opentui.HastNode.Text { value: value.clone() }] }
+}
+
+priv fn demo_tree() -> opentui.HastNode {
+    .Element { tag_name: "code", class_name: "", children: [
+        part("keyword", "const"), .Text { value: " answer " }, part("operator", "="), .Text { value: " " }, part("number", "42"), .Text { value: "  " }, part("comment", "// a syntax tree from elsewhere"),
+    ] }
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let status = ui.text(root, .{ content: "", fg: "#94a3b8", layout: .{ flex_shrink: 0.0 } })
+    let column = ui.box(root, .{ border: true, layout: .{ row_gap: 1, padding_x: 1 } })
+    let texts: Vec<opentui.NodeId> = []
+    texts.push(ui.text(column, .{ content: PROSE }))
+    texts.push(ui.text(column, .{ spans: opentui.styled("In a template: {}, {} and {} at {}%.", [
+        opentui.bold(opentui.red("bold red")), opentui.underline("underlined"), opentui.bg("#1d4ed8", opentui.fg("#ffffff", "on blue")), opentui.green(99u64),
+    ]) }))
+    let tree = ui.text(column, .{ content: "" })
+    texts.push(tree)
+    texts.push(ui.text(column, .{ spans: [
+        opentui.Span { text: "Links that terminals can open: " }, opentui.Span { text: "OpenTUI", link: "https://github.com/anomalyco/opentui", fg: "#60a5fa", attrs: opentui.UNDERLINE },
+        opentui.Span { text: " and " }, opentui.Span { text: "Blood", link: "https://github.com/anomalyco/blood", fg: "#f87171", attrs: opentui.UNDERLINE },
+    ] }))
+    texts.push(ui.text(column, .{ spans: opentui.hast_to_styled_text(demo_tree(), opentui.SyntaxStyle.dark()) }))
+    ui.edit_text_tree(tree) { mut t =>
+        let warm = t.node(.{ id: "warm", fg: "#fb923c" })
+        let _ = t.add_text(warm, "A tree: this is warm, ")
+        let strong = t.text_node("this is warm and strong, ", .{ attributes: opentui.BOLD })
+        let _ = t.add(warm, strong)
+        let count = t.text_node("beat 0", .{ id: "count", fg: "#a78bfa" })
+        let _ = t.add(opentui.TEXT_ROOT, warm)
+        let _ = t.add(opentui.TEXT_ROOT, count)
+    }
+    let app = App { column, texts, tree, status }
+    app.apply(mut ui)
+    app
+}
+
+fn App.apply(app: App, mut ui: opentui.Ui) {
+    let l = ui.layout_of(app.column)
+    l.width = .Cells(app.width)
+    ui.set_layout(app.column, l)
+    for id in app.texts {
+        ui.set_wrap_mode(id, if app.cut { .None } else { app.wrap })
+        ui.set_truncate(id, app.cut)
+        ui.set_text_align(id, app.align)
+    }
+    ui.set_text(app.status, "width ${app.width}  wrap ${app.wrap}  align ${app.align}  cut ${app.cut}   ←→ w a t q")
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => {
+            app.beats += 1
+            let beat = "beat ${app.beats}"
+            // One node of the tree changes, and the rest stays.
+            ui.edit_text_tree(app.tree) { mut t =>
+                if t.find(opentui.TEXT_ROOT, "count") is .Some((node, _)) {
+                    t.clear(node)
+                    let _ = t.add_text(node, beat)
+                }
+            }
+            return .Continue
+        },
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "left" => app.width = std.num.max(app.width - 1.0, 12.0),
+            "right" => app.width = std.num.min(app.width + 1.0, ui.width().to_f64()),
+            "w" => app.wrap = match app.wrap { .Word => .Char, .Char => .None, .None => .Word },
+            "a" => app.align = match app.align { .Left => .Center, .Center => .Right, .Right => .Left },
+            "t" => app.cut = !app.cut,
+            _ => {},
+        },
+        _ => return .Continue,
+    }
+    app.apply(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: 1000 }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the text follows the width, and can be cut" {
+    let ui = opentui.Ui.new(80, 30)
+    let app = build(mut ui)
+    let _ = app.on(mut ui, .Tick(0))
+    let frame = ui.capture_char_frame()
+    assert frame.contains("beat 1") && frame.contains("const answer = 42")
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("t")))
+    assert ui.capture_char_frame().contains("...") || ui.capture_char_frame().contains("…")
+}

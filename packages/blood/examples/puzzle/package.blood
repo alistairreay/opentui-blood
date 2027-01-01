@@ -1,0 +1,12 @@
+Package {
+    name: "puzzle"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    entry: "puzzle.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.audio", allow_ffi: true },
+        Dep { name: "opentui.video", caps: [.Env], allow_ffi: true },
+    ]
+}

@@ -1,0 +1,75 @@
+/// A log that stays at its end while it is there, in a scroll box with a bar, both ways of scrolling and a dialog over
+/// it (`sticky-scroll-example.ts`, `scroll-example.ts`, `scrollbox-overlay-hit-test.ts`). Scroll up and it stays put;
+/// `b` and `t` stick to the bottom or the top, `a` stops the log, `c` clears it, `h` shows help, `q` quits.
+namespace sticky
+
+struct App {
+    log: opentui.NodeId
+    status: opentui.NodeId
+    dialog: opentui.NodeId
+    lines: u64 = 0
+    running: bool = true
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let log = ui.scroll_box(root, .{
+        border: true, title: "log", sticky_start: .Bottom, scroll_x: true, scroll_acceleration: opentui.macos_acceleration(),
+        scrollbar: opentui.ScrollBarStyle { show_arrows: true }, layout: .{ flex_grow: 1.0, flex_shrink: 1.0 },
+    })
+    let status = ui.text(root, .{ content: "", fg: "#94a3b8", layout: .{ flex_shrink: 0.0 } })
+    let dialog = ui.box(root, .{ border: true, border_style: .Double, title: "help", background_color: "#1e293b", z_index: 10, visible: false,
+        layout: .{ position: .Absolute, left: .Cells(10.0), top: .Cells(5.0), width: .Cells(40.0), height: .Cells(5.0), padding_x: 1 } })
+    let _ = ui.text(dialog, .{ content: "The wheel over this window does not\nreach the log under it.\nEscape closes it." })
+    ui.focus(log)
+    let app = App { log, status, dialog }
+    for _ in 0..30 { app.add(mut ui) }
+    app
+}
+
+fn App.add(mut app: App, mut ui: opentui.Ui) {
+    app.lines += 1
+    let n = app.lines
+    let _ = ui.text(ui.content_of(app.log), .{
+        content: "$n  ${if n % 7 == 0 { "a long line that runs on past the right edge, so that there is something to scroll to on that side as well, with the arrows or shift and the wheel" } else { "something happened" }}",
+        fg: if n % 7 == 0 { "#fbbf24" } else { "#e2e8f0" }, wrap_mode: .None, layout: .{ flex_shrink: 0.0 },
+    })
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => if app.running { app.add(mut ui) },
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "a" => app.running = !app.running,
+            "b" => { ui.set_sticky_scroll(app.log, true, .Bottom); ui.scroll_to(app.log, 1_000_000) },
+            "t" => { ui.set_sticky_scroll(app.log, true, .Top); ui.scroll_to(app.log, 0) },
+            "c" => for line in ui.children_of(app.log) { ui.remove(line) },
+            "h" => ui.set_visible(app.dialog, true),
+            "escape" => ui.set_visible(app.dialog, false),
+            _ => {},
+        },
+        _ => {},
+    }
+    let (_, most) = ui.scroll_range(app.log)
+    ui.set_text(app.status, "row ${ui.scroll_top(app.log)} of $most  ${if app.running { "running" } else { "stopped" }}  b/t stick  a stop  c clear  h help  q quit")
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: 300 }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the log stays at its end until somebody scrolls up" {
+    let ui = opentui.Ui.new(60, 12)
+    let app = build(mut ui)
+    assert ui.capture_char_frame().contains("30  something")
+    let _ = app.on(mut ui, .Tick(0))
+    assert ui.capture_char_frame().contains("31  something")
+    ui.scroll_by(app.log, -5)
+    let _ = app.on(mut ui, .Tick(0))
+    assert !ui.capture_char_frame().contains("32  something")
+}

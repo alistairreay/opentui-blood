@@ -1,0 +1,106 @@
+/// Cells to draw in by hand: shades as characters, the same at twice the detail, pixels as quarter blocks, and a grid
+/// (`framebuffer-demo.ts`, `grayscale-buffer-demo.ts`). Space pauses, `+` and `-` zoom, `q` quits.
+namespace canvas
+
+struct App {
+    shades: opentui.NodeId
+    fine: opentui.NodeId
+    pixels: opentui.NodeId
+    grid: opentui.NodeId
+    time: f64 = 0.0
+    zoom: f64 = 1.0
+    paused: bool = false
+}
+
+const W: u32 = 38
+const H: u32 = 9
+
+priv fn panel(mut ui: opentui.Ui, parent: opentui.NodeId, title: str) -> opentui.NodeId {
+    let frame = ui.box(parent, .{ border: true, title: title.clone(), layout: .{ flex_shrink: 0.0 } })
+    ui.frame_buffer(frame, .{ width: W, height: H })
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let rows: Vec<opentui.NodeId> = []
+    for _ in 0..2 { rows.push(ui.group(root, .{ flex_direction: .Row })) }
+    let app = App {
+        shades: panel(mut ui, rows[0], "draw_grayscale"), fine: panel(mut ui, rows[0], "two by two to a cell"),
+        pixels: panel(mut ui, rows[1], "draw_super_sample"), grid: panel(mut ui, rows[1], "draw_grid"),
+    }
+    let _ = ui.text(root, .{ content: "space pause  +/- zoom  q quit", fg: "#94a3b8" })
+    app.paint(mut ui)
+    app
+}
+
+/// A torus of waves: brightness from 0 to 1 at a point of a field two units across.
+priv fn wave(x: f64, y: f64, time: f64) -> f64 {
+    let r = std.f64.sqrt(x * x + y * y)
+    let v = std.f64.sin(r * 9.0 - time * 3.0) * 0.5 + 0.5
+    std.num.max(v * (1.2 - r), 0.0)
+}
+
+priv fn field(w: u32, h: u32, time: f64, zoom: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for y in 0..h { for x in 0..w { out.push(wave((x.to_f64() / w.to_f64() * 2.0 - 1.0) * 1.2 / zoom, (y.to_f64() / h.to_f64() * 2.0 - 1.0) / zoom, time).to_f32()) } }
+    out
+}
+
+fn App.paint(app: App, mut ui: opentui.Ui) {
+    let (time, zoom) = (app.time, app.zoom)
+    ui.draw(app.shades) { mut b =>
+        b.clear(opentui.BLACK)
+        b.draw_grayscale(0, 0, field(W, H, time, zoom), W, H, opentui.parse_color("#fbbf24"))
+    }
+    ui.draw(app.fine) { mut b =>
+        b.clear(opentui.BLACK)
+        b.draw_grayscale(0, 0, field(W * 2, H * 2, time, zoom), W * 2, H * 2, opentui.parse_color("#67e8f9"), opentui.TRANSPARENT, true)
+    }
+    let bytes: Vec<u8> = []
+    for v in field(W * 2, H * 2, time, zoom) {
+        let light = (std.num.min(v.to_f64(), 1.0) * 255.0).to_u8()
+        for part in [light, (light / 3), 255 - light, 255u8] { bytes.push(part) }
+    }
+    ui.draw(app.pixels) { mut b => let _ = b.draw_super_sample(0, 0, bytes, .Rgba, W * 8) }
+    ui.draw(app.grid) { mut b =>
+        b.clear(opentui.TRANSPARENT)
+        let middle = (19.0 + std.f64.sin(time) * 8.0).to_i32()
+        b.draw_grid(.{ columns: [0, middle, 37], rows: [0, 4, 8], style: .Rounded, fg: opentui.parse_color("#a78bfa") })
+        let _ = b.draw_text_fit(1, 2, "cut where the line is", middle - 1, opentui.WHITE, opentui.TRANSPARENT, true)
+        b.draw_box(opentui.Rect { x: middle + 2, y: 5, w: 8, h: 3 }, .{ border: true, border_style: .Double, background_color: "#4c1d95" })
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => {
+            if app.paused { return .Continue }
+            app.time += 0.05
+        },
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "space" => app.paused = !app.paused,
+            "+" | "=" => app.zoom = std.num.min(app.zoom * 1.25, 8.0),
+            "-" => app.zoom = std.num.max(app.zoom / 1.25, 0.25),
+            _ => return .Continue,
+        },
+        _ => return .Continue,
+    }
+    app.paint(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: 50 }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "each way of drawing leaves something" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let _ = app.on(mut ui, .Tick(0))
+    let frame = ui.capture_char_frame()
+    assert frame.contains("╭───") && frame.contains("╔══════╗") && frame.contains("cut where the") && frame.contains("@")
+}

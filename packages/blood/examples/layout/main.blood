@@ -1,0 +1,109 @@
+/// Flexbox at work: space goes through a few arrangements of the same boxes, `w` wraps them, and the small box in the
+/// corner is placed by `left` and `top` inside its parent (`simple-layout-example.ts`, `relative-positioning-demo.ts`).
+/// Arrows move it, and `q` quits.
+namespace layout_demo
+
+struct App {
+    title: opentui.NodeId
+    row: opentui.NodeId
+    boxes: Vec<opentui.NodeId>
+    parent: opentui.NodeId
+    child: opentui.NodeId
+    at: u64 = 0
+    wrap: bool = false
+    left: i32 = 2
+    top: i32 = 1
+}
+
+const NAMES: [str; 5] = ["Side by side", "One above the other", "Centred", "Spread out", "Twice as much for the middle"]
+const COLORS: [str; 3] = ["#3b82f6", "#059669", "#f59e0b"]
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let title = ui.text(root, .{ content: "", layout: .{ flex_shrink: 0.0 }, attributes: opentui.BOLD })
+    let row = ui.box(root, .{ border: true, layout: .{ flex_grow: 1.0 } })
+    let boxes: Vec<opentui.NodeId> = []
+    for k in 0..COLORS.len() {
+        let id = ui.box(row, .{ background_color: COLORS[k] })
+        let _ = ui.text(id, .{ content: "box ${k + 1}", fg: "#ffffff" })
+        boxes.push(id)
+    }
+    let parent = ui.box(root, .{ border: true, border_style: .Rounded, title: "parent", layout: .{ height: .Cells(8.0), flex_shrink: 0.0 } })
+    let child = ui.box(parent, .{ background_color: "#7c3aed", layout: .{ position: .Absolute, width: .Cells(16.0), height: .Cells(3.0) } })
+    let _ = ui.text(child, .{ content: "child" })
+    let _ = ui.text(root, .{ content: "space next  w wrap  arrows move the child  q quit", fg: "#888888", layout: .{ flex_shrink: 0.0 } })
+    let app = App { title, row, boxes, parent, child }
+    app.arrange(mut ui)
+    app
+}
+
+fn App.arrange(mut app: App, mut ui: opentui.Ui) {
+    ui.set_text(app.title, "${app.at + 1}/${NAMES.len()} ${NAMES[app.at]}")
+    let row = opentui.Layout { flex_grow: 1.0, flex_direction: .Row, gap: 1, padding: 1, flex_wrap: if app.wrap { .Wrap } else { .NoWrap } }
+    let each = opentui.Layout { flex_grow: 1.0, flex_basis: .Cells(0.0), min_width: .Cells(if app.wrap { 30.0 } else { 0.0 }), padding: 1 }
+    match app.at {
+        1 => {
+            row.flex_direction = .Column
+            each.padding = 0
+        },
+        2 => {
+            row.justify_content = .Center
+            row.align_items = .Center
+            each.flex_grow = 0.0
+            each.flex_basis = .Auto
+        },
+        3 => {
+            row.justify_content = .SpaceBetween
+            each.flex_grow = 0.0
+            each.flex_basis = .Percent(20.0)
+        },
+        _ => {},
+    }
+    ui.set_layout(app.row, row)
+    for k in 0..app.boxes.len() {
+        let own = each
+        if app.at == 4 && k == 1 { own.flex_grow = 2.0 }
+        ui.set_layout(app.boxes[k], own)
+    }
+    let place = ui.layout_of(app.child)
+    place.left = .Cells(app.left.to_f64())
+    place.top = .Cells(app.top.to_f64())
+    ui.set_layout(app.child, place)
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    let .Key(key) = ev else { return .Continue }
+    match key.name {
+        "q" => return .Quit,
+        "space" => app.at = (app.at + 1) % NAMES.len(),
+        "w" => app.wrap = !app.wrap,
+        "left" => app.left -= 1,
+        "right" => app.left += 1,
+        "up" => app.top -= 1,
+        "down" => app.top += 1,
+        _ => return .Continue,
+    }
+    app.arrange(mut ui)
+    .Handled
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the boxes go from a row to a column" {
+    let ui = opentui.Ui.new(60, 24)
+    let app = build(mut ui)
+    ui.render()
+    assert ui.rect_of(app.boxes[0]).y == ui.rect_of(app.boxes[1]).y
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("space")))
+    ui.render()
+    assert ui.rect_of(app.boxes[0]).x == ui.rect_of(app.boxes[1]).x
+    let before = ui.rect_of(app.child)
+    let _ = app.on(mut ui, .Key(opentui.KeyEvent.named("right")))
+    ui.render()
+    assert ui.rect_of(app.child).x == before.x + 1
+}

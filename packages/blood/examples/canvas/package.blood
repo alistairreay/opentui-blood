@@ -1,0 +1,9 @@
+Package {
+    name: "canvas"
+    caps: [.Env]
+    entry: "canvas.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+}

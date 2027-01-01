@@ -1,0 +1,143 @@
+/// A level meter for the microphone, which can play back what it heard (`audio-capture-demo.ts`, `pcm-playback.ts`).
+/// Space starts and stops, `p` plays it, `d` goes to the next microphone, `q` quits. Nothing is kept or sent.
+namespace recorder
+
+const BARS: u64 = 60
+
+struct App {
+    audio: opentui.audio.Audio
+    capture: Option<opentui.audio.CaptureStream> = .None
+    meter: opentui.NodeId
+    status: opentui.NodeId
+    levels: Vec<f64> = []
+    heard: Vec<f32> = []
+    device: u64 = 0
+    said: str = "Space starts to listen"
+}
+
+fn build(mut ui: opentui.Ui, move audio: opentui.audio.Audio) -> App {
+    let frame = ui.box(ui.root(), .{ border: true, title: "microphone", layout: .{ flex_grow: 1.0 } })
+    let meter = ui.frame_buffer(frame, .{ layout: .{ flex_grow: 1.0 } })
+    let status = ui.text(ui.root(), .{ content: "", layout: .{ flex_shrink: 0.0 } })
+    App { audio: move audio, meter, status }
+}
+
+/// How loud samples are, from 0 to 1 over 60 dB.
+fn level(samples: [f32]) -> f64 {
+    if samples.len == 0 { return 0.0 }
+    let sum = 0.0
+    for s in samples { sum += s.to_f64() * s.to_f64() }
+    let rms = std.f64.sqrt(sum / samples.len.to_f64())
+    if rms <= 0.001 { 0.0 } else { std.num.min(1.0 + std.f64.log10(rms) / 3.0, 1.0) }
+}
+
+fn App.listen(mut app: App) needs { opentui.audio.Mixer } {
+    if app.capture is .Some(_) {
+        let now = std.mem.replace(mut app.capture, Option<opentui.audio.CaptureStream>.None)
+        if now is .Some(c) { c.close(app.audio) }
+        app.said = "Stopped. p plays ${app.heard.len() / 48_000} seconds"
+        return
+    }
+    app.heard.clear()
+    match try app.audio.open_capture(.{ chunk_frames: 1024 }) {
+        .Ok(c) => {
+            app.capture = .Some(c)
+            app.said = "Listening"
+        },
+        .Err(e) => app.said = "No microphone: $e",
+    }
+}
+
+fn App.pump(mut app: App) needs { opentui.audio.Mixer } {
+    let now = std.mem.replace(mut app.capture, Option<opentui.audio.CaptureStream>.None)
+    let .Some(c) = now else { return }
+    loop {
+        match c.poll(app.audio) {
+            .Chunk { samples } => {
+                app.levels.push(level(samples))
+                if app.levels.len() > BARS { let _ = try app.levels.remove(0) }
+                // Ten seconds are enough to play.
+                if app.heard.len() < 480_000 { for s in samples { app.heard.push(s) } }
+            },
+            .Pending => {
+                app.capture = .Some(c)
+                return
+            },
+            .Stopped => return,
+            .Failed { error } => {
+                app.said = "It stopped: $error"
+                return
+            },
+        }
+    }
+}
+
+fn App.replay(mut app: App) needs { opentui.audio.Mixer } {
+    if app.heard.len() == 0 { return }
+    let wav = opentui.audio.encode_wav(app.heard, 48_000, 1)
+    let failed = try {
+        app.audio.start(opentui.audio.StartOptions {})?
+        let sound = app.audio.load_sound(wav)?
+        let _ = app.audio.play(sound, opentui.audio.PlayOptions {})?
+        ""
+    } catch { e => "Cannot play: $e" }
+    app.said = if failed.len() > 0 { failed } else { "Playing" }
+}
+
+fn App.next_device(mut app: App) needs { opentui.audio.Mixer } {
+    let all = app.audio.devices(.Capture) ?? []
+    if all.len() == 0 {
+        app.said = "There is no microphone"
+        return
+    }
+    app.device = (app.device + 1) % all.len()
+    let _ = try app.audio.select_device(.Capture, .Some(all[app.device].index))
+    app.said = "Next time: ${all[app.device].name}"
+}
+
+fn App.paint(app: App, mut ui: opentui.Ui) {
+    let levels = app.levels.clone()
+    ui.draw(app.meter) { mut b =>
+        b.clear(opentui.TRANSPARENT)
+        let h = b.height.to_i32()
+        for k in 0..levels.len() {
+            let tall = (levels[k] * h.to_f64() + 0.5).to_i32()
+            let color = if levels[k] > 0.85 { "#ef4444" } else if levels[k] > 0.6 { "#eab308" } else { "#22c55e" }
+            b.fill_rect(opentui.Rect { x: k.to_i64().to_i32(), y: h - tall, w: 1, h: tall }, opentui.parse_color(color))
+        }
+    }
+    ui.set_text(app.status, "${app.said}\nspace listen  p play  d next microphone  q quit")
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { opentui.audio.Mixer } {
+    if ev is .Key(key) {
+        match key.name {
+            "q" => return .Quit,
+            "space" => app.listen(),
+            "p" => app.replay(),
+            "d" => app.next_device(),
+            _ => {},
+        }
+    }
+    app.pump()
+    app.paint(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 fails { opentui.audio.AudioError } {
+    let ui = opentui.Ui.new(80, 24)
+    provide { opentui.Live, opentui.audio.Mixer } {
+        let app = build(mut ui, opentui.audio.Audio.open(.{})?)
+        app.paint(mut ui)
+        let status = opentui.run(mut ui, .{ tick_ms: 30 }) { mut ui, ev => app.on(mut ui, ev) }
+        if app.capture is .Some(_) { app.listen() }
+        app.audio.close()
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+test "the meter follows the loudness" {
+    assert level([0.0, 0.0]) == 0.0 && level([1.0, -1.0]) == 1.0
+    let quiet = level([0.01, -0.01])
+    assert quiet > 0.3 && quiet < 0.4
+}

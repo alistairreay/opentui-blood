@@ -1,0 +1,9 @@
+Package {
+    name: "sticky"
+    caps: [.Env]
+    entry: "sticky.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+    ]
+}

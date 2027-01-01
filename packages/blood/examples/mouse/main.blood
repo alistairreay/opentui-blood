@@ -1,0 +1,121 @@
+/// The mouse: a trail behind the pointer, a card to drag onto two bins, and a pointer shape for each place
+/// (`mouse-interaction-demo.ts`). Clicking the field paints a cell, the right button clears them all, and `q` quits.
+///
+/// It uses hooks: functions that belong to one renderable, as the original's `onMouse...` options do.
+namespace mouse_demo
+
+/// What the hooks work on. They are plain functions, which reach it through the state of the field's node.
+const TRAIL: u64 = 12
+
+struct Spot { x: i32, y: i32 }
+
+struct App {
+    field: opentui.NodeId
+    card: opentui.NodeId
+    bins: Vec<opentui.NodeId>
+    counts: Vec<u64>
+    status: opentui.NodeId
+    trail: Vec<Spot> = []
+    cells: Vec<Spot> = []
+}
+
+priv fn grab(mut ui: opentui.Ui, mut e: opentui.MouseEvent, context: u64) { ui.set_mouse_pointer(.Grabbing) }
+
+/// The card hangs below the pointer, which so still meets what it is dropped on, and comes back when it is let go.
+priv fn drag(mut ui: opentui.Ui, mut e: opentui.MouseEvent, context: u64) {
+    let own = ui.layout_of(e.current_target)
+    let home_x: i32 = if own.left is .Cells(l) { l.to_i32() } else { 0 }
+    let home_y: i32 = if own.top is .Cells(t) { t.to_i32() } else { 0 }
+    ui.set_translate(e.current_target, e.x - home_x + 1, e.y - home_y + 1)
+}
+
+priv fn let_go(mut ui: opentui.Ui, mut e: opentui.MouseEvent, context: u64) {
+    ui.set_translate(e.current_target, 0, 0)
+    ui.set_mouse_pointer(.Grab)
+}
+
+priv fn enter_bin(mut ui: opentui.Ui, mut e: opentui.MouseEvent, context: u64) {
+    ui.set_mouse_pointer(if e.source is .Some(_) { .Copy } else { .Pointer })
+    ui.set_box(e.current_target, .None, .Some("#facc15"))
+}
+
+priv fn leave_bin(mut ui: opentui.Ui, mut e: opentui.MouseEvent, context: u64) {
+    ui.set_mouse_pointer(.Auto)
+    ui.set_box(e.current_target, .None, .Some("#94a3b8"))
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let field = ui.frame_buffer(root, .{ layout: .{ position: .Absolute, width: .Percent(100.0), height: .Percent(100.0) } })
+    let card = ui.box(root, .{ border: true, border_style: .Rounded, background_color: "#1d4ed8", z_index: 10, layout: .{ position: .Absolute, left: .Cells(4.0), top: .Cells(3.0), width: .Cells(14.0), height: .Cells(3.0) } })
+    let _ = ui.text(card, .{ content: " drag me", selectable: false })
+    ui.set_hooks(card, opentui.Hooks { on_mouse_down: .Some(grab), on_mouse_drag: .Some(drag), on_mouse_drag_end: .Some(let_go), on_mouse_up: .Some(let_go) })
+    let bins: Vec<opentui.NodeId> = []
+    for k in 0..2i32 {
+        let bin = ui.box(root, .{ border: true, title: "bin ${k + 1}: 0", border_color: "#94a3b8", background_color: "#1f2937", z_index: 1,
+            layout: .{ position: .Absolute, left: opentui.cells(30 + k * 22), top: .Cells(8.0), width: .Cells(18.0), height: .Cells(6.0) } })
+        ui.set_hooks(bin, opentui.Hooks { context: k.to_u64(), on_mouse_over: .Some(enter_bin), on_mouse_out: .Some(leave_bin) })
+        bins.push(bin)
+    }
+    let status = ui.text(root, .{ content: "Move, click, drag the card onto a bin", layout: .{ position: .Absolute, left: .Cells(0.0), bottom: .Cells(0.0) } })
+    App { field, card, bins, counts: [0, 0], status }
+}
+
+fn App.paint(app: App, mut ui: opentui.Ui) {
+    let n = app.trail.len()
+    ui.draw(app.field) { mut b =>
+        b.clear(opentui.TRANSPARENT)
+        for k in 0..n {
+            let shade = (60 + k * 195 / TRAIL).to_u8()
+            let _ = b.draw_text(app.trail[k].x, app.trail[k].y, "•", opentui.Rgba { r: shade, g: shade, b: 255 }, opentui.TRANSPARENT, 0)
+        }
+        for c in app.cells { b.fill_rect(opentui.Rect { x: c.x, y: c.y, w: 1, h: 1 }, opentui.parse_color("#22c55e")) }
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    if ev is .Key(key) && key.name == "q" { return .Quit }
+    let .Mouse { node, kind, button, x, y, modifiers, source } = ev else { return .Continue }
+    match kind {
+        .Move | .Drag => {
+            app.trail.push(Spot { x, y })
+            if app.trail.len() > TRAIL { let _ = try app.trail.remove(0) }
+        },
+        .Press => if node == app.field {
+            if button == 2 { app.cells.clear() } else { app.cells.push(Spot { x, y }) }
+        },
+        .Drop => {
+            for k in 0..app.bins.len() {
+                if app.bins[k] == node && source == .Some(app.card) {
+                    app.counts[k] += 1
+                    ui.set_box(node, .Some("bin ${k + 1}: ${app.counts[k]}"))
+                }
+            }
+        },
+        _ => {},
+    }
+    ui.set_text(app.status, "$kind at $x,$y button $button${if modifiers.shift { " shift" } else { "" }}${if modifiers.ctrl { " ctrl" } else { "" }}")
+    app.paint(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "a card that is dropped on a bin counts" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    ui.render()
+    let steps: Vec<(opentui.MouseKind, i32, i32)> = [(.Press, 8, 4), (.Drag, 20, 8), (.Drag, 35, 10), (.Release, 35, 10)]
+    for step in steps {
+        ui.mouse(step.0, 0, step.1, step.2)
+        let _ = ui.drain() { mut ui, ev => app.on(mut ui, ev) }
+        ui.render()
+    }
+    assert app.counts[0] == 1 && ui.buffer.char_frame().contains("bin 1: 1")
+    assert ui.rect_of(app.card).x == 4
+}
