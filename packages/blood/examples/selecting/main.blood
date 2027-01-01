@@ -5,6 +5,7 @@ namespace selecting
 struct App {
     log: opentui.console.Console
     status: opentui.NodeId
+    clip: opentui.clipboard.Clipboard
 }
 
 const SAMPLE: str = "fn greet(name: str) -> str {\n\t\"Hello, $$name\"\n}\n"
@@ -20,18 +21,26 @@ fn build(mut ui: opentui.Ui) -> App {
     let _ = ui.textarea(root, .{ initial_value: "A text field: shift and the arrows select here too.", layout: .{ height: .Cells(3.0) } })
     let status = ui.text(root, .{ content: "", selectable: false })
     ui.set_selection_colors("#3d59a1", "#ffffff")
-    App { log: opentui.console.Console.new(mut ui, .{ size_percent: 40 }), status }
+    App { log: opentui.console.Console.new(mut ui, .{ size_percent: 40 }), status, clip: opentui.clipboard.Clipboard.new() }
 }
 
-fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { opentui.clipboard.Host, std.sys.Clock } {
     if text.len() == 0 { return }
-    let result = opentui.clipboard.copy(mut ui, text, .AllAvailable)
+    let _ = app.clip.write_text(mut ui, text, .AllAvailable) catch { _ => return }
     ui.set_text(app.status, "Copied ${text.len()} bytes")
     app.log.info("copied $text")
-    if result.host is .Failed { message } { app.log.error("this machine's clipboard: $message") }
+    app.hear(mut ui)
 }
 
-fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+/// Copies finish in the background, so look again soon while one runs.
+fn App.hear(mut app: App, mut ui: opentui.Ui) needs { opentui.clipboard.Host, std.sys.Clock } {
+    for e in app.clip.poll(mut ui) {
+        if e is .Written { result, .. } && result.host is .Failed { message } { app.log.error("this machine's clipboard: $message") }
+    }
+    if app.clip.is_busy() { ui.wake_after(10) }
+}
+
+fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { opentui.clipboard.Host, std.sys.Clock, std.sys.Fs } {
     let action: opentui.Action = match app.log.handle(mut ui, ev) {
         .Handled => .Handled,
         .Copied { text } => {
@@ -53,6 +62,10 @@ fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Ac
                     .Handled
                 } else if key.name == "q" && ui.focused() is .None { .Quit } else { .Continue }
             },
+            .Tick(_) => {
+                app.hear(mut ui)
+                .Continue
+            },
             .Resize { width, height } => {
                 app.log.debug("the screen is $width by $height")
                 .Continue
@@ -67,14 +80,14 @@ fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Ac
 pub fn main() -> u8 {
     let ui = opentui.Ui.new(80, 24)
     let app = build(mut ui)
-    let status = provide { opentui.Live } {
-        opentui.run(mut ui, .{}) { mut ui, ev => app.handle(mut ui, ev) }
+    let status = provide { opentui.Live, opentui.clipboard.Library } {
+        provide { opentui.clipboard.Native(opentui.clipboard.HostOptions {}) } { opentui.run(mut ui, .{}) { mut ui, ev => app.handle(mut ui, ev) } }
     }
     if status == 0 { 0 } else { 1 }
 }
 
 test "a double click copies a word and the console says so" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, opentui.clipboard.NoHost } {
         let ui = opentui.Ui.new(70, 20)
         let app = build(mut ui)
         ui.clock = .Some(1000)

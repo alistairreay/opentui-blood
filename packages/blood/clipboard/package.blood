@@ -1,9 +1,17 @@
 /// `opentui.clipboard`: this machine's clipboard, and copying to it, to the terminal's or to both
-/// (`packages/core/src/lib/clipboard.ts`).
+/// (`packages/core/src/lib/clipboard.ts` and `packages/native/src/clipboard`).
+///
+/// Building needs a C compiler. X11 and Wayland are spoken over their sockets, so no library is needed.
 Package {
     name: "opentui.clipboard"
     caps: [.Env, .Process]
     test_caps: [.Clock, .Scheduler, .Fs]
     deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
-    ffi: Ffi {}
+    test_deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["otb_clipboard_*"]
+        linux: Link { c_sources: ["native/clipboard.c", "native/dib.c", "native/unix.c", "native/x11.c", "native/wayland.c"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-O2"], ld_flags: ["-pthread"] }
+        macos: Link { c_sources: ["native/clipboard.c", "native/dib.c", "native/unix.c", "native/x11.c", "native/wayland.c"], c_flags: ["-std=c11", "-O2"] }
+        windows: Link { c_sources: ["native/clipboard.c", "native/dib.c", "native/windows.c"], c_flags: ["-std=c11", "-O2"], libs: ["user32"] }
+    }
 }

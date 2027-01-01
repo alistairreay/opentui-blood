@@ -1,0 +1,352 @@
+namespace opentui.clipboard
+
+priv fn lookup(vars: [(str, str)], name: str) -> Option<str> {
+    for v in vars { if v.0 == name { return .Some(v.1.clone()) } }
+    .None
+}
+
+/// Just these variables, so that a test reaches its own display alone.
+priv layer Vars(vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> { lookup(vars, name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        let .Some(v) = lookup(vars, name) else { return .None }
+        .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v)))
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Waits for one job. The library has limits of its own, so this one only keeps a broken test from hanging.
+priv fn finish(ticket: Option<HostTicket>) -> HostOutcome needs { Host, std.sys.Clock } {
+    let .Some(t) = ticket else { return .Failed("not started") }
+    let end = now_ms() + 20_000
+    while now_ms() < end {
+        if Host.poll(t) is .Some(o) { return o }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Failed("took too long")
+}
+
+priv fn put(text: str, selection: Selection = .Clipboard) -> HostOutcome needs { Host, std.sys.Clock } { finish(Host.start(.Write { text: text.clone(), selection })) }
+priv fn get(types: [str], selection: Selection = .Clipboard) -> HostOutcome needs { Host, std.sys.Clock } { finish(Host.start(.Read { types: types.to_vec(), selection })) }
+priv fn has_text(text: str) -> HostOutcome {
+    let b: [u8] = text
+    .Read { mime: "text/plain", bytes: b.to_vec() }
+}
+
+/// Runs `job` with a server that prints a line once it is ready. Where its program is not installed the test is skipped.
+@inline
+priv fn with_server(program: str, args: [str], job: |str| -> ()) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => return }
+    let line = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(line.view_of()).contains("\n") {
+        let n = child.read_stdout_within(mut line, 10_000_000_000) catch { _ => 0 }
+        if n == 0 { break }
+    }
+    let said = std.text.from_utf8_lossy(line.view_of()).trim()
+    if said.len() > 0 { job(said) }
+    child.abort()
+}
+
+const NO_LIMITS: HostOptions = HostOptions { timeout_ms: 15_000 }
+
+priv fn long_text() -> str {
+    let out = ""
+    for i in 0..60_000 { out.push("line ${i}, wide \u{e9}\n") }
+    out
+}
+
+test "X11: writing, reading, clearing and the primary selection" {
+    provide { std.sys.Host, Library } {
+        with_server("Xvfb", ["-displayfd", "1", "-screen", "0", "64x64x24", "-nolisten", "tcp"]) { number =>
+            let vars: Vec<(str, str)> = [("DISPLAY", ":$number")]
+            provide { Vars(vars) } {
+                provide { Native(NO_LIMITS) } {
+                    assert get(["text/plain"]) == .Empty
+                    assert !Host.owns()
+                    assert put("h\u{e9}llo") == .Done
+                    assert Host.owns()
+                    assert put("middle", .Primary) == .Done
+                    assert get(["image/png", "text/plain"]) == has_text("h\u{e9}llo")
+                    assert get(["text/plain"], .Primary) == has_text("middle")
+
+                    // Large text goes in pieces, here to another connection.
+                    let long = long_text()
+                    assert put(long) == .Done
+                    provide { Native(NO_LIMITS) } { assert get(["text/plain"]) == has_text(long) }
+                    provide { Native(HostOptions { timeout_ms: 15_000, max_read_bytes: 1000 }) } { assert get(["text/plain"]) == .TooLarge }
+
+                    assert finish(Host.start(.Clear { selection: .Clipboard })) == .Done
+                    assert get(["text/plain"]) == .Empty
+                    assert get(["text/plain"], .Primary) == has_text("middle")
+                    // Another program takes the selection over.
+                    provide { Native(NO_LIMITS) } {
+                        assert put("theirs", .Primary) == .Done
+                        assert get(["text/plain"], .Primary) == has_text("theirs")
+                        Host.close()
+                    }
+                    let soon = now_ms() + 5000
+                    while Host.owns() && now_ms() < soon { std.sys.Clock.sleep(std.time.millis(1)) }
+                    assert !Host.owns()
+                    Host.close()
+                    assert Host.start(.Clear { selection: .Clipboard }) is .None
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn with_compositor(kind: str, job: |str| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = "${std.sys.temp_dir()}/opentui-${kind}-${std.perf.now_ns()}"
+    with_server("python3", ["clipboard/fake_compositor.py", path.clone(), kind.clone()]) { _ready => job(path) }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+test "Wayland: ext-data-control, and a seat of one's choice" {
+    provide { std.sys.Host, Library } {
+        with_compositor("ext") { path =>
+            provide { Vars([("WAYLAND_DISPLAY", path.clone())]) } {
+                provide { Native(HostOptions { timeout_ms: 15_000, wayland_seat: "left" }) } {
+                    assert get(["text/plain"]) == .Empty
+                    let long = long_text()
+                    assert put(long) == .Done
+                    assert put("middle", .Primary) == .Done
+                    assert get(["image/png", "text/plain"]) == has_text(long)
+                    provide { Native(HostOptions { timeout_ms: 15_000, wayland_seat: "right" }) } {
+                        assert get(["text/plain"]) == .Empty
+                        assert put("other seat") == .Done
+                        assert get(["text/plain"]) == has_text("other seat")
+                        Host.close()
+                    }
+                    provide { Native(HostOptions { timeout_ms: 15_000, wayland_seat: "left" }) } {
+                        assert get(["text/plain"]) == has_text(long)
+                        assert get(["text/plain"], .Primary) == has_text("middle")
+                        Host.close()
+                    }
+                    assert finish(Host.start(.Clear { selection: .Clipboard })) == .Done
+                    assert get(["text/plain"]) == .Empty
+                    Host.close()
+                }
+            }
+        }
+    }
+}
+
+test "Wayland under WSL: a window takes the focus to read, and a BMP becomes a PNG" {
+    provide { std.sys.Host, Library } {
+        with_compositor("wsl") { path =>
+            provide { Vars([("WAYLAND_DISPLAY", path.clone()), ("WSL_DISTRO_NAME", "Ubuntu")]) } {
+                provide { Native(NO_LIMITS) } {
+                    let got = get(["image/png"])
+                    assert got is .Read { .. }
+                    if got is .Read { mime, bytes } {
+                        assert mime == "image/png"
+                        let begin: [u8] = bytes[0..8]
+                        assert begin == b"\x89PNG\r\n\x1a\n"
+                    }
+                    assert get(["text/html"]) == .Empty
+                    Host.close()
+                }
+            }
+        }
+    }
+}
+
+test "a server that says nothing leaves jobs to their limit, and to cancelling" {
+    provide { std.sys.Host, Library } {
+        // A listener whose connections nobody answers.
+        let code = "import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen(5);print('ready',flush=True);time.sleep(60)"
+        let path = "${std.sys.temp_dir()}/opentui-silent-${std.perf.now_ns()}"
+        with_server("python3", ["-c", code.clone(), path.clone()]) { _ready =>
+            provide { Vars([("WAYLAND_DISPLAY", path.clone())]) } {
+                provide { Native(HostOptions { timeout_ms: 50, max_operations: 2 }) } {
+                    assert put("x") == .TimedOut
+                    let a = Host.start(.Clear { selection: .Clipboard })
+                    let b = Host.start(.Clear { selection: .Clipboard })
+                    assert a.is_some() && b.is_some()
+                    // Two is the most.
+                    assert Host.start(.Clear { selection: .Clipboard }) is .None
+                    if a is .Some(t) { Host.cancel(t) }
+                    assert finish(a) == .Cancelled
+                    assert finish(b) == .TimedOut
+                    let c = Host.start(.Clear { selection: .Clipboard })
+                    Host.close()
+                    assert finish(c) is .Cancelled | .Failed { .. }
+                }
+            }
+        }
+    }
+}
+
+test "without a display there is no clipboard" {
+    provide { std.sys.Host, Library } {
+        provide { NoDisplay } {
+            provide { Native(NO_LIMITS) } {
+                assert put("x") == .Unsupported("")
+                assert get(["text/plain"]) is .Unsupported { .. }
+                Host.close()
+            }
+        }
+    }
+}
+
+priv fn le(v: u32) -> Vec<u8> { [(v & 255).to_u8(), ((v >> 8) & 255).to_u8(), ((v >> 16) & 255).to_u8(), (v >> 24).to_u8()] }
+
+test "bitmaps turn into PNG files" {
+    provide { Library } {
+        // 2 by 2, 24 bits, bottom row first: blue and red over green and white.
+        let bmp: Vec<u8> = []
+        bmp.push_bytes(b"BM")
+        for v in [70u32, 0, 54, 40, 2, 2] { bmp.push_bytes(le(v)) }
+        bmp.push_bytes([1, 0, 24, 0])
+        for v in [0u32, 16, 0, 0, 0, 0] { bmp.push_bytes(le(v)) }
+        bmp.push_bytes([0, 255, 0, 255, 255, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0])
+        let png = bmp_to_png(bmp)
+        assert png.is_some()
+        if png is .Some(file) {
+            let head: [u8] = file[16..26]
+            assert head == [0, 0, 0, 2, 0, 0, 0, 2, 8, 2]
+            let end: [u8] = file[file.len() - 8..file.len() - 4]
+            assert end == b"IEND"
+        }
+        assert bmp_to_png(bmp, 3) is .None
+        assert bmp_to_png(bmp[0..60]) is .None
+        assert bmp_to_png(b"PNG or so") is .None
+    }
+}
+
+// --- The service over both clipboards ---
+
+/// A host whose jobs end when the test says so.
+priv service Puppet {
+    fn end_job(id: u64, outcome: HostOutcome)
+    fn jobs() -> Vec<HostJob>
+    fn cancelled() -> Vec<u64>
+}
+
+priv struct Stage { jobs: Vec<HostJob> = [], ends: Vec<(u64, HostOutcome)> = [], cancelled: Vec<u64> = [], refuse: bool = false }
+
+priv fn new_stage() -> std.sync.Mutex<Stage> { std.sync.Mutex.new<Stage>(Stage {}) }
+
+priv layer Puppets: Host, Puppet {
+    let stage: std.sync.Mutex<Stage> = new_stage()
+    fn start(job: HostJob) -> Option<HostTicket> {
+        stage.with { mut s =>
+            s.jobs.push(job.clone())
+            .Some(HostTicket { id: s.jobs.len() })
+        }
+    }
+    fn poll(ticket: HostTicket) -> Option<HostOutcome> {
+        stage.with { mut s =>
+            for e in s.ends { if e.0 == ticket.id { return .Some(e.1.clone()) } }
+            .None
+        }
+    }
+    fn cancel(ticket: HostTicket) { stage.with { mut s => s.cancelled.push(ticket.id) } }
+    fn owns() -> bool { false }
+    fn close() {}
+    fn end_job(id: u64, outcome: HostOutcome) { stage.with { mut s => s.ends.push((id, outcome.clone())) } }
+    fn jobs() -> Vec<HostJob> { stage.with { mut s => s.jobs.clone() } }
+    fn cancelled() -> Vec<u64> { stage.with { mut s => s.cancelled.clone() } }
+}
+
+const A: str = "\x1b]52;c;YQ==\x07"
+const B: str = "\x1b]52;c;Yg==\x07"
+
+test "the terminal is written last, and the newest copy wins" {
+    provide { Puppets } {
+        let view = opentui.Ui.new(4, 1)
+        let c = Clipboard.new()
+        let a = c.write_text(mut view, "a", .AllAvailable, .Clipboard, true) catch { _ => 0 }
+        let b = c.write_text(mut view, "b", .AllAvailable, .Clipboard, true) catch { _ => 0 }
+        assert Puppet.jobs().len() == 2
+        assert c.poll(mut view).len() == 0
+        assert view.take_raw() == ""
+        // The older one is over: the terminal already gets the newest.
+        Puppet.end_job(1, .Done)
+        assert c.poll(mut view) == [.Written { id: a, result: WriteResult { host: .Done, terminal: .Attempted } }]
+        assert view.take_raw() == B
+        // That one may have taken the selection since, so the terminal is written again.
+        Puppet.end_job(2, .Done)
+        assert c.poll(mut view) == [.Written { id: b, result: WriteResult { host: .Done, terminal: .Attempted } }]
+        assert view.take_raw() == B
+        assert !c.is_busy()
+    }
+}
+
+test "a copy to the terminal alone replaces one that waits for the host" {
+    provide { Puppets } {
+        let view = opentui.Ui.new(4, 1)
+        let c = Clipboard.new()
+        let a = c.write_text(mut view, "a", .AllAvailable, .Clipboard, true) catch { _ => 0 }
+        let b = c.write_text(mut view, "b", .TerminalOnly) catch { _ => 0 }
+        assert view.take_raw() == B
+        assert c.poll(mut view) == [.Written { id: b, result: WriteResult { terminal: .Attempted } }]
+        Puppet.end_job(1, .TimedOut)
+        // The host changed nothing, so once was enough.
+        assert c.poll(mut view) == [.Written { id: a, result: WriteResult { host: .TimedOut, terminal: .Attempted } }]
+        assert view.take_raw() == ""
+        // A later copy to this machine alone keeps an earlier one from the terminal.
+        let _ = c.write_text(mut view, "a", .AllAvailable, .Clipboard, true) catch { _ => 0 }
+        let _ = c.write_text(mut view, "b", .HostOnly, .Clipboard, true) catch { _ => 0 }
+        Puppet.end_job(2, .Done)
+        Puppet.end_job(3, .Done)
+        for e in c.poll(mut view) { assert e is .Written { result: WriteResult { terminal: .NotAttempted, .. }, .. } }
+        assert view.take_raw() == ""
+    }
+}
+
+/// A terminal on this machine.
+priv fn near() -> opentui.Ui {
+    let view = opentui.Ui.new(4, 1)
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    caps.remote = false
+    view.caps = .Some(caps)
+    view
+}
+
+test "the best available is this machine, and the terminal when that fails" {
+    provide { Puppets } {
+        let view = near()
+        let c = Clipboard.new()
+        let _ = c.write_text(mut view, "a") catch { _ => 0 }
+        Puppet.end_job(1, .Done)
+        assert c.poll(mut view) == [.Written { id: 1, result: WriteResult { host: .Done } }]
+        assert view.take_raw() == ""
+        let _ = c.write_text(mut view, "a") catch { _ => 0 }
+        Puppet.end_job(2, .Unsupported("no display"))
+        assert c.poll(mut view) == [.Written { id: 2, result: WriteResult { host: .Unsupported, terminal: .Attempted } }]
+        assert view.take_raw() == A
+        let _ = c.clear(mut view) catch { _ => 0 }
+        c.cancel(3)
+        assert Puppet.cancelled() == [3]
+        Puppet.end_job(3, .Cancelled)
+        assert c.poll(mut view) == [.Cleared { id: 3, result: WriteResult { host: .Cancelled } }]
+        assert view.take_raw() == ""
+    }
+}
+
+test "the service reads, and refuses what makes no sense" {
+    provide { Puppets } {
+        let view = opentui.Ui.new(4, 1)
+        let c = Clipboard.new(3)
+        let id = c.read(["Image/PNG", "text/plain"]) catch { _ => 0 }
+        assert Puppet.jobs() == [.Read { types: ["image/png", "text/plain"], selection: .Clipboard }]
+        Puppet.end_job(1, has_text("x"))
+        assert c.poll(mut view) == [.Read { id, result: has_text("x") }]
+        assert (try c.read([])) == .Err(ClipboardError.Types)
+        assert (try c.read(["text/plain; charset=utf-8"])) == .Err(ClipboardError.Types)
+        assert (try c.write_text(mut view, "")) == .Err(ClipboardError.Text)
+        assert (try c.write_text(mut view, "a\0")) == .Err(ClipboardError.Text)
+        assert (try c.write_text(mut view, "abcd")) == .Err(ClipboardError.TooLarge)
+        c.close()
+        assert (try c.clear(mut view)) == .Err(ClipboardError.Closed)
+    }
+}
