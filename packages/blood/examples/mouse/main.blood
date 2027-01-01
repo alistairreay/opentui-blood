@@ -85,8 +85,10 @@ fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action
             if button == 2 { app.cells.clear() } else { app.cells.push(Spot { x, y }) }
         },
         .Drop => {
+            // The words on the card are a node too, and may be what was taken hold of.
+            let held = source is .Some(s) && (s == app.card || ui.parent_of(s) == .Some(app.card))
             for k in 0..app.bins.len() {
-                if app.bins[k] == node && source == .Some(app.card) {
+                if app.bins[k] == node && held {
                     app.counts[k] += 1
                     ui.set_box(node, .Some("bin ${k + 1}: ${app.counts[k]}"))
                 }
