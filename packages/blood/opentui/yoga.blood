@@ -66,7 +66,7 @@ pub struct YogaConfig {
     /// Edges land on multiples of 1 / this; 0 rounds nothing.
     pub point_scale: f32 = 1.0
     /// Rounds each position from the edges that size the node, as OpenTUI's renderer does, so that a child's
-    /// rounded edges stay inside its parent's.
+    /// rounded edges stay inside its parent's. A layout then marks the nodes it placed as seen.
     pub absolute_edges: bool = false
     /// Yoga's errata: a stretched basis, static children placed without the padding, and percentages of
     /// absolute children that go by the inner size.
@@ -128,8 +128,6 @@ priv struct YogaNode {
     sizing: BoxSizing = BoxSizing.BorderBox
     /// Stacks its children as a column without flexing them.
     list: bool = false
-    /// Asks for all of its parent's room, however little it holds.
-    fill: bool = false
     flex: f32 = std.f32.NAN
     grow: f32 = std.f32.NAN
     shrink: f32 = std.f32.NAN
@@ -146,6 +144,15 @@ priv struct YogaNode {
     gap: [YogaValue; 2] = [YogaValue {}; 2]
     /// A style with a `Start` or `End` edge, which `YogaTree.given` has.
     logical: bool = false
+    /// Whether margins and paddings are the same in every parent, so that these points and the sums of both
+    /// sides hold.
+    fixed: bool = true
+    margin_px: [f32; 4] = [0.0; 4]
+    padding_px: [f32; 4] = [0.0; 4]
+    margin_sum: [f32; 2] = [0.0; 2]
+    inside_sum: [f32; 2] = [0.0; 2]
+    /// Whether no offset is set.
+    unmoved: bool = true
     measures: bool = false
     reference_baseline: bool = false
     text: bool = false
@@ -162,6 +169,8 @@ priv struct YogaNode {
     raw_at: [f32; 4] = [0.0; 4]
     dim: [f32; 2] = [std.f32.NAN; 2]
     raw_dim: [f32; 2] = [std.f32.NAN; 2]
+    /// The corner that rounding last placed its children from, with `absolute_edges`.
+    rounded_from: [f64; 2] = [std.f64.NAN; 2]
     got: [f32; 2] = [std.f32.NAN; 2]
     got_margin: [f32; 4] = [0.0; 4]
     got_border: [f32; 4] = [0.0; 4]
@@ -303,9 +312,10 @@ pub fn YogaTree.remove_all_children(mut t: YogaTree, id: YogaRef) {
 }
 
 /// Drops what a layout worked out about a node.
-priv fn YogaTree.forget_place(mut t: YogaTree, i: u64) {
+fn YogaTree.forget_place(mut t: YogaTree, i: u64) {
     t.nodes[i].at = [0.0; 4]
     t.nodes[i].raw_at = [0.0; 4]
+    t.nodes[i].rounded_from = [std.f64.NAN; 2]
     t.nodes[i].dim = [std.f32.NAN; 2]
     t.nodes[i].raw_dim = [std.f32.NAN; 2]
     t.nodes[i].got = [std.f32.NAN; 2]
@@ -337,7 +347,7 @@ pub fn YogaTree.parent_of(t: YogaTree, id: YogaRef) -> Option<YogaRef> {
 }
 
 /// Marks a node and those above it as out of date.
-priv fn YogaTree.soil(mut t: YogaTree, from: u64) {
+fn YogaTree.soil(mut t: YogaTree, from: u64) {
     let i = from
     while !t.nodes[i].dirty {
         t.nodes[i].dirty = true
@@ -615,7 +625,29 @@ priv fn YogaTree.settle_sides(mut t: YogaTree, i: u64) {
             || g.inset[k].unit != YogaUnit.Undefined { logical = true }
     }
     t.nodes[i].logical = logical
+    sum_sides(mut t.nodes[i])
     t.soil(i)
+}
+
+priv fn in_points(v: YogaValue) -> f32 { if v.unit == YogaUnit.Point { v.value } else { 0.0 } }
+
+/// Adds up opposite sides once, where no percentage has to wait for the parent's width.
+fn sum_sides(mut n: YogaNode) {
+    n.fixed = !n.logical
+    n.unmoved = !n.logical
+    for k in 0..4u64 {
+        if n.inset[k].unit != YogaUnit.Undefined { n.unmoved = false }
+        if n.margin[k].unit == YogaUnit.Percent || n.padding[k].unit == YogaUnit.Percent { n.fixed = false }
+    }
+    if !n.fixed { return }
+    for k in 0..4u64 {
+        n.margin_px[k] = in_points(n.margin[k])
+        n.padding_px[k] = std.f32.max(in_points(n.padding[k]), 0.0)
+    }
+    for k in 0..2u64 {
+        n.margin_sum[k] = n.margin_px[k] + n.margin_px[k + 2]
+        n.inside_sum[k] = n.padding_px[k] + n.border[k] + (n.padding_px[k + 2] + n.border[k + 2])
+    }
 }
 
 /// Lays out the tree under `root`, which has all the room it wants unless `width` or `height` says otherwise.

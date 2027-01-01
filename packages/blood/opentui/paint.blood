@@ -1,50 +1,6 @@
 /// Layout and painting: each renderable's `renderSelf` from OpenTUI, over the cell buffer.
 namespace opentui
 
-priv fn round_cell(v: f64) -> i32 { (v + 1000000.5).to_i32() - 1000000 }
-
-/// The layout tree for the visible renderables, and which node each box came from.
-struct Frame {
-    boxes: Vec<LayoutNode> = []
-    owners: Vec<u64> = []
-    /// Each node's box, or `NO_BOX` for a node that has none.
-    box_of: Vec<u32> = []
-    /// The size of the buffer it was solved for.
-    width: u32 = 0
-    height: u32 = 0
-}
-
-priv const NO_BOX: u32 = 0xffff_ffff
-
-priv fn Ui.collect(ui: Ui, i: u64, mut frame: Frame) -> u32 {
-    let n = ui.nodes[i].layout
-    let border = match ui.nodes[i].widget {
-        .Box(s) => Edges { top: if s.top { 1 } else { 0 }, right: if s.right { 1 } else { 0 }, bottom: if s.bottom { 1 } else { 0 }, left: if s.left { 1 } else { 0 } },
-        .ScrollBox(s) => Edges {
-            top: if s.frame.top { 1 } else { 0 }, right: if s.frame.right { 1 } else { 0 },
-            bottom: if s.frame.bottom { 1 } else { 0 }, left: if s.frame.left { 1 } else { 0 },
-        },
-        _ => Edges {},
-    }
-    let leaf = match ui.nodes[i].widget {
-        .Text(_) | .Editor(_) | .Code(_) | .Table(_) | .Gutter(_) => true,
-        _ => false,
-    }
-    let index = frame.boxes.len().to_u32()
-    let item = LayoutNode.new(n, border, leaf)
-    item.fill = ui.nodes[i].widget is .ScrollBox(_)
-    frame.boxes.push(move item)
-    frame.owners.push(i)
-    frame.box_of[i] = index
-    for c in ui.nodes[i].children {
-        let child = c.to_u64()
-        if !ui.nodes[child].visible { continue }
-        let k = ui.collect(child, mut frame)
-        frame.boxes[index.to_u64()].children.push(k)
-    }
-    index
-}
-
 fn gutter_width(lines: u64) -> i32 {
     let digits: i32 = 1
     let n = lines
@@ -63,9 +19,18 @@ fn line_count(runs: [Run]) -> u64 {
     n
 }
 
-/// The content size of a leaf at most `limit` columns wide.
-priv fn Ui.measure_leaf(mut ui: Ui, i: u64, limit: f64) -> (f64, f64) {
-    let most: i32 = if limit > UNDEFINED / 2.0 { std.num.max(limit.to_i32(), 0) } else { -1 }
+/// The whole cells in a length, which rounding may have put just under one.
+priv fn whole_cells(v: f32) -> i32 {
+    if std.f32.is_nan(v) || v < 0.0 || v > 1.0e9 { return 0 }
+    let up = std.f32.ceil(v)
+    (if up - v < 0.0001 { up } else { std.f32.floor(v) }).to_i32()
+}
+
+/// The content size of a leaf that may be `width` wide.
+fn Ui.measure_leaf(mut ui: Ui, i: u64, width: f32, mode: MeasureMode) -> (f32, f32) {
+    // No room at all counts as no limit, as in the original.
+    let most = if mode == MeasureMode.Undefined { -1 } else { whole_cells(width) }
+    if most == 0 { most = -1 }
     let widget = take_widget(mut ui, i)
     let size: (f64, f64) = (0.0, 0.0)
     ui.nodes[i].widget = match move widget {
@@ -98,7 +63,14 @@ priv fn Ui.measure_leaf(mut ui: Ui, i: u64, limit: f64) -> (f64, f64) {
         },
         other => move other,
     }
-    size
+    let w = size.0.to_f32()
+    let h = size.1.to_f32()
+    if !(ui.nodes[i].widget is .Gutter(_)) {
+        w = std.f32.max(w, 1.0)
+        h = std.f32.max(h, 1.0)
+        if mode == MeasureMode.AtMost && ui.nodes[i].layout.position != Position.Absolute { w = std.f32.min(w, width) }
+    }
+    (w, h)
 }
 
 priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
@@ -117,63 +89,6 @@ priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
         widest = std.num.max(widest, w)
     }
     ((widest + 1).to_f64(), rows.len().to_f64())
-}
-
-/// Runs flexbox and gives every visible node its screen rectangle.
-priv fn Ui.arrange(mut ui: Ui) {
-    let frame = Frame {}
-    frame.box_of = Vec.filled(ui.nodes.len(), NO_BOX)
-    let _ = ui.collect(0, mut frame)
-    ui.frame = move frame
-    ui.solve()
-}
-
-/// Runs flexbox again after only the `resized` texts changed size: everything outside their
-/// ancestors keeps what was worked out for it.
-priv fn Ui.rearrange(mut ui: Ui) {
-    for node in ui.resized {
-        let i = node
-        loop {
-            let box = ui.frame.box_of[i.to_u64()]
-            if box != NO_BOX { ui.frame.boxes[box.to_u64()].forget() }
-            i = ui.nodes[i.to_u64()].parent
-            if i == NO_NODE { break }
-        }
-    }
-    ui.solve()
-}
-
-priv fn Ui.solve(mut ui: Ui) {
-    let frame = std.mem.replace(mut ui.frame, Frame {})
-    let w = ui.buffer.width.to_f64()
-    let h = ui.buffer.height.to_f64()
-    let owners = std.mem.replace(mut frame.owners, [])
-    compute_layout(mut frame.boxes, 0, w, h, { id, limit => ui.measure_leaf(owners[id.to_u64()], limit) })
-    for i in 0..ui.nodes.len() {
-        ui.nodes[i].rect = Rect { x: 0, y: 0, w: 0, h: 0 }
-        ui.nodes[i].laid = Rect { x: 0, y: 0, w: 0, h: 0 }
-    }
-    let pending: Vec<(u64, f64, f64)> = []
-    pending.push((0, 0.0, 0.0))
-    while (try pending.pop()).ok() is .Some(entry) {
-        let (k, px, py) = entry
-        let x = px + frame.boxes[k].x
-        let y = py + frame.boxes[k].y
-        let i = owners[k]
-        let left = round_cell(x)
-        let top = round_cell(y)
-        ui.nodes[i].rect = Rect {
-            x: left, y: top,
-            w: round_cell(x + frame.boxes[k].w) - left,
-            h: round_cell(y + frame.boxes[k].h) - top,
-        }
-        ui.nodes[i].laid = ui.nodes[i].rect
-        for c in frame.boxes[k].children { pending.push((c.to_u64(), x, y)) }
-    }
-    frame.owners = move owners
-    frame.width = ui.buffer.width
-    frame.height = ui.buffer.height
-    ui.frame = move frame
 }
 
 /// Fits scroll offsets and list windows to the sizes layout gave. Returns whether a scrollbar
@@ -200,7 +115,6 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
                 let bar = most > 0
                 if bar != s.bar {
                     s.bar = bar
-                    ui.nodes[c].layout.margin_right = if bar { 1 } else { 0 }
                     relayout = true
                 }
                 Widget.ScrollBox(move s)
@@ -359,7 +273,7 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
         ui.paint_self(i, r, focused)
     }
 
-    let clip = ui.nodes[i].layout.overflow == Overflow.Hidden
+    let clip = ui.nodes[i].layout.overflow != Overflow.Visible
     let scroll: Option<(Rect, i32, bool, i32)> = match ui.nodes[i].widget {
         .ScrollBox(s) => {
             let inner = Rect {
@@ -433,13 +347,13 @@ priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
 
 priv fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
     if ui.nodes[i].widget is .Group { return }
-    let layout = ui.nodes[i].layout
+    let padding = ui.nodes[i].padding
     let chosen = ui.highlight_of(i)
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Text(state) => {
             let s = move state
-            paint_text(mut ui.buffer, content_rect(layout, r), mut s, chosen)
+            paint_text(mut ui.buffer, content_rect(padding, r), mut s, chosen)
             Widget.Text(move s)
         },
         .Code(state) => {

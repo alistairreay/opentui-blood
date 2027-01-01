@@ -290,7 +290,7 @@ fn run(first: u64, rounds: u64, steps: u64, light: bool) needs { std.test.Assert
             }
             log.push(" |")
             show(mut a)
-            b.view.touch()
+            b.view.forget_layout()
             show(mut b)
             let wrong = astray(a, true)
             std.test.assert_msg(wrong.len() == 0, "round $round step $step: $wrong\nchanges:$log")

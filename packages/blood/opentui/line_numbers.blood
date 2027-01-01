@@ -303,8 +303,7 @@ priv fn Ui.lines_target(ui: Ui, owner: u64) -> Option<u64> {
 }
 
 /// The part of `r` inside the paddings `l` sets. Only `Text` leaves its padding out, as in OpenTUI.
-fn content_rect(l: Layout, r: Rect) -> Rect {
-    let p = l.paddings()
+fn content_rect(p: Edges, r: Rect) -> Rect {
     Rect { x: r.x + p.left, y: r.y + p.top, w: std.num.max(r.w - p.left - p.right, 0), h: std.num.max(r.h - p.top - p.bottom, 0) }
 }
 
@@ -434,7 +433,7 @@ fn Ui.settle_lines(mut ui: Ui) -> bool {
 
 /// Wraps a `Text` before it paints, for its gutter.
 priv fn Ui.wrap_text(mut ui: Ui, i: u64) {
-    let r = content_rect(ui.nodes[i].layout, ui.nodes[i].rect)
+    let r = content_rect(ui.nodes[i].padding, ui.nodes[i].rect)
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Text(state) => {
@@ -641,7 +640,7 @@ priv fn Ui.target_window(ui: Ui, target: u64) -> (i32, i32, i32) {
     let r = ui.nodes[target].rect
     match ui.nodes[target].widget {
         .Code(s) => (0, r.h, s.scroll_y),
-        .Text(s) => (ui.nodes[target].layout.paddings().top, content_rect(ui.nodes[target].layout, r).h, s.scroll_y),
+        .Text(s) => (ui.nodes[target].padding.top, content_rect(ui.nodes[target].padding, r).h, s.scroll_y),
         .Editor(s) => (0, r.h, s.editor.scroll_y),
         _ => (0, 0, 0),
     }

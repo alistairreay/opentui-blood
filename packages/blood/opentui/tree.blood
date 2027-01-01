@@ -34,6 +34,8 @@ priv struct Node {
     rect: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
     /// The place layout gave it, before scrolling and `translate`. It is kept between frames.
     laid: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+    /// Its padding in cells, as layout worked it out.
+    padding: Edges = Edges {}
     widget: Widget
 }
 
@@ -511,7 +513,7 @@ pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> N
         justify_content: outer.justify_content, gap: outer.gap, row_gap: outer.row_gap, column_gap: outer.column_gap,
         padding: outer.padding, padding_x: outer.padding_x, padding_y: outer.padding_y, padding_top: outer.padding_top,
         padding_right: outer.padding_right, padding_bottom: outer.padding_bottom, padding_left: outer.padding_left,
-        flex_shrink: 0.0, min_height: percent(100.0),
+        flex_shrink: 0.0, min_height: percent(100.0), min_width: percent(100.0), max_width: percent(100.0), align_self: Align.FlexStart,
     }
     outer.flex_direction = Direction.Column
     outer.align_items = Align.Stretch

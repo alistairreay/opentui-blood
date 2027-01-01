@@ -71,6 +71,7 @@ priv fn YogaTree.inset_at(t: YogaTree, i: u64, side: u64, rtl: bool) -> YogaValu
 }
 
 priv fn YogaTree.padding_px(t: YogaTree, i: u64, side: u64, rtl: bool, width: f32) -> f32 {
+    if t.nodes[i].fixed { return t.nodes[i].padding_px[side] }
     let v = if t.nodes[i].logical { side_of(t.given[i].padding, side, rtl) } else { t.nodes[i].padding[side] }
     std.f32.max(or_zero(v.of(width)), 0.0)
 }
@@ -80,20 +81,24 @@ priv fn YogaTree.border_px(t: YogaTree, i: u64, side: u64, rtl: bool) -> f32 {
 }
 
 @inline
-priv fn YogaTree.margin_px(t: YogaTree, i: u64, side: u64, rtl: bool, width: f32) -> f32 { or_zero(t.margin_at(i, side, rtl).of(width)) }
+priv fn YogaTree.margin_px(t: YogaTree, i: u64, side: u64, rtl: bool, width: f32) -> f32 {
+    if t.nodes[i].fixed { t.nodes[i].margin_px[side] } else { or_zero(t.margin_at(i, side, rtl).of(width)) }
+}
 
 @inline
 priv fn YogaTree.inset_px(t: YogaTree, i: u64, side: u64, rtl: bool, size: f32) -> f32 { or_zero(t.inset_at(i, side, rtl).of(size)) }
 
 /// Both margins on an axis. Which way text runs does not change their sum.
-priv fn YogaTree.margins(t: YogaTree, i: u64, axis: Direction, width: f32) -> f32 {
+fn YogaTree.margins(t: YogaTree, i: u64, axis: Direction, width: f32) -> f32 {
     let k: u64 = if row_axis(axis) { 0 } else { 1 }
+    if t.nodes[i].fixed { return t.nodes[i].margin_sum[k] }
     t.margin_px(i, k, false, width) + t.margin_px(i, k + 2, false, width)
 }
 
 /// Padding and border on both sides of an axis.
 priv fn YogaTree.insides(t: YogaTree, i: u64, axis: Direction, rtl: bool, width: f32) -> f32 {
     let k: u64 = if row_axis(axis) { 0 } else { 1 }
+    if t.nodes[i].fixed { return t.nodes[i].inside_sum[k] }
     t.padding_px(i, k, rtl, width) + t.border_px(i, k, rtl) + (t.padding_px(i, k + 2, rtl, width) + t.border_px(i, k + 2, rtl))
 }
 
@@ -272,7 +277,7 @@ priv fn YogaTree.clean_contents(mut t: YogaTree, i: u64) {
 
 /// How far a relative node is moved on an axis.
 priv fn YogaTree.shifted(t: YogaTree, i: u64, axis: Direction, rtl: bool, size: f32) -> f32 {
-    if t.nodes[i].position == Position.Static { return 0.0 }
+    if t.nodes[i].unmoved || t.nodes[i].position == Position.Static { return 0.0 }
     let v = t.inset_at(i, inline_start(axis, rtl), rtl)
     if v.unit != YogaUnit.Undefined && v.unit != YogaUnit.Auto { return or_zero(v.of(size)) }
     0.0 - t.inset_px(i, inline_end(axis, rtl), rtl, size)
@@ -456,7 +461,7 @@ priv fn yoga_visit(
 }
 
 /// The size of a node that measures itself. Returns it from before the limits, too.
-priv fn yoga_leaf(
+fn yoga_leaf(
     mut t: YogaTree, i: u64, rtl: bool, w: f32, h: f32, w_mode: MeasureMode, h_mode: MeasureMode, owner_w: f32, owner_h: f32,
     measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32),
 ) -> (f32, f32) {
@@ -577,8 +582,7 @@ priv fn yoga_basis(
     t.cap(c, rtl, .Row, width, width, mut cw_mode, mut cw)
     t.cap(c, rtl, .Column, height, width, mut ch_mode, mut ch)
     let _ = yoga_visit(mut t, c, cw, ch, rtl, cw_mode, ch_mode, width, height, false, depth, measure)
-    let got = most(t.nodes[c].got[k], t.insides(c, main, rtl, width))
-    t.nodes[c].got_basis = if t.nodes[c].fill && known(size) { most(got, size) } else { got }
+    t.nodes[c].got_basis = most(t.nodes[c].got[k], t.insides(c, main, rtl, width))
     t.nodes[c].basis_pass = t.pass
 }
 
@@ -851,10 +855,16 @@ priv fn yoga_node(
 ) -> (f32, f32) {
     let rtl = t.runs_rtl(i, owner_rtl)
     t.nodes[i].rtl = rtl
-    for side in 0..4u64 {
-        t.nodes[i].got_margin[side] = t.margin_px(i, side, rtl, owner_w)
-        t.nodes[i].got_border[side] = t.border_px(i, side, rtl)
-        t.nodes[i].got_padding[side] = t.padding_px(i, side, rtl, owner_w)
+    if t.nodes[i].fixed {
+        t.nodes[i].got_margin = t.nodes[i].margin_px
+        t.nodes[i].got_border = t.nodes[i].border
+        t.nodes[i].got_padding = t.nodes[i].padding_px
+    } else {
+        for side in 0..4u64 {
+            t.nodes[i].got_margin[side] = t.margin_px(i, side, rtl, owner_w)
+            t.nodes[i].got_border[side] = t.border_px(i, side, rtl)
+            t.nodes[i].got_padding[side] = t.padding_px(i, side, rtl, owner_w)
+        }
     }
     let w = available_w - (t.nodes[i].got_margin[0] + t.nodes[i].got_margin[2])
     let h = available_h - (t.nodes[i].got_margin[1] + t.nodes[i].got_margin[3])
@@ -1442,5 +1452,16 @@ priv fn round_places(mut t: YogaTree, i: u64, left: f64, top: f64) {
     let cut_h = partial(h * scale)
     if !text || !std.f64.is_nan(from.0) { t.nodes[i].dim[0] = (round_to_grid(to.0, scale, text && cut_w, text && !cut_w) - round_to_grid(from.0, scale, false, text)).to_f32() }
     if !text || !std.f64.is_nan(from.1) { t.nodes[i].dim[1] = (round_to_grid(to.1, scale, text && cut_h, text && !cut_h) - round_to_grid(from.1, scale, false, text)).to_f32() }
-    for k in 0..t.nodes[i].children.len() { round_places(mut t, t.nodes[i].children[k].to_u64(), from.0, from.1) }
+    // A part that was not laid out again and did not move is rounded already.
+    let moved = true
+    if edges {
+        t.nodes[i].fresh = false
+        let corner = [from.0, from.1]
+        moved = t.nodes[i].rounded_from != corner
+        t.nodes[i].rounded_from = corner
+    }
+    for k in 0..t.nodes[i].children.len() {
+        let c = t.nodes[i].children[k].to_u64()
+        if moved || t.nodes[c].fresh { round_places(mut t, c, from.0, from.1) }
+    }
 }

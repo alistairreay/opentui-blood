@@ -271,7 +271,7 @@ priv fn Ui.text_area(ui: Ui, i: u64) -> Rect {
     let r = ui.nodes[i].rect
     match ui.nodes[i].widget {
         .Text(s) => {
-            let inner = content_rect(ui.nodes[i].layout, r)
+            let inner = content_rect(ui.nodes[i].padding, r)
             Rect { x: inner.x - s.scroll_x, y: inner.y - s.scroll_y, w: inner.w, h: inner.h + s.scroll_y }
         },
         .Code(s) => {

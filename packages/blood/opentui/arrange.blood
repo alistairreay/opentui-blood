@@ -1,0 +1,217 @@
+/// Runs `yoga.blood` over the renderables. The boxes stay from frame to frame, as OpenTUI's do, so that what was
+/// worked out for a part that did not change still holds.
+namespace opentui
+
+/// The boxes of the visible renderables, and which node each one is for.
+struct Frame {
+    yoga: YogaTree = YogaTree { config: YogaConfig { absolute_edges: true, web_flex_basis: true } }
+    /// What each box was made from.
+    boxes: Vec<BoxSource> = []
+    /// Each node's box, or `NO_BOX`.
+    box_of: Vec<u32> = []
+    /// Counts the calls of `arrange`.
+    round: u32 = 0
+    /// The size of the buffer it was solved for.
+    width: u32 = 0
+    height: u32 = 0
+}
+
+@derive(Copy)
+priv struct BoxSource {
+    /// The node, or `NO_NODE` for the inside of a scroll box.
+    node: u32
+    layout: Layout = Layout {}
+    border: Edges = Edges {}
+    leaf: bool = false
+    bar: bool = false
+    /// The last `round` that had it.
+    seen: u32 = 0
+}
+
+priv const NO_BOX: u32 = 0xffff_ffff
+
+priv fn Ui.border_of(ui: Ui, i: u64) -> Edges {
+    match ui.nodes[i].widget {
+        .Box(s) => Edges { top: if s.top { 1 } else { 0 }, right: if s.right { 1 } else { 0 }, bottom: if s.bottom { 1 } else { 0 }, left: if s.left { 1 } else { 0 } },
+        .ScrollBox(s) => Edges {
+            top: if s.frame.top { 1 } else { 0 }, right: if s.frame.right { 1 } else { 0 },
+            bottom: if s.frame.bottom { 1 } else { 0 }, left: if s.frame.left { 1 } else { 0 },
+        },
+        _ => Edges {},
+    }
+}
+
+/// A box that nothing is known of yet.
+priv fn Frame.fresh(mut f: Frame, move box: YogaNode, source: BoxSource) -> u32 {
+    if (try f.yoga.free.pop()).ok() is .Some(index) {
+        let i = index.to_u64()
+        box.generation = f.yoga.nodes[i].generation + 1
+        f.yoga.nodes[i] = box
+        f.boxes[i] = source
+        return index
+    }
+    f.yoga.nodes.push(move box)
+    f.boxes.push(source)
+    f.yoga.nodes.len().to_u32() - 1
+}
+
+/// Whether what was worked out about a leaf's size is still so.
+priv fn YogaTree.still_measures(mut t: YogaTree, i: u64, measure: (YogaRef, f32, MeasureMode, f32, MeasureMode) -> (f32, f32)) -> bool {
+    let got = t.nodes[i].got
+    let same = true
+    let count = t.nodes[i].asked.len()
+    for k in 0..count + 1 {
+        let m = if k == count { t.nodes[i].laid } else { t.nodes[i].asked[k] }
+        if m.w < 0.0 || (m.mode_w == MeasureMode.Exactly && m.mode_h == MeasureMode.Exactly) { continue }
+        let w = m.available_w - t.margins(i, .Row, m.owner_w)
+        let h = m.available_h - t.margins(i, .Column, m.owner_w)
+        let free = yoga_leaf(mut t, i, false, w, h, m.mode_w, m.mode_h, m.owner_w, m.owner_h, measure)
+        if free.0 != m.free_w || free.1 != m.free_h {
+            same = false
+            break
+        }
+    }
+    t.nodes[i].got = got
+    same
+}
+
+/// Brings the box of node `i` up to date, and those under it. Returns its box.
+priv fn Ui.sync(mut ui: Ui, i: u64, mut frame: Frame) -> u32 {
+    let source = BoxSource {
+        node: i.to_u32(), layout: ui.nodes[i].layout, border: ui.border_of(i),
+        leaf: ui.nodes[i].widget is .Text(_) | .Editor(_) | .Code(_) | .Table(_) | .Gutter(_),
+        bar: ui.nodes[i].widget is .ScrollBox(s) && s.bar, seen: frame.round,
+    }
+    let scrolls = ui.nodes[i].widget is .ScrollBox(_)
+    let index = frame.box_of[i]
+    let old = if index == NO_BOX { source } else { frame.boxes[index.to_u64()] }
+    if index == NO_BOX || old.layout != source.layout || old.border != source.border || old.leaf != source.leaf || old.bar != source.bar {
+        let box = YogaNode.of(source.layout, source.border)
+        box.measures = source.leaf
+        if source.bar {
+            box.padding[2] = YogaValue { unit: .Point, value: 1.0 }
+            sum_sides(mut box)
+        }
+        if index == NO_BOX {
+            index = frame.fresh(move box, source)
+            frame.box_of[i] = index
+        } else {
+            let k = index.to_u64()
+            box.owner = frame.yoga.nodes[k].owner
+            box.generation = frame.yoga.nodes[k].generation
+            box.children = std.mem.replace(mut frame.yoga.nodes[k].children, [])
+            // It starts out of date, so those above have to be marked first.
+            frame.yoga.soil(k)
+            frame.yoga.nodes[k] = box
+        }
+    } else if source.leaf && !frame.yoga.nodes[index.to_u64()].dirty {
+        if !frame.yoga.still_measures(index.to_u64(), { _, width, mode, _, _ => ui.measure_leaf(i, width, mode) }) { frame.yoga.soil(index.to_u64()) }
+    }
+    let b = index.to_u64()
+    frame.boxes[b] = source
+    let inside = b
+    if scrolls {
+        // A box of its own between the frame and the content is what lets the content be longer.
+        let has = frame.yoga.nodes[b].children.len() > 0 && frame.boxes[frame.yoga.nodes[b].children[0].to_u64()].node == NO_NODE
+        if !has {
+            frame.yoga.nodes[b].children.clear()
+            let viewport = frame.fresh(YogaNode { owner: index, overflow: .Scroll, grow: 1.0, shrink: 1.0 }, BoxSource { node: NO_NODE })
+            frame.yoga.nodes[b].children.push(viewport)
+            frame.yoga.soil(b)
+        }
+        inside = frame.yoga.nodes[b].children[0].to_u64()
+        frame.boxes[inside].seen = frame.round
+    }
+    let count: u64 = 0
+    for k in 0..ui.nodes[i].children.len() {
+        let child = ui.nodes[i].children[k].to_u64()
+        if !ui.nodes[child].visible { continue }
+        let c = ui.sync(child, mut frame)
+        let now = frame.yoga.nodes[inside].children.len()
+        if count >= now || frame.yoga.nodes[inside].children[count] != c {
+            if count < now { frame.yoga.nodes[inside].children[count] = c } else { frame.yoga.nodes[inside].children.push(c) }
+            frame.yoga.soil(inside)
+        }
+        if frame.yoga.nodes[c.to_u64()].owner != inside.to_u32() {
+            if frame.yoga.nodes[c.to_u64()].owner != NO_NODE { frame.yoga.forget_place(c.to_u64()) }
+            frame.yoga.nodes[c.to_u64()].owner = inside.to_u32()
+            frame.yoga.nodes[c.to_u64()].dirty = true
+        }
+        count += 1
+    }
+    if count < frame.yoga.nodes[inside].children.len() {
+        while frame.yoga.nodes[inside].children.len() > count { let _ = try frame.yoga.nodes[inside].children.pop() }
+        frame.yoga.soil(inside)
+    }
+    index
+}
+
+/// Runs flexbox and gives every visible node its screen rectangle.
+fn Ui.arrange(mut ui: Ui) {
+    let frame = std.mem.replace(mut ui.frame, Frame {})
+    while frame.box_of.len() < ui.nodes.len() { frame.box_of.push(NO_BOX) }
+    frame.round = frame.round.wrapping_add(1)
+    let _ = ui.sync(0, mut frame)
+    // The boxes that are in the tree no more.
+    for b in 0..frame.boxes.len() {
+        if frame.boxes[b].seen == frame.round || !frame.yoga.nodes[b].alive { continue }
+        let node = frame.boxes[b].node
+        if node != NO_NODE && frame.box_of[node.to_u64()] == b.to_u32() { frame.box_of[node.to_u64()] = NO_BOX }
+        frame.yoga.nodes[b].alive = false
+        frame.yoga.nodes[b].children.clear()
+        frame.yoga.free.push(b.to_u32())
+    }
+    ui.frame = move frame
+    ui.solve()
+}
+
+/// Runs flexbox again after only the `resized` texts changed size: everything outside their
+/// ancestors keeps what was worked out for it.
+fn Ui.rearrange(mut ui: Ui) {
+    for node in ui.resized {
+        let box = ui.frame.box_of[node.to_u64()]
+        if box != NO_BOX { ui.frame.yoga.soil(box.to_u64()) }
+    }
+    ui.solve()
+}
+
+priv fn cell_of(v: f32) -> i32 { if std.f32.is_nan(v) { 0 } else { std.f32.clamp(v, -1.0e9, 1.0e9).to_i32() } }
+
+priv fn Ui.solve(mut ui: Ui) {
+    let frame = std.mem.replace(mut ui.frame, Frame {})
+    let boxes = std.mem.replace(mut frame.boxes, [])
+    yoga_layout(mut frame.yoga, 0, ui.buffer.width.to_f32(), ui.buffer.height.to_f32(), false, { id, width, mode, _, _ =>
+        ui.measure_leaf(boxes[id.index.to_u64()].node.to_u64(), width, mode)
+    })
+    for i in 0..ui.nodes.len() {
+        ui.nodes[i].rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+        ui.nodes[i].laid = Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+    let pending: Vec<(u32, i32, i32)> = []
+    pending.push((0, 0, 0))
+    while (try pending.pop()).ok() is .Some(entry) {
+        let (box, left, top) = entry
+        let k = box.to_u64()
+        let at = frame.yoga.nodes[k].at
+        let dim = frame.yoga.nodes[k].dim
+        let r = Rect { x: left + cell_of(at[0]), y: top + cell_of(at[1]), w: cell_of(dim[0]), h: cell_of(dim[1]) }
+        if boxes[k].node != NO_NODE {
+            let i = boxes[k].node.to_u64()
+            let pad = frame.yoga.nodes[k].got_padding
+            ui.nodes[i].rect = r
+            ui.nodes[i].laid = r
+            ui.nodes[i].padding = Edges { left: cell_of(pad[0]), top: cell_of(pad[1]), right: cell_of(pad[2]), bottom: cell_of(pad[3]) }
+        }
+        for c in frame.yoga.nodes[k].children { pending.push((c, r.x, r.y)) }
+    }
+    frame.boxes = move boxes
+    frame.width = ui.buffer.width
+    frame.height = ui.buffer.height
+    ui.frame = move frame
+}
+
+/// Drops every size and place worked out so far, so that the next `render` lays out everything anew.
+pub fn Ui.forget_layout(mut ui: Ui) {
+    ui.frame = Frame {}
+    ui.touch()
+}
