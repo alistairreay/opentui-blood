@@ -1,0 +1,17 @@
+namespace opentui
+
+test "file types by extension, path and fence" {
+    assert (ext_to_filetype(".TS") ?? "") == "typescript"
+    assert (ext_to_filetype("c++") ?? "") == "cpp"
+    assert ext_to_filetype("nope") is .None
+    assert (path_to_filetype("src/a.test.tsx") ?? "") == "typescriptreact"
+    assert (path_to_filetype("C:\\x\\Dockerfile") ?? "") == "dockerfile"
+    assert (path_to_filetype("/home/me/.bashrc") ?? "") == "bash"
+    assert path_to_filetype("LICENSE") is .None && path_to_filetype("a.") is .None && path_to_filetype("") is .None
+    assert (info_string_to_filetype("ts title=\"x\"") ?? "") == "typescript"
+    assert (info_string_to_filetype("src/main.rs") ?? "") == "rust"
+    assert (info_string_to_filetype("Makefile") ?? "") == "make"
+    assert (info_string_to_filetype("blood") ?? "") == "blood"
+    assert (info_string_to_filetype(".zig") ?? "") == "zig"
+    assert info_string_to_filetype("  ") is .None
+}

@@ -46,7 +46,7 @@ fn Ui.measure_leaf(mut ui: Ui, i: u64, width: f32, mode: MeasureMode, height: f3
         },
         .Code(state) => {
             let s = move state
-            let gutter = if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }
+            let gutter = code_gutter(s)
             let (w, h) = s.cache.size(s.runs, if most < 0 { -1 } else { std.num.max(most - gutter, 1) }, s.wrap)
             size = ((w + gutter).to_f64(), h.to_f64())
             Widget.Code(move s)
@@ -375,7 +375,7 @@ fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
         },
         .Table(state) => {
             let s = move state
-            paint_table(mut ui.buffer, r, mut s)
+            paint_table(mut ui.buffer, r, mut s, chosen)
             Widget.Table(move s)
         },
         .Editor(state) => {
@@ -661,15 +661,15 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<High
 
 /// Code from its scroll offset.
 priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState, chosen: Option<Highlight>) {
-    if culled(b, r) { return }
+    if culled(b, r) || s.more.hidden { return }
     b.fill_rect(r, s.bg)
     let columns = text_columns(s, r.w)
-    s.cache.wrap(s.runs, columns, s.wrap)
+    s.wrap_to(columns)
     b.push_scissor(r)
     let clip = b.scissor()
     let first = (clip.y - r.y + s.scroll_y).to_u64()
     let end = std.num.min((clip.y + clip.h - r.y + s.scroll_y).to_u64(), s.cache.lines.len())
-    let gutter = if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 }
+    let gutter = code_gutter(s)
     let top = r.y - s.scroll_y
     if s.line_numbers {
         for row in first..end {
@@ -681,15 +681,20 @@ priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState, chosen: Option<High
     }
     b.push_scissor(Rect { x: r.x + gutter, y: r.y, w: r.w - gutter, h: r.h })
     for row in first..end {
-        let x = r.x + gutter - (if s.wrap == WrapMode.None { s.scroll_x } else { 0 })
+        let x = r.x + gutter - (if s.wrap == WrapMode.None { s.scroll_x } else { 0 }) + align_offset(s.more.align, columns, s.cache.lines[row].width)
         let from = x - s.cache.lines[row].offset
         for piece in s.cache.lines[row].pieces {
             let k = piece.run
+            let bg = if s.runs[k].bg.a != 0 { s.runs[k].bg } else if s.more.text_bg.a != 0 { s.more.text_bg } else { s.bg }
+            let link = b.link_slot(s.runs[k].link)
             x += if chosen is .Some(h) {
-                draw_selected(mut b, x, top + row.to_i32(), piece.text, s.runs[k].fg, s.bg, s.runs[k].attrs, x - from, h)
+                draw_selected(mut b, x, top + row.to_i32(), piece.text, s.runs[k].fg, bg, s.runs[k].attrs, x - from, h, link)
             } else {
-                b.draw_text(x, top + row.to_i32(), piece.text, s.runs[k].fg, s.bg, s.runs[k].attrs)
+                b.draw_text(x, top + row.to_i32(), piece.text, s.runs[k].fg, bg, s.runs[k].attrs, 1_000_000, link)
             }
+        }
+        if s.more.tab_mark.len() > 0 {
+            for at in s.cache.lines[row].tabs { mark_tab(mut b, from + s.cache.lines[row].offset + at, top + row.to_i32(), s.more.tab_mark, s.more.tab_color) }
         }
     }
     b.pop_scissor()

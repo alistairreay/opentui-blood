@@ -11,7 +11,7 @@ struct DocsScript { scopes: Vec<ScopeScript>, text: str, cases: Vec<DocScript> }
 
 fn replay_docs(script: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
     let s = std.json.decode<DocsScript>(script)?
-    let style = markdown.SyntaxStyle.new()
+    let style = opentui.SyntaxStyle.new()
     for scope in s.scopes {
         style.set(scope.name, .{ fg: scope.fg.clone(), bg: scope.bg.clone(), attributes: scope.attributes.to_u16() })
     }

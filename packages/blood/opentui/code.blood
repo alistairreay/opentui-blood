@@ -1,5 +1,6 @@
 /// Syntax highlighting for `Code`, with Blood's own lexer (`pkg/syntax`), which knows Blood, Rust,
-/// Swift, Kotlin, TypeScript/JavaScript, Python, shell, JSON, C, SQL, YAML/TOML and diff.
+/// Swift, Kotlin, TypeScript/JavaScript, Python, shell, JSON, C, SQL, YAML/TOML and diff, or with a
+/// highlighter that an app connects, such as `opentui.tree_sitter` (`code_view.blood`).
 namespace opentui
 
 /// The colour of each token kind (GitHub's dark theme, as OpenTUI's demos use).
@@ -37,16 +38,36 @@ priv fn tone_look(tone: syntax.Tone, plain: Rgba, theme: [ToneStyle]) -> (Rgba, 
     (tone_color(tone), if tone == syntax.Tone.Comment { ITALIC } else { 0u16 })
 }
 
-/// `content` as coloured runs.
-fn highlight(content: str, filetype: str, plain: Rgba, theme: [ToneStyle] = []) -> Vec<Run> {
-    let runs: Vec<Run> = []
-    let lexer = syntax.start(filetype)
+/// What the lexer calls a file type.
+fn lexer_language(filetype: str) -> str {
+    match filetype {
+        "typescriptreact" | "javascriptreact" => "typescript",
+        "csharp" => "c",
+        _ => filetype.clone(),
+    }
+}
+
+/// How far a text was read, so that text added at its end goes on from there: the start of its last line.
+struct LexMark {
+    lexer: syntax.Lexer
+    bytes: u64 = 0
+    runs: u64 = 0
+}
+
+/// Reads `content` from `mark` on, as coloured runs after the ones that are there, and moves `mark` on.
+priv fn lex_runs(content: str, mut mark: LexMark, plain: Rgba, theme: [ToneStyle], mut runs: Vec<Run>) {
+    runs.truncate(mark.runs)
     let spans: Vec<syntax.Span> = []
-    let lines = content.split("\n")
-    for n in 0..lines.len() {
-        let line: str = (if lines[n].ends_with("\r") { lines[n][..lines[n].len() - 1] } else { lines[n][..] }).clone()
+    let at = mark.bytes
+    loop {
+        let end = (try content.find_from("\n", at)).ok() ?? content.len()
+        mark.bytes = at
+        mark.runs = runs.len()
+        let before = mark.lexer.clone()
+        let line: str = content[at..if end > at && end < content.len() && content.byte(end - 1) == '\r' { end - 1 } else { end }].clone()
+        if end == content.len() && line.ends_with("\r") { line = line[..line.len() - 1].clone() }
         spans.clear()
-        syntax.lex_line(mut lexer, line, mut spans)
+        syntax.lex_line(mut mark.lexer, line, mut spans)
         let done: u64 = 0
         for span in spans {
             if span.start > done { runs.push(Run { text: line[done..span.start].clone(), fg: plain, bg: TRANSPARENT }) }
@@ -57,7 +78,30 @@ fn highlight(content: str, filetype: str, plain: Rgba, theme: [ToneStyle] = []) 
             done = std.num.max(done, span.end)
         }
         if done < line.len() { runs.push(Run { text: line[done..].clone(), fg: plain, bg: TRANSPARENT }) }
-        if n + 1 < lines.len() { runs.push(Run { text: "\n", fg: plain, bg: TRANSPARENT }) }
+        if end >= content.len() {
+            mark.lexer = before
+            return
+        }
+        runs.push(Run { text: "\n", fg: plain, bg: TRANSPARENT })
+        at = end + 1
     }
-    runs
+}
+
+/// What the lexer finds in `content`, as highlights.
+fn lexer_highlights(content: str, filetype: str) -> Vec<CodeHighlight> {
+    let out: Vec<CodeHighlight> = []
+    let lexer = syntax.start(lexer_language(filetype))
+    let spans: Vec<syntax.Span> = []
+    let at: u64 = 0
+    for raw in content.split("\n") {
+        let line: str = (if raw.ends_with("\r") { raw[..raw.len() - 1] } else { raw[..] }).clone()
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        for span in spans {
+            let group = tone_scope(span.tone)
+            if group.len() > 0 && span.end > span.start { out.push(CodeHighlight { start: at + span.start, end: at + span.end, group }) }
+        }
+        at += raw.len() + 1
+    }
+    out
 }

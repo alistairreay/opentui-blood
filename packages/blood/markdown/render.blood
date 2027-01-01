@@ -1,0 +1,205 @@
+/// What shows each block: the default renderables, and the app's own in their place.
+namespace markdown
+
+/// What shows a block.
+@derive(Copy)
+priv struct Shown {
+    /// What its parent holds: the default renderable, or a renderer's.
+    node: opentui.NodeId
+    /// The default renderable, and where the blocks inside go; only with `shows`.
+    body: opentui.NodeId
+    inside: opentui.NodeId
+    marker: opentui.NodeId
+    /// Whether the default shows, on its own or inside a renderer's node.
+    shows: bool = true
+    /// A renderer shows a block around it without its default, so nothing shows this one.
+    hidden: bool = false
+    turn: u64 = 0
+}
+
+/// The default renderable of a block, before it is built.
+priv enum Plan {
+    Text(opentui.TextOptions)
+    Code(opentui.CodeOptions)
+    Box(opentui.BoxOptions)
+    /// A box that holds the blocks inside.
+    Around(opentui.BoxOptions)
+    Table
+    Item
+}
+
+/// A block that a renderer is asked about.
+pub struct BlockRender {
+    /// Its place in `Markdown.blocks`.
+    pub index: u64
+    pub block: BlockInfo
+    /// The blocks inside it, outer before inner. Their `parent` is a place in `Markdown.blocks`.
+    pub children: Vec<BlockInfo>
+    /// Add what shows the block here; it then goes where the block is.
+    pub parent: opentui.NodeId
+    /// The node that shows the block now. Answering it again keeps it, with what the app put in it.
+    pub previous: Option<opentui.NodeId>
+    pub syntax_style: opentui.SyntaxStyle
+    pub conceal: bool
+    pub conceal_code: bool
+    pub streaming: bool
+    plan: Plan
+    current: Option<Shown>
+    made: Option<Shown> = Option<Shown>.None
+}
+
+/// Puts the block's default renderable under `parent`, such as a box of the app's own, and returns it. Its text and the
+/// blocks inside it follow on their own.
+pub fn BlockRender.default_render(mut r: BlockRender, mut ui: opentui.Ui, parent: opentui.NodeId) -> opentui.NodeId {
+    if r.made is .None {
+        r.made = if r.current is .Some(s) { .Some(s) } else { .Some(build(mut ui, parent, r.plan)) }
+    }
+    let .Some(s) = r.made else { return parent }
+    if ui.parent_of(s.body) != .Some(parent) { let _ = ui.add(parent, s.body) }
+    s.body
+}
+
+priv fn build(mut ui: opentui.Ui, parent: opentui.NodeId, plan: Plan) -> Shown {
+    let node = match plan {
+        .Text(o) => ui.text(parent, o),
+        .Code(o) => ui.code(parent, o),
+        .Box(o) | .Around(o) => ui.box(parent, o),
+        .Table => ui.text_table(parent, .{ layout: .{ width: FULL, flex_shrink: 0.0 } }),
+        .Item => {
+            let row = ui.box(parent, .{ layout: .{ width: FULL, flex_direction: .Row, flex_shrink: 0.0 } })
+            let marker = ui.text(row, .{ layout: .{ flex_shrink: 0.0 } })
+            let inside = ui.box(row, .{ layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
+            return Shown { node: row, body: row, inside, marker }
+        },
+    }
+    Shown { node, body: node, inside: node, marker: node }
+}
+
+priv fn Markdown.plan(m: Markdown, index: u64) -> Plan {
+    let line = m.options.syntax_style.fg_of("conceal")
+    let fg = m.options.fg.clone()
+    match m.doc.blocks[index].kind {
+        .Paragraph | .Heading | .Html => {
+            let base = m.base_style(index)
+            .Text(.{ fg: base.fg.clone(), bg: base.bg.clone(), attributes: base.attributes, layout: .{ flex_shrink: 0.0 } })
+        },
+        .Code => {
+            let math = m.doc.blocks[index].math
+            let filetype = if math { "" } else { opentui.info_string_to_filetype(m.doc.blocks[index].info) ?? "" }
+            let known = syntax.lang_from_name(filetype) != syntax.Lang.Plain || filetype.ends_with("react")
+            .Code(.{
+                filetype, wrap_mode: .Word, fg: first_color([if known { m.options.syntax_style.fg_of("default") } else { "" }, fg, "#ffffff"]),
+                bg: m.options.bg.clone(), syntax_style: .Some(m.options.syntax_style.clone()), conceal: m.options.conceal_code,
+                streaming: m.options.streaming, draw_unstyled_text: math || !m.options.streaming, highlighter: m.options.highlighter,
+                layout: .{ width: FULL, flex_shrink: 0.0 },
+            })
+        },
+        .Rule => .Box(.{ border_top: true, border_color: first_color([line, fg, "#888888"]), layout: .{ width: FULL, height: .Cells(1.0), flex_shrink: 0.0 } }),
+        .Table => .Table,
+        .Quote => .Around(.{
+            border_left: true, border_color: first_color([line, m.options.syntax_style.fg_of("default"), fg, "#ffffff"]),
+            layout: .{ width: FULL, min_height: .Cells(1.0), padding_left: 1, row_gap: 1, flex_shrink: 0.0 },
+        }),
+        .List => .Around(.{ layout: .{ width: FULL, flex_shrink: 0.0 } }),
+        .Item => .Item,
+    }
+}
+
+fn Markdown.is_hidden(m: Markdown, index: u64) -> bool {
+    let .Some(p) = m.doc.blocks[index].parent else { return false }
+    m.shown[p].hidden || !m.shown[p].shows
+}
+
+fn Markdown.asks(m: Markdown) -> bool { m.options.render_block is .Some(_) || m.options.code_renderers.len() > 0 }
+
+/// Whether a renderer may show block `index`.
+fn Markdown.renders(m: Markdown, index: u64) -> bool {
+    if m.doc.blocks[index].kind == BlockKind.Code { return m.asks() }
+    m.options.render_block is .Some(_) && m.doc.blocks[index].parent is .None
+}
+
+/// Asks the renderers about a block on screen again. Returns whether what held the blocks inside it went.
+fn Markdown.ask(mut m: Markdown, mut ui: opentui.Ui, index: u64) -> bool {
+    let old = m.shown[index]
+    let s = m.show(mut ui, index, .Some(old))
+    m.shown[index] = s
+    m.fill(mut ui, index)
+    s.shows != old.shows || (s.shows && s.inside != old.inside)
+}
+
+/// Asks about every block the renderers were not asked about in this turn.
+fn Markdown.ask_again(mut m: Markdown, mut ui: opentui.Ui) {
+    if !m.asks() { return }
+    let lost = false
+    for i in 0..m.shown.len() {
+        if m.doc.blocks[i].parent is .None { lost = false }
+        if lost {
+            m.shown[i] = m.show(mut ui, i, .None)
+            m.fill(mut ui, i)
+        } else if !m.is_hidden(i) && m.renders(i) && m.shown[i].turn != m.turn {
+            lost = m.ask(mut ui, i)
+        }
+    }
+    m.fill_lists(mut ui, 0)
+}
+
+/// Whether `inner` is `outer` or inside it.
+priv fn holds(ui: opentui.Ui, outer: opentui.NodeId, inner: opentui.NodeId) -> bool {
+    let at = inner
+    loop {
+        if at == outer { return true }
+        let .Some(above) = ui.parent_of(at) else { return false }
+        at = above
+    }
+    false
+}
+
+/// Builds what shows block `index` where `old` was, or after the blocks before it.
+fn Markdown.show(m: Markdown, mut ui: opentui.Ui, index: u64, old: Option<Shown>) -> Shown {
+    let parent = if m.doc.blocks[index].parent is .Some(p) { m.shown[p].inside } else { m.node }
+    if m.is_hidden(index) { return Shown { node: parent, body: parent, inside: parent, marker: parent, shows: false, hidden: true, turn: m.turn } }
+    if !m.renders(index) { return Shown { turn: m.turn, ..build(mut ui, parent, m.plan(index)) } }
+
+    let children: Vec<BlockInfo> = []
+    let at = index + 1
+    while at < m.doc.blocks.len() && m.doc.blocks[at].parent is .Some(p) && p >= index {
+        children.push(m.info_of(at, .None))
+        at += 1
+    }
+    let current: Option<Shown> = if old is .Some(s) && s.shows { old } else { .None }
+    let previous: Option<opentui.NodeId> = if old is .Some(s) { .Some(s.node) } else { .None }
+    let r = BlockRender {
+        index, block: m.info_of(index, previous), children, parent, previous, syntax_style: m.options.syntax_style.clone(),
+        conceal: m.options.conceal, conceal_code: m.options.conceal_code, streaming: m.options.streaming, plan: m.plan(index), current,
+    }
+    let before = ui.children_of(parent)
+    let found: Option<opentui.NodeId> = .None
+    if m.options.render_block is .Some(render) { found = render(mut ui, mut r, m.options.render_context) }
+    if found is .None && m.doc.blocks[index].kind == BlockKind.Code {
+        let lang = opentui.info_string_to_filetype(m.doc.blocks[index].info) ?? ""
+        for c in m.options.code_renderers {
+            if c.lang == lang && lang.len() > 0 {
+                let render = c.render
+                found = render(mut ui, mut r, m.options.render_context)
+                break
+            }
+        }
+    }
+    if found is .Some(n) && !ui.exists(n) { found = .None }
+    let node = found ?? r.default_render(mut ui, parent)
+    // A node kept from before keeps the default that is still in it.
+    if r.made is .None && current is .Some(s) && holds(ui, node, s.body) { r.made = current }
+    let out = Shown { node, body: node, inside: node, marker: node, shows: false, turn: m.turn }
+    if r.made is .Some(s) {
+        if holds(ui, node, s.body) { out = Shown { node, shows: true, turn: m.turn, ..s } } else { ui.remove(s.body) }
+    }
+
+    let place = before.len()
+    for k in 0..before.len() { if previous == .Some(before[k]) { place = k } }
+    if ui.parent_of(node) != .Some(parent) { let _ = ui.add(parent, node) }
+    if previous is .Some(p) && !holds(ui, node, p) { ui.remove(p) }
+    // What a renderer added beside its answer goes.
+    for id in ui.children_of(parent) { if id != node && !before.contains(id) { ui.remove(id) } }
+    if previous is .Some(_) { ui.move_to(node, place) }
+    out
+}

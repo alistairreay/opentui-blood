@@ -1,0 +1,184 @@
+namespace markdown
+
+priv fn rows_of(mut ui: opentui.Ui) -> str { trim_frame(ui.capture_char_frame()) }
+
+/// Headings in capitals in a box, code of no default, anything else as it is; counts calls in the terminal title.
+priv fn custom(mut ui: opentui.Ui, mut r: BlockRender, token: u64) -> Option<opentui.NodeId> {
+    match r.block.kind {
+        .Heading => .Some(ui.text(r.parent, .{ content: "${std.text.ascii_upper_str(r.block.text)} h${r.block.number} $token" })),
+        .Code => {
+            let wrap = ui.box(r.parent, .{ border: true })
+            let _ = ui.text(wrap, .{ content: "${r.block.lang} ${r.block.closed}" })
+            let _ = r.default_render(mut ui, wrap)
+            .Some(wrap)
+        },
+        .List => if r.block.source.contains("hide") { .Some(ui.text(r.parent, .{ content: "${r.children.len()} blocks" })) } else { .None },
+        .Table => .Some(ui.text(r.parent, .{ content: "${r.block.rows.len()}x${r.block.rows[0].len()} ${r.block.rows[1][0]}" })),
+        _ => .None,
+    }
+}
+
+test "render_block shows blocks its own way, around the default or in place of it" {
+    let ui = opentui.Ui.new(16, 24)
+    let m = Markdown.new(mut ui, ui.root(), .{ render_block: .Some(custom), render_context: 7 })
+    m.set_content(mut ui, "# One\n\ntext\n\n```ts x\nlet a\n```\n\n- a\n- hide\n\n|a|b|\n|-|-|\n|*c*|d|")
+    assert rows_of(mut ui) == "ONE h1 7\n\ntext\n\n┌──────────────┐\n│ts true       │\n│let a         │\n└──────────────┘\n\n4 blocks\n\n2x2 c"
+    let blocks = m.blocks()
+    assert blocks[3].kind == BlockKind.List && blocks[3].node is .Some(_) && blocks[4].node is .None
+    // The default comes back when the renderer wants it no more.
+    m.set_content(mut ui, "# One\n\n- a\n- shown")
+    assert rows_of(mut ui) == "ONE h1 7\n\n- a\n- shown"
+    m.set_render_block(mut ui, .None)
+    assert rows_of(mut ui) == "One\n\n- a\n- shown"
+}
+
+priv fn framed(mut ui: opentui.Ui, mut r: BlockRender, _token: u64) -> Option<opentui.NodeId> {
+    let wrap = ui.box(r.parent, .{ layout: .{ padding_left: 2 } })
+    let _ = r.default_render(mut ui, wrap)
+    .Some(wrap)
+}
+
+test "a wrapper keeps the default and what is inside it as text arrives" {
+    let ui = opentui.Ui.new(20, 12)
+    let m = Markdown.new(mut ui, ui.root(), .{ streaming: true, render_block: .Some(framed) })
+    m.append(mut ui, "intro\n\n- a\n- b")
+    let before = m.blocks()
+    m.append(mut ui, "c\n  ```\n  x")
+    assert rows_of(mut ui) == "  intro\n\n  - a\n  - bc\n      x"
+    let after = m.blocks()
+    // The paragraph before was not asked about again, and the items keep their nodes in the new wrapper.
+    assert before[0].node == after[0].node && before[1].node != after[1].node
+    assert before[2].node == after[2].node && before[3].node == after[3].node
+    m.set_streaming(mut ui, false)
+    assert rows_of(mut ui) == "  intro\n\n  - a\n  - bc\n      x"
+    m.append(mut ui, "\n\nend")
+    m.clear_cache(mut ui)
+    assert rows_of(mut ui).ends_with("end")
+}
+
+/// Keeps one text node for a block for as long as it lasts.
+priv fn kept(mut ui: opentui.Ui, mut r: BlockRender, _token: u64) -> Option<opentui.NodeId> {
+    let text = "${r.block.text.len()} bytes"
+    if r.previous is .Some(id) {
+        ui.set_text(id, text)
+        return .Some(id)
+    }
+    .Some(ui.text(r.parent, .{ content: text }))
+}
+
+test "code renderers go by the language of the fence" {
+    let ui = opentui.Ui.new(20, 12)
+    let m = Markdown.new(mut ui, ui.root(), .{ streaming: true, math: true, code_renderers: [CodeRenderer { lang: "typescript", render: kept }, CodeRenderer { lang: "math", render: kept }] })
+    m.append(mut ui, "> ```tsx\n> a\n> ```\n\n```rust\nb\n```\n\n$$$$\nx^2\n$$$$\n\n```ts\nlet")
+    assert rows_of(mut ui) == "│ a\n\nb\n\n3 bytes\n\n3 bytes"
+    let node = m.blocks()[4].node
+    m.append(mut ui, " x")
+    assert rows_of(mut ui).ends_with("5 bytes") && m.blocks()[4].node == node
+    assert !m.blocks()[4].closed && m.blocks()[2].closed && m.blocks()[3].lang == "math"
+}
+
+/// Shows `ses_1` as a titled target.
+priv fn titles(move spans: Vec<InlineSpan>, context: InlineContext, token: u64) -> Vec<InlineSpan> {
+    let out: Vec<InlineSpan> = []
+    for s in spans {
+        if s.math is .Some(tex) {
+            out.push(InlineSpan { text: "<$tex>" })
+            continue
+        }
+        let at = (try s.text.find("ses_")).ok()
+        if at is .Some(k) {
+            let first = s.clone()
+            first.text = s.text[..k].clone()
+            out.push(move first)
+            out.push(InlineSpan { text: "漢T$token${if context.table_cell { "c" } else { "" }}", target: s.text[k..k + 5].clone() })
+            let last = s.clone()
+            last.text = s.text[k + 5..].clone()
+            out.push(move last)
+        } else {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+test "an inline hook's targets are found where they are painted" {
+    let ui = opentui.Ui.new(12, 12)
+    let m = Markdown.new(mut ui, ui.root(), .{ inline_hook: .Some(titles), hook_context: 1, content: "see it in ses_a now\n\n|ses_b|\n|-|" })
+    assert rows_of(mut ui) == "see it in 漢\nT1 now\n\n┌──────────┐\n│漢T1c     │\n└──────────┘"
+    for x in 0..12i32 {
+        assert m.target_at(mut ui, x, 0) == (if x >= 10 { Option<str>.Some("ses_a") } else { .None })
+        assert m.target_at(mut ui, x, 1) == (if x < 2 { Option<str>.Some("ses_a") } else { .None })
+    }
+    assert m.target_at(mut ui, 2, 4) is .None
+    m.set_content(mut ui, "none")
+    ui.render()
+    assert m.target_at(mut ui, 0, 0) is .None
+}
+
+test "a filter and a selector choose what the hook runs on" {
+    let ui = opentui.Ui.new(30, 12)
+    let m = Markdown.new(mut ui, ui.root(), .{ inline_hook: .Some(titles), inline_hook_filter: .Some(["ses_a"]), content: "ses_a x\n\nses_b y" })
+    assert rows_of(mut ui) == "漢T0 x\n\nses_b y"
+    m.set_inline_hook(mut ui, .Some(titles), .Some([]), 3)
+    assert rows_of(mut ui) == "ses_a x\n\nses_b y"
+    m.set_inline_hook(mut ui, .Some(titles), .None, 3)
+    assert rows_of(mut ui) == "漢T3 x\n\n漢T3 y"
+    m.set_hook_context(4)
+    m.rerun_inline_hook(mut ui) { source => source.contains("ses_b") }
+    assert rows_of(mut ui) == "漢T3 x\n\n漢T4 y"
+}
+
+test "the hook gets math as TeX, with or without conceal" {
+    for conceal in [true, false] {
+        let ui = opentui.Ui.new(30, 3)
+        let _ = Markdown.new(mut ui, ui.root(), .{ inline_hook: .Some(titles), math: true, conceal, content: "a $$x^2$$ \\(y\\)" })
+        assert rows_of(mut ui) == "a <x^2> <y>"
+    }
+}
+
+test "blocks tell what they are" {
+    let ui = opentui.Ui.new(30, 20)
+    let m = Markdown.new(mut ui, ui.root(), .{ streaming: true, content: "## T *i*\n\n3. [x] a\n4. b\n\n```ts title=x\nlet a\n```\n\n~~~\nopen" })
+    let b = m.blocks()
+    assert b[0].number == 2 && b[0].text == "T i"
+    assert b[1].ordered && b[1].number == 3 && b[2].task && b[2].checked && !b[4].task
+    assert b[6].lang == "ts" && b[6].info == "ts title=x" && b[6].closed && b[6].text == "let a"
+    assert !b[7].closed && b[7].lang == "" && b[7].text == "open"
+}
+
+/// Hides every `*` in code.
+priv fn hide_stars(mut ui: opentui.Ui) {
+    for r in ui.take_highlight_requests() {
+        let found: Vec<opentui.CodeHighlight> = []
+        for k in 0..r.content.len() {
+            if r.content.byte(k) == '*' { found.push(.{ start: k, end: k + 1, group: "conceal", meta: .{ conceal: .Some("") } }) }
+        }
+        let _ = ui.answer_highlight(r.node, r.version, .{ highlights: found, has_parser: true })
+    }
+}
+
+test "code waits for its highlights while streaming, and conceals when asked to" {
+    let ui = opentui.Ui.new(30, 6)
+    ui.connect_highlighter()
+    let m = Markdown.new(mut ui, ui.root(), .{ streaming: true, content: "```md\n*a*" })
+    assert rows_of(mut ui) == ""
+    hide_stars(mut ui)
+    assert rows_of(mut ui) == "*a*"
+    m.set_conceal_code(mut ui, true)
+    hide_stars(mut ui)
+    assert rows_of(mut ui) == "a"
+    m.set_streaming(mut ui, false)
+    hide_stars(mut ui)
+    assert rows_of(mut ui) == "a"
+}
+
+test "tables can be kept from the mouse" {
+    for selectable in [true, false] {
+        let ui = opentui.Ui.new(20, 6)
+        let _ = Markdown.new(mut ui, ui.root(), .{ content: "|ab|\n|-|\n|cd|", table_options: .{ selectable } })
+        ui.render()
+        ui.mouse(.Press, 0, 1, 1)
+        ui.mouse(.Drag, 0, 2, 3)
+        assert ui.selected_text() == (if selectable { "ab\ncd" } else { "" })
+    }
+}

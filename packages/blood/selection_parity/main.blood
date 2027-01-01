@@ -10,6 +10,18 @@ fn escape(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n").re
 
 fn wrap_mode(text: str) -> opentui.WrapMode { match text { "word" => .Word, "char" => .Char, _ => .None } }
 
+fn align_of(text: str) -> opentui.TextAlign { match text { "center" => .Center, "right" => .Right, _ => .Left } }
+
+fn table_rows(rows: [str]) -> Vec<Vec<Vec<opentui.Span>>> {
+    let out: Vec<Vec<Vec<opentui.Span>>> = []
+    for r in rows {
+        let row: Vec<Vec<opentui.Span>> = []
+        for cell in r.split("\x1f") { row.push([opentui.Span { text: unescape(cell) }]) }
+        out.push(move row)
+    }
+    out
+}
+
 fn hex(c: opentui.Rgba) -> str {
     if c.a == 0 { return "none" }
     std.enc.hex_str([c.r, c.g, c.b, c.a])
@@ -45,8 +57,13 @@ fn add(mut p: Player, w: [str]) {
         "box" => p.view.box(host, .{ border: w[3] == "1", layout: .{ flex_shrink: 0.0, flex_direction: if w[2] == "row" { .Row } else { .Column } } }),
         "text" => p.view.text(host, .{
             content: unescape(w[10]), wrap_mode: wrap_mode(w[2]), truncate: w[4] == "1", selectable: w[5] == "1",
-            text_align: match w[3] { "center" => .Center, "right" => .Right, _ => .Left },
+            text_align: align_of(w[3]),
             selection_bg: w[6].clone(), selection_fg: w[7].clone(), fg: w[8].clone(), bg: w[9].clone(), layout: .{ flex_shrink: 0.0 },
+        }),
+        "table" => p.view.text_table(host, .{
+            content: table_rows(w[10..]), wrap_mode: wrap_mode(w[2]), column_width_mode: if w[3] == "full" { .Full } else { .Content },
+            column_alignments: [align_of(w[4]), align_of(w[4]), align_of(w[4])], cell_padding: number(w[5]), border: w[6] == "1",
+            selectable: w[7] == "1", selection_bg: w[8].clone(), selection_fg: w[9].clone(), layout: .{ flex_shrink: 0.0 },
         }),
         "code" => p.view.code(host, .{ content: unescape(w[3]), wrap_mode: wrap_mode(w[2]), layout: .{ flex_shrink: 0.0 } }),
         "font" => p.view.ascii_font(host, .{

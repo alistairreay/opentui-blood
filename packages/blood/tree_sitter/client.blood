@@ -1,0 +1,753 @@
+/// A client that highlights text with grammars: once, or as it changes (`client.ts`, `parser.worker.ts`).
+///
+/// It works where it is called, with no worker behind it, so each answer is there when a function returns.
+namespace opentui.tree_sitter
+
+/// The columns of a line that a highlight takes, in bytes.
+pub struct HighlightRange {
+    pub start_col: u32
+    pub end_col: u32
+    pub group: str
+}
+
+/// The highlights of one line of a buffer.
+pub struct HighlightedLine {
+    pub line: u32
+    pub highlights: Vec<HighlightRange> = []
+    /// Those that a later one of the same node took the place of.
+    pub dropped_highlights: Vec<HighlightRange> = []
+}
+
+/// What a client did or could not do since the last `take_events`.
+pub enum ClientEvent {
+    /// New highlights of a buffer: after an edit, those around it only.
+    Highlights { buffer: u32, version: u32, lines: Vec<HighlightedLine> }
+    BufferInitialized { buffer: u32, has_parser: bool }
+    BufferDisposed { buffer: u32 }
+    Warning { buffer: Option<u32>, text: str }
+    Error { buffer: Option<u32>, text: str }
+}
+
+/// A buffer as its owner sees it.
+pub struct BufferState {
+    pub id: u32
+    pub version: u32
+    pub content: str
+    pub filetype: str
+    pub has_parser: bool
+}
+
+/// How long the last ten edits took, in milliseconds.
+pub struct PerformanceStats {
+    pub average_parse_time: f64 = 0.0
+    pub parse_times: Vec<f64> = []
+    pub average_query_time: f64 = 0.0
+    pub query_times: Vec<f64> = []
+}
+
+/// What `highlight_once` found.
+pub struct Highlighted {
+    pub highlights: Vec<opentui.CodeHighlight> = []
+    pub has_parser: bool = true
+    pub warning: str = ""
+    pub error: str = ""
+}
+
+pub struct ClientOptions {
+    /// The folder that holds libraries and queries under `tree-sitter/`: see `library_path` and `query_path`.
+    pub data_path: str = ""
+    /// The path of Tree-sitter's own library; empty takes the system's.
+    pub runtime: str = ""
+    /// Whether to register `default_parsers`.
+    pub default_parsers: bool = true
+}
+
+/// A grammar in use.
+priv struct Loaded {
+    filetype: str
+    language: u64
+    /// A parser for texts that are read once, and for trees that are kept elsewhere.
+    parser: u64
+    highlights: Query
+    injections: Option<Query> = Option<Query>.None
+    mapping: InjectionMapping = InjectionMapping {}
+    /// Another took its place: only what it already reads uses it.
+    retired: bool = false
+}
+
+priv struct Buffer {
+    state: BufferState
+    /// Its grammar's place in `loaded`, and its tree.
+    loaded: u64 = 0
+    tree: u64 = 0
+}
+
+/// A text that grows, and its tree.
+priv struct Growing {
+    key: u64
+    /// The code that shows it, when `sync` reads it.
+    node: Option<opentui.NodeId> = Option<opentui.NodeId>.None
+    content: str
+    filetype: str
+    loaded: u64
+    tree: u64
+}
+
+pub struct TreeSitterClient {
+    runtime: Option<Runtime> = Option<Runtime>.None
+    /// Why there is no runtime.
+    trouble: str = ""
+    data_path: str = ""
+    specs: Vec<FiletypeParser> = []
+    loaded: Vec<Loaded> = []
+    /// File types that do not load, so that they are not tried for every text.
+    failed: Vec<str> = []
+    buffers: Vec<Buffer> = []
+    growing: Vec<Growing> = []
+    events: Vec<ClientEvent> = []
+    stats: PerformanceStats = PerformanceStats {}
+}
+
+/// A highlight before it is given out, in bytes of the whole text.
+priv struct Found {
+    start: u64
+    end: u64
+    from: Point
+    to: Point
+    group: str
+    /// The tree it is from and its node there.
+    key: (u64, u64)
+    conceal: Option<str>
+    conceal_lines: bool
+}
+
+/// Another language's text inside one.
+priv struct Inside {
+    start: u64
+    end: u64
+    lang: str
+}
+
+/// A client with the system's runtime and no grammar loaded. Without a runtime it has no parsers, and
+/// `runtime_error` says why.
+pub fn TreeSitterClient.new(options: ClientOptions = ClientOptions {}) -> TreeSitterClient needs { TreeSitterSys } {
+    let c = TreeSitterClient { data_path: options.data_path.clone() }
+    match open_runtime(options.runtime) {
+        .Ok(r) => c.runtime = .Some(r),
+        .Err(why) => c.trouble = why.clone(),
+    }
+    if options.default_parsers && options.data_path.len() > 0 { c.specs = default_parsers(options.data_path) }
+    c
+}
+
+pub fn TreeSitterClient.has_runtime(c: TreeSitterClient) -> bool { c.runtime is .Some(_) }
+
+/// Why the runtime did not open, or nothing.
+pub fn TreeSitterClient.runtime_error(c: TreeSitterClient) -> str { c.trouble.clone() }
+
+/// Registers a grammar, in place of the one its file type had. It is loaded when it is first needed.
+pub fn TreeSitterClient.add_filetype_parser(mut c: TreeSitterClient, parser: FiletypeParser) {
+    let kept = parser.clone()
+    kept.aliases.retain { a => a != parser.filetype }
+    for p in mut c.specs { p.aliases.retain { a => a != parser.filetype && !kept.aliases.contains(a) } }
+    c.specs.retain { p => p.filetype != parser.filetype }
+    c.specs.push(kept)
+    c.retire(parser.filetype)
+}
+
+/// The file types that have a grammar registered.
+pub fn TreeSitterClient.filetypes(c: TreeSitterClient) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in c.specs { out.push(p.filetype.clone()) }
+    out
+}
+
+/// The file type that a name or an alias stands for.
+pub fn TreeSitterClient.canonical_filetype(c: TreeSitterClient, filetype: str) -> str {
+    for p in c.specs { if p.filetype == filetype { return filetype.clone() } }
+    for p in c.specs { if p.aliases.contains(filetype) { return p.filetype.clone() } }
+    filetype.clone()
+}
+
+priv fn TreeSitterClient.retire(mut c: TreeSitterClient, filetype: str) {
+    for l in mut c.loaded { if l.filetype == filetype { l.retired = true } }
+    c.failed.clear()
+}
+
+priv fn TreeSitterClient.warn(mut c: TreeSitterClient, buffer: Option<u32>, text: str) { c.events.push(ClientEvent.Warning { buffer, text: text.clone() }) }
+
+priv fn TreeSitterClient.complain(mut c: TreeSitterClient, buffer: Option<u32>, text: str) { c.events.push(ClientEvent.Error { buffer, text: text.clone() }) }
+
+/// What happened since the last call, oldest first.
+pub fn TreeSitterClient.take_events(mut c: TreeSitterClient) -> Vec<ClientEvent> { std.mem.replace(mut c.events, []) }
+
+priv fn read_queries(paths: [str], text: str) -> Result<str, str> needs { std.sys.Fs } {
+    let out = ""
+    for path in paths {
+        out.push(try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("could not read $path") })
+        out.push("\n")
+    }
+    out.push(text)
+    .Ok(out)
+}
+
+/// The name of the function that a library of this name has: `tree_sitter_foo` for `libtree-sitter-foo.so`.
+priv fn symbol_for(library: str) -> str {
+    let from: u64 = if (try library.rfind("/")).ok() is .Some(slash) { slash + 1 } else { 0 }
+    let name = library[from..].clone()
+    if (try name.find(".")).ok() is .Some(dot) { name = name[..dot].clone() }
+    if name.starts_with("lib") { name = name[3..].clone() }
+    if name.starts_with("tree-sitter-") { name = name[12..].clone() }
+    "tree_sitter_${name.replace("-", "_")}"
+}
+
+/// Opens a grammar and its queries.
+priv fn load(r: Runtime, spec: FiletypeParser) -> Result<Loaded, str> needs { TreeSitterSys, std.sys.Fs } {
+    let library: u64 = 0
+    match open_library(if spec.library.contains("/") { spec.library.clone() } else { "./${spec.library}" }) {
+        .Ok(l) => library = l,
+        .Err(why) => return .Err(why.clone()),
+    }
+    let entry: u64 = 0
+    for name in if spec.symbol.len() > 0 { [spec.symbol.clone(), ""] } else { ["tree_sitter_${spec.filetype}", symbol_for(spec.library)] } {
+        if entry == 0 && name.len() > 0 { entry = symbol_of(library, name) }
+    }
+    if entry == 0 { return .Err("${spec.library} has no grammar function for ${spec.filetype}") }
+    let language = TreeSitterSys.make(entry)
+    let parser = TreeSitterSys.make(r.parser_new)
+    if !TreeSitterSys.set_language(r.parser_set_language, parser, language) {
+        TreeSitterSys.drop(r.parser_delete, parser)
+        // The version is the first thing in a grammar.
+        let version: Vec<u8> = Vec.filled(4, 0)
+        let _ = TreeSitterSys.copy_bytes(mut version, language, 4)
+        return .Err("${spec.library} is made for version ${std.bytes.load_u32_le(version, 0)} of the grammar format, which the installed Tree-sitter library does not read")
+    }
+    let l = Loaded { filetype: spec.filetype.clone(), language, parser, highlights: Query {}, mapping: spec.injection_mapping.clone() }
+    let why = ""
+    match read_queries(spec.highlights, spec.highlights_text) {
+        .Err(reason) => why = reason.clone(),
+        .Ok(text) => {
+            if text.trim().len() == 0 { why = "it has no highlights query" }
+            if why.len() == 0 {
+                match r.open_query(language, translate_lua_match(text)) {
+                    .Ok(q) => l.highlights = q.clone(),
+                    .Err(reason) => why = "its highlights query: $reason",
+                }
+            }
+        },
+    }
+    if why.len() == 0 && (spec.injections.len() > 0 || spec.injections_text.len() > 0) {
+        match read_queries(spec.injections, spec.injections_text) {
+            .Err(reason) => why = reason.clone(),
+            .Ok(text) => {
+                match r.open_query(language, translate_lua_match(text)) {
+                    .Ok(q) => l.injections = .Some(q.clone()),
+                    .Err(reason) => why = "its injections query: $reason",
+                }
+            },
+        }
+    }
+    if why.len() > 0 {
+        r.unload(mut l)
+        return .Err(why)
+    }
+    .Ok(l)
+}
+
+priv fn Runtime.unload(r: Runtime, mut l: Loaded) needs { TreeSitterSys } {
+    r.close_query(mut l.highlights)
+    if l.injections is .Some(q) {
+        let gone = q.clone()
+        r.close_query(mut gone)
+    }
+    l.injections = .None
+    if l.parser != 0 { TreeSitterSys.drop(r.parser_delete, l.parser) }
+    l.parser = 0
+}
+
+/// The place in `loaded` of a file type's grammar, which it loads if need be.
+priv fn TreeSitterClient.resolve(mut c: TreeSitterClient, filetype: str) -> Option<u64> needs { TreeSitterSys, std.sys.Fs } {
+    let .Some(r) = c.runtime else { return .None }
+    let name = c.canonical_filetype(filetype)
+    for i in 0..c.loaded.len() { if !c.loaded[i].retired && c.loaded[i].filetype == name { return .Some(i) } }
+    if c.failed.contains(name) { return .None }
+    let spec: Option<FiletypeParser> = .None
+    for p in c.specs { if p.filetype == name { spec = .Some(p.clone()) } }
+    if spec is .None && c.data_path.len() > 0 && name.len() > 0 && !name.contains("/") {
+        // A grammar of the user's own in the data folder.
+        let library = library_path(c.data_path, name)
+        if (try { std.sys.Fs.exists(library)? } catch { _ => false }) {
+            let injections = query_path(c.data_path, name, "injections")
+            let has = try { std.sys.Fs.exists(injections)? } catch { _ => false }
+            spec = .Some(FiletypeParser { filetype: name.clone(), library, highlights: [query_path(c.data_path, name, "highlights")], injections: if has { [injections] } else { [] } })
+        }
+    }
+    let .Some(found) = spec else { return .None }
+    // Most of the default grammars are not there, which is no news.
+    if !(try { std.sys.Fs.exists(found.library)? } catch { _ => false }) {
+        c.failed.push(name)
+        if c.data_path.len() == 0 || found.library != library_path(c.data_path, found.filetype) { c.warn(.None, "${found.library} does not exist") }
+        return .None
+    }
+    match load(r, found) {
+        .Ok(l) => c.loaded.push(l.clone()),
+        .Err(why) => {
+            c.failed.push(name)
+            c.complain(.None, "${found.filetype}: $why")
+            return .None
+        },
+    }
+    .Some(c.loaded.len() - 1)
+}
+
+/// Loads the grammar of a file type now. Returns whether there is one.
+pub fn TreeSitterClient.preload_parser(mut c: TreeSitterClient, filetype: str) -> bool needs { TreeSitterSys, std.sys.Fs } { c.resolve(filetype) is .Some(_) }
+
+priv fn no_parser(filetype: str) -> str { "No parser available for filetype $filetype" }
+
+priv fn Loaded.found(l: Loaded, r: Runtime, capture: Capture, tree: u64, places: bool) -> Found needs { TreeSitterSys } {
+    let none = Point { row: 0, column: 0 }
+    Found {
+        start: capture.start, end: capture.end, group: l.highlights.names[capture.name.to_u64()].clone(), key: (tree, capture.node.id),
+        from: if places { TreeSitterSys.node_point(r.node_start_point, capture.node) } else { none },
+        to: if places { TreeSitterSys.node_point(r.node_end_point, capture.node) } else { none },
+        conceal: l.highlights.settings[capture.pattern].conceal.clone(), conceal_lines: l.highlights.settings[capture.pattern].conceal_lines,
+    }
+}
+
+priv fn lookup(words: [(str, str)], name: str) -> Option<str> {
+    for w in words { if w.0 == name { return .Some(w.1.clone()) } }
+    .None
+}
+
+/// Highlights the text of other languages inside a tree, each with its own grammar.
+priv fn TreeSitterClient.injections(mut c: TreeSitterClient, r: Runtime, at: u64, tree: u64, content: str, places: bool, mut out: Vec<Found>) -> Vec<Inside> needs { TreeSitterSys, std.sys.Fs } {
+    let inside: Vec<Inside> = []
+    let names: Vec<str> = []
+    let groups: Vec<Vec<(u64, u64, Point)>> = []
+    if c.loaded[at].injections is .Some(q) {
+        for capture in r.captures(q, TreeSitterSys.root(r.tree_root, tree), content) {
+            if !q.names[capture.name.to_u64()].contains("injection") { continue }
+            let kind = r.type_of(capture.node)
+            let target = lookup(c.loaded[at].mapping.node_types, kind)
+            if target is .None && kind == "code_fence_content" {
+                let parent = TreeSitterSys.node_parent(r.node_parent, capture.node)
+                let info = if parent.id != 0 { r.child_of_type(parent, "info_string") } else { Option<Node>.None }
+                let word = if info is .Some(n) { r.child_of_type(n, "language") } else { Option<Node>.None }
+                if word is .Some(n) {
+                    let name: str = content[r.start_of(n)..r.end_of(n)].clone()
+                    target = .Some(lookup(c.loaded[at].mapping.info_strings, name) ?? name)
+                }
+            }
+            let .Some(lang) = target else { continue }
+            let k: u64 = 0
+            while k < names.len() && names[k] != lang { k += 1 }
+            if k == names.len() {
+                names.push(lang)
+                groups.push([])
+            }
+            groups[k].push((capture.start, capture.end, TreeSitterSys.node_point(r.node_start_point, capture.node)))
+        }
+    }
+    for k in 0..names.len() {
+        let Option.Some(l) = c.resolve(names[k]) else { continue }
+        for (start, end, place) in groups[k] {
+            inside.push(Inside { start, end, lang: names[k].clone() })
+            let text: str = content[start..end].clone()
+            let inner = r.parse(c.loaded[l].parser, 0, text)
+            if inner == 0 { continue }
+            for capture in r.captures(c.loaded[l].highlights, TreeSitterSys.root(r.tree_root, inner), text) {
+                let f = c.loaded[l].found(r, capture, inner, places)
+                f.start += start
+                f.end += start
+                // Nodes of trees that are gone may have the same address, so their place tells them apart.
+                f.key = (start + 1, capture.node.id)
+                if f.from.row == 0 { f.from.column += place.column }
+                if f.to.row == 0 { f.to.column += place.column }
+                f.from.row += place.row
+                f.to.row += place.row
+                out.push(move f)
+            }
+            TreeSitterSys.drop(r.tree_delete, inner)
+        }
+    }
+    inside
+}
+
+/// All the highlights of a tree.
+priv fn TreeSitterClient.read_tree(mut c: TreeSitterClient, r: Runtime, at: u64, tree: u64, content: str, places: bool, mut out: Vec<Found>) -> Vec<Inside> needs { TreeSitterSys, std.sys.Fs } {
+    for capture in r.captures(c.loaded[at].highlights, TreeSitterSys.root(r.tree_root, tree), content) { out.push(c.loaded[at].found(r, capture, 0, places)) }
+    c.injections(r, at, tree, content, places, mut out)
+}
+
+/// The highlights of a tree as `Code` takes them.
+priv fn TreeSitterClient.simple_highlights(mut c: TreeSitterClient, r: Runtime, at: u64, tree: u64, content: str) -> Vec<opentui.CodeHighlight> needs { TreeSitterSys, std.sys.Fs } {
+    let found: Vec<Found> = []
+    let inside = c.read_tree(r, at, tree, content, false, mut found)
+    let out: Vec<opentui.CodeHighlight> = []
+    for f in found {
+        let meta = opentui.HighlightMeta { conceal: f.conceal.clone(), conceal_lines: f.conceal_lines }
+        for i in inside {
+            if f.start >= i.start && f.end <= i.end {
+                meta.is_injection = true
+                meta.injection_lang = i.lang.clone()
+                break
+            }
+            if f.start <= i.start && f.end >= i.end {
+                meta.contains_injection = true
+                break
+            }
+        }
+        out.push(opentui.CodeHighlight { start: f.start, end: f.end, group: f.group.clone(), meta })
+    }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out
+}
+
+/// Markdown's closing backticks are read as a fence only with a line break after them.
+priv fn needs_line_end(filetype: str, content: str) -> bool { filetype == "markdown" && content.ends_with("```") }
+
+/// The highlights of a text that is read once.
+pub fn TreeSitterClient.highlight_once(mut c: TreeSitterClient, content: str, filetype: str) -> Highlighted needs { TreeSitterSys, std.sys.Fs } {
+    let .Some(r) = c.runtime else { return Highlighted { has_parser: false, warning: c.trouble.clone() } }
+    let .Some(at) = c.resolve(filetype) else { return Highlighted { has_parser: false, warning: no_parser(filetype) } }
+    let text = if needs_line_end(filetype, content) { "$content\n" } else { content.clone() }
+    let tree = r.parse(c.loaded[at].parser, 0, text)
+    if tree == 0 { return Highlighted { has_parser: false, error: "Failed to parse content" } }
+    let highlights = c.simple_highlights(r, at, tree, text)
+    TreeSitterSys.drop(r.tree_delete, tree)
+    Highlighted { highlights }
+}
+
+/// `content` in its highlights' styles, as spans for `Ui.set_spans`.
+pub fn TreeSitterClient.styled_text(mut c: TreeSitterClient, content: str, filetype: str, style: opentui.SyntaxStyle, conceal: bool = true, base_highlight: str = "") -> Vec<opentui.Span> needs { TreeSitterSys, std.sys.Fs } {
+    opentui.tree_sitter_to_styled_text(content, c.highlight_once(content, filetype).highlights, style, conceal, base_highlight)
+}
+
+/// The change that turns one text into another: what is between their common start and their common end.
+pub fn Edit.between(old: str, new: str) -> Edit {
+    let from: u64 = 0
+    let most = std.num.min(old.len(), new.len())
+    while from < most && old.byte(from) == new.byte(from) { from += 1 }
+    while !old.is_char_boundary(from) || !new.is_char_boundary(from) { from -= 1 }
+    let a = old.len()
+    let b = new.len()
+    while a > from && b > from && old.byte(a - 1) == new.byte(b - 1) {
+        a -= 1
+        b -= 1
+    }
+    while !old.is_char_boundary(a) {
+        a += 1
+        b += 1
+    }
+    Edit {
+        start_index: from.to_u32(), old_end_index: a.to_u32(), new_end_index: b.to_u32(),
+        start_position: point_at(old, from), old_end_position: point_at(old, a), new_end_position: point_at(new, b),
+    }
+}
+
+/// The place of a byte of a text.
+pub fn point_at(text: str, at: u64) -> Point {
+    let row: u32 = 0
+    let line: u64 = 0
+    for i in 0..at {
+        if text.byte(i) == '\n' {
+            row += 1
+            line = i + 1
+        }
+    }
+    Point { row, column: (at - line).to_u32() }
+}
+
+priv fn TreeSitterClient.buffer_index(c: TreeSitterClient, id: u32) -> Option<u64> {
+    for i in 0..c.buffers.len() { if c.buffers[i].state.id == id { return .Some(i) } }
+    .None
+}
+
+/// Starts to highlight a text that will change. Its highlights come as an event, and so do those of its changes.
+/// Returns whether there is a grammar for it; fails to do anything when the number is taken.
+pub fn TreeSitterClient.create_buffer(mut c: TreeSitterClient, id: u32, content: str, filetype: str, version: u32 = 1) -> bool needs { TreeSitterSys, std.sys.Fs } {
+    if c.buffer_index(id) is .Some(_) {
+        c.complain(.Some(id), "Buffer with id $id already exists")
+        return false
+    }
+    let found = c.resolve(filetype)
+    let tree: u64 = 0
+    if found is .Some(at) && c.runtime is .Some(r) { tree = r.parse(c.loaded[at].parser, 0, content) }
+    if tree == 0 {
+        c.events.push(ClientEvent.BufferInitialized { buffer: id, has_parser: false })
+        if filetype != "plaintext" { c.warn(.Some(id), if found is .None { no_parser(filetype) } else { "Failed to parse buffer" }) }
+        return false
+    }
+    let at = found ?? 0
+    c.buffers.push(Buffer { state: BufferState { id, version, content: content.clone(), filetype: filetype.clone(), has_parser: true }, loaded: at, tree })
+    c.events.push(ClientEvent.BufferInitialized { buffer: id, has_parser: true })
+    c.highlight_buffer(c.buffers.len() - 1, true)
+    true
+}
+
+/// Reads the whole of a buffer's tree, and tells its highlights.
+priv fn TreeSitterClient.highlight_buffer(mut c: TreeSitterClient, i: u64, first: bool) needs { TreeSitterSys, std.sys.Fs } {
+    let .Some(r) = c.runtime else { return }
+    let found: Vec<Found> = []
+    let at = c.buffers[i].loaded
+    let tree = c.buffers[i].tree
+    let content: str = c.buffers[i].state.content.clone()
+    let _ = c.read_tree(r, at, tree, content, true, mut found)
+    c.tell(i, found, first)
+}
+
+priv fn TreeSitterClient.tell(mut c: TreeSitterClient, i: u64, found: [Found], always: bool) {
+    let lines = by_line(found)
+    if lines.len() == 0 && !always { return }
+    c.events.push(ClientEvent.Highlights { buffer: c.buffers[i].state.id, version: c.buffers[i].state.version, lines })
+}
+
+/// Each line's highlights, one for each node: the last.
+priv fn by_line(found: [Found]) -> Vec<HighlightedLine> {
+    let out: Vec<HighlightedLine> = []
+    let lines: Map<u32, u64> = Map.new<u32, u64>()
+    let places: Map<(u32, u64, u64), u64> = Map.new<(u32, u64, u64), u64>()
+    let dropped: Map<(u32, u64, u64), u64> = Map.new<(u32, u64, u64), u64>()
+    for f in found {
+        for line in f.from.row..f.to.row + 1 {
+            let range = HighlightRange { start_col: if line == f.from.row { f.from.column } else { 0 }, end_col: f.to.column, group: f.group.clone() }
+            let l = lines.lookup(line) ?? out.len()
+            if l == out.len() {
+                lines.insert(line, l)
+                out.push(HighlightedLine { line })
+            }
+            let key = (line, f.key.0, f.key.1)
+            if places.lookup(key) is .Some(k) {
+                let before = std.mem.replace(mut out[l].highlights[k], move range)
+                if line != f.from.row { continue }
+                if dropped.lookup(key) is .Some(d) { out[l].dropped_highlights[d] = move before } else {
+                    dropped.insert(key, out[l].dropped_highlights.len())
+                    out[l].dropped_highlights.push(move before)
+                }
+            } else {
+                places.insert(key, out[l].highlights.len())
+                out[l].highlights.push(move range)
+            }
+        }
+    }
+    out
+}
+
+priv fn holds(r: Runtime, n: Node, range: Range) -> bool needs { TreeSitterSys } {
+    let from = TreeSitterSys.node_point(r.node_start_point, n)
+    let to = TreeSitterSys.node_point(r.node_end_point, n)
+    from.row <= range.start.row && to.row >= range.end.row && (from.row < range.start.row || from.column <= range.start.column)
+        && (to.row > range.end.row || to.column >= range.end.column)
+}
+
+/// Applies changes to a buffer, which now has `content`, and tells the highlights around them.
+pub fn TreeSitterClient.update_buffer(mut c: TreeSitterClient, id: u32, edits: [Edit], content: str, version: u32) needs { TreeSitterSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = c.runtime else { return }
+    let .Some(i) = c.buffer_index(id) else { return }
+    let at = c.buffers[i].loaded
+    c.buffers[i].state.content = content.clone()
+    c.buffers[i].state.version = version
+    let old = c.buffers[i].tree
+    for e in edits { TreeSitterSys.edit(r.tree_edit, old, e) }
+    let started = std.sys.Clock.now()
+    let tree = r.parse(c.loaded[at].parser, old, content)
+    note_time(mut c.stats.parse_times, mut c.stats.average_parse_time, std.sys.Clock.now() - started)
+    if tree == 0 {
+        c.complain(.Some(id), "Failed to parse buffer")
+        return
+    }
+    let changed = r.changed_ranges(old, tree)
+    TreeSitterSys.drop(r.tree_delete, old)
+    c.buffers[i].tree = tree
+    let asked = std.sys.Clock.now()
+    if changed.len() == 0 {
+        for e in edits { changed.push(Range { start: e.start_position, end: e.new_end_position, start_byte: e.start_index, end_byte: e.new_end_index }) }
+    }
+    let found: Vec<Found> = []
+    let root = TreeSitterSys.root(r.tree_root, tree)
+    for range in changed {
+        let n = TreeSitterSys.node_between(r.node_between, root, range.start, range.end)
+        if n.id == 0 { continue }
+        let within: Option<(u64, u64)> = .None
+        if n.id == root.id {
+            within = .Some((range.start_byte.to_u64().saturating_sub(100), range.end_byte.to_u64() + 1000))
+        } else {
+            while n.id != 0 && !holds(r, n, range) { n = TreeSitterSys.node_parent(r.node_parent, n) }
+            if n.id == 0 { n = root }
+        }
+        for capture in r.captures(c.loaded[at].highlights, n, content, within) { found.push(c.loaded[at].found(r, capture, 0, true)) }
+    }
+    let _ = c.injections(r, at, tree, content, true, mut found)
+    note_time(mut c.stats.query_times, mut c.stats.average_query_time, std.sys.Clock.now() - asked)
+    c.tell(i, found, false)
+}
+
+priv fn note_time(mut times: Vec<f64>, mut average: f64, nanoseconds: u64) {
+    times.push(nanoseconds.to_f64() / 1_000_000.0)
+    if times.len() > 10 { let _ = try times.remove(0) }
+    let sum = 0.0
+    for t in times { sum += t }
+    average = sum / times.len().to_f64()
+}
+
+/// Gives a buffer another text, and tells all its highlights.
+pub fn TreeSitterClient.reset_buffer(mut c: TreeSitterClient, id: u32, version: u32, content: str) needs { TreeSitterSys, std.sys.Fs } {
+    let .Some(r) = c.runtime else { return }
+    let .Some(i) = c.buffer_index(id) else {
+        c.complain(.Some(id), "Cannot reset buffer with no parser")
+        return
+    }
+    let tree = r.parse(c.loaded[c.buffers[i].loaded].parser, 0, content)
+    if tree == 0 {
+        c.complain(.Some(id), "Failed to parse buffer during reset")
+        return
+    }
+    TreeSitterSys.drop(r.tree_delete, c.buffers[i].tree)
+    c.buffers[i].tree = tree
+    c.buffers[i].state.content = content.clone()
+    c.buffers[i].state.version = version
+    c.highlight_buffer(i, false)
+}
+
+/// Forgets a buffer. Returns whether it was there.
+pub fn TreeSitterClient.remove_buffer(mut c: TreeSitterClient, id: u32) -> bool needs { TreeSitterSys } {
+    let .Some(i) = c.buffer_index(id) else { return false }
+    if c.runtime is .Some(r) { TreeSitterSys.drop(r.tree_delete, c.buffers[i].tree) }
+    let _ = try c.buffers.remove(i)
+    c.events.push(ClientEvent.BufferDisposed { buffer: id })
+    c.sweep()
+    true
+}
+
+pub fn TreeSitterClient.buffer(c: TreeSitterClient, id: u32) -> Option<BufferState> {
+    let .Some(i) = c.buffer_index(id) else { return .None }
+    .Some(c.buffers[i].state.clone())
+}
+
+pub fn TreeSitterClient.buffers(c: TreeSitterClient) -> Vec<BufferState> {
+    let out: Vec<BufferState> = []
+    for b in c.buffers { out.push(b.state.clone()) }
+    out
+}
+
+/// How long `update_buffer` takes.
+pub fn TreeSitterClient.performance(c: TreeSitterClient) -> PerformanceStats { c.stats.clone() }
+
+/// Frees the grammars that have been replaced, once nothing reads with them.
+priv fn TreeSitterClient.sweep(mut c: TreeSitterClient) needs { TreeSitterSys } {
+    let .Some(r) = c.runtime else { return }
+    for i in 0..c.loaded.len() {
+        if !c.loaded[i].retired || c.loaded[i].parser == 0 { continue }
+        let used = false
+        for b in c.buffers { if b.loaded == i { used = true } }
+        for k in c.growing { if k.loaded == i { used = true } }
+        if !used { r.unload(mut c.loaded[i]) }
+    }
+}
+
+/// Looks for the default grammars, and those of the user's own, in another folder.
+pub fn TreeSitterClient.set_data_path(mut c: TreeSitterClient, data_path: str) {
+    if c.data_path == data_path { return }
+    for next in default_parsers(data_path) {
+        for k in 0..c.specs.len() {
+            if c.data_path.len() > 0 && c.specs[k].filetype == next.filetype && c.specs[k].library == library_path(c.data_path, next.filetype) {
+                c.specs[k] = next.clone()
+                c.retire(next.filetype)
+            }
+        }
+    }
+    c.data_path = data_path.clone()
+    c.failed.clear()
+}
+
+/// Loads every grammar and query from its file again when it is next needed. No file is deleted.
+pub fn TreeSitterClient.clear_cache(mut c: TreeSitterClient) needs { TreeSitterSys } {
+    for l in mut c.loaded { l.retired = true }
+    c.failed.clear()
+    c.sweep()
+}
+
+/// Frees everything the client holds. It has no parsers after that.
+pub fn TreeSitterClient.close(mut c: TreeSitterClient) needs { TreeSitterSys } {
+    let .Some(r) = c.runtime else { return }
+    for b in c.buffers { TreeSitterSys.drop(r.tree_delete, b.tree) }
+    for k in c.growing { TreeSitterSys.drop(r.tree_delete, k.tree) }
+    c.buffers.clear()
+    c.growing.clear()
+    for l in mut c.loaded { r.unload(mut l) }
+    c.loaded.clear()
+    c.runtime = .None
+    c.trouble = "the client is closed"
+}
+
+/// Has the code of a `Ui` wait for this client's highlights, if it has a runtime: call `sync` after every change
+/// then. `number` is for apps with more than one highlighter (`CodeOptions.highlighter`).
+pub fn TreeSitterClient.connect(c: TreeSitterClient, mut ui: opentui.Ui, number: u32 = 0) { if c.has_runtime() { ui.connect_highlighter(number) } }
+
+/// Highlights the code of a `Ui` that waits for it. Call it at the end of the app's handler and after building the
+/// screen, so that no frame shows text without its colours. It costs nothing when no code changed.
+pub fn TreeSitterClient.sync(mut c: TreeSitterClient, mut ui: opentui.Ui, number: u32 = 0) needs { TreeSitterSys, std.sys.Fs } {
+    if !ui.has_highlight_requests() { return }
+    for request in ui.take_highlight_requests(number) {
+        let key = (request.node.index.to_u64() << 32) | request.node.generation.to_u64()
+        let found = if request.streaming { c.grow(key, .Some(request.node), request.content, request.filetype) } else {
+            c.forget_growing(key)
+            c.highlight_once(request.content, request.filetype)
+        }
+        let _ = ui.answer_highlight(request.node, request.version, .{ highlights: found.highlights.clone(), has_parser: found.has_parser, error: found.error.clone() })
+    }
+    let gone: Vec<u64> = []
+    for g in c.growing { if g.node is .Some(node) && !ui.exists(node) { gone.push(g.key) } }
+    for key in gone { c.forget_growing(key) }
+}
+
+/// The highlights of a text that grows at its end, such as an answer that streams in: its tree is kept under `key`, so
+/// that only what is new is parsed. `forget_growing` ends it.
+pub fn TreeSitterClient.highlight_growing(mut c: TreeSitterClient, key: u64, content: str, filetype: str) -> Highlighted needs { TreeSitterSys, std.sys.Fs } {
+    c.grow(key, .None, content, filetype)
+}
+
+/// Frees what `highlight_growing` kept.
+pub fn TreeSitterClient.forget_growing(mut c: TreeSitterClient, key: u64) needs { TreeSitterSys } {
+    let .Some(r) = c.runtime else { return }
+    for k in 0..c.growing.len() {
+        if c.growing[k].key != key { continue }
+        TreeSitterSys.drop(r.tree_delete, c.growing[k].tree)
+        let _ = try c.growing.remove(k)
+        return
+    }
+}
+
+priv fn TreeSitterClient.grow(mut c: TreeSitterClient, key: u64, node: Option<opentui.NodeId>, content: str, filetype: str) -> Highlighted needs { TreeSitterSys, std.sys.Fs } {
+    let .Some(r) = c.runtime else { return Highlighted { has_parser: false, warning: c.trouble.clone() } }
+    let .Some(at) = c.resolve(filetype) else { return Highlighted { has_parser: false, warning: no_parser(filetype) } }
+    let k: u64 = 0
+    while k < c.growing.len() && c.growing[k].key != key { k += 1 }
+    if k < c.growing.len() && (c.growing[k].loaded != at || c.growing[k].filetype != filetype || !content.starts_with(c.growing[k].content)) {
+        TreeSitterSys.drop(r.tree_delete, c.growing[k].tree)
+        let _ = try c.growing.remove(k)
+        k = c.growing.len()
+    }
+    if k == c.growing.len() {
+        let tree = r.parse(c.loaded[at].parser, 0, content)
+        if tree == 0 { return Highlighted { has_parser: false, error: "Failed to parse content" } }
+        c.growing.push(Growing { key, node, content: content.clone(), filetype: filetype.clone(), loaded: at, tree })
+    } else if c.growing[k].content.len() < content.len() {
+        let from = c.growing[k].content.len()
+        let start = point_at(content, from)
+        let old = c.growing[k].tree
+        TreeSitterSys.edit(r.tree_edit, old, Edit {
+            start_index: from.to_u32(), old_end_index: from.to_u32(), new_end_index: content.len().to_u32(),
+            start_position: start, old_end_position: start, new_end_position: point_at(content, content.len()),
+        })
+        let tree = r.parse(c.loaded[at].parser, old, content)
+        if tree == 0 { return Highlighted { has_parser: false, error: "Failed to parse content" } }
+        TreeSitterSys.drop(r.tree_delete, old)
+        c.growing[k].tree = tree
+        c.growing[k].content = content.clone()
+    }
+    if needs_line_end(filetype, content) { return c.highlight_once(content, filetype) }
+    let tree = c.growing[k].tree
+    Highlighted { highlights: c.simple_highlights(r, at, tree, content) }
+}

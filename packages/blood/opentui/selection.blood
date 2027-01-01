@@ -266,9 +266,6 @@ priv fn map_editor(e: Editor, width: i32, wrap: WrapMode) -> TextMap {
     m
 }
 
-/// The columns of line numbers beside a `Code`'s text.
-priv fn code_gutter(s: CodeState) -> i32 { if s.line_numbers { gutter_width(line_count(s.runs)) } else { 0 } }
-
 /// Where a node's text sits: inside a `Text`'s padding, and moved by a `Code`'s scrolling.
 priv fn Ui.text_area(ui: Ui, i: u64) -> Rect {
     let r = ui.nodes[i].rect
@@ -304,8 +301,8 @@ priv fn Ui.text_map(mut ui: Ui, i: u64) -> Option<TextMap> {
         .Code(state) => {
             let s = move state
             let room = text_columns(s, width)
-            s.cache.wrap(s.runs, room, s.wrap)
-            found = .Some(map_runs(s.runs, s.cache.lines, room, .Left, false))
+            s.wrap_to(room)
+            found = .Some(map_runs(s.runs, s.cache.lines, room, s.more.align, false))
             Widget.Code(move s)
         },
         .Editor(state) => {
@@ -360,6 +357,10 @@ priv fn Ui.pick(mut ui: Ui, i: u64, s: Selection, fresh: bool) -> Option<Pick> {
         let (start, end) = font_pick(state, rect, anchor, focus)
         return .Some(Pick { node: id, anchor: 0, focus: 0, start, end })
     }
+    if ui.nodes[i].widget is .Table(_) {
+        let cells = ui.select_cells(i, (s.anchor.0 - rect.x, s.anchor.1 - rect.y), (s.focus.0 - rect.x, s.focus.1 - rect.y), s.behavior, fresh)
+        return .Some(Pick { node: id, anchor: 0, focus: 0, start: 0, end: cells })
+    }
     let .Some(m) = ui.text_map(i) else { return .None }
     let before: Option<Pick> = .None
     if !fresh {
@@ -404,6 +405,11 @@ priv fn Ui.unmark_editor(mut ui: Ui, id: NodeId) {
             let s = move state
             s.editor.unselect()
             Widget.Editor(move s)
+        },
+        .Table(state) => {
+            let s = move state
+            s.unselect()
+            Widget.Table(move s)
         },
         other => move other,
     }
@@ -663,7 +669,7 @@ pub fn Ui.cursor_offset(ui: Ui, id: NodeId) -> Option<i32> {
 }
 
 /// The part of `runs` between two columns, as written: a tab stays a tab.
-priv fn text_between(runs: [Run], start: i32, end: i32) -> str {
+fn text_between(runs: [Run], start: i32, end: i32) -> str {
     let out = ""
     let col: i32 = 0
     for run in runs {
@@ -692,6 +698,7 @@ pub fn Ui.selected_text_of(ui: Ui, id: NodeId) -> str {
     match ui.nodes[i].widget {
         .Text(s) => text_between(s.runs, start, end),
         .Code(s) => text_between(s.runs, start, end),
+        .Table(s) => s.selected_text(),
         .Font(s) => {
             let out = ""
             let k: i32 = 0
@@ -815,6 +822,8 @@ fn Ui.select_with_mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32,
         // A press on line numbers selects nothing.
         let gutter = match ui.nodes[i].widget { .Code(s) => code_gutter(s), _ => 0 }
         if !ui.nodes[i].selectable || x < ui.nodes[i].rect.x + gutter { return false }
+        // Nor does one on a table's borders.
+        if ui.nodes[i].widget is .Table(_) && !ui.on_table_cell(i, x, y) { return false }
         let behavior = ui.next_click(id, x, y)
         ui.start_selection(id, x, y, behavior)
         return true
@@ -881,7 +890,7 @@ fn Highlight.colors(h: Highlight, fg: Rgba, bg: Rgba) -> (Rgba, Rgba) {
 }
 
 /// Draws a piece of a line that starts at text column `offset`, with the selected part highlighted.
-priv fn draw_selected(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, offset: i32, h: Highlight, link: u16 = 0) -> i32 {
+fn draw_selected(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rgba, attrs: u16, offset: i32, h: Highlight, link: u16 = 0) -> i32 {
     let at: u64 = 0
     let done: u64 = 0
     let from = x
@@ -904,4 +913,63 @@ priv fn draw_selected(mut b: Buffer, x: i32, y: i32, text: str, fg: Rgba, bg: Rg
     let (f, g) = if lit { h.colors(fg, bg) } else { (fg, bg) }
     from += b.draw_text(from, y, text[done..].clone(), f, g, attrs, 1_000_000, link)
     from - x
+}
+
+/// The text column of the character painted at a screen cell in a `Text` or `Code`, counting one for each
+/// newline; `None` beside the text.
+pub fn Ui.text_column_at(mut ui: Ui, id: NodeId, x: i32, y: i32) -> Option<i32> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    let left = ui.text_left(i)
+    let top = ui.text_area(i).y
+    let .Some(m) = ui.text_map(i) else { return .None }
+    let row = y - top + m.top
+    if row < 0 || row >= m.rows.len().to_i32() { return .None }
+    let r = m.rows[row.to_u64()]
+    let col = x - left + m.left - r.pad
+    if col < 0 || col >= r.width { return .None }
+    if r.cut is .Some((ellipsis, _)) && col >= ellipsis && col < ellipsis + 3 { return .None }
+    .Some(m.offset_at(x - left, y - top))
+}
+
+/// Which of a `Text`'s spans is painted at a screen cell, by its place among them; `None` beside the text.
+pub fn Ui.span_at(mut ui: Ui, id: NodeId, x: i32, y: i32) -> Option<u64> {
+    let .Some(column) = ui.text_column_at(id, x, y) else { return .None }
+    let .Text(s) = ui.nodes[id.index.to_u64()].widget else { return .None }
+    let at: i32 = 0
+    for k in 0..s.runs.len() {
+        let text: str = s.runs[k].text.clone()
+        let i: u64 = 0
+        while i < text.len() {
+            let end = text.cluster_at(i).end
+            let c: str = text[i..end].clone()
+            at += if break_kind(c) == BREAK { 1 } else { text_cluster_width(c) }
+            if at > column { return .Some(k) }
+            i = end
+        }
+    }
+    .None
+}
+
+/// What two cells select in wrapped text, as columns: `None` when both are above it or below it. Cells count from
+/// its corner.
+fn select_in_lines(runs: [Run], lines: [Line], width: i32, align: TextAlign, anchor: (i32, i32), focus: (i32, i32), behavior: SelectionBehavior) -> Option<(i32, i32)> {
+    let most = lines.len().to_i32() - 1
+    if (anchor.1 < 0 && focus.1 < 0) || (anchor.1 > most && focus.1 > most) { return .None }
+    let m = map_runs(runs, lines, width, align, false)
+    let a = m.offset_at(anchor.0, anchor.1)
+    let f = m.offset_at(focus.0, focus.1)
+    .Some(m.range(a, f, behavior) ?? m.cells(a, f))
+}
+
+/// The cell of wrapped text, from its corner, where column `offset` is.
+fn place_in_lines(lines: [Line], width: i32, align: TextAlign, offset: i32) -> (i32, i32) {
+    let row: u64 = 0
+    for k in 0..lines.len() { if lines[k].offset <= offset { row = k } }
+    if row >= lines.len() { return (0, 0) }
+    (align_offset(align, width, lines[row].width) + offset - lines[row].offset, row.to_i32())
+}
+
+/// The column of wrapped text that a press at a cell takes.
+fn column_in_lines(runs: [Run], lines: [Line], width: i32, align: TextAlign, at: (i32, i32)) -> i32 {
+    map_runs(runs, lines, width, align, false).offset_at(at.0, at.1)
 }

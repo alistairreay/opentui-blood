@@ -35,6 +35,7 @@ pub fn main() -> u8 {
             match args[0] {
                 "tables" => replay_tables(script, mut out)?,
                 "docs" => replay_docs(script, mut out)?,
+                "ops" => replay_ops(script, mut out)?,
                 "corpus" => check_corpus(script, mut out)?,
                 "tasks" => check_tasks(script, mut out)?,
                 _ => return 2,

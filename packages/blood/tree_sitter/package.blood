@@ -1,0 +1,15 @@
+/// `opentui.tree_sitter`: highlighting with Tree-sitter grammars, like OpenTUI's `TreeSitterClient`.
+///
+/// The Tree-sitter runtime and the grammars are shared libraries found while the app runs, so an app built with
+/// this package also runs where there are none: its code is then coloured by Blood's lexer.
+Package {
+    name: "opentui.tree_sitter"
+    caps: [.Env, .Fs]
+    test_caps: [.Clock, .Process]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "regex", source: .Blood },
+    ]
+    // `runtime.blood` opens shared libraries and calls into them.
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "dlclose", "dlerror", "memcpy", "strlen", "free", "@indirect"] }
+}

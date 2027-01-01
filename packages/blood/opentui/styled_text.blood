@@ -1,0 +1,262 @@
+/// Text in the colours a highlighter found: the highlights themselves, the chunks they cut a text into
+/// (`lib/tree-sitter-styled-text.ts`), and the same from a tree of elements (`lib/hast-styled-text.ts`).
+///
+/// All offsets are bytes into the text.
+namespace opentui
+
+/// What a highlighter says of a highlight besides its name.
+pub struct HighlightMeta {
+    /// It was found by the parser of a language inside the text's own.
+    pub is_injection: bool = false
+    pub injection_lang: str = ""
+    /// Another language's text is inside it.
+    pub contains_injection: bool = false
+    /// What shows in its place while markers are hidden; empty hides it.
+    pub conceal: Option<str> = Option<str>.None
+    /// Its line goes with it.
+    pub conceal_lines: bool = false
+}
+
+/// A stretch of text and the scope it is in, such as `"keyword"` or `"markup.heading.1"`.
+pub struct CodeHighlight {
+    pub start: u64
+    /// Exclusive.
+    pub end: u64
+    pub group: str
+    pub meta: HighlightMeta = HighlightMeta {}
+}
+
+/// A stretch of text and its look. Without a colour it takes that of the renderable it is in.
+pub struct TextChunk {
+    pub text: str
+    pub fg: Option<Rgba> = Option<Rgba>.None
+    pub bg: Option<Rgba> = Option<Rgba>.None
+    pub attributes: u16 = 0
+    pub link: str = ""
+}
+
+/// Chunks, and the part of the source each was made from.
+pub struct StyledChunks {
+    pub chunks: Vec<TextChunk> = []
+    pub ranges: Vec<(u64, u64)> = []
+}
+
+/// A style with its colours read.
+@derive(Copy, Eq)
+priv struct Look {
+    fg: Option<Rgba> = Option<Rgba>.None
+    bg: Option<Rgba> = Option<Rgba>.None
+    attributes: u16 = 0
+    without: u16 = 0
+}
+
+priv fn look_of(s: ScopeStyle) -> Look {
+    Look { fg: color_opt(s.fg), bg: color_opt(s.bg), attributes: s.attributes, without: s.without }
+}
+
+priv fn Look.add(mut under: Look, over: Look) {
+    if over.fg is .Some(_) { under.fg = over.fg }
+    if over.bg is .Some(_) { under.bg = over.bg }
+    under.attributes = (under.attributes & ~over.without) | over.attributes
+    under.without = (under.without & ~over.attributes) | over.without
+}
+
+priv fn Look.is_empty(l: Look) -> bool { l.fg is .None && l.bg is .None && (l.attributes | l.without) == 0 }
+
+/// What one highlight does to the text, worked out once.
+@derive(Copy)
+priv struct Scope {
+    look: Look
+    /// How many parts its name has: the more, the later it is laid on.
+    parts: u64
+    conceals: bool
+    /// Its name is `markup.raw.block`, which gives way to the languages inside it.
+    raw_block: bool
+}
+
+@derive(Copy)
+priv struct Boundary {
+    offset: u64
+    start: bool
+    index: u64
+}
+
+priv fn push_chunk(mut out: StyledChunks, content: str, from: u64, to: u64, look: Look) {
+    let end = content.len()
+    let a = content.floor_char_boundary(std.num.min(from, end))
+    let b = content.floor_char_boundary(std.num.min(to, end))
+    out.chunks.push(TextChunk { text: content[a..b].clone(), fg: look.fg, bg: look.bg, attributes: look.attributes })
+    out.ranges.push((from, to))
+}
+
+/// Cuts `content` where its highlights start and end, and gives each piece the styles of those around it, the
+/// more specific over the less. With `conceal`, what highlights hide is left out or replaced. `base_highlight`
+/// is the scope under all others.
+pub fn tree_sitter_to_text_chunks(content: str, highlights: [CodeHighlight], style: SyntaxStyle, conceal: bool = true, base_highlight: str = "") -> StyledChunks {
+    let out = StyledChunks {}
+    let default_look = if style.get("default") is .Some(d) { look_of(d) } else { Look {} }
+    let base: Option<Look> = if base_highlight.len() == 0 { .None } else if style.get(base_highlight) is .Some(b) { .Some(look_of(b)) } else { .None }
+    let resting = base ?? default_look
+
+    let known: Map<str, u64> = Map.new<str, u64>()
+    let scopes: Vec<Scope> = []
+    // Each highlight's scope, by its place in `scopes`.
+    let scope_of: Vec<u64> = []
+    let containers: Vec<(u64, u64)> = []
+    let boundaries: Vec<Boundary> = []
+    for i in 0..highlights.len() {
+        let found = known.lookup(highlights[i].group)
+        let at: u64 = if found is .Some(k) { k } else {
+            let group: str = highlights[i].group.clone()
+            let parts: u64 = 1
+            for k in 0..group.len() { if group.byte(k) == '.' { parts += 1 } }
+            scopes.push(Scope {
+                look: if style.get(group) is .Some(s) { look_of(s) } else { Look {} }, parts,
+                conceals: group == "conceal" || group.starts_with("conceal."), raw_block: group == "markup.raw.block",
+            })
+            known.insert(group, scopes.len() - 1)
+            scopes.len() - 1
+        }
+        scope_of.push(at)
+        if highlights[i].start == highlights[i].end { continue }
+        if highlights[i].meta.contains_injection { containers.push((highlights[i].start, highlights[i].end)) }
+        boundaries.push(Boundary { offset: highlights[i].start, start: true, index: i })
+        boundaries.push(Boundary { offset: highlights[i].end, start: false, index: i })
+    }
+    // What ends somewhere does so before anything starts there.
+    boundaries.sort_by { a, b => if a.offset != b.offset { a.offset.cmp(b.offset) } else { if a.start == b.start { .Equal } else if a.start { .Greater } else { .Less } } }
+
+    let active: Vec<u64> = []
+    let order: Vec<u64> = []
+    let current: u64 = 0
+    for boundary in boundaries {
+        if current < boundary.offset && active.len() > 0 {
+            let hidden: Option<u64> = .None
+            if conceal {
+                for i in active {
+                    if highlights[i].meta.conceal is .Some(_) || scopes[scope_of[i]].conceals {
+                        hidden = .Some(i)
+                        break
+                    }
+                }
+            }
+            if hidden is .Some(i) {
+                let shown = if highlights[i].meta.conceal is .Some(text) { text.clone() } else if highlights[i].group == "conceal.with.space" { " " } else { "" }
+                if shown.len() > 0 {
+                    out.chunks.push(TextChunk { text: shown, fg: default_look.fg, bg: default_look.bg, attributes: default_look.attributes })
+                    out.ranges.push((current, boundary.offset))
+                }
+            } else {
+                let contained = false
+                for c in containers { if current >= c.0 && current < c.1 { contained = true } }
+                order.clear()
+                for i in active {
+                    if contained && scopes[scope_of[i]].raw_block && !highlights[i].meta.is_injection { continue }
+                    // By how specific they are, then by their place.
+                    let at = order.len()
+                    let parts = scopes[scope_of[i]].parts
+                    while at > 0 && (scopes[scope_of[order[at - 1]]].parts > parts || (scopes[scope_of[order[at - 1]]].parts == parts && order[at - 1] > i)) { at -= 1 }
+                    let _ = try order.insert(at, i)
+                }
+                let look = base ?? Look {}
+                let said = base is .Some(_)
+                for i in order {
+                    let over = scopes[scope_of[i]].look
+                    if !over.is_empty() { said = true }
+                    look.add(over)
+                }
+                push_chunk(mut out, content, current, boundary.offset, if said { look } else { default_look })
+            }
+        } else if current < boundary.offset {
+            push_chunk(mut out, content, current, boundary.offset, resting)
+        }
+        if boundary.start {
+            active.push(boundary.index)
+        } else {
+            active.retain { i => i != boundary.index }
+            if conceal {
+                let after: u8 = if boundary.offset < content.len() { content.byte(boundary.offset) } else { 0 }
+                if highlights[boundary.index].meta.conceal_lines && after == '\n' {
+                    current = boundary.offset + 1
+                    continue
+                }
+                if highlights[boundary.index].meta.conceal is .Some(text) && after == ' ' {
+                    // A space that took a marker's place makes the one after it too many, and so does a hidden
+                    // heading marker.
+                    if text == " " || (text.len() == 0 && highlights[boundary.index].group == "conceal" && !highlights[boundary.index].meta.is_injection) {
+                        current = boundary.offset + 1
+                        continue
+                    }
+                }
+            }
+        }
+        current = boundary.offset
+    }
+    if current < content.len() { push_chunk(mut out, content, current, content.len(), resting) }
+    out
+}
+
+/// `content` in its highlights' styles, as spans for `Ui.set_spans`.
+pub fn tree_sitter_to_styled_text(content: str, highlights: [CodeHighlight], style: SyntaxStyle, conceal: bool = true, base_highlight: str = "") -> Vec<Span> {
+    if highlights.len() == 0 && base_highlight.len() == 0 {
+        let look = style.get("default") ?? ScopeStyle {}
+        return [Span { text: content.clone(), fg: look.fg.clone(), bg: look.bg.clone(), attrs: look.attributes }]
+    }
+    chunk_spans(tree_sitter_to_text_chunks(content, highlights, style, conceal, base_highlight).chunks)
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+/// A colour as `#rrggbb` or `#rrggbbaa`, and none as the empty string.
+fn color_text(c: Option<Rgba>) -> str {
+    let .Some(color) = c else { return "" }
+    let out = "#"
+    let parts = [color.r, color.g, color.b, color.a]
+    for k in 0..if color.a == 255 { 3u64 } else { 4u64 } {
+        out.push(HEX[(parts[k] >> 4).to_u64()..(parts[k] >> 4).to_u64() + 1])
+        out.push(HEX[(parts[k] & 15).to_u64()..(parts[k] & 15).to_u64() + 1])
+    }
+    out
+}
+
+/// Chunks as spans for a `Text`.
+pub fn chunk_spans(chunks: [TextChunk]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for c in chunks { out.push(Span { text: c.text.clone(), fg: color_text(c.fg), bg: color_text(c.bg), attrs: c.attributes, link: c.link.clone() }) }
+    out
+}
+
+/// Spans as chunks.
+pub fn span_chunks(spans: [Span]) -> Vec<TextChunk> {
+    let out: Vec<TextChunk> = []
+    for s in spans { out.push(TextChunk { text: s.text.clone(), fg: color_opt(s.fg), bg: color_opt(s.bg), attributes: s.attrs, link: s.link.clone() }) }
+    out
+}
+
+/// A piece of a tree that a highlighter like `lowlight` makes (HAST).
+pub enum HastNode {
+    Text { value: str }
+    /// `class_name` holds scopes, with spaces between them.
+    Element { tag_name: str, class_name: str, children: Vec<HastNode> }
+}
+
+priv fn hast_chunks(node: HastNode, style: SyntaxStyle, around: [str], mut out: Vec<Span>) {
+    match node {
+        .Text { value } => {
+            let look = if around.len() > 0 { style.merge_styles(around) } else { style.merge_styles(["default"]) }
+            out.push(Span { text: value.clone(), fg: look.fg.clone(), bg: look.bg.clone(), attrs: look.attributes })
+        },
+        .Element { class_name, children, .. } => {
+            let names = around.to_vec()
+            if class_name.len() > 0 { for name in class_name.split(" ") { names.push(name.clone()) } }
+            for child in children { hast_chunks(child, style, names, mut out) }
+        },
+    }
+}
+
+/// The text of a tree, each piece in the styles of the classes around it.
+pub fn hast_to_styled_text(node: HastNode, style: SyntaxStyle) -> Vec<Span> {
+    let out: Vec<Span> = []
+    hast_chunks(node, style, [], mut out)
+    out
+}

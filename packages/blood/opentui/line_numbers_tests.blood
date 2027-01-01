@@ -52,3 +52,19 @@ test "code scrolls both ways and hands the wheel on at its end" {
     ui.mouse(.ScrollDown, 0, 0, 0)
     assert ui.scroll_top(outer) == 1
 }
+
+test "options and setters replace every line's colours and signs" {
+    let ui = Ui.new(20, 4)
+    let lines = ui.line_numbers(ui.root(), LineNumberOptions {
+        line_colors: [(0, LineColor { gutter: "#646464" })], line_signs: [(1, LineSign { after: "+" })], line_numbers: [(1, 42)], hide_line_numbers: [0],
+    })
+    let _ = ui.text(lines, TextOptions { content: "a\nb" })
+    let frame = ui.capture_char_frame()
+    assert frame.contains("42+") && !frame.contains(" 1 ")
+    assert ui.line_colors(lines, 0) == (.Some(rgb(100, 100, 100)), .Some(rgb(80, 80, 80)))
+    ui.set_line_colors(lines, [(1i64, LineColor { content: "#010203" })])
+    ui.set_line_signs(lines, [(0i64, LineSign { before: "!" })])
+    assert ui.line_colors(lines, 0).0 is .None && ui.line_colors(lines, 1).1 == .Some(rgb(1, 2, 3))
+    let all = ui.line_styles(lines)
+    assert all.signs.len() == 1 && all.signs.contains(0) && all.numbers.lookup(1) == .Some(42) && all.hidden.contains(0)
+}

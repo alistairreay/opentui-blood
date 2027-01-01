@@ -22,6 +22,8 @@ pub struct TableOptions {
     pub border_style: opentui.BorderStyle = opentui.BorderStyle.Single
     /// Empty takes the `conceal` style's colour.
     pub border_color: str = ""
+    /// Whether the mouse selects cells' text.
+    pub selectable: bool = true
 }
 
 /// One piece of a paragraph's, heading's or cell's text, as an inline hook sees and returns it.
@@ -32,21 +34,38 @@ pub struct InlineSpan {
     pub attributes: u16 = 0
     /// The link Markdown found, or empty.
     pub url: str = ""
-    /// A code span.
+    /// A code span. Without conceal its text keeps the backticks.
     pub code: bool = false
-    /// Inline math.
-    pub math: bool = false
+    /// Inline math: its TeX without delimiters.
+    pub math: Option<str> = Option<str>.None
+    /// What a click on the span means to the app, such as an id; `Markdown.target_at` finds it. It never reaches
+    /// the terminal.
+    pub target: str = ""
+}
+
+/// What an inline hook knows about the paragraph, heading or cell.
+pub struct InlineContext {
+    /// Its Markdown source, without what marks the block, such as a heading's `#`.
+    pub source: str
+    pub conceal: bool
+    pub syntax_style: opentui.SyntaxStyle
+    /// Whether the spans are a table cell's.
+    pub table_cell: bool = false
 }
 
 pub struct MarkdownOptions {
     pub id: str = ""
     pub layout: opentui.Layout = opentui.Layout {}
     pub content: str = ""
-    pub syntax_style: SyntaxStyle = SyntaxStyle.dark()
+    pub syntax_style: opentui.SyntaxStyle = opentui.SyntaxStyle.dark()
     pub fg: str = ""
     pub bg: str = ""
     /// Hides the source's markers.
     pub conceal: bool = true
+    /// Hides what a highlighter's `conceal` marks inside code blocks.
+    pub conceal_code: bool = false
+    /// Which highlighter the code blocks ask: see `opentui.CodeOptions.highlighter`.
+    pub highlighter: u32 = 0
     /// A task's box while `conceal` is on; without it the source's `[ ]` and `[x]` show.
     pub unchecked: str = "\u{2610}"
     pub checked: str = "\u{2611}"
@@ -59,17 +78,27 @@ pub struct MarkdownOptions {
     pub table_options: TableOptions = TableOptions {}
     /// Reads `$x$` and `\(x\)` as inline math.
     pub math: bool = false
-    /// Rewrites the text of every paragraph, heading and cell before it shows. The flag says whether it
-    /// is a cell.
-    pub inline_hook: Option<fn(move Vec<InlineSpan>, bool) -> Vec<InlineSpan>> = Option<fn(move Vec<InlineSpan>, bool) -> Vec<InlineSpan>>.None
+    /// Rewrites the text of every paragraph, heading and cell before it shows. Code and what `render_block` shows
+    /// never reach it.
+    pub inline_hook: Option<fn(move Vec<InlineSpan>, InlineContext, u64) -> Vec<InlineSpan>> = .None
+    /// Runs the hook only on text whose source contains one of these; an empty list, on none.
+    pub inline_hook_filter: Option<Vec<str>> = Option<Vec<str>>.None
+    /// The number the hook gets last.
+    pub hook_context: u64 = 0
+    /// Shows blocks another way. It is asked for each top-level block and each code block when it is new or
+    /// changes, and answers a node it added to `BlockRender.parent`, or `None` for the default.
+    pub render_block: Option<fn(mut opentui.Ui, mut BlockRender, u64) -> Option<opentui.NodeId>> = .None
+    /// Renderers for the code blocks of a language, asked when `render_block` answers `None`.
+    pub code_renderers: Vec<CodeRenderer> = []
+    /// The number both get last.
+    pub render_context: u64 = 0
 }
 
-/// What shows a block: its renderable, and where the blocks inside it go.
-@derive(Copy)
-priv struct Shown {
-    node: opentui.NodeId
-    inside: opentui.NodeId
-    marker: opentui.NodeId
+/// Shows the code blocks whose info string names a language, by its filetype (`"typescript"` for a fence marked
+/// `ts` too): `createMarkdownCodeBlockRenderer`.
+pub struct CodeRenderer {
+    pub lang: str
+    pub render: fn(mut opentui.Ui, mut BlockRender, u64) -> Option<opentui.NodeId>
 }
 
 /// A Markdown document in a `Ui`. Keep it, and pass the `Ui` to change it.
@@ -79,7 +108,10 @@ pub struct Markdown {
     options: MarkdownOptions
     doc: Document
     shown: Vec<Shown>
-    theme: Vec<opentui.ToneStyle>
+    /// Each text's click targets, by block and by span.
+    targets: Vec<(u64, Vec<str>)> = []
+    /// Goes up with each change, to ask each renderer once.
+    turn: u64 = 0
 }
 
 /// A block of the document, for apps that look at its structure.
@@ -89,11 +121,24 @@ pub struct BlockInfo {
     pub parent: Option<u64>
     /// A heading's level, or a list's first number.
     pub number: u64
-    /// A code block's info string.
+    /// Whether a list is numbered.
+    pub ordered: bool
+    /// Whether a list's item has a box, and whether that is ticked.
+    pub task: bool
+    pub checked: bool
+    /// A code block's info string, and its first word; `math` for display math.
     pub info: str
+    pub lang: str
+    /// Whether a code block's end came.
+    pub closed: bool
     /// Its Markdown source, without the last line ending.
     pub source: str
-    pub node: opentui.NodeId
+    /// A code block's code, or what a paragraph or heading shows before any hook.
+    pub text: str
+    /// What a table's cells show, the header first.
+    pub rows: Vec<Vec<str>>
+    /// What shows it; `None` inside a block that a renderer shows without its default.
+    pub node: Option<opentui.NodeId>
 }
 
 pub fn Markdown.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: MarkdownOptions) -> Markdown {
@@ -104,7 +149,7 @@ pub fn Markdown.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: Markdow
     let node = ui.box(parent, .{ id: options.id.clone(), layout })
     let kept = options.clone()
     kept.content = ""
-    let m = Markdown { node, options: move kept, doc: Document { show: shape_of(options, ui) }, shown: [], theme: options.syntax_style.code_theme() }
+    let m = Markdown { node, options: move kept, doc: Document { show: shape_of(options, ui) }, shown: [] }
     m.write(mut ui, options.content)
     m
 }
@@ -112,7 +157,7 @@ pub fn Markdown.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: Markdow
 priv fn shape_of(o: MarkdownOptions, ui: opentui.Ui) -> Shape {
     let linked = if ui.caps is .Some(caps) { caps.osc8 } else { false }
     if o.hyperlinks is .Some(set) { linked = set }
-    Shape { conceal: o.conceal, hyperlinks: linked, math: o.math }
+    Shape { conceal: o.conceal, hyperlinks: linked, math: o.math, hook: o.inline_hook is .Some(_) }
 }
 
 /// Shows or hides links' URLs by what the terminal can do. Call it on `Event.Capabilities`.
@@ -142,6 +187,13 @@ pub fn Markdown.set_streaming(mut m: Markdown, mut ui: opentui.Ui, streaming: bo
     m.options.streaming = streaming
     let content = m.doc.source.clone()
     m.write(mut ui, content)
+    // Code follows the end of the stream, and renderers see it, once each.
+    for i in 0..m.shown.len() {
+        if m.doc.blocks[i].kind != BlockKind.Code || m.is_hidden(i) || !m.shown[i].shows { continue }
+        ui.set_code_streaming(m.shown[i].body, streaming)
+        ui.set_draw_unstyled_text(m.shown[i].body, m.doc.blocks[i].math || !streaming)
+    }
+    m.ask_again(mut ui)
 }
 
 /// Shows or hides the source's markers.
@@ -151,9 +203,8 @@ pub fn Markdown.set_conceal(mut m: Markdown, mut ui: opentui.Ui, conceal: bool) 
     m.rebuild(mut ui)
 }
 
-pub fn Markdown.set_syntax_style(mut m: Markdown, mut ui: opentui.Ui, style: SyntaxStyle) {
+pub fn Markdown.set_syntax_style(mut m: Markdown, mut ui: opentui.Ui, style: opentui.SyntaxStyle) {
     m.options.syntax_style = style.clone()
-    m.theme = style.code_theme()
     m.rebuild(mut ui)
 }
 
@@ -168,6 +219,49 @@ pub fn Markdown.set_table_options(mut m: Markdown, mut ui: opentui.Ui, options: 
     m.rebuild(mut ui)
 }
 
+/// Hides or shows what a highlighter's `conceal` marks inside code blocks.
+pub fn Markdown.set_conceal_code(mut m: Markdown, mut ui: opentui.Ui, conceal: bool) {
+    if m.options.conceal_code == conceal { return }
+    m.options.conceal_code = conceal
+    for i in 0..m.shown.len() {
+        if m.doc.blocks[i].kind == BlockKind.Code && !m.is_hidden(i) && m.shown[i].shows { ui.set_code_conceal(m.shown[i].body, conceal) }
+    }
+    m.turn += 1
+    m.ask_again(mut ui)
+}
+
+/// Changes how blocks are shown; each block is built again.
+pub fn Markdown.set_render_block(
+    mut m: Markdown, mut ui: opentui.Ui, render: Option<fn(mut opentui.Ui, mut BlockRender, u64) -> Option<opentui.NodeId>>, context: u64 = 0,
+) {
+    m.options.render_block = render
+    m.options.render_context = context
+    m.rebuild(mut ui)
+}
+
+/// Changes the renderers for code blocks of a language; each block is built again.
+pub fn Markdown.set_code_renderers(mut m: Markdown, mut ui: opentui.Ui, renderers: [CodeRenderer]) {
+    m.options.code_renderers = renderers.to_vec()
+    m.rebuild(mut ui)
+}
+
+/// Sets the number the inline hook gets, for its next run; `rerun_inline_hook` runs it on what shows.
+pub fn Markdown.set_hook_context(mut m: Markdown, context: u64) { m.options.hook_context = context }
+
+/// Changes the inline hook and what it runs on.
+pub fn Markdown.set_inline_hook(
+    mut m: Markdown, mut ui: opentui.Ui, hook: Option<fn(move Vec<InlineSpan>, InlineContext, u64) -> Vec<InlineSpan>>,
+    filter: Option<Vec<str>> = .None, context: u64 = 0,
+) {
+    m.options.inline_hook = hook
+    m.options.inline_hook_filter = filter.clone()
+    m.options.hook_context = context
+    m.rebuild(mut ui)
+}
+
+/// Builds every block again.
+pub fn Markdown.clear_cache(mut m: Markdown, mut ui: opentui.Ui) { m.rebuild(mut ui) }
+
 /// Sets the boxes tasks show with `conceal` on.
 pub fn Markdown.set_task_markers(mut m: Markdown, mut ui: opentui.Ui, unchecked: str, checked: str) {
     m.options.unchecked = unchecked.clone()
@@ -175,10 +269,38 @@ pub fn Markdown.set_task_markers(mut m: Markdown, mut ui: opentui.Ui, unchecked:
     m.fill_lists(mut ui, 0)
 }
 
-/// Runs the inline hook again, for a change only the hook knows about.
-pub fn Markdown.rerun_inline_hook(mut m: Markdown, mut ui: opentui.Ui) {
+/// Runs the inline hook again on the paragraphs, headings and cells whose source `select` accepts, for a change
+/// only the hook knows about. Nothing is parsed again. The cells of a table run together.
+pub fn Markdown.rerun_inline_hook(mut m: Markdown, mut ui: opentui.Ui, select: (str) -> bool) {
     if m.options.inline_hook is .None { return }
-    for i in 0..m.shown.len() { m.fill(mut ui, i) }
+    for i in 0..m.shown.len() {
+        if m.is_hidden(i) || !m.shown[i].shows { continue }
+        let run = false
+        match m.doc.blocks[i].kind {
+            .Paragraph | .Heading => {
+                run = m.hooks(m.doc.blocks[i].prose) && select(m.doc.blocks[i].prose)
+            },
+            .Table => {
+                for row in m.doc.blocks[i].sources { for source in row { if !run && m.hooks(source) && select(source) { run = true } } }
+            },
+            _ => {},
+        }
+        if run { m.fill(mut ui, i) }
+    }
+}
+
+/// The `target` of the inline hook's span painted at a screen cell, if it has one.
+pub fn Markdown.target_at(m: Markdown, mut ui: opentui.Ui, x: i32, y: i32) -> Option<str> {
+    if m.targets.len() == 0 { return .None }
+    let .Some(hit) = ui.hit(x, y) else { return .None }
+    for k in 0..m.targets.len() {
+        let index = m.targets[k].0
+        if m.shown[index].body != hit { continue }
+        let .Some(span) = ui.span_at(hit, x, y) else { return .None }
+        if span >= m.targets[k].1.len() || m.targets[k].1[span].len() == 0 { return .None }
+        return .Some(m.targets[k].1[span].clone())
+    }
+    .None
 }
 
 /// How many top-level blocks later text cannot change, except that a link definition may still make a
@@ -188,14 +310,36 @@ pub fn Markdown.committed_block_count(m: Markdown) -> u64 { m.doc.committed }
 /// The document's blocks, outer before inner.
 pub fn Markdown.blocks(m: Markdown) -> Vec<BlockInfo> {
     let out: Vec<BlockInfo> = []
-    for i in 0..m.doc.blocks.len() {
-        let end = std.num.min(m.doc.blocks[i].end, m.doc.source.len())
-        out.push(BlockInfo {
-            kind: m.doc.blocks[i].kind, parent: m.doc.blocks[i].parent, number: m.doc.blocks[i].number,
-            info: m.doc.blocks[i].info.clone(), source: m.doc.source[m.doc.blocks[i].start..end].trim_end(), node: m.shown[i].node,
-        })
-    }
+    for i in 0..m.doc.blocks.len() { out.push(m.info_of(i, if m.is_hidden(i) { .None } else { .Some(m.shown[i].node) })) }
     out
+}
+
+priv fn Markdown.source_of(m: Markdown, i: u64) -> str {
+    m.doc.source[m.doc.blocks[i].start..std.num.min(m.doc.blocks[i].end, m.doc.source.len())].trim_end()
+}
+
+priv fn joined(chunks: [Chunk]) -> str {
+    let out = ""
+    for c in chunks { out.push(c.text) }
+    out
+}
+
+fn Markdown.info_of(m: Markdown, i: u64, node: Option<opentui.NodeId>) -> BlockInfo {
+    let kind = m.doc.blocks[i].kind
+    let info: str = m.doc.blocks[i].info.clone()
+    let end: u64 = 0
+    while end < info.len() && !is_ascii_space(info.byte(end)) { end += 1 }
+    let rows: Vec<Vec<str>> = []
+    for r in 0..m.doc.blocks[i].rows.len() {
+        let row: Vec<str> = []
+        for c in 0..m.doc.blocks[i].rows[r].len() { row.push(joined(m.doc.blocks[i].rows[r][c])) }
+        rows.push(move row)
+    }
+    BlockInfo {
+        kind, parent: m.doc.blocks[i].parent, number: m.doc.blocks[i].number, ordered: m.doc.blocks[i].ordered,
+        task: m.doc.blocks[i].task, checked: m.doc.blocks[i].checked, lang: info[..end].clone(), info, closed: m.doc.blocks[i].closed,
+        source: m.source_of(i), text: if kind == BlockKind.Html { "" } else { joined(m.doc.blocks[i].chunks) }, rows, node,
+    }
 }
 
 /// Removes the document from the `Ui`.
@@ -206,13 +350,19 @@ priv fn Markdown.rebuild(mut m: Markdown, mut ui: opentui.Ui) {
     m.doc.show = shape_of(m.options, ui)
     for i in 0..m.shown.len() { if m.doc.blocks[i].parent is .None { ui.remove(m.shown[i].node) } }
     m.shown.clear()
+    m.targets.clear()
+    m.turn += 1
     reparse(mut m.doc)
-    m.show_from(mut ui, 0, [])
+    m.show_from(mut ui, 0, [], "")
 }
 
 priv fn Markdown.write(mut m: Markdown, mut ui: opentui.Ui, content: str) {
+    // Another text may have other source at a block's old place.
+    let replaced = m.asks() && !content.starts_with(m.doc.source)
+    let old: str = if replaced { m.doc.source.clone() } else { "" }
     let (first, before) = write_source(mut m.doc, content, m.options.streaming)
-    m.show_from(mut ui, first, before)
+    m.turn += 1
+    m.show_from(mut ui, first, before, old)
 }
 
 /// Whether a renderable that showed `old` can show `new`.
@@ -221,28 +371,48 @@ priv fn same_place(old: Block, new: Block) -> bool {
     (old.kind == new.kind || prose) && old.parent == new.parent && (old.kind != BlockKind.Code || old.info == new.info)
 }
 
-/// Shows the blocks from `first` on, given the ones there were from there on.
-priv fn Markdown.show_from(mut m: Markdown, mut ui: opentui.Ui, first: u64, before: [Block]) {
+/// Shows the blocks from `first` on, given the ones there were from there on, and the source they were of when the
+/// new one does not go on from it.
+priv fn Markdown.show_from(mut m: Markdown, mut ui: opentui.Ui, first: u64, before: [Block], replaced: str) {
     let kept = first
+    // What held the children of the top-level block went, so they show again.
+    let lost = false
     while kept < m.shown.len() && kept < m.doc.blocks.len() && same_place(before[kept - first], m.doc.blocks[kept]) {
-        let old = kept - first
-        let same = before[old].chunks == m.doc.blocks[kept].chunks && before[old].rows == m.doc.blocks[kept].rows
-            && before[old].align == m.doc.blocks[kept].align
-        if !same { m.fill(mut ui, kept) }
+        let k = kept - first
+        if m.doc.blocks[kept].parent is .None { lost = false }
+        if lost {
+            m.shown[kept] = m.show(mut ui, kept, .None)
+            m.fill(mut ui, kept)
+        } else if !m.is_hidden(kept) {
+            let moved = before[k].start != m.doc.blocks[kept].start || before[k].end != m.doc.blocks[kept].end
+            if !moved && replaced.len() > 0 {
+                let end = std.num.min(before[k].end, replaced.len())
+                moved = before[k].end > m.doc.source.len() || replaced[before[k].start..end] != m.doc.source[before[k].start..end]
+            }
+            let same = before[k].chunks == m.doc.blocks[kept].chunks && before[k].rows == m.doc.blocks[kept].rows
+                && before[k].align == m.doc.blocks[kept].align
+            if m.renders(kept) && (moved || before[k] != m.doc.blocks[kept]) {
+                lost = m.ask(mut ui, kept)
+            } else if !same || before[k].prose != m.doc.blocks[kept].prose || before[k].sources != m.doc.blocks[kept].sources {
+                m.fill(mut ui, kept)
+            }
+        }
         kept += 1
     }
-    for i in kept..m.shown.len() { ui.remove(m.shown[i].node) }
+    for i in kept..m.shown.len() { if !m.shown[i].hidden { ui.remove(m.shown[i].node) } }
     m.shown.truncate(kept)
+    if m.targets.len() > 0 { m.targets.retain { t => t.0 < kept } }
     for i in kept..m.doc.blocks.len() {
-        m.create(mut ui, i)
+        let s = m.show(mut ui, i, .None)
+        m.shown.push(s)
         m.fill(mut ui, i)
     }
     m.fill_lists(mut ui, first)
 }
 
 /// The colours and attributes of a block's text: the default style under that of each quote around it.
-priv fn Markdown.base_style(m: Markdown, index: u64) -> ScopeStyle {
-    let base = m.options.syntax_style.get("default") ?? ScopeStyle {}
+fn Markdown.base_style(m: Markdown, index: u64) -> opentui.ScopeStyle {
+    let base = m.options.syntax_style.get("default") ?? opentui.ScopeStyle {}
     if m.options.fg.len() > 0 { base.fg = m.options.fg.clone() }
     if m.options.bg.len() > 0 { base.bg = m.options.bg.clone() }
     let at = m.doc.blocks[index].parent
@@ -264,67 +434,24 @@ priv fn first_color(colors: [str]) -> str {
 
 priv const FULL: opentui.Size = opentui.Size.Percent(100.0)
 
-/// Adds an empty renderable for block `index` after the ones before it.
-priv fn Markdown.create(mut m: Markdown, mut ui: opentui.Ui, index: u64) {
-    let parent = if m.doc.blocks[index].parent is .Some(p) { m.shown[p].inside } else { m.node }
-    let line = m.options.syntax_style.fg_of("conceal")
-    let fg = m.options.fg.clone()
-    let node = parent
-    let inside = parent
-    let marker = parent
-    match m.doc.blocks[index].kind {
-        .Paragraph | .Heading | .Html => {
-            let base = m.base_style(index)
-            node = ui.text(parent, .{ fg: base.fg.clone(), bg: base.bg.clone(), attributes: base.attributes, layout: .{ flex_shrink: 0.0 } })
-        },
-        .Code => {
-            let filetype = if m.doc.blocks[index].math { "" } else { code_filetype(m.doc.blocks[index].info) }
-            let known = syntax.lang_from_name(filetype) != syntax.Lang.Plain
-            node = ui.code(parent, .{
-                filetype, wrap_mode: .Word, fg: first_color([if known { m.options.syntax_style.fg_of("default") } else { "" }, fg, "#ffffff"]),
-                background_color: m.options.bg.clone(), theme: m.theme.clone(), layout: .{ width: FULL, flex_shrink: 0.0 },
-            })
-        },
-        .Rule => {
-            node = ui.box(parent, .{ border_top: true, border_color: first_color([line, fg, "#888888"]), layout: .{ width: FULL, height: .Cells(1.0), flex_shrink: 0.0 } })
-        },
-        .Table => node = ui.text_table(parent, .{ layout: .{ width: FULL, flex_shrink: 0.0 } }),
-        .Quote => {
-            node = ui.box(parent, .{
-                border_left: true, border_color: first_color([line, m.options.syntax_style.fg_of("default"), fg, "#ffffff"]),
-                layout: .{ width: FULL, min_height: .Cells(1.0), padding_left: 1, row_gap: 1, flex_shrink: 0.0 },
-            })
-            inside = node
-        },
-        .List => {
-            node = ui.box(parent, .{ layout: .{ width: FULL, flex_shrink: 0.0 } })
-            inside = node
-        },
-        .Item => {
-            node = ui.box(parent, .{ layout: .{ width: FULL, flex_direction: .Row, flex_shrink: 0.0 } })
-            marker = ui.text(node, .{ layout: .{ flex_shrink: 0.0 } })
-            inside = ui.box(node, .{ layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
-        },
-    }
-    m.shown.push(Shown { node, inside, marker })
-}
-
-/// The language in a fence's info string: its first word, or the extension of a file named there.
-priv fn code_filetype(info: str) -> str {
-    let end: u64 = 0
-    while end < info.len() && !is_ascii_space(info.byte(end)) { end += 1 }
-    let word = info[0..end].clone()
-    if (try word.rfind(".")).ok() is .Some(dot) { word = word[dot + 1..].clone() }
-    word
-}
-
 /// Puts block `index`'s text in its renderable.
-priv fn Markdown.fill(m: Markdown, mut ui: opentui.Ui, index: u64) {
-    let node = m.shown[index].node
+fn Markdown.fill(mut m: Markdown, mut ui: opentui.Ui, index: u64) {
+    if m.targets.len() > 0 { m.targets.retain { t => t.0 != index } }
+    if m.shown[index].hidden || !m.shown[index].shows { return }
+    let node = m.shown[index].body
     match m.doc.blocks[index].kind {
         .Paragraph | .Heading | .Html => {
-            let spans = m.spans(m.doc.blocks[index].chunks, false, false, m.doc.blocks[index].kind != BlockKind.Html)
-            ui.set_spans(node, spans)
+            let found = m.prose(index)
+            if m.options.inline_hook is .Some(_) {
+                let any = false
+                for k in 0..found.len() { if found[k].target.len() > 0 { any = true } }
+                if any {
+                    let names: Vec<str> = []
+                    for k in 0..found.len() { names.push(found[k].target.clone()) }
+                    m.targets.push((index, move names))
+                }
+            }
+            ui.set_spans(node, drawn(found))
         },
         .Code => {
             let code = if m.doc.blocks[index].chunks.len() > 0 { m.doc.blocks[index].chunks[0].text.clone() } else { "" }
@@ -335,24 +462,47 @@ priv fn Markdown.fill(m: Markdown, mut ui: opentui.Ui, index: u64) {
     }
 }
 
-priv fn Markdown.spans(m: Markdown, chunks: [Chunk], header: bool, cell: bool, hooked: bool) -> Vec<opentui.Span> {
-    let heading = if header { m.options.syntax_style.get("markup.heading") } else { Option<ScopeStyle>.None }
+/// Whether the inline hook runs on text with this source.
+priv fn Markdown.hooks(m: Markdown, source: str) -> bool {
+    if m.options.inline_hook is .None { return false }
+    let .Some(words) = m.options.inline_hook_filter else { return true }
+    for w in words { if source.contains(w) { return true } }
+    false
+}
+
+priv fn Markdown.hook_context_of(m: Markdown, source: str, table_cell: bool) -> InlineContext {
+    InlineContext { source: source.clone(), conceal: m.options.conceal, syntax_style: m.options.syntax_style.clone(), table_cell }
+}
+
+/// The TeX of inline math, without the delimiters that show when the source's markers do.
+priv fn tex_of(text: str, conceal: bool) -> str {
+    if conceal { return text.clone() }
+    if text.starts_with("\\(") && text.ends_with("\\)") && text.len() >= 4 { return text[2..text.len() - 2].clone() }
+    let n: u64 = 0
+    while n < text.len() / 2 && text.byte(n) == '$' && text.byte(text.len() - 1 - n) == '$' { n += 1 }
+    text[n..text.len() - n].clone()
+}
+
+/// Text before any hook; a table's header takes the style of headings.
+priv fn Markdown.spans(m: Markdown, chunks: [Chunk], header: bool) -> Vec<InlineSpan> {
+    let heading = if header { m.options.syntax_style.get("markup.heading") } else { Option<opentui.ScopeStyle>.None }
     if header && heading is .None { heading = m.options.syntax_style.get("default") }
     let spans: Vec<InlineSpan> = []
     for c in chunks {
-        let style = if c.scope == 0 { ScopeStyle {} } else { m.options.syntax_style.resolve(c.scope) }
+        let style = if c.scope == 0 { opentui.ScopeStyle {} } else { resolve_scope(m.options.syntax_style, c.scope) }
         if heading is .Some(h) {
             if h.fg.len() > 0 { style.fg = h.fg.clone() }
             if h.bg.len() > 0 { style.bg = h.bg.clone() }
             let strike: u16 = if ((h.attributes | h.without) & opentui.STRIKETHROUGH) == 0 { style.attributes & opentui.STRIKETHROUGH } else { 0 }
             style.attributes = h.attributes | strike
         }
-        spans.push(InlineSpan { text: c.text.clone(), fg: style.fg.clone(), bg: style.bg.clone(), attributes: style.attributes, url: c.url.clone(), code: c.code, math: c.math })
+        let math: Option<str> = if c.math { .Some(tex_of(c.text, m.options.conceal)) } else { .None }
+        spans.push(InlineSpan { text: c.text.clone(), fg: style.fg.clone(), bg: style.bg.clone(), attributes: style.attributes, url: c.url.clone(), code: c.code, math })
     }
-    if hooked && m.options.inline_hook is .Some(hook) {
-        let before = std.mem.replace(mut spans, [])
-        spans = hook(move before, cell)
-    }
+    spans
+}
+
+priv fn drawn(spans: [InlineSpan]) -> Vec<opentui.Span> {
     let out: Vec<opentui.Span> = []
     for i in 0..spans.len() {
         out.push(opentui.Span { text: spans[i].text.clone(), fg: spans[i].fg.clone(), bg: spans[i].bg.clone(), attrs: spans[i].attributes, link: spans[i].url.clone() })
@@ -360,12 +510,35 @@ priv fn Markdown.spans(m: Markdown, chunks: [Chunk], header: bool, cell: bool, h
     out
 }
 
+/// What a paragraph, heading or HTML block shows, after the hook.
+priv fn Markdown.prose(m: Markdown, index: u64) -> Vec<InlineSpan> {
+    let found = m.spans(m.doc.blocks[index].chunks, false)
+    let .Some(hook) = m.options.inline_hook else { return found }
+    if m.doc.blocks[index].kind == BlockKind.Html { return found }
+    if !m.hooks(m.doc.blocks[index].prose) { return found }
+    let context = m.hook_context_of(m.doc.blocks[index].prose, false)
+    hook(move found, context, m.options.hook_context).clone()
+}
+
+/// What a table's cell shows, after the hook.
+priv fn Markdown.cell(m: Markdown, index: u64, r: u64, c: u64, context: Option<InlineContext>) -> Vec<opentui.Span> {
+    let found = m.spans(m.doc.blocks[index].rows[r][c], r == 0)
+    let .Some(hook) = m.options.inline_hook else { return drawn(found) }
+    let .Some(shared) = context else { return drawn(found) }
+    let source: str = if r < m.doc.blocks[index].sources.len() { m.doc.blocks[index].sources[r][c].clone() } else { "" }
+    if !m.hooks(source) { return drawn(found) }
+    let about = shared.clone()
+    about.source = move source
+    drawn(hook(move found, about, m.options.hook_context))
+}
+
 priv fn Markdown.fill_table(m: Markdown, mut ui: opentui.Ui, index: u64) {
     let content: Vec<Vec<Vec<opentui.Span>>> = []
+    let context = if m.options.inline_hook is .Some(_) { Option<InlineContext>.Some(m.hook_context_of("", true)) } else { Option<InlineContext>.None }
     for r in 0..m.doc.blocks[index].rows.len() {
         let row: Vec<Vec<opentui.Span>> = []
-        for cell in m.doc.blocks[index].rows[r] {
-            let spans = m.spans(cell, r == 0, true, true)
+        for c in 0..m.doc.blocks[index].rows[r].len() {
+            let spans = m.cell(index, r, c, context)
             if spans.len() == 0 { spans.push(opentui.Span { text: " " }) }
             row.push(move spans)
         }
@@ -375,7 +548,7 @@ priv fn Markdown.fill_table(m: Markdown, mut ui: opentui.Ui, index: u64) {
     for a in m.doc.blocks[index].align { align.push(a) }
     let grid = m.options.table_options.style == TableStyle.Grid
     let borders = m.options.table_options.borders ?? grid
-    ui.set_table_options(m.shown[index].node, .{
+    ui.set_table_options(m.shown[index].body, .{
         content, column_alignments: align,
         column_width_mode: m.options.table_options.width_mode ?? (if grid { .Full } else { .Content }),
         column_fitter: m.options.table_options.column_fitter, wrap_mode: m.options.table_options.wrap_mode,
@@ -384,12 +557,12 @@ priv fn Markdown.fill_table(m: Markdown, mut ui: opentui.Ui, index: u64) {
         border: borders, outer_border: m.options.table_options.outer_border, show_borders: borders,
         border_style: m.options.table_options.border_style,
         border_color: first_color([m.options.table_options.border_color.clone(), m.options.syntax_style.fg_of("conceal"), "#888888"]),
-        fg: m.options.fg.clone(),
+        fg: m.options.fg.clone(), selectable: m.options.table_options.selectable,
     })
 }
 
 /// Writes the markers and gaps of the lists from block `first` on: numbers align on their right.
-priv fn Markdown.fill_lists(m: Markdown, mut ui: opentui.Ui, first: u64) {
+fn Markdown.fill_lists(m: Markdown, mut ui: opentui.Ui, first: u64) {
     let n = m.doc.blocks.len()
     // Each list's items so far, and how many there are.
     let counts: Vec<u64> = Vec.filled(n, 0)
@@ -400,8 +573,9 @@ priv fn Markdown.fill_lists(m: Markdown, mut ui: opentui.Ui, first: u64) {
     let list_style = m.options.syntax_style.get("markup.list")
     for i in first..n {
         let kind = m.doc.blocks[i].kind
+        if (kind == BlockKind.List || kind == BlockKind.Item) && (m.shown[i].hidden || !m.shown[i].shows) { continue }
         if kind == BlockKind.List {
-            set_gap(mut ui, m.shown[i].node, m.doc.blocks[i].tight)
+            set_gap(mut ui, m.shown[i].body, m.doc.blocks[i].tight)
             continue
         }
         if kind != BlockKind.Item { continue }
@@ -422,7 +596,7 @@ priv fn Markdown.fill_lists(m: Markdown, mut ui: opentui.Ui, first: u64) {
         }
         label.push(" ")
         let base = m.base_style(list)
-        let own = if list_style is .Some(s) { s.clone() } else { ScopeStyle {} }
+        let own = if list_style is .Some(s) { s.clone() } else { opentui.ScopeStyle {} }
         ui.set_spans(m.shown[i].marker, [opentui.Span {
             text: move label, fg: first_color([own.fg, base.fg]), bg: first_color([own.bg, base.bg]),
             attrs: if list_style is .Some(s) { s.attributes } else { base.attributes },

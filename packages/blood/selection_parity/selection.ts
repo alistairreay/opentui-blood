@@ -1,12 +1,12 @@
 // Builds random screens of text with the original OpenTUI, drags, clicks and types over them, and writes the script and
-// what came of it. `main.blood` replays the script. Usage: bun selection.ts <folder> <seed> [scenes]  (see README.md)
+// what came of it. `main.blood` replays the script. Usage: bun selection.ts <folder> <seed> [scenes] [tables]  (see README.md)
 import { writeFileSync } from "node:fs"
 import {
-  ASCIIFontRenderable, BoxRenderable, CodeRenderable, ScrollBoxRenderable, SyntaxStyle, TextRenderable, TextareaRenderable,
+  ASCIIFontRenderable, BoxRenderable, CodeRenderable, ScrollBoxRenderable, SyntaxStyle, TextRenderable, TextTableRenderable, TextareaRenderable,
 } from "@opentui/core"
 import { ManualClock, createTestRenderer } from "@opentui/core/testing"
 
-const [folder, seedText, scenesText = "150"] = process.argv.slice(2)
+const [folder, seedText, scenesText = "150", tables] = process.argv.slice(2)
 let state = Number(seedText) * 2654435761 + 1
 const random = () => {
   state = (state + 0x6d2b79f5) | 0
@@ -57,7 +57,7 @@ for (let n = 0; n < Number(scenesText); n++) {
   const count = 2 + below(6)
   for (let i = 0; i < count; i++) {
     const parent = pick(parents)
-    const kind = below(12)
+    const kind = below(tables ? 18 : 12)
     if (kind < 2) {
       const dir = pick(["row", "column"] as const)
       const border = chance(0.4)
@@ -73,6 +73,17 @@ for (let n = 0; n < Number(scenesText); n++) {
       add(parent, new TextRenderable(renderer, {
         content, wrapMode, textAlign, truncate, selectable, flexShrink: 0,
         selectionBg: or(selectionBg), selectionFg: or(selectionFg), fg: or(fg), bg: or(bg),
+      }))
+    } else if (kind > 11) {
+      const [wrapMode, widthMode, align] = [pick(["word", "word", "char", "none"] as const), pick(["content", "full"] as const), pick(["left", "center", "right"] as const)]
+      const [pad, border, selectable, selectionBg, selectionFg] = [below(2), chance(0.8), chance(0.9), pick(COLORS), pick(COLORS)]
+      const columns = 1 + below(3)
+      const cells = Array.from({ length: 1 + below(3) }, () => Array.from({ length: columns }, () => words(1 + below(4), chance(0.3))))
+      line("table", parent, wrapMode, widthMode, align, pad, border ? 1 : 0, selectable ? 1 : 0, selectionBg, selectionFg, ...cells.map((row) => row.map(escape).join("\x1f")))
+      add(parent, new TextTableRenderable(renderer, {
+        content: cells.map((row) => row.map((text) => [{ __isChunk: true as const, text }])),
+        wrapMode, columnWidthMode: widthMode, columnAlignments: Array.from({ length: columns }, () => align), cellPadding: pad, border, selectable,
+        selectionBg: or(selectionBg), selectionFg: or(selectionFg), flexShrink: 0,
       }))
     } else if (kind === 8) {
       const [content, wrapMode] = [words(2 + below(8), true), pick(["none", "word"] as const)]

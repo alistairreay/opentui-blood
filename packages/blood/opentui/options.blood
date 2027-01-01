@@ -323,10 +323,39 @@ pub struct CodeOptions {
     pub line_numbers: bool = false
     /// The colour of text that is no particular token.
     pub fg: str = ""
+    /// Behind the text alone, as the original's `bg`.
+    pub bg: str = ""
+    /// Behind the whole box.
     pub background_color: str = ""
-    /// How tokens look. Those left out look like plain text; empty takes OpenTUI's dark theme.
+    /// How tokens look. Those left out look like plain text; empty takes `syntax_style`, or OpenTUI's dark
+    /// theme. It is for Blood's lexer alone.
     pub theme: Vec<ToneStyle> = []
     pub selectable: bool = true
     pub selection_bg: str = ""
     pub selection_fg: str = ""
+    /// How scopes such as `"keyword"` look; without one, as in `SyntaxStyle.dark`.
+    pub syntax_style: Option<SyntaxStyle> = Option<SyntaxStyle>.None
+    pub attributes: u16 = 0
+    /// Hides what a highlighter's `conceal` marks, such as Markdown's markers.
+    pub conceal: bool = true
+    /// Whether the text shows while its highlights are on their way. Off, nothing does until they come.
+    pub draw_unstyled_text: bool = true
+    /// More text is to come: what shows stays until the next highlights, and added text joins it.
+    pub streaming: bool = false
+    /// Shows while highlights are on their way, in place of the plain text.
+    pub initial_styled_text: Vec<Span> = []
+    /// The scope under all others, for text in no scope too.
+    pub base_highlight: str = ""
+    /// Changes the highlights before they are used.
+    pub on_highlight: Option<fn(move Vec<CodeHighlight>, CodeContext, u64) -> Vec<CodeHighlight>> = .None
+    /// Changes the styled pieces before they show, as `link_chunks` does.
+    pub on_chunks: Option<fn(move Vec<TextChunk>, CodeContext, u64) -> Vec<TextChunk>> = .None
+    /// The number both get last.
+    pub hook_context: u64 = 0
+    /// Which highlighter it asks, by the number given to `Ui.connect_highlighter`.
+    pub highlighter: u32 = 0
+    pub text_align: TextAlign = TextAlign.Left
+    /// A character that marks where tabs begin.
+    pub tab_indicator: str = ""
+    pub tab_indicator_color: str = ""
 }

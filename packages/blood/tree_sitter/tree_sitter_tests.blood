@@ -1,0 +1,217 @@
+/// These build the grammar in `fixtures/demo` with `cc`, and read with the system's Tree-sitter library.
+namespace opentui.tree_sitter
+
+priv const DEMO: str = "# Hi MAX\nlet a = f(1, \"\u{e9}\") // no\n```demo\nlet q = 2\n```\n"
+
+priv fn run(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args
+    try {
+        let out = std.sys.run_bytes(command, 65_536)?
+        if !(out.status is .Code(0)) { let _ = dbg(std.text.from_utf8_lossy(out.stderr)) }
+        out.status is .Code(0)
+    } catch { _ => false }
+}
+
+/// A data folder with the grammar as the file types `demo` and `words`.
+priv fn data_folder() -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = "/tmp/opentui-tree-sitter-${std.perf.now_ns()}"
+    assert run("tree_sitter/build_grammar.sh", ["-d", dir.clone(), "tree_sitter/fixtures/demo"])
+    dir
+}
+
+priv fn remove(dir: str) needs { std.sys.Process } { let _ = run("rm", ["-r", dir.clone()]) }
+
+priv fn demo_parser(dir: str) -> FiletypeParser {
+    FiletypeParser {
+        filetype: "demo", aliases: ["dm", "demo"], library: library_path(dir, "demo"), highlights: [query_path(dir, "demo", "highlights")],
+        injections: [query_path(dir, "demo", "injections")],
+        injection_mapping: .{ node_types: [("inline", "words")], info_strings: [("d", "demo")] },
+    }
+}
+
+priv fn words_parser(dir: str) -> FiletypeParser {
+    FiletypeParser { filetype: "words", library: library_path(dir, "demo"), symbol: "tree_sitter_demo", highlights_text: "(identifier) @markup.strong" }
+}
+
+priv fn client(dir: str) -> TreeSitterClient needs { TreeSitterSys } {
+    let c = TreeSitterClient.new()
+    assert c.runtime_error() == ""
+    c.add_filetype_parser(demo_parser(dir))
+    c.add_filetype_parser(words_parser(dir))
+    c
+}
+
+priv fn listed(content: str, highlights: [opentui.CodeHighlight]) -> str {
+    let out = ""
+    for i in 0..highlights.len() {
+        let h = highlights[i].clone()
+        out.push("${h.group}=${content[h.start..std.num.min(h.end, content.len())].clone().replace("\n", "/")}")
+        if h.meta.is_injection { out.push("<${h.meta.injection_lang}") }
+        if h.meta.contains_injection { out.push(">") }
+        if h.meta.conceal is .Some(text) { out.push("~$text") }
+        if h.meta.conceal_lines { out.push("!") }
+        out.push(" ")
+    }
+    out.trim().clone()
+}
+
+test "a text is highlighted with its queries, predicates and injections" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = data_folder()
+        let c = client(dir)
+        let got = c.highlight_once(DEMO, "dm")
+        assert got.has_parser && got.warning == "" && got.error == ""
+        assert listed(DEMO, got.highlights) == "markup.heading=# Hi MAX> conceal=#~ markup.strong=Hi<words markup.strong=MAX<words keyword=let variable=a operator== variable=f function=f number=1 operator=, string=\"\u{e9}\" comment=// no markup.raw.block=```demo/let q = 2/```> conceal=```~! conceal=demo~! variable=demo keyword=let<demo variable=q<demo operator==<demo number=2<demo conceal=```~!"
+        let tests = "MAX self _x _X"
+        assert listed(tests, c.highlight_once(tests, "demo").highlights) == "variable=MAX constant=MAX variable=self variable.builtin=self variable=_x variable.odd=_x variable=_X"
+        assert !c.highlight_once("x", "nope").has_parser
+        assert c.take_events().len() == 0
+        c.close()
+        assert !c.highlight_once("x", "demo").has_parser
+        remove(dir)
+    }
+}
+
+test "a grammar of the user's own is found in the data folder" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = data_folder()
+        let c = TreeSitterClient.new(.{ data_path: dir.clone() })
+        assert c.filetypes().contains("typescript") && c.canonical_filetype("javascriptreact") == "javascript"
+        assert c.preload_parser("demo") && !c.preload_parser("typescript")
+        // Missing default grammars are no news.
+        assert c.take_events().len() == 0
+        c.set_data_path("/nowhere")
+        c.clear_cache()
+        assert !c.preload_parser("demo")
+        c.set_data_path(dir)
+        assert c.preload_parser("demo")
+        c.close()
+        remove(dir)
+    }
+}
+
+test "what is wrong with a grammar is said" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = data_folder()
+        let c = client(dir)
+        c.add_filetype_parser(FiletypeParser { highlights_text: "(nothing) @x", highlights: [], ..demo_parser(dir) })
+        assert !c.preload_parser("demo")
+        c.add_filetype_parser(FiletypeParser { highlights_text: "((identifier) @x (#match? @x \"(\"))", highlights: [], ..demo_parser(dir) })
+        assert !c.preload_parser("demo")
+        c.add_filetype_parser(FiletypeParser { library: "$dir/none.so", ..demo_parser(dir) })
+        assert !c.preload_parser("demo") && !c.preload_parser("demo")
+        c.add_filetype_parser(FiletypeParser { symbol: "tree_sitter_other", ..demo_parser(dir) })
+        assert !c.preload_parser("demo")
+        let said = ""
+        for e in c.take_events() {
+            match e {
+                .Error { text, .. } => said.push("$text\n"),
+                .Warning { text, .. } => said.push("$text\n"),
+                _ => {},
+            }
+        }
+        assert said.contains("no such node at byte 1: nothing) @x") && said.contains("the pattern \"(\" cannot be read")
+        assert said.contains("none.so does not exist") && said.contains("no grammar function for demo")
+        c.add_filetype_parser(demo_parser(dir))
+        assert c.preload_parser("demo")
+        c.close()
+        let none = TreeSitterClient.new(.{ runtime: "$dir/none.so" })
+        assert !none.has_runtime() && none.runtime_error().len() > 0
+        remove(dir)
+    }
+}
+
+priv fn lines_of(events: [ClientEvent]) -> str {
+    let out = ""
+    for e in events {
+        match e {
+            .Highlights { buffer, version, lines } => {
+                out.push("$buffer@$version:")
+                for l in lines {
+                    out.push(" ${l.line}")
+                    for h in l.highlights { out.push(" ${h.group}[${h.start_col}..${h.end_col}]") }
+                    for h in l.dropped_highlights { out.push(" -${h.group}") }
+                }
+                out.push("\n")
+            },
+            .BufferInitialized { buffer, has_parser } => out.push("$buffer init $has_parser\n"),
+            .BufferDisposed { buffer } => out.push("$buffer gone\n"),
+            .Warning { text, .. } => out.push("warning $text\n"),
+            .Error { text, .. } => out.push("error $text\n"),
+        }
+    }
+    out
+}
+
+test "a buffer tells the highlights of each line as it changes" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = data_folder()
+        let c = client(dir)
+        let before = "let MAX\n{ if b\n }\n"
+        assert c.create_buffer(3, before, "demo")
+        assert lines_of(c.take_events()) == "3 init true\n3@1: 0 keyword[0..3] constant[4..7] -variable 1 keyword[2..4] variable[5..6]\n"
+        let after = "let MAX\n{ if 42\n }\n"
+        let edit = Edit.between(before, after)
+        assert edit.start_index == 13 && edit.old_end_index == 14 && edit.new_end_index == 15 && edit.new_end_position == Point { row: 1, column: 7 }
+        c.update_buffer(3, [edit], after, 2)
+        let told = lines_of(c.take_events())
+        assert told.starts_with("3@2:") && told.contains("number[5..7]")
+        let stats = c.performance()
+        assert stats.parse_times.len() == 1 && stats.query_times.len() == 1 && stats.average_parse_time == stats.parse_times[0]
+        c.reset_buffer(3, 3, "fn")
+        assert lines_of(c.take_events()) == "3@3: 0 keyword[0..2]\n"
+        assert c.buffers().len() == 1 && c.buffers()[0].content == "fn" && c.buffer(3) is .Some(_)
+        assert !c.create_buffer(3, "", "demo") && !c.create_buffer(4, "x", "nope")
+        assert c.remove_buffer(3) && !c.remove_buffer(3)
+        assert lines_of(c.take_events()) == "error Buffer with id 3 already exists\n4 init false\nwarning No parser available for filetype nope\n3 gone\n"
+        c.close()
+        remove(dir)
+    }
+}
+
+test "edits are found between two texts" {
+    let e = Edit.between("a\u{e9}b", "a\u{e8}b")
+    assert e.start_index == 1 && e.old_end_index == 3 && e.new_end_index == 3
+    let same = Edit.between("abab", "ab")
+    assert same.start_index == 2 && same.old_end_index == 4 && same.new_end_index == 2
+}
+
+test "Lua and JavaScript patterns become Blood's" {
+    assert translate_lua_match("((a) @x (#not-lua-match? @x \"^%u+$\")) (#any-not-lua-match? @y \"x\")").contains("lua-match? @x")
+    assert translate_lua_match("(#lua-match? @x \"^[%d_]+.*$\")") == "(#match? @x \"^[0-9_]+[^]*$\")"
+    assert translate_lua_match("(#not-any-lua-match? @x.y \"a\")") == "(#any-not-match? @x.y \"a\")"
+    assert js_pattern("^[^]\\d[\\w-][a[b]\\/$") == "^[\\s\\S][0-9][A-Za-z0-9_-][a\\[b]/$"
+}
+
+test "code on screen gets its colours, and grows while it streams" {
+    provide { std.sys.Host, std.Unsafe, Live } {
+        let dir = data_folder()
+        let c = client(dir)
+        let ui = opentui.Ui.new(20, 8)
+        c.connect(mut ui)
+        let style = opentui.SyntaxStyle.from_styles([("keyword", opentui.ScopeStyle { fg: "#ff0000" }), ("number", opentui.ScopeStyle { fg: "#0000ff" })])
+        let id = ui.code(ui.root(), .{ content: "le", filetype: "demo", streaming: true, syntax_style: .Some(style) })
+        c.sync(mut ui)
+        ui.set_text(id, "let x =\n")
+        c.sync(mut ui)
+        ui.set_text(id, "let x =\n12")
+        c.sync(mut ui)
+        ui.render()
+        assert ui.buffer.get(1, 0).fg == opentui.rgb(255, 0, 0) && ui.buffer.get(1, 1).fg == opentui.rgb(0, 0, 255)
+        ui.set_text(id, DEMO)
+        c.sync(mut ui)
+        // The markers, and the lines that held nothing else, are hidden.
+        let frame = ui.capture_char_frame()
+        assert frame.starts_with("Hi MAX") && frame.contains("\nlet q = 2") && !frame.contains("```")
+        let other = ui.code(ui.root(), .{ content: "pub fn", filetype: "blood" })
+        c.sync(mut ui)
+        assert !ui.is_highlighting(other)
+        ui.remove(id)
+        ui.set_text(other, "pub")
+        c.sync(mut ui)
+        assert c.growing.len() == 0
+        c.close()
+        remove(dir)
+    }
+}

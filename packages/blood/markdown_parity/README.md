@@ -15,6 +15,9 @@ bun $P/tables.ts /tmp/md 1 600                              # a seed and how man
 bun $P/docs.ts /tmp/md $R/markdown.conformance.json         # or random ones: add a seed and a count
 /tmp/mp docs docs-script.json | diff docs-original.txt -
 
+bun $P/ops.ts /tmp/md 1 60                                  # a seed and how many sessions
+/tmp/mp ops ops-script.json | diff ops-original.txt -
+
 /tmp/mp corpus $R/markdown.conformance.json                 # the file's own expected frames
 /tmp/mp tasks $R/markdown-task-markers.conformance.json
 ```
@@ -25,6 +28,10 @@ bun $P/docs.ts /tmp/md $R/markdown.conformance.json         # or random ones: ad
 - The conformance file's documents, whole and streamed: 19,620 frames, 48 different. All 48 are in the middle of a
   stream (link definitions in quotes, spacing of lists); every finished document is identical.
 - 300 random documents (seed 21): 4,326 frames, 29 different, in blank lines only (see `../markdown/README.md`).
+- Sessions of `ops.ts` (inline hooks, filters, click targets, block renderers, options changed along the way), seeds 21 to
+  23 with 100 each: 12,216 steps, 193 different, in 20 of the 300 sessions. Most come from a last line that is not decided
+  yet, from streaming switched on again, or from renderers the original did not ask again or whose old nodes it kept. The
+  original also stops with an error in about one session of 100; those end there.
 - The expected frames: 159 frames, 59 styled frames and 8 task frames, 0 wrong. Frames that the file marks as failing
   in the original's own text renderable are left out.
 

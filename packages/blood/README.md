@@ -35,6 +35,7 @@ blood run showcase.main   # ASCII font, tabs, highlighted code, scrolling log, s
 blood run reader.main     # a Markdown document that streams in
 blood run shell.main      # two shells side by side, in embedded terminals
 blood run review.main     # a text field with line numbers, and a diff that follows it
+blood run viewer.main -- file.ts   # a file in the colours of its Tree-sitter grammar, where there is one
 blood run selecting.main  # select and copy text, with a console overlay
 blood run footer.main     # a prompt at the bottom, with its answers in the terminal's scrollback
 blood run footer_pictures.main -- picture.png  # a live picture in such a footer, and pictures in the scrollback
@@ -55,7 +56,7 @@ blood run jukebox.main -- song.mp3
 blood run radio.main -- http://station/stream cover.jpg   # internet radio with titles
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood run ssh_lobby.main  # middleware, several questions at login, several shells over one connection
-blood test                # every package; needs a C compiler, libssh-dev and ffmpeg
+blood test                # every package; needs a C compiler, libssh-dev, libtree-sitter-dev and ffmpeg
 ```
 
 ## Start your own app
@@ -91,7 +92,11 @@ Package {
   `Ui.subscribe_osc` see the terminal's input before it is decoded.
 - Text selection with the mouse or Shift and the arrows, across renderables: `Event.Selection`, `Ui.selected_text`,
   `Ui.set_selection_colors`, and `Ui.copy_to_clipboard` (OSC 52).
-- `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
+- [`tree_sitter/`](tree_sitter/README.md): highlighting with Tree-sitter grammars that the app finds while it runs. Code,
+  Markdown and diffs use it once it is connected, and Blood's `syntax` lexer until then. `SyntaxStyle` holds the colours;
+  `tree_sitter_to_styled_text`, `hast_to_styled_text` and `detect_links` make spans.
+- [`markdown/`](markdown/README.md): a Markdown renderable, whole or streaming, with highlighted code, tables and links,
+  inline hooks with click targets, and block renderers of your own.
 - `Ui.line_numbers`: a gutter of numbers and signs, with a colour behind any line, beside code, text or a textarea.
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
 - `clipboard/`: this machine's clipboard too, text and pictures, over X11, Wayland and Windows. `console/`: the log overlay,
@@ -134,16 +139,15 @@ Package {
   others through Blood's `terminal` package.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; [`bench/`](bench/README.md) times both.
   `core_parity/` compares wrapping and layout over random cases, and runs Yoga's own layout tests.
-  `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer, extmarks and drawing.
+  `markdown_parity/` does the same for tables and Markdown, `syntax_parity/` for highlighting, `renderer_parity/` for the
+  split footer, extmarks and drawing.
 
 ## Not ported
 
 - React and Solid themselves (`view/` is the Blood way to describe a view).
 - three.js itself: `three/` draws on the CPU and leaves out environment maps, morph targets and a few other parts
   ([its README](three/README.md) lists them).
-- Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
-- Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
-- Scroll acceleration and `detectLinks`.
+- The original's built-in grammars: `tree_sitter/` opens grammars you build, and downloads none.
 
 Where `run` differs from `createCliRenderer` on purpose: the Kitty keyboard is asked for everything unless
 `kitty_keyboard` says otherwise, `resize_debounce_ms` is 0 and not 100, and errors in hooks reach `Event.HandlerError` or

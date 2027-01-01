@@ -1,0 +1,160 @@
+namespace markdown_parity
+
+@derive(std.Json)
+struct Op { op: str, text: str }
+
+@derive(std.Json)
+struct OpsCase { width: u64, renderer: u64, hook: bool, filter: u64, conceal: bool, style: u64, ops: Vec<Op> }
+
+@derive(std.Json)
+struct OpsScript { styles: Vec<Vec<ScopeScript>>, cases: Vec<OpsCase> }
+
+/// UTF-16 units, as JavaScript counts a string's length.
+fn units(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+fn titled(move spans: Vec<markdown.InlineSpan>, context: markdown.InlineContext, title: u64) -> Vec<markdown.InlineSpan> {
+    let out: Vec<markdown.InlineSpan> = []
+    let fg = context.syntax_style.fg_of("markup.link.url")
+    for s in spans {
+        if s.math is .Some(tex) {
+            let shown = s.clone()
+            shown.text = "<$tex>"
+            out.push(move shown)
+            continue
+        }
+        let whole = s.text == "ses_a" || s.text == "ses_b"
+        if s.url.len() > 0 || (s.code && !whole) {
+            out.push(s.clone())
+            continue
+        }
+        let from: u64 = 0
+        let at: u64 = 0
+        loop {
+            let id = at + 5 <= s.text.len() && s.text.byte(at) == 's' && (s.text[at..].starts_with("ses_a") || s.text[at..].starts_with("ses_b"))
+            if (id || at >= s.text.len()) && at > from {
+                let plain = s.clone()
+                plain.text = s.text[from..at].clone()
+                out.push(move plain)
+            }
+            if at >= s.text.len() { break }
+            if !id {
+                at += 1
+                continue
+            }
+            let found = s.clone()
+            found.target = s.text[at..at + 5].clone()
+            found.text = if context.conceal {
+                "@$title${found.target[4..]}${if context.table_cell { "漢" } else { "" }}"
+            } else {
+                "${found.target}${units(context.source) % 10}"
+            }
+            if fg.len() > 0 { found.fg = fg.clone() }
+            out.push(move found)
+            at += 5
+            from = at
+        }
+    }
+    out
+}
+
+fn note(mut ui: opentui.Ui, r: markdown.BlockRender, content: str) -> Option<opentui.NodeId> {
+    .Some(ui.text(r.parent, .{ content: content.clone(), layout: .{ flex_shrink: 0.0 } }))
+}
+
+fn render_ops(mut ui: opentui.Ui, mut r: markdown.BlockRender, kind: u64) -> Option<opentui.NodeId> {
+    let b = r.block.clone()
+    if kind == 1 {
+        let box = ui.box(r.parent, .{ background_color: if b.kind == markdown.BlockKind.Code { "#202020" } else { "" }, layout: .{ padding_left: 1, flex_shrink: 0.0 } })
+        let _ = r.default_render(mut ui, box)
+        return .Some(box)
+    }
+    if kind == 2 && b.kind == markdown.BlockKind.Code { return note(mut ui, r, "${b.lang}:${b.closed}:${b.text}") }
+    if kind != 3 { return .None }
+    match b.kind {
+        .List => {
+            let marks: Vec<str> = []
+            for c in r.children { if c.parent == .Some(r.index) { marks.push(if c.task { "${c.checked}" } else { "-" }) } }
+            note(mut ui, r, "list ${b.ordered} ${marks.len()} ${std.text.join(marks, ",")}")
+        },
+        .Table => {
+            let rows: Vec<str> = []
+            for row in b.rows { rows.push(std.text.join(row, "/")) }
+            note(mut ui, r, std.text.join(rows, "\n"))
+        },
+        .Heading => note(mut ui, r, "h${b.number} ${b.text}"),
+        _ => .None,
+    }
+}
+
+fn render_foo(mut ui: opentui.Ui, mut r: markdown.BlockRender, _kind: u64) -> Option<opentui.NodeId> { note(mut ui, r, "foo ${units(r.block.source)}") }
+
+fn filter_of(k: u64) -> Option<Vec<str>> { match k { 1 => .Some(["ses_a"]), 2 => .Some([]), _ => .None } }
+
+fn act(mut doc: markdown.Markdown, mut ui: opentui.Ui, op: str, text: str, hook: bool, title: u64, styles: [opentui.SyntaxStyle]) {
+    let on = text == "1"
+    let k = ((std.num.parse_i64(text)) ?? 0).to_u64()
+    match op {
+        "append" => doc.append(mut ui, text),
+        "set" => doc.set_content(mut ui, text),
+        "streaming" => doc.set_streaming(mut ui, on),
+        "rename" => {
+            doc.set_hook_context(title)
+            doc.rerun_inline_hook(mut ui) { source => source.contains(text) }
+        },
+        "conceal" => doc.set_conceal(mut ui, on),
+        "filter" => doc.set_inline_hook(mut ui, if hook { .Some(titled) } else { .None }, filter_of(k), title),
+        "style" => doc.set_syntax_style(mut ui, styles[k]),
+        _ => {
+            doc.set_render_block(mut ui, .Some(render_ops), k)
+            doc.set_code_renderers(mut ui, [markdown.CodeRenderer { lang: if k == 4 { "foo" } else { "none" }, render: render_foo }])
+        },
+    }
+}
+
+fn targets_of(doc: markdown.Markdown, mut ui: opentui.Ui) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 0..ui.height().to_i32() {
+        for x in 0..ui.width().to_i32() {
+            let found = doc.target_at(mut ui, x, y)
+            if found is .Some(t) { out.push("$x,$y:$t") }
+        }
+    }
+    out
+}
+
+fn replay_ops(script: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let s = std.json.decode<OpsScript>(script)?
+    let styles: Vec<opentui.SyntaxStyle> = []
+    for scopes in s.styles {
+        let style = opentui.SyntaxStyle.new()
+        for scope in scopes { style.set(scope.name, .{ fg: scope.fg.clone(), attributes: scope.attributes.to_u16() }) }
+        styles.push(move style)
+    }
+    for n in 0..s.cases.len() {
+        let c = s.cases[n].clone()
+        let ui = opentui.Ui.new(c.width.to_u32(), 50)
+        let root = ui.root()
+        let doc = markdown.Markdown.new(mut ui, root, .{
+            syntax_style: styles[c.style].clone(), fg: "#eeeeee", conceal: c.conceal, streaming: true, math: true, hyperlinks: .Some(true),
+            table_options: .{ width_mode: .Some(opentui.ColumnWidthMode.Content) }, render_block: .Some(render_ops), render_context: c.renderer,
+            inline_hook: if c.hook { .Some(titled) } else { .None }, inline_hook_filter: filter_of(c.filter),
+        })
+        if c.renderer == 4 { doc.set_code_renderers(mut ui, [markdown.CodeRenderer { lang: "foo", render: render_foo }]) }
+        out.push_str("## $n start {\"renderer\":${c.renderer},\"hook\":${c.hook},\"filter\":${c.filter},\"conceal\":${c.conceal},\"style\":${c.style}}\n")
+        let title: u64 = 0
+        for i in 0..c.ops.len() {
+            let text: str = c.ops[i].text.clone()
+            if c.ops[i].op == "rename" { title += 1 }
+            act(mut doc, mut ui, c.ops[i].op, text, c.hook, title, styles)
+            ui.render()
+            out.push_str("## $n.$i ${c.ops[i].op} ${std.json.encode(text)}\n")
+            dump(ui, mut out)
+            let targets = targets_of(doc, mut ui)
+            out.push_str("targets ${std.text.join(targets, " ")}\n")
+        }
+    }
+}
