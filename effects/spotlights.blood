@@ -1,16 +1,158 @@
-/// spotlights: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/spotlights.rs`)
+/// spotlights: three beams of light search the dark text, meet in the middle and widen until all
+/// of it is lit. (`effects/spotlights.rs`)
 namespace saver.effects
 
-pub const Spotlights.PORTED: bool = false
+const SPOTLIGHTS_COUNT: u64 = 3
 
-@derive(Copy)
+const SPOTLIGHTS_SEARCH_TICKS: i64 = 550
+
+/// The outer part of a beam that fades.
+const SPOTLIGHTS_FALLOFF: f64 = 0.3
+
+const SPOTLIGHTS_DARK: f64 = 0.2
+
+/// The path to the middle. The search paths are 0 to 10.
+const SPOTLIGHTS_CENTER: u32 = 1000
+
+pub const Spotlights.PORTED: bool = true
+
 pub struct Spotlights {
-    placeholder: Placeholder = .{}
+    /// The beams are invisible characters that follow paths.
+    beams: Vec<u64>
+    range: i64 = 1
+    search_left: i64 = SPOTLIGHTS_SEARCH_TICKS
+    complete: bool = false
+    /// By character id: the colours in full light and in the dark, and the last tick it was lit.
+    bright: Vec<u32>
+    dark: Vec<u32>
+    lit_at: Vec<u64>
+    tick: u64 = 0
+    /// The characters in the light now, and those of the tick before.
+    lit: Vec<u64>
+    was_lit: Vec<u64>
 }
 
-pub fn Spotlights.new() -> Spotlights { Spotlights {} }
+pub fn Spotlights.new() -> Spotlights {
+    Spotlights { beams: [], bright: [], dark: [], lit_at: [], lit: [], was_lit: [] }
+}
 
-pub fn Spotlights.build(mut x: Spotlights, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// A random cell at least `distance` from `origin`.
+priv fn spotlights_far_coord(mut ctx: saver.engine.Ctx, origin: saver.engine.Coord, distance: i64) -> saver.engine.Coord {
+    loop {
+        let coord = ctx.canvas.random_coord(mut ctx.rng)
+        if saver.engine.line_length(origin, coord, false) >= distance.to_f64() { return coord }
+    }
+}
 
-pub fn Spotlights.next_frame(mut x: Spotlights, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Makes one beam: it enters from outside and follows eleven curves, over and over.
+priv fn spotlights_make_beam(mut ctx: saver.engine.Ctx) -> u64 {
+    let spawn = ctx.canvas.random_coord_outside(mut ctx.rng)
+    let id = ctx.add_character('O', spawn)
+    let distance = saver.engine.floor_div(ctx.canvas.right, 4)
+    let targets: Vec<saver.engine.Coord> = [ctx.canvas.random_coord(mut ctx.rng)]
+    for i in 0..10 { targets.push(spotlights_far_coord(mut ctx, targets[i], distance)) }
+    let paths: Vec<u32> = []
+    for target in targets {
+        let speed = ctx.rng.uniform(0.35, 0.75)
+        let path = ctx.chars[id].new_path(speed: speed, ease: .Some(.InOutQuad))
+        let control = ctx.canvas.random_coord_outside(mut ctx.rng)
+        ctx.chars[id].path_curve_to(path, target, control)
+        paths.push(path)
+    }
+    ctx.chars[id].chain_paths(paths, true)
+    ctx.chars[id].new_path(id: SPOTLIGHTS_CENTER, speed: 0.5, ease: .Some(.InOutSine))
+    ctx.chars[id].path_to(SPOTLIGHTS_CENTER, ctx.canvas.center)
+    id
+}
+
+pub fn Spotlights.build(mut s: Spotlights, mut ctx: saver.engine.Ctx) {
+    for _ in 0..SPOTLIGHTS_COUNT { s.beams.push(spotlights_make_beam(mut ctx)) }
+    let finals = over_text(ctx, saver.engine.gradient([0x1AB48FF, 0x1E7B2B2, 0x1FFFEBD], [12]), .Vertical)
+    s.bright = Vec.filled(ctx.chars.len(), 0)
+    s.dark = Vec.filled(ctx.chars.len(), 0)
+    s.lit_at = Vec.filled(ctx.chars.len(), 0)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        let bright = finals.at(ctx.chars[id].home)
+        let dark = saver.engine.adjust_brightness(bright, SPOTLIGHTS_DARK)
+        s.bright[id] = bright
+        s.dark[id] = dark
+        ctx.set_visible(id, true)
+        ctx.chars[id].set_appearance(symbol, dark)
+    }
+    s.range = saver.engine.max_of(saver.engine.min_of(ctx.canvas.right, ctx.canvas.top) / 2, 1)
+    for id in s.beams {
+        ctx.activate_path(id, 0)
+        ctx.active.insert(id)
+    }
+}
+
+/// Collects the characters in the ellipse around `center` in `lit`, each once a tick. The same
+/// cells as `coords_in_circle`, without those off the canvas.
+priv fn Spotlights.collect(mut s: Spotlights, ctx: saver.engine.Ctx, center: saver.engine.Coord) {
+    let a_squared = saver.engine.pow2(s.range.to_f64())
+    let b_squared = saver.engine.pow2(s.range.to_f64() / 2.0)
+    let first = saver.engine.max_of(center.column - s.range, ctx.canvas.left)
+    let last = saver.engine.min_of(center.column + s.range, ctx.canvas.right)
+    for column in first..=last {
+        let x_component = saver.engine.pow2((column - center.column).to_f64()) / a_squared
+        let reach = (b_squared * (1.0 - x_component)).sqrt().to_i64()
+        let low = saver.engine.max_of(center.row - reach, ctx.canvas.bottom)
+        let high = saver.engine.min_of(center.row + reach, ctx.canvas.top)
+        for row in low..=high {
+            let .Some(id) = ctx.character_at(at(column, row)) else { continue }
+            if s.lit_at[id] == s.tick || ctx.chars[id].symbol == ' ' { continue }
+            s.lit_at[id] = s.tick
+            s.lit.push(id)
+        }
+    }
+}
+
+/// Lights what the beams cover and darkens what they have left.
+priv fn Spotlights.illuminate(mut s: Spotlights, mut ctx: saver.engine.Ctx) {
+    std.mem.swap(mut s.lit, mut s.was_lit)
+    s.lit.clear()
+    s.tick += 1
+    for i in 0..s.beams.len() { s.collect(ctx, ctx.chars[s.beams[i]].coord) }
+    for id in s.was_lit {
+        if s.lit_at[id] == s.tick { continue }
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].set_appearance(symbol, s.dark[id])
+    }
+    let range = s.range.to_f64()
+    for id in s.lit {
+        let distance = std.f64.INFINITY
+        for beam in s.beams {
+            distance = std.f64.min(distance, saver.engine.line_length(ctx.chars[beam].coord, ctx.chars[id].home, true))
+        }
+        let colour = s.bright[id]
+        if distance > range * (1.0 - SPOTLIGHTS_FALLOFF) {
+            let brightness = std.f64.max(1.0 - (distance - range * (1.0 - SPOTLIGHTS_FALLOFF)) / (range * SPOTLIGHTS_FALLOFF),
+                SPOTLIGHTS_DARK)
+            colour = saver.engine.adjust_brightness(colour, brightness)
+        }
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].set_appearance(symbol, colour)
+    }
+}
+
+pub fn Spotlights.next_frame(mut s: Spotlights, mut ctx: saver.engine.Ctx) -> bool {
+    if s.complete { return false }
+    s.illuminate(mut ctx)
+    if s.search_left > 0 {
+        s.search_left -= 1
+        if s.search_left == 0 {
+            for id in s.beams { ctx.activate_path(id, SPOTLIGHTS_CENTER) }
+        }
+    }
+    if s.beams.all({ id => ctx.chars[id].active_path == saver.engine.AUTO }) {
+        // All have arrived: one beam goes on, growing.
+        s.beams.truncate(1)
+        s.range += 1
+        let limit = (saver.engine.max_of(ctx.canvas.right, ctx.canvas.top).to_f64() / 1.5).floor()
+        if s.range.to_f64() > limit { s.complete = true }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

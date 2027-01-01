@@ -1,16 +1,83 @@
-/// overflow: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/overflow.rs`)
+/// overflow: shuffled copies of the text's rows scroll up and off the canvas, then the real rows
+/// follow in order. (`effects/overflow.rs`)
 namespace saver.effects
 
-pub const Overflow.PORTED: bool = false
+const OVERFLOW_STOPS: [u32; 3] = [0x1F2EBC0, 0x18DBFB3, 0x1F2EBC0]
 
-@derive(Copy)
+const OVERFLOW_SPEED: i64 = 3
+
+pub const Overflow.PORTED: bool = true
+
 pub struct Overflow {
-    placeholder: Placeholder = .{}
+    /// All rows in the order they enter at the bottom: copies first, then from `finals` on the
+    /// canvas's own rows.
+    rows: Vec<Vec<u64>>
+    finals: u64 = 0
+    /// Rows before `entered` have entered, and rows before `gone` have left at the top.
+    entered: u64 = 0
+    gone: u64 = 0
+    delay: i64 = 0
+    /// The copies' colours by canvas row.
+    colours: Vec<u32>
 }
 
-pub fn Overflow.new() -> Overflow { Overflow {} }
+pub fn Overflow.new() -> Overflow { Overflow { rows: [], colours: [] } }
 
-pub fn Overflow.build(mut x: Overflow, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Overflow.build(mut o: Overflow, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    let text_rows = ctx.get_characters_grouped(.RowTopToBottom)
+    for _ in 0..ctx.rng.randint(2, 4) {
+        ctx.rng.shuffle(mut text_rows)
+        for row in text_rows {
+            let copies: Vec<u64> = Vec.with_capacity(row.len())
+            for id in row { copies.push(ctx.add_character(ctx.chars[id].symbol, ctx.chars[id].home)) }
+            o.rows.push(copies)
+        }
+    }
+    o.finals = o.rows.len()
+    for row in ctx.get_characters_grouped(.RowTopToBottom, inner_fill: true, outer_fill: true) {
+        for id in row {
+            let symbol = ctx.chars[id].symbol
+            let mapped = finals.at(ctx.chars[id].home)
+            ctx.chars[id].set_appearance(symbol, if mapped == 0 { 0x1000000 } else { mapped })
+        }
+        o.rows.push(row.clone())
+    }
+    o.colours = saver.engine.gradient(OVERFLOW_STOPS, [saver.engine.max_of(ctx.canvas.top / 2, 1)])
+}
 
-pub fn Overflow.next_frame(mut x: Overflow, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Puts row `index` on canvas row `height`; a copy also takes that row's colour.
+priv fn Overflow.place(mut o: Overflow, mut ctx: saver.engine.Ctx, index: u64, height: i64) {
+    for id in o.rows[index] { ctx.chars[id].coord.row = height }
+    if index >= o.finals { return }
+    // The gradient starts at row 0, yet a row enters on row 1 in the first colour.
+    let last = o.colours.len().to_i64() - 1
+    let colour = o.colours[if height == 1 { 0 } else { saver.engine.min_of(height, last).to_u64() }]
+    for id in o.rows[index] {
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].set_appearance(symbol, colour)
+    }
+}
+
+pub fn Overflow.next_frame(mut o: Overflow, mut ctx: saver.engine.Ctx) -> bool {
+    if o.entered == o.rows.len() { return false }
+    if o.delay == 0 {
+        for _ in 0..ctx.rng.randint(1, OVERFLOW_SPEED) {
+            if o.entered == o.rows.len() { break }
+            for id in o.rows[o.entered] { ctx.set_visible(id, true) }
+            o.entered += 1
+        }
+        // The newest row is on canvas row 1, the one before it on row 2, and so on.
+        for index in o.gone..o.entered { o.place(mut ctx, index, (o.entered - index).to_i64()) }
+        while (o.entered - o.gone).to_i64() > ctx.canvas.top {
+            for id in o.rows[o.gone] { ctx.set_visible(id, false) }
+            o.gone += 1
+        }
+        o.delay = ctx.rng.randint(0, 3)
+    } else {
+        o.delay -= 1
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

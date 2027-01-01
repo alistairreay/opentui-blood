@@ -1,16 +1,98 @@
-/// decrypt: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/decrypt.rs`)
+/// decrypt: types the text as green cipher, flickers through random symbols, then settles on the
+/// real ones. (`effects/decrypt.rs`)
 namespace saver.effects
 
-pub const Decrypt.PORTED: bool = false
+const DECRYPT_COLOURS: [u32; 3] = [0x1008000, 0x100CB00, 0x100FF00]
 
-@derive(Copy)
+const DECRYPT_BLOCKS: [u32; 4] = ['▉', '▓', '▒', '░']
+
+const DECRYPT_TYPING_SPEED: u64 = 2
+
+const DECRYPT_TYPING: u32 = 1000
+
+const DECRYPT_FAST: u32 = 1001
+
+const DECRYPT_SLOW: u32 = 1002
+
+const DECRYPT_DISCOVERED: u32 = 1003
+
+pub const Decrypt.PORTED: bool = true
+
 pub struct Decrypt {
-    placeholder: Placeholder = .{}
+    /// The text in reading order, and how much of it is typed.
+    order: Vec<u64>
+    typed: u64 = 0
+    typing: bool = true
 }
 
-pub fn Decrypt.new() -> Decrypt { Decrypt {} }
+pub fn Decrypt.new() -> Decrypt { Decrypt { order: [] } }
 
-pub fn Decrypt.build(mut x: Decrypt, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// The cipher's symbols: ASCII, blocks, box drawing, and Latin letters with accents.
+priv fn decrypt_symbols() -> Vec<u32> {
+    let symbols: Vec<u32> = []
+    for n in 33u32..127 { symbols.push(n) }
+    for n in 9608u32..9632 { symbols.push(n) }
+    for n in 9472u32..9599 { symbols.push(n) }
+    for n in 174u32..452 { symbols.push(n) }
+    symbols
+}
 
-pub fn Decrypt.next_frame(mut x: Decrypt, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Decrypt.build(mut d: Decrypt, mut ctx: saver.engine.Ctx) {
+    let symbols = decrypt_symbols()
+    d.order = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in d.order {
+        ctx.chars[id].new_scene(id: DECRYPT_TYPING)
+        for block in DECRYPT_BLOCKS {
+            let colour = ctx.rng.choice(DECRYPT_COLOURS)
+            ctx.chars[id].add_frame(DECRYPT_TYPING, block, 2, colour)
+        }
+        let symbol = ctx.rng.choice(symbols)
+        let colour = ctx.rng.choice(DECRYPT_COLOURS)
+        ctx.chars[id].add_frame(DECRYPT_TYPING, symbol, 1, colour)
+    }
+    // The original's final gradient has one stop, so every character ends in the same colour.
+    let discovered = saver.engine.gradient([0x1FFFFFF, 0x1EDA000], [10])
+    for id in d.order {
+        ctx.chars[id].new_scene(id: DECRYPT_FAST)
+        let colour = ctx.rng.choice(DECRYPT_COLOURS)
+        for _ in 0..80 {
+            let symbol = ctx.rng.choice(symbols)
+            ctx.chars[id].add_frame(DECRYPT_FAST, symbol, 2, colour)
+        }
+        ctx.chars[id].new_scene(id: DECRYPT_SLOW)
+        for _ in 0..ctx.rng.randint(1, 15) {
+            let symbol = ctx.rng.choice(symbols)
+            // Some symbols stay much longer, which keeps the text from changing in waves.
+            let duration = if ctx.rng.randint(0, 100) <= 30 { ctx.rng.randrange(35, 60) } else { ctx.rng.randrange(3, 6) }
+            ctx.chars[id].add_frame(DECRYPT_SLOW, symbol, duration, colour)
+        }
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].new_scene(id: DECRYPT_DISCOVERED)
+        ctx.chars[id].apply_gradient(DECRYPT_DISCOVERED, [symbol], 5, discovered)
+        ctx.chars[id].on(.SceneComplete, DECRYPT_FAST, .ActivateScene(DECRYPT_SLOW))
+        ctx.chars[id].on(.SceneComplete, DECRYPT_SLOW, .ActivateScene(DECRYPT_DISCOVERED))
+    }
+}
+
+pub fn Decrypt.next_frame(mut d: Decrypt, mut ctx: saver.engine.Ctx) -> bool {
+    let pending = d.typed < d.order.len()
+    if d.typing && !pending && ctx.active.is_empty() {
+        d.typing = false
+        for id in d.order { ctx.activate_scene(id, DECRYPT_FAST) }
+        ctx.active.extend(d.order)
+    }
+    if !d.typing && ctx.active.is_empty() { return false }
+    if pending && ctx.rng.randint(0, 100) <= 75 {
+        for _ in 0..DECRYPT_TYPING_SPEED {
+            if d.typed == d.order.len() { break }
+            let id = d.order[d.typed]
+            d.typed += 1
+            ctx.set_visible(id, true)
+            ctx.activate_scene(id, DECRYPT_TYPING)
+            ctx.active.insert(id)
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}
