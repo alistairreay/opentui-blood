@@ -199,6 +199,11 @@ pub fn Images.set_crop(mut images: Images, node: opentui.NodeId, crop: Option<Re
     true
 }
 
+pub fn Images.crop_of(images: Images, node: opentui.NodeId) -> Option<Region> {
+    let i = images.find(node)?
+    images.slots[i].crop
+}
+
 /// The protocol a picture is drawn with now: never `Auto`.
 pub fn effective_protocol(ui: opentui.Ui, requested: Protocol) -> Protocol {
     let .Some(caps) = ui.caps else { return .Blocks }

@@ -36,6 +36,24 @@ pub enum Progress {
     Failed
 }
 
+/// What happened to a video, in place of the original's callbacks.
+@derive(Copy, Eq, Show)
+pub enum VideoEvent {
+    /// A source opened.
+    Ready { metadata: Metadata }
+    Play
+    Pause
+    /// Where playback went, in milliseconds.
+    Seek { ms: u64 }
+    /// Where playback is: after each new frame, a seek and a pause. Only the latest waits to be taken.
+    TimeUpdate { ms: u64 }
+    End
+    /// ffmpeg stopped early.
+    Failed
+    /// The crop lies outside the new source, so all of it shows.
+    CropOutside
+}
+
 /// One ffmpeg writing to a pipe.
 priv struct Pipe {
     child: std.sys.ReadPipeChild
@@ -72,6 +90,10 @@ pub struct Video {
     index: u64 = 0
     /// A frame is due whatever the clock says: after opening, a seek or a resize.
     needs_frame: bool = true
+    autoplay: bool
+    /// Whether the app wants sound, whatever the source has.
+    audio_on: bool
+    events: Vec<VideoEvent> = []
     /// The sound track should play, and no device has refused it.
     wants_audio: bool
     audio: Option<opentui.audio.Audio>
@@ -97,11 +119,72 @@ pub fn Video.open(mut ui: opentui.Ui, mut images: opentui.images.Images, parent:
         node, metadata, path: path.clone(), looped: options.loop_video, muted: options.muted,
         volume: std.num.clamp(options.volume, 0.0, 4.0), offset_ms: std.num.clamp(options.av_sync_offset_ms, -60_000, 60_000),
         max_fps: std.num.clamp(options.max_fps, 1, 120), quality: std.num.clamp(options.quality, 0.05, 1.0),
-        frames: .None, wants_audio: options.audio && metadata.has_audio, audio: .None, sound: .None,
+        frames: .None, autoplay: options.autoplay, audio_on: options.audio, events: [VideoEvent.Ready { metadata }], wants_audio: options.audio && metadata.has_audio, audio: .None, sound: .None,
     }
     if options.autoplay { v.play() }
     v
 }
+
+/// Takes what happened since the last call, oldest first. At most the last 64 are kept.
+pub fn Video.take_events(mut v: Video) -> Vec<VideoEvent> { std.mem.replace(mut v.events, []) }
+
+priv fn Video.tell(mut v: Video, event: VideoEvent) {
+    if event is .TimeUpdate { .. } { v.events.retain { e => !(e is .TimeUpdate { .. }) } }
+    if v.events.len() >= 64 { let _ = try v.events.remove(0) }
+    v.events.push(event)
+}
+
+/// Opens another file in the same place, from its start. It plays if the old one played, or with `autoplay`. When it
+/// does not open, the old one stays. Options such as volume, loop, fit and crop stay too.
+pub fn Video.set_source(mut v: Video, images: opentui.images.Images, path: str) needs { std.sys.Process, opentui.audio.Mixer } fails { VideoError } {
+    let metadata = probe(path)?
+    let resume = v.playing || v.autoplay
+    v.stop_frames()
+    v.stop_sound()
+    v.playing = false
+    v.ended = false
+    v.failed = false
+    v.path = path.clone()
+    v.metadata = metadata
+    v.position = 0
+    v.adaptive = Quality {}
+    v.shown_ns = 0
+    v.frames_shown = 0
+    v.frames_dropped = 0
+    v.wants_audio = v.audio_on && metadata.has_audio
+    v.tell(.Ready { metadata })
+    if images.crop_of(v.node) is .Some(c) && !c.fits(metadata.width, metadata.height) { v.tell(.CropOutside) }
+    if resume { v.play() }
+}
+
+/// Whether later sources play as soon as they open.
+pub fn Video.set_autoplay(mut v: Video, autoplay: bool) { v.autoplay = autoplay }
+
+pub fn Video.set_fit(v: Video, mut images: opentui.images.Images, fit: opentui.images.Fit) { images.set_fit(v.node, fit) }
+
+/// Shows only a part of the picture, in the source's pixels. False, and no change, for a part that lies outside it.
+pub fn Video.set_crop(v: Video, mut images: opentui.images.Images, crop: Option<opentui.images.Region>) -> bool {
+    if crop is .Some(c) && !c.fits(v.metadata.width, v.metadata.height) { return false }
+    images.set_crop(v.node, crop)
+}
+
+/// Turns the sound track on or off. Off closes the sound device, and playback goes on by the wall clock.
+pub fn Video.set_audio(mut v: Video, on: bool) needs { std.sys.Process, opentui.audio.Mixer } {
+    if v.audio_on == on { return }
+    v.audio_on = on
+    v.position = v.now_us()
+    v.started_ns = std.perf.now_ns()
+    v.stop_sound()
+    if v.audio is .Some(a) {
+        let own = a
+        own.close()
+    }
+    v.audio = .None
+    v.wants_audio = on && v.metadata.has_audio
+    if v.playing { v.start_sound(v.position) }
+}
+
+pub fn Video.has_audio_on(v: Video) -> bool { v.audio_on }
 
 /// Stops both decoders and the sound. The last frame stays on `node` until that is removed.
 pub fn Video.close(move v: Video) needs { std.sys.Process, opentui.audio.Mixer } {
@@ -193,8 +276,9 @@ pub fn Video.frame_counts(v: Video) -> (u64, u64) { (v.frames_shown, v.frames_dr
 /// Starts, or goes on; after the end it starts over.
 pub fn Video.play(mut v: Video) needs { std.sys.Process, opentui.audio.Mixer } {
     if v.playing { return }
-    if v.ended || v.failed { v.seek_us(if v.ended { 0 } else { v.position }) }
+    if v.ended || v.failed { v.jump(if v.ended { 0 } else { v.position }) }
     v.playing = true
+    v.tell(.Play)
     v.started_ns = std.perf.now_ns()
     if v.stream.is_none() { v.start_sound(v.position) }
     if v.audio is .Some(a) { let _ = try a.start_mixer() }
@@ -205,12 +289,14 @@ pub fn Video.pause(mut v: Video) needs { opentui.audio.Mixer } {
     v.position = v.now_us()
     v.playing = false
     if v.audio is .Some(a) { let _ = try a.suspend_mixer() }
+    v.tell(.Pause)
+    v.tell(.TimeUpdate { ms: v.position / 1000 })
 }
 
 pub fn Video.toggle(mut v: Video) needs { std.sys.Process, opentui.audio.Mixer } { if v.playing { v.pause() } else { v.play() } }
 
 /// Goes to a time, within the video.
-pub fn Video.seek_ms(mut v: Video, ms: u64) needs { std.sys.Process, opentui.audio.Mixer } { v.seek_us(ms * 1000) }
+pub fn Video.seek_ms(mut v: Video, ms: u64) needs { std.sys.Process, opentui.audio.Mixer } { v.seek_us(std.num.min(ms, 1_000_000_000_000) * 1000) }
 
 /// Moves by a time, which may be negative.
 pub fn Video.seek_by_ms(mut v: Video, ms: i64) needs { std.sys.Process, opentui.audio.Mixer } {
@@ -218,6 +304,12 @@ pub fn Video.seek_by_ms(mut v: Video, ms: i64) needs { std.sys.Process, opentui.
 }
 
 priv fn Video.seek_us(mut v: Video, us: u64) needs { std.sys.Process, opentui.audio.Mixer } {
+    v.jump(us)
+    v.tell(.Seek { ms: v.position / 1000 })
+    v.tell(.TimeUpdate { ms: v.position / 1000 })
+}
+
+priv fn Video.jump(mut v: Video, us: u64) needs { std.sys.Process, opentui.audio.Mixer } {
     v.position = if v.duration_us() > 0 { std.num.min(us, v.duration_us()) } else { us }
     v.started_ns = std.perf.now_ns()
     v.ended = false
@@ -354,13 +446,15 @@ pub fn Video.update(mut v: Video, ui: opentui.Ui, mut images: opentui.images.Ima
     let total = v.duration_us()
     if v.playing && total > 0 && time >= total {
         if v.looped {
-            v.seek_us(time % total)
+            v.jump(time % total)
             time = v.now_us()
         } else {
             v.position = total
             v.playing = false
             v.ended = true
             if v.audio is .Some(a) { let _ = try a.suspend_mixer() }
+            v.tell(.TimeUpdate { ms: total / 1000 })
+            v.tell(.End)
             return .Ended
         }
     }
@@ -408,12 +502,16 @@ pub fn Video.update(mut v: Video, ui: opentui.Ui, mut images: opentui.images.Ima
             v.frames_shown += 1
             v.needs_frame = false
             v.shown_ns = std.perf.now_ns()
+            if v.playing { v.tell(.TimeUpdate { ms: time / 1000 }) }
             return .Frame
         }
     }
     if empty {
-        v.pause()
+        v.position = time
+        v.playing = false
+        if v.audio is .Some(a) { let _ = try a.suspend_mixer() }
         v.failed = true
+        v.tell(.Failed)
         return .Failed
     }
     .Nothing

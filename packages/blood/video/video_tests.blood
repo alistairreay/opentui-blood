@@ -108,3 +108,79 @@ test "quality steps down under load and back up after a calm run" {
     for _ in 0..80 { q.sample(80_000, 33_000) }
     assert q.tier > 0 && q.recovery == 240
 }
+
+/// A name for each event.
+fn names(events: [VideoEvent]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events { out.push(match e {
+        .Ready { .. } => "ready", .Play => "play", .Pause => "pause", .Seek { .. } => "seek", .TimeUpdate { .. } => "time",
+        .End => "end", .Failed => "failed", .CropOutside => "crop",
+    }) }
+    out
+}
+
+test "events tell of opening, playing, seeking, pausing and the end" {
+    provide { OnlyVideo } {
+        let s = stage()
+        let v = Video.open(mut s.ui, mut s.images, s.ui.root(), FILE, .{ image: full(), audio: false })?
+        assert names(v.take_events()) == ["ready"]
+        v.pause()
+        v.play()
+        v.play()
+        v.seek_ms(500)
+        v.pause()
+        let events = v.take_events()
+        assert names(events) == ["play", "seek", "pause", "time"] && events[1] == VideoEvent.Seek { ms: 500 }
+        v.seek_ms(1900)
+        v.play()
+        let last = Progress.Nothing
+        while last != Progress.Ended && last != Progress.Failed { last = step(mut s, mut v) }
+        assert names(v.take_events()) == ["seek", "play", "time", "end"]
+        v.play()
+        assert names(v.take_events()) == ["play"] && v.current_ms() < 200
+        v.close()
+    }
+}
+
+test "another source takes the place of the first and plays on" {
+    provide { OnlyVideo } {
+        let s = stage()
+        let v = Video.open(mut s.ui, mut s.images, s.ui.root(), FILE, .{ image: full(), audio: false, autoplay: false })?
+        assert v.set_crop(mut s.images, .Some(opentui.images.Region { left: 0, top: 0, width: 64, height: 16 }))
+        assert !v.set_crop(mut s.images, .Some(opentui.images.Region { left: 0, top: 0, width: 65, height: 16 }))
+        assert step(mut s, mut v) == Progress.Frame
+        v.play()
+        let _ = v.take_events()
+        assert (try v.set_source(s.images, "video/fixtures/green.mp4")).is_ok()
+        assert names(v.take_events()) == ["ready", "crop", "play"]
+        assert v.metadata.width == 48 && v.is_playing() && v.current_ms() < 200
+        v.set_fit(mut s.images, .Cover)
+        assert step(mut s, mut v) == Progress.Frame
+        let c = s.ui.buffer.get(5, 4).fg
+        assert c.g > 200 && c.r < 60 && c.b < 60
+        v.pause()
+        assert (try v.set_source(s.images, "video/package.blood")).is_err()
+        assert v.metadata.width == 48
+        assert (try v.set_source(s.images, FILE)).is_ok()
+        assert !v.is_playing() && v.current_ms() == 0
+        assert step(mut s, mut v) == Progress.Frame
+        assert color(s) == "red"
+        v.close()
+    }
+}
+
+test "sound goes off and on while the time goes on" {
+    provide { OnlyVideo } {
+        let s = stage()
+        let v = Video.open(mut s.ui, mut s.images, s.ui.root(), FILE, .{ image: full(), audio: false, autoplay: true })?
+        v.seek_ms(300)
+        v.set_audio(true)
+        assert v.has_audio_on() && v.current_ms() >= 300 && v.current_ms() < 900
+        let _ = step(mut s, mut v)
+        v.set_audio(false)
+        let before = v.current_ms()
+        std.sys.Clock.sleep(std.time.millis(30))
+        assert v.current_ms() > before && v.is_playing()
+        v.close()
+    }
+}
