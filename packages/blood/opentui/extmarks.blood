@@ -113,7 +113,7 @@ priv fn Editor.offsets(e: Editor) -> Vec<u32> {
     let at: u32 = 0
     for c in e.text {
         out.push(at)
-        at += if c == "\n" { 1 } else { cluster_width(c).to_u32() }
+        at += if c == "\n" { 1 } else { edit_width(c).to_u32() }
     }
     out.push(at)
     out
@@ -183,7 +183,7 @@ fn Editor.apply_atomic(mut e: Editor, action: EditAction, width: i32, wrap: Wrap
     match action {
         .MoveRight => {
             // From one cell before a mark the original goes to the mark's end too.
-            let next = if c < n && (e.text[c] == "\n" || cluster_width(e.text[c]) == 1) { e.oldest_virtual(c + 1, c, most) } else { Option<(u64, u64)>.None }
+            let next = if c < n && (e.text[c] == "\n" || edit_width(e.text[c]) == 1) { e.oldest_virtual(c + 1, c, most) } else { Option<(u64, u64)>.None }
             let here = e.oldest_virtual(c, c, most)
             let mark = if here is .Some(_) { here } else { next }
             e.move_to(if mark is .Some(m) { m.1 } else { c + 1 }, false)

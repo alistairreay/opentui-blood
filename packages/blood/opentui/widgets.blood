@@ -26,6 +26,8 @@ priv struct TextState {
     wrap: WrapMode = WrapMode.Word
     align: TextAlign = TextAlign.Left
     truncate: bool = false
+    scroll_x: i32 = 0
+    scroll_y: i32 = 0
     cache: WrapCache = WrapCache {}
 }
 

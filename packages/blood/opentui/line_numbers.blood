@@ -641,7 +641,7 @@ priv fn Ui.target_window(ui: Ui, target: u64) -> (i32, i32, i32) {
     let r = ui.nodes[target].rect
     match ui.nodes[target].widget {
         .Code(s) => (0, r.h, s.scroll_y),
-        .Text(_) => (ui.nodes[target].layout.paddings().top, content_rect(ui.nodes[target].layout, r).h, 0),
+        .Text(s) => (ui.nodes[target].layout.paddings().top, content_rect(ui.nodes[target].layout, r).h, s.scroll_y),
         .Editor(s) => (0, r.h, s.editor.scroll_y),
         _ => (0, 0, 0),
     }

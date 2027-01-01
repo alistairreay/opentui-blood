@@ -122,6 +122,8 @@ pub struct Ui {
     cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
     dragging: Option<NodeId> = Option<NodeId>.None
     raw: str = ""
+    /// The part of a bracketed paste that has come so far.
+    pasting: std.bytes.Bytes = std.bytes.Bytes.new()
     media: Media = Media {}
     selecting: Selecting = Selecting {}
     /// The time in milliseconds that multiple clicks and scrolling go by; `None` asks the system.

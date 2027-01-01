@@ -206,3 +206,87 @@ test "rect_of follows scrolling and translation" {
     ui.render()
     assert ui.rect_of(first).y == -2 && ui.rect_of(first).x == 3
 }
+
+test "the wheel scrolls a textarea and keeps its cursor in view" {
+    let ui = Ui.new(10, 5)
+    let area = ui.textarea(ui.root(), TextareaOptions { initial_value: "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8", layout: Layout { height: cells(5) } })
+    ui.focus(area)
+    ui.render()
+    for _ in 0..3u64 { ui.mouse(.ScrollDown, 0, 1, 1) }
+    assert ui.capture_char_frame().starts_with("l3")
+    assert ui.cursor_position() == .Some((0, 1))
+    for _ in 0..9u64 { ui.mouse(.ScrollDown, 0, 1, 1) }
+    assert ui.capture_char_frame().starts_with("l4")
+    ui.type_text("x")
+    assert ui.value(area).contains("xl5")
+    for _ in 0..9u64 { ui.mouse(.ScrollUp, 0, 1, 1) }
+    assert ui.capture_char_frame().starts_with("l0")
+}
+
+test "the wheel scrolls text that does not fit, then what holds it" {
+    let ui = Ui.new(8, 4)
+    let list = ui.scroll_box(ui.root(), ScrollBoxOptions { layout: Layout { height: cells(4) } })
+    let t = ui.text(ui.content_of(list), TextOptions { content: "a0\na1\na2\na3", layout: Layout { height: cells(2) } })
+    for n in 0..6u64 { let _ = ui.text(ui.content_of(list), TextOptions { content: "b$n" }) }
+    ui.render()
+    ui.mouse(.ScrollDown, 0, 0, 0)
+    ui.mouse(.ScrollDown, 0, 0, 0)
+    assert ui.text_scroll(t) == (0, 2) && ui.scroll_top(list) == 0
+    assert ui.capture_char_frame().starts_with("a2")
+    ui.mouse(.ScrollDown, 0, 0, 0)
+    ui.render()
+    assert ui.scroll_top(list) == 1
+}
+
+test "an input and unwrapped text scroll sideways" {
+    let ui = Ui.new(6, 2)
+    let field = ui.input(ui.root(), InputOptions { value: "0123456789" })
+    let t = ui.text(ui.root(), TextOptions { content: "abcdefghij", wrap_mode: .None })
+    ui.focus(field)
+    let _ = ui.press_key("home")
+    ui.render()
+    ui.mouse(.ScrollRight, 0, 1, 0)
+    ui.mouse(.ScrollRight, 0, 1, 1)
+    assert ui.capture_char_frame() == "123456\nbcdefg\n"
+    for _ in 0..9u64 { ui.mouse(.ScrollRight, 0, 1, 1) }
+    assert ui.text_scroll(t) == (4, 0)
+}
+
+test "meta+a and super+right stay on the visual line" {
+    let ui = Ui.new(6, 4)
+    let area = ui.textarea(ui.root(), TextareaOptions { initial_value: "aaaa bbbb cc", wrap_mode: .Word, layout: Layout { height: cells(4) } })
+    ui.focus(area)
+    ui.render()
+    let _ = ui.press_key("down")
+    let _ = ui.press_key("right")
+    let _ = ui.press_key("meta+a")
+    ui.type_text("X")
+    assert ui.value(area) == "aaaa Xbbbb cc"
+    let _ = ui.press_key("super+right")
+    ui.type_text("Y")
+    assert ui.value(area) == "aaaa XbbbbY cc"
+    let _ = ui.press_key("ctrl+a")
+    ui.type_text("Z")
+    assert ui.value(area) == "Zaaaa XbbbbY cc"
+}
+
+/// A key as another layout types it, with the place it has on the base one.
+priv fn elsewhere(name: str, base: u32, ctrl: bool) -> KeyEvent {
+    KeyEvent { name: name.clone(), ctrl, text: if ctrl { "" } else { name.clone() }, base_code: .Some(base) }
+}
+
+test "shortcuts go by the key's place on other layouts" {
+    let ui = Ui.new(20, 6)
+    let list = ui.select(ui.root(), SelectOptions { options: [Choice { name: "One" }, Choice { name: "Two" }], layout: Layout { height: cells(4) } })
+    let field = ui.input(ui.root(), InputOptions { value: "one two" })
+    ui.focus(list)
+    assert ui.press(elsewhere("о", 'j', false))
+    assert ui.selected(list) == 1
+    ui.focus(field)
+    let _ = ui.press(elsewhere("ц", 'w', true))
+    assert ui.value(field) == "one "
+    let _ = ui.press(elsewhere("ц", 'w', false))
+    assert ui.value(field) == "one ц"
+    assert ui.dispatch_key(elsewhere("с", 'c', true)) { _, _ => .Continue } == Action.Quit
+    assert ui.dispatch_key(elsewhere("j", 'c', true)) { _, _ => .Continue } == Action.Continue
+}

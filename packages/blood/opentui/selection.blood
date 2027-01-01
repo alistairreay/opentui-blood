@@ -215,7 +215,13 @@ priv fn truncated(line: Line, width: i32) -> (str, str) {
     let whole = ""
     for piece in line.pieces { whole.push(piece.text) }
     let budget = std.num.max(width - 3, 0)
-    (take_columns(whole, budget / 2, false), take_columns(whole, budget - budget / 2, true))
+    let head = take_columns(whole, budget / 2, false)
+    let tail = take_columns(whole, budget - budget / 2, true)
+    for at in line.tabs {
+        if at + 1 == text_width(head) { head = head[0..head.len() - 1].clone() }
+        if at + 1 == line.width - text_width(tail) { tail = tail[1..tail.len()].clone() }
+    }
+    (head, tail)
 }
 
 priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, truncate: bool) -> TextMap {
@@ -237,7 +243,7 @@ priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, trunc
         while at < text.len() {
             let end = text.cluster_at(at).end
             let c: str = text[at..end].clone()
-            m.push(c, if c == "\t" { 2 } else { cluster_width(c) })
+            m.push(c, text_cluster_width(c))
             at = end
         }
     }
@@ -246,7 +252,7 @@ priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, trunc
 
 priv fn map_editor(e: Editor, width: i32, wrap: WrapMode) -> TextMap {
     let m = TextMap { left: e.scroll_x, top: e.scroll_y }
-    for c in e.text { m.push(c, cluster_width(c)) }
+    for c in e.text { m.push(c, edit_width(c)) }
     for row in e.rows(width, wrap) {
         m.rows.push(TextRow {
             offset: m.starts[row.0], width: m.starts[row.1] - m.starts[row.0],
@@ -263,7 +269,10 @@ priv fn code_gutter(s: CodeState) -> i32 { if s.line_numbers { gutter_width(line
 priv fn Ui.text_area(ui: Ui, i: u64) -> Rect {
     let r = ui.nodes[i].rect
     match ui.nodes[i].widget {
-        .Text(_) => content_rect(ui.nodes[i].layout, r),
+        .Text(s) => {
+            let inner = content_rect(ui.nodes[i].layout, r)
+            Rect { x: inner.x - s.scroll_x, y: inner.y - s.scroll_y, w: inner.w, h: inner.h + s.scroll_y }
+        },
         .Code(s) => {
             let aside = if s.wrap == WrapMode.None { s.scroll_x } else { 0 }
             Rect { x: r.x - aside, y: r.y - s.scroll_y, w: r.w, h: r.h + s.scroll_y }
@@ -635,7 +644,7 @@ pub fn Ui.cursor_offset(ui: Ui, id: NodeId) -> Option<i32> {
     let .Some(i) = ui.slot(id) else { return .None }
     let .Editor(s) = ui.nodes[i].widget else { return .None }
     let out: i32 = 0
-    for k in 0..s.editor.cursor { out += if s.editor.text[k] == "\n" { 1 } else { cluster_width(s.editor.text[k]) } }
+    for k in 0..s.editor.cursor { out += if s.editor.text[k] == "\n" { 1 } else { edit_width(s.editor.text[k]) } }
     .Some(out)
 }
 
@@ -652,7 +661,7 @@ priv fn text_between(runs: [Run], start: i32, end: i32) -> str {
             let c: str = text[at..next].clone()
             let newline = break_kind(c) == BREAK
             if col >= start { out.push(if newline { "\n" } else { c.clone() }) }
-            col += if newline { 1 } else if c == "\t" { 2 } else { cluster_width(c) }
+            col += if newline { 1 } else { text_cluster_width(c) }
             at = next
         }
     }

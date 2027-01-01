@@ -8,6 +8,7 @@ pub enum EditAction {
     SelectLeft, SelectRight, SelectUp, SelectDown,
     BufferHome, BufferEnd, SelectBufferHome, SelectBufferEnd,
     LineHome, LineEnd, SelectLineHome, SelectLineEnd,
+    VisualLineHome, VisualLineEnd, SelectVisualLineHome, SelectVisualLineEnd,
     WordForward, WordBackward, SelectWordForward, SelectWordBackward,
     DeleteWordBackward, DeleteWordForward, DeleteLine, DeleteToLineEnd, DeleteToLineStart,
     Backspace, Delete, Newline, Submit, Undo, Redo, SelectAll,
@@ -17,18 +18,24 @@ pub enum EditAction {
 pub fn EditAction.selects(a: EditAction) -> bool {
     match a {
         .SelectLeft | .SelectRight | .SelectUp | .SelectDown | .SelectBufferHome | .SelectBufferEnd | .SelectLineHome
-        | .SelectLineEnd | .SelectWordForward | .SelectWordBackward | .SelectAll => true,
+        | .SelectLineEnd | .SelectVisualLineHome | .SelectVisualLineEnd | .SelectWordForward | .SelectWordBackward | .SelectAll => true,
         _ => false,
     }
 }
 
-/// The default binding for `key`, as OpenTUI's textarea has it.
+/// The default binding for `key`, as OpenTUI's textarea has it. A key that is bound by neither its name nor, on
+/// another layout, its place has none.
 pub fn edit_action(key: KeyEvent) -> Option<EditAction> {
+    if named_action(key) is .Some(action) { return .Some(action) }
+    if key.on_base_layout() is .Some(other) { named_action(other) } else { .None }
+}
+
+priv fn named_action(key: KeyEvent) -> Option<EditAction> {
     let name: str = key.name.clone()
     if key.super_key {
         return match name {
-            "left" => .Some(if key.shift { EditAction.SelectLineHome } else { EditAction.LineHome }),
-            "right" => .Some(if key.shift { EditAction.SelectLineEnd } else { EditAction.LineEnd }),
+            "left" => .Some(if key.shift { EditAction.SelectVisualLineHome } else { EditAction.VisualLineHome }),
+            "right" => .Some(if key.shift { EditAction.SelectVisualLineEnd } else { EditAction.VisualLineEnd }),
             "up" => .Some(if key.shift { EditAction.SelectBufferHome } else { EditAction.BufferHome }),
             "down" => .Some(if key.shift { EditAction.SelectBufferEnd } else { EditAction.BufferEnd }),
             "backspace" => .Some(EditAction.DeleteToLineStart),
@@ -57,10 +64,10 @@ pub fn edit_action(key: KeyEvent) -> Option<EditAction> {
     }
     if key.meta {
         return match name {
-            "a" => .Some(if key.shift { EditAction.SelectLineHome } else { EditAction.LineHome }),
-            "e" => .Some(if key.shift { EditAction.SelectLineEnd } else { EditAction.LineEnd }),
+            "a" => .Some(if key.shift { EditAction.SelectVisualLineHome } else { EditAction.VisualLineHome }),
+            "e" => .Some(if key.shift { EditAction.SelectVisualLineEnd } else { EditAction.VisualLineEnd }),
             "d" | "delete" => .Some(EditAction.DeleteWordForward),
-            "return" => .Some(EditAction.Submit),
+            "return" | "kpenter" => .Some(EditAction.Submit),
             "f" | "right" => .Some(if key.shift { EditAction.SelectWordForward } else { EditAction.WordForward }),
             "b" | "left" => .Some(if key.shift { EditAction.SelectWordBackward } else { EditAction.WordBackward }),
             "backspace" => .Some(EditAction.DeleteWordBackward),
@@ -97,7 +104,7 @@ pub struct Editor {
     /// Whether scrolling keeps the cursor in view, which a mouse selection turns off.
     pub follow: bool = true
     pub multiline: bool = false
-    /// The most clusters it holds.
+    /// The most UTF-16 code units it holds, which only limits a single line.
     pub max_length: u64 = 1_000_000
     /// First visible column and row, kept so the cursor stays in view.
     pub scroll_x: i32 = 0
@@ -135,15 +142,35 @@ pub fn Editor.value(e: Editor) -> str {
     out
 }
 
+/// A cluster's length in UTF-16 code units, as OpenTUI counts `max_length`.
+priv fn utf16_len(c: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        if b >= 0xf0 { n += 2 } else if b < 0x80 || b >= 0xc0 { n += 1 }
+    }
+    n
+}
+
+/// The clusters of `s` that fit in `room` code units and may go in this editor. One that does not fit
+/// whole ends the text, and a single line leaves out line breaks.
+priv fn Editor.fit(e: Editor, s: str, room: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let plain = s
+    let used: u64 = 0
+    for c in split_clusters(plain) {
+        let newline = c == "\n" || c == "\r\n" || c == "\r"
+        if newline && !e.multiline { continue }
+        used += utf16_len(c)
+        if used > room { break }
+        out.push(if newline { "\n" } else { c.clone() })
+    }
+    out
+}
+
 /// Replaces the text and puts the cursor at its end.
 pub fn Editor.set_value(mut e: Editor, value: str) {
-    let next: Vec<str> = []
-    for c in split_clusters(value) {
-        if next.len() >= e.max_length { break }
-        if !e.multiline && (c == "\n" || c == "\r\n" || c == "\r") { continue }
-        next.push(if c == "\r\n" || c == "\r" { "\n" } else { c.clone() })
-    }
-    e.text = next
+    e.text = e.fit(value, if e.multiline { std.u64.MAX } else { e.max_length })
     e.marks.list.clear()
     e.cursor = e.text.len()
     e.unselect()
@@ -209,32 +236,25 @@ fn Editor.remove_range(mut e: Editor, from: u64, to: u64) {
     e.unselect()
 }
 
-/// Types or pastes `s` over the selection. Returns whether the text changed.
+/// Types `s` over the selection, control characters included. Returns whether the text changed.
 pub fn Editor.insert(mut e: Editor, s: str) -> bool {
-    let incoming: Vec<str> = []
-    for c in split_clusters(s) {
-        if c == "\n" || c == "\r\n" || c == "\r" {
-            if e.multiline { incoming.push("\n") }
-        } else if c == "\t" {
-            incoming.push(" ")
-        } else if c.byte(0) >= 0x20 {
-            incoming.push(c.clone())
+    let room = std.u64.MAX
+    if !e.multiline {
+        let used: u64 = 0
+        for c in e.text { used += utf16_len(c) }
+        if e.selection() is .Some((a, b)) {
+            for i in a..b { used -= utf16_len(e.text[i]) }
         }
+        room = e.max_length.saturating_sub(used)
     }
+    let incoming = e.fit(s, room)
     if incoming.len() == 0 { return false }
-    let selected = if e.selection() is .Some((a, b)) { b - a } else { 0 }
-    let room = e.max_length.saturating_sub(e.text.len() - selected)
-    if room == 0 { return false }
     e.snapshot()
     if e.selection() is .Some((a, b)) { e.remove_range(a, b) }
     let next: Vec<str> = []
     for i in 0..e.cursor { next.push(e.text[i].clone()) }
-    let added: u64 = 0
-    for c in incoming {
-        if added >= room { break }
-        next.push(c.clone())
-        added += 1
-    }
+    let added = incoming.len()
+    for c in move incoming { next.push(move c) }
     for i in e.cursor..e.text.len() { next.push(e.text[i].clone()) }
     e.text = next
     e.marks_inserted(e.cursor, added)
@@ -283,12 +303,37 @@ pub fn cluster_width(c: str) -> i32 {
     c.cluster_at(0).width.to_i32()
 }
 
+/// Columns the cluster takes in a text field, which shows a control character as `^G` or `<85>`.
+pub fn edit_width(c: str) -> i32 {
+    if c == "\t" { return 2 }
+    let control = control_width(c)
+    if control > 0 { control } else { cluster_width(c) }
+}
+
+/// What a text field shows for a cluster.
+fn edit_glyphs(c: str) -> str {
+    if c == "\t" { return "  " }
+    match control_width(c) {
+        2 => {
+            let out = "^"
+            push_scalar(mut out, (c.byte(0) ^ 0x40).to_u32())
+            out
+        },
+        4 => {
+            let digits = "0123456789abcdef"
+            let b = c.byte(1).to_u64()
+            "<${digits[b / 16..b / 16 + 1]}${digits[b % 16..b % 16 + 1]}>"
+        },
+        _ => c.clone(),
+    }
+}
+
 /// Where the text breaks into visual rows `width` columns wide: each row's first and end index.
 pub fn Editor.rows(e: Editor, width: i32, wrap: WrapMode) -> Vec<(u64, u64)> {
     let widths: Vec<i32> = []
     let kinds: Vec<u8> = []
     for c in e.text {
-        widths.push(cluster_width(c))
+        widths.push(edit_width(c))
         kinds.push(break_kind(c))
     }
     wrap_rows(widths, kinds, width, if e.multiline { wrap } else { WrapMode.None }, true)
@@ -302,7 +347,7 @@ pub fn Editor.position(e: Editor, rows: [(u64, u64)]) -> (i32, i32) {
     }
     let col: i32 = 0
     let upto = std.num.min(e.cursor, rows[row].1)
-    for i in rows[row].0..upto { col += cluster_width(e.text[i]) }
+    for i in rows[row].0..upto { col += edit_width(e.text[i]) }
     (row.to_i32(), col)
 }
 
@@ -313,7 +358,7 @@ pub fn Editor.index_at(e: Editor, rows: [(u64, u64)], row: i32, col: i32) -> u64
     let (from, to) = rows[row.to_u64()]
     let used: i32 = 0
     for i in from..to {
-        let w = cluster_width(e.text[i])
+        let w = edit_width(e.text[i])
         if used + w > col { return i }
         used += w
     }
@@ -340,6 +385,20 @@ fn Editor.vertical(mut e: Editor, delta: i32, select: bool, width: i32, wrap: Wr
     e.goal = .Some(goal)
 }
 
+/// The visual row the cursor is on, from its first index to its end.
+priv fn Editor.visual_row(e: Editor, width: i32, wrap: WrapMode) -> (u64, u64) {
+    let rows = e.rows(width, wrap)
+    let (row, _) = e.position(rows)
+    rows[row.to_u64()]
+}
+
+/// Where the cursor goes at the end of its visual row. The end of a wrapped row is the start of the next, so
+/// there it stays on the last character.
+priv fn Editor.visual_end(e: Editor, width: i32, wrap: WrapMode) -> u64 {
+    let (from, to) = e.visual_row(width, wrap)
+    if to < e.text.len() && e.text[to] != "\n" && to > from { to - 1 } else { to }
+}
+
 /// Applies `action`; `width` is the visible width, used for vertical motion. Returns whether the
 /// text changed. `Newline` and `Submit` are the caller's to treat on a single line.
 pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMode) -> bool {
@@ -352,8 +411,8 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
     if e.selection() is .Some((a, b)) {
         // Moving along the text from a selection goes to its edge and no further.
         let edge: Option<u64> = match action {
-            .MoveLeft | .LineHome | .BufferHome | .WordBackward => .Some(a),
-            .MoveRight | .LineEnd | .BufferEnd | .WordForward => .Some(b),
+            .MoveLeft | .LineHome | .VisualLineHome | .BufferHome | .WordBackward => .Some(a),
+            .MoveRight | .LineEnd | .VisualLineEnd | .BufferEnd | .WordForward => .Some(b),
             _ => .None,
         }
         if edge is .Some(to) {
@@ -380,6 +439,10 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
         .LineEnd => e.move_to(e.line_end(at), false),
         .SelectLineHome => e.move_to(e.line_start(at), true),
         .SelectLineEnd => e.move_to(e.line_end(at), true),
+        .VisualLineHome => e.move_to(e.visual_row(width, wrap).0, false),
+        .VisualLineEnd => e.move_to(e.visual_end(width, wrap), false),
+        .SelectVisualLineHome => e.move_to(e.visual_row(width, wrap).0, true),
+        .SelectVisualLineEnd => e.move_to(e.visual_end(width, wrap), true),
         .WordForward => e.move_to(e.word_right(at), false),
         .WordBackward => e.move_to(e.word_left(at), false),
         .SelectWordForward => e.move_to(e.word_right(at), true),

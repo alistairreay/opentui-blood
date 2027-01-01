@@ -1,6 +1,10 @@
 /// Key events with OpenTUI's key names (`return`, `escape`, `up`, `a`, ...).
 namespace opentui
 
+/// Where a key's name came from: a classic escape sequence or character, or the Kitty keyboard protocol.
+@derive(Copy, Eq, Show)
+pub enum KeySource { Raw, Kitty }
+
 /// One key press. `meta` is Alt/Option, `super_key` is Cmd/Win (reported under the Kitty
 /// keyboard protocol), and `text` is what the key types, empty for a key that types nothing.
 pub struct KeyEvent {
@@ -15,44 +19,390 @@ pub struct KeyEvent {
     /// The character this key has on the keyboard's base layout (`'c'` for the key that types `с` on
     /// a Russian one), so that shortcuts can match by place. `None` when the terminal does not say.
     pub base_code: Option<u32> = Option<u32>.None
+    pub hyper: bool = false
+    pub caps_lock: bool = false
+    pub num_lock: bool = false
+    /// Alt, when the terminal sent it as part of a sequence and not as an Escape before a character.
+    pub option: bool = false
+    /// The key is a digit.
+    pub number: bool = false
+    /// The characters the key stands for, modifiers or not, or else the bytes the terminal sent.
+    pub sequence: str = ""
+    /// The bytes the terminal sent.
+    pub raw: str = ""
+    /// The sequence without its modifiers, such as `[A` or `[3~`; empty for a typed character.
+    pub code: str = ""
+    pub source: KeySource = KeySource.Raw
+    /// The key came up.
+    pub released: bool = false
+    default_prevented: bool = false
+    propagation_stopped: bool = false
 }
+
+/// Keeps the focused renderable from handling the key.
+pub fn KeyEvent.prevent_default(mut key: KeyEvent) { key.default_prevented = true }
+
+/// Keeps any later handler from seeing the key.
+pub fn KeyEvent.stop_propagation(mut key: KeyEvent) { key.propagation_stopped = true }
+
+pub fn KeyEvent.is_default_prevented(key: KeyEvent) -> bool { key.default_prevented }
+
+pub fn KeyEvent.is_propagation_stopped(key: KeyEvent) -> bool { key.propagation_stopped }
+
+/// The names of Kitty's functional keys, from code 57344.
+priv const FUNCTIONAL_NAMES: [str; 111] = [
+    "escape", "return", "tab", "backspace", "insert", "delete", "left", "right", "up", "down", "pageup", "pagedown",
+    "home", "end", "capslock", "scrolllock", "numlock", "printscreen", "pause", "menu", "f1", "f2", "f3", "f4", "f5",
+    "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22",
+    "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "f32", "f33", "f34", "f35", "kp0", "kp1", "kp2",
+    "kp3", "kp4", "kp5", "kp6", "kp7", "kp8", "kp9", "kpdecimal", "kpdivide", "kpmultiply", "kpminus", "kpplus",
+    "kpenter", "kpequal", "kpseparator", "kpleft", "kpright", "kpup", "kpdown", "kppageup", "kppagedown", "kphome",
+    "kpend", "kpinsert", "kpdelete", "clear", "mediaplay", "mediapause", "mediaplaypause", "mediareverse", "mediastop",
+    "mediafastforward", "mediarewind", "medianext", "mediaprev", "mediarecord", "volumedown", "volumeup", "mute",
+    "leftshift", "leftctrl", "leftalt", "leftsuper", "lefthyper", "leftmeta", "rightshift", "rightctrl", "rightalt",
+    "rightsuper", "righthyper", "rightmeta", "iso_level3_shift", "iso_level5_shift",
+]
+
+/// The first and last of Kitty's functional keys, in the private use area of Unicode.
+priv const FUNCTIONAL_FIRST: u32 = 57344
+priv const FUNCTIONAL_LAST: u32 = 57454
 
 priv fn special_name(code: u32) -> Option<str> {
     if code == terminal.KEY_ENTER { return .Some("return") }
     if code == terminal.KEY_TAB { return .Some("tab") }
     if code == terminal.KEY_ESCAPE { return .Some("escape") }
-    if code == terminal.KEY_BACKSPACE { return .Some("backspace") }
-    if code == terminal.KEY_INSERT { return .Some("insert") }
-    if code == terminal.KEY_DELETE { return .Some("delete") }
-    if code == terminal.KEY_LEFT { return .Some("left") }
-    if code == terminal.KEY_RIGHT { return .Some("right") }
-    if code == terminal.KEY_UP { return .Some("up") }
-    if code == terminal.KEY_DOWN { return .Some("down") }
-    if code == terminal.KEY_PAGE_UP { return .Some("pageup") }
-    if code == terminal.KEY_PAGE_DOWN { return .Some("pagedown") }
-    if code == terminal.KEY_HOME { return .Some("home") }
-    if code == terminal.KEY_END { return .Some("end") }
-    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { return .Some("f${code - terminal.KEY_F1 + 1}") }
+    if code == terminal.KEY_BACKSPACE || code == 8 { return .Some("backspace") }
+    if code >= FUNCTIONAL_FIRST && code <= FUNCTIONAL_LAST { return .Some(FUNCTIONAL_NAMES[(code - FUNCTIONAL_FIRST).to_u64()].clone()) }
     .None
+}
+
+/// What a keypad key types.
+priv fn keypad_text(code: u32) -> str {
+    let typed: [str; 18] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "/", "*", "-", "+", "", "=", ","]
+    if code >= 57399 && code <= 57416 { typed[(code - 57399).to_u64()].clone() } else { "" }
+}
+
+/// The capital of a letter in the scripts that keyboards type, where that is one character.
+priv fn upper_scalar(c: u32) -> u32 {
+    let plain = (c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xf6) || (c >= 0xf8 && c <= 0xfe) || (c >= 0x3b1 && c <= 0x3c1)
+        || (c >= 0x3c3 && c <= 0x3cb) || (c >= 0x430 && c <= 0x44f) || (c >= 0xff41 && c <= 0xff5a)
+    if plain { return c - 32 }
+    match c {
+        0xb5 => return 0x39c,
+        0xff => return 0x178,
+        0x131 => return 'I',
+        0x17f => return 'S',
+        0x3ac => return 0x386,
+        0x3c2 => return 0x3a3,
+        0x3cc => return 0x38c,
+        _ => {},
+    }
+    if c >= 0x3ad && c <= 0x3af { return c - 37 }
+    if c == 0x3cd || c == 0x3ce { return c - 63 }
+    if c >= 0x450 && c <= 0x45f { return c - 80 }
+    if c >= 0x561 && c <= 0x586 { return c - 48 }
+    let odd = (c >= 0x100 && c <= 0x12f) || (c >= 0x132 && c <= 0x137) || (c >= 0x14a && c <= 0x177) || (c >= 0x460 && c <= 0x481)
+        || (c >= 0x48a && c <= 0x4bf) || (c >= 0x4d0 && c <= 0x52f) || (c >= 0x1e00 && c <= 0x1e95) || (c >= 0x1ea0 && c <= 0x1eff)
+    let even = (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e) || (c >= 0x4c1 && c <= 0x4ce)
+    if (odd && c % 2 == 1) || (even && c % 2 == 0) { c - 1 } else { c }
+}
+
+priv fn is_control_code(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+priv fn is_scalar_code(c: u32) -> bool { c <= 0x10_ffff && (c < 0xd800 || c >= 0xe000) }
+
+priv fn is_digit_name(name: str) -> bool { name.len() == 1 && name.byte(0) >= '0' && name.byte(0) <= '9' }
+
+/// Everything about a key before its name is worked out.
+priv struct KeyParts {
+    code: u32
+    mods: u8
+    kind: u8
+    base_code: Option<u32> = Option<u32>.None
+    /// What the key types, as far as the terminal or its keys say.
+    typed: str = ""
+    raw: str = ""
+    source: KeySource = KeySource.Raw
+    /// The code is a character that was typed, even if it looks like a functional key's.
+    character: bool = false
+    /// The key came as an escape sequence, which keeps a letter's case as it was sent.
+    sequence: bool = false
+}
+
+priv fn KeyParts.event(p: KeyParts) -> Option<KeyEvent> {
+    let ctrl = (p.mods & terminal.MOD_CTRL) != 0
+    let alt = (p.mods & terminal.MOD_ALT) != 0
+    let shift = (p.mods & terminal.MOD_SHIFT) != 0
+    let name = ""
+    if p.code == 0 {
+        if p.typed.len() == 0 { return .None }
+        name = p.typed.clone()
+    } else if !p.character && special_name(p.code) is .Some(known) {
+        // A line feed is not Enter, which sends a carriage return.
+        name = if p.code == terminal.KEY_ENTER && p.source == KeySource.Raw && p.raw.ends_with("\n") { "linefeed" } else { known.clone() }
+    } else if p.code == ' ' {
+        name = "space"
+    } else {
+        if !is_scalar_code(p.code) || is_control_code(p.code) { return .None }
+        push_scalar(mut name, p.code)
+        // A typed capital is its key with Shift. Escape before it keeps the case.
+        if !p.sequence && p.code >= 'A' && p.code <= 'Z' {
+            shift = true
+            if !alt { name = std.text.ascii_lower_str(name) }
+        }
+    }
+    let meta = alt || (p.mods & terminal.MOD_META) != 0
+    let super_key = (p.mods & terminal.MOD_SUPER) != 0
+    let hyper = (p.mods & terminal.MOD_HYPER) != 0
+    let released = p.kind == terminal.KEY_RELEASE
+    .Some(KeyEvent {
+        ctrl, shift, meta, super_key, hyper, released,
+        caps_lock: (p.mods & terminal.MOD_CAPS_LOCK) != 0, num_lock: (p.mods & terminal.MOD_NUM_LOCK) != 0,
+        option: alt && p.sequence, number: is_digit_name(name), repeated: p.kind == terminal.KEY_REPEAT,
+        text: if ctrl || meta || super_key || hyper || released { "" } else { p.typed.clone() },
+        sequence: if p.typed.len() > 0 { p.typed.clone() } else { p.raw.clone() },
+        raw: p.raw.clone(), code: compat_code(p.raw, p.code, p.source), source: p.source, base_code: p.base_code, name,
+    })
+}
+
+/// The end of the digits in `s` from `at`.
+priv fn past_digits(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+/// The sequence without its modifiers, as `KeyEvent.code` has it.
+priv fn compat_code(raw: str, code: u32, source: KeySource) -> str {
+    let at: u64 = 0
+    while at < raw.len() && raw.byte(at) == 27 { at += 1 }
+    if at == 0 || at >= raw.len() { return "" }
+    let out = ""
+    if source == KeySource.Kitty {
+        if !raw.ends_with("u") || special_name(code) is .None { return "" }
+        let end = past_digits(raw, at + 1)
+        out.push("[")
+        out.push(raw[at + 1..end])
+        out.push("u")
+        return out
+    }
+    let first = raw.byte(at)
+    if first != 'O' && first != '[' { return "" }
+    let start = at
+    at += 1
+    if first == '[' && at < raw.len() && raw.byte(at) == '[' { at += 1 }
+    out.push(raw[start..at])
+    let number = past_digits(raw, at)
+    let end = number
+    if end < raw.len() && raw.byte(end) == ';' { end = past_digits(raw, end + 1) }
+    if end >= raw.len() { return "" }
+    let last = raw.byte(end)
+    if number > at && (last == '~' || last == '^' || last == '$') {
+        out.push(raw[at..number])
+        out.push(raw[end..end + 1])
+        return out
+    }
+    if !((last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z')) { return "" }
+    // Only `1;` may come before the modifiers of a letter.
+    if end > number && raw[at..number] != "1" { return "" }
+    out.push(raw[end..end + 1])
+    out
 }
 
 /// The event for a decoded terminal key, or `None` for a release or a key with no name.
 pub fn KeyEvent.from_terminal(code: u32, mods: u8, kind: u8, base_code: Option<u32> = .None) -> Option<KeyEvent> {
     if kind == terminal.KEY_RELEASE { return .None }
-    let repeated = kind == terminal.KEY_REPEAT
-    let ctrl = (mods & terminal.MOD_CTRL) != 0
-    let shift = (mods & terminal.MOD_SHIFT) != 0
-    let meta = (mods & terminal.MOD_ALT) != 0 || (mods & terminal.MOD_META) != 0
-    let super_key = (mods & terminal.MOD_SUPER) != 0
-    if special_name(code) is .Some(name) {
-        return .Some(KeyEvent { name: name.clone(), ctrl, shift, meta, super_key, repeated, base_code })
+    let typed = keypad_text(code)
+    if typed.len() == 0 && special_name(code) is .None && is_scalar_code(code) && !is_control_code(code) { push_scalar(mut typed, code) }
+    KeyParts { code, mods, kind, base_code, typed }.event()
+}
+
+/// Sets what `Ui.feed` needs of a terminal's decoder: every field of a key, whole pastes of any size and
+/// Alt sent as an eighth bit.
+fn prepare_decoder(mut keys: terminal.Decoder) {
+    keys.options.keep_lock_mods = true
+    keys.options.preserve_kitty_code = true
+    keys.options.menu_on_29 = true
+    keys.options.eight_bit_meta = true
+    keys.options.streaming_paste = true
+}
+
+/// The number that starts field `field`, subfield `sub` of a control sequence's parameters, 0 for none.
+priv fn csi_number(params: [u8], field: u64, sub: u64) -> u32 {
+    let f: u64 = 0
+    let s: u64 = 0
+    let n: u32 = 0
+    for c in params {
+        if c == ';' {
+            if f == field { return if s >= sub { n } else { 0 } }
+            f += 1
+            s = 0
+            n = 0
+        } else if c == ':' {
+            if f == field && s == sub { return n }
+            s += 1
+            n = 0
+        } else if c >= '0' && c <= '9' && n < 100_000_000 {
+            n = n * 10 + (c - '0').to_u32()
+        }
     }
-    if code < 0x20 || (code >= 0xd800 && code < 0xe000) || code > 0x10_ffff { return .None }
+    if f == field && s == sub { n } else { 0 }
+}
+
+/// What a prepared decoder read next.
+priv struct Heard {
+    ev: terminal.Event
+    /// A key that came before it.
+    before: Option<KeyEvent> = Option<KeyEvent>.None
+    /// The key, when that is what it is.
+    key: Option<KeyEvent> = Option<KeyEvent>.None
+}
+
+/// Whether the input not yet decoded starts with an Escape and the introducer of a key sequence.
+priv fn sequence_follows(screen: terminal.Screen) -> bool {
+    let at = screen.keys.at
+    let rx = screen.rx.view_of()
+    at + 2 < rx.len() && rx[at] == 27 && (rx[at + 1] == '[' || rx[at + 1] == 'O')
+}
+
+/// The next event of a screen whose decoder is prepared. Older terminals put an Escape before a key's sequence or
+/// character for Alt, which the decoder takes for the Escape key.
+fn next_heard(mut screen: terminal.Screen, input: [u8], now: u64) -> Heard {
+    let ev = screen.read_event_at(input, now)
+    let .Key { code, mods, kind, key, us_key } = ev else { return Heard { ev } }
+    let .Some(first) = read_key(screen.keys, screen.rx.view_of(), code, mods, kind, key, us_key) else { return Heard { ev } }
+    if first.name != "escape" || first.source != KeySource.Raw { return Heard { ev, key: .Some(first) } }
+    let at = screen.keys.at
+    if first.raw == "\x1b\x1b" && at < screen.rx.len() && screen.rx.byte(at) > 0x20 {
+        first.meta = false
+        first.raw = "\x1b"
+        first.sequence = "\x1b"
+    } else if first.raw != "\x1b" || !sequence_follows(screen) {
+        return Heard { ev, key: .Some(first) }
+    }
+    let next = screen.read_event_at(input, now)
+    let .Key { code: code2, mods: mods2, kind: kind2, key: key2, us_key: us2 } = next else { return Heard { ev: next, before: .Some(first) } }
+    let .Some(k) = read_key(screen.keys, screen.rx.view_of(), code2, mods2 | terminal.MOD_ALT, kind2, key2, us2) else {
+        return Heard { ev: next, before: .Some(first) }
+    }
+    k.raw = "\x1b${k.raw}"
+    if k.text.len() == 0 && k.sequence.len() > 0 && k.sequence.byte(0) == 27 { k.sequence = k.raw.clone() }
+    if k.raw.len() == 2 {
+        // Escape, then Alt with a character.
+        k.sequence = k.raw.clone()
+        return Heard { ev: next, before: .Some(first), key: .Some(k) }
+    }
+    Heard { ev: next, key: .Some(k) }
+}
+
+/// The key that a prepared decoder just returned, with everything the terminal said of it. `input` is the
+/// buffer it was read from.
+fn read_key(keys: terminal.Decoder, input: [u8], code: u32, mods: u8, kind: u8, key: u32, us_key: Option<u32>) -> Option<KeyEvent> {
+    let span = keys.last_span
+    let bytes = input[span.off.to_u64()..(span.off + span.len).to_u64()]
+    let raw = if bytes.len() == 1 && bytes[0] >= 0x80 {
+        let out = "\x1b"
+        push_scalar(mut out, (bytes[0] & 0x7f).to_u32())
+        out
+    } else {
+        std.text.from_utf8_lossy(bytes)
+    }
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] == 27 { at += 1 }
+    let csi = at > 0 && at < bytes.len() && bytes[at] == '['
+    let sequence = csi || (at > 0 && at < bytes.len() && bytes[at] == 'O' && at + 1 < bytes.len())
+    let kitty = csi && (bytes[bytes.len() - 1] == 'u' || raw.contains(":"))
+    if !kitty {
+        if raw == "\n" || raw == "\x1b\n" {
+            return KeyParts { code: terminal.KEY_ENTER, mods: mods & terminal.MOD_ALT, kind, base_code: us_key, raw, sequence }.event()
+        }
+        // Alt with an arrow, as some terminals send it.
+        if raw == "\x1bF" { return KeyParts { code: terminal.KEY_RIGHT, mods: terminal.MOD_ALT, kind, raw }.event() }
+        if raw == "\x1bB" { return KeyParts { code: terminal.KEY_LEFT, mods: terminal.MOD_ALT, kind, raw }.event() }
+        // `CSI 27 ; mods ; code ~` names a character, and so does anything typed.
+        let other = csi && raw[at..raw.len()].starts_with("[27;")
+        let character = (other && code >= FUNCTIONAL_FIRST) || (!sequence && code >= FUNCTIONAL_FIRST)
+        let typed = ""
+        if (character || special_name(code) is .None) && is_scalar_code(code) && !is_control_code(code) && (sequence || at == 0) && bytes.len() > 0
+            && !(bytes[0] < 0x20 && !sequence) && !(bytes.len() == 1 && bytes[0] >= 0x80) {
+            push_scalar(mut typed, code)
+        }
+        return KeyParts { code, mods, kind, base_code: us_key, typed, raw, character, sequence }.event()
+    }
+    if key == 0 && code != 0 {
+        // More of a text that a reply cut in two.
+        let typed = ""
+        push_scalar(mut typed, code)
+        return KeyParts { code: 0, mods, kind, typed, raw, source: .Kitty, sequence }.event()
+    }
+    let params = bytes[at + 1..bytes.len() - 1]
     let typed = ""
-    push_scalar(mut typed, code)
-    let name = if code == ' ' { "space" } else { std.text.ascii_lower_str(typed) }
-    let text = if ctrl || meta || super_key { "" } else { typed.clone() }
-    .Some(KeyEvent { name, ctrl, shift: shift || (code >= 'A' && code <= 'Z'), meta, super_key, text, repeated, base_code })
+    let text = keys.last_text
+    if text.len > 0 {
+        let n: u32 = 0
+        let end = (text.off + text.len).to_u64()
+        for i in text.off.to_u64()..end + 1 {
+            let c = if i < end { input[i] } else { ':' }
+            if c >= '0' && c <= '9' && n < 100_000_000 {
+                n = n * 10 + (c - '0').to_u32()
+            } else {
+                if n > 0 && is_scalar_code(n) && !is_control_code(n) { push_scalar(mut typed, n) }
+                n = 0
+            }
+        }
+    }
+    let base = us_key
+    if special_name(code) is .Some(_) {
+        base = .None
+        if typed.len() == 0 { typed = keypad_text(code) }
+    } else if typed.len() == 0 && code != 0 && is_scalar_code(code) && !is_control_code(code) {
+        let c = code
+        if (mods & terminal.MOD_SHIFT) != 0 {
+            let shifted = csi_number(params, 0, 1)
+            c = if shifted != 0 && is_scalar_code(shifted) && !is_control_code(shifted) { shifted } else { upper_scalar(code) }
+        }
+        push_scalar(mut typed, c)
+    }
+    KeyParts { code, mods, kind, base_code: base, typed, raw, source: .Kitty, sequence }.event()
+}
+
+/// The name of the key at this place on the base layout, for a key that types no ASCII or sits on a digit,
+/// so that shortcuts work on any layout.
+pub fn KeyEvent.base_name(key: KeyEvent) -> Option<str> {
+    let .Some(code) = key.base_code else { return .None }
+    if code <= 32 || code == 127 || !is_scalar_code(code) || key.name.len() == 0 { return .None }
+    let d = std.text.decode_char(key.name, 0)
+    let one = d.len == key.name.len() && d.c >= 0x80
+    if !one && (code < '0' || code > '9') { return .None }
+    let name = ""
+    push_scalar(mut name, code)
+    .Some(if code >= 'A' && code <= 'Z' { std.text.ascii_lower_str(name) } else { name })
+}
+
+/// The modifiers of a shortcut.
+@derive(Copy, Eq, Show)
+pub struct HeldKeys {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+    pub super_key: bool = false
+}
+
+/// Whether the key is this shortcut, as in `key.matches("s", ctrl: true)`, by its name or by its place on the base layout. The modifiers must all
+/// agree.
+pub fn KeyEvent.matches(key: KeyEvent, name: str, held: HeldKeys = HeldKeys {}) -> bool {
+    if key.ctrl != held.ctrl || key.shift != held.shift || key.meta != held.meta || key.super_key != held.super_key { return false }
+    if key.name == name { return true }
+    if key.base_name() is .Some(base) { base == name } else { false }
+}
+
+/// The key under its base layout name, if it has another one there.
+fn KeyEvent.on_base_layout(key: KeyEvent) -> Option<KeyEvent> {
+    let .Some(name) = key.base_name() else { return .None }
+    if name == key.name { return .None }
+    let other = key.clone()
+    other.name = name
+    .Some(other)
 }
 
 /// A key by name, for tests and scripted input: `"a"`, `"return"`, `"ctrl+w"`, `"shift+left"`.
@@ -81,5 +431,5 @@ pub fn KeyEvent.named(spec: str) -> KeyEvent {
     }
     let printable = !ctrl && !meta && !super_key && rest.len() == rest.cluster_at(0).end
     let text = if rest == "space" && !ctrl && !meta { " " } else if printable { rest.clone() } else { "" }
-    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, text }
+    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, number: is_digit_name(rest), sequence: text.clone(), text }
 }

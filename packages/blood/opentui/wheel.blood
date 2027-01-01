@@ -1,0 +1,86 @@
+/// The mouse wheel over text and text fields (`onMouseEvent` in `TextBufferRenderable.ts` and
+/// `EditBufferRenderable.ts`).
+namespace opentui
+
+/// One wheel step on the text field at node `i`. The cursor moves along to stay in the rows that show. Returns
+/// whether it scrolled.
+fn Ui.wheel_editor(mut ui: Ui, i: u64, dx: i32, dy: i32) -> bool {
+    let r = ui.nodes[i].rect
+    if r.w <= 0 || r.h <= 0 { return false }
+    let moved = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Editor(state) => {
+            let s = move state
+            moved = scroll_editor(mut s, r, dx, dy)
+            Widget.Editor(move s)
+        },
+        other => move other,
+    }
+    moved
+}
+
+priv fn scroll_editor(mut s: EditorState, r: Rect, dx: i32, dy: i32) -> bool {
+    if s.editor.text.len() == 0 { return false }
+    let rows = s.editor.rows(r.w, s.wrap)
+    let flat = !s.editor.multiline || s.wrap == WrapMode.None
+    if dy == 0 {
+        if !flat { return false }
+        let widest: i32 = 0
+        for row in rows {
+            let w: i32 = 0
+            for k in row.0..row.1 { w += edit_width(s.editor.text[k]) }
+            widest = std.num.max(widest, w)
+        }
+        let most = std.num.max(widest - r.w, s.editor.scroll_x)
+        let next = std.num.clamp(s.editor.scroll_x + dx, 0, most)
+        if next == s.editor.scroll_x { return false }
+        s.editor.scroll_x = next
+        s.editor.follow = false
+        return true
+    }
+    let next = std.num.clamp(s.editor.scroll_y + dy, 0, std.num.max(rows.len().to_i32() - r.h, 0))
+    if next == s.editor.scroll_y { return false }
+    s.editor.scroll_y = next
+    // A selection ends at the cursor, so the cursor stays out of view rather than change it.
+    if s.editor.selection() is .None {
+        let margin = std.num.min(std.num.max(r.h / 5, 1), r.h - 1)
+        let (row, col) = s.editor.position(rows)
+        let to = if row < next + margin { next + margin } else if row >= next + r.h - margin { next + r.h - margin - 1 } else { row }
+        if to != row && to >= 0 && to < rows.len().to_i32() { s.editor.cursor = s.editor.index_at(rows, to, s.editor.goal ?? col) }
+    }
+    s.editor.follow = false
+    true
+}
+
+/// The columns and rows a `Text`'s content is scrolled by, when it does not fit its box.
+pub fn Ui.text_scroll(ui: Ui, id: NodeId) -> (i32, i32) {
+    let .Some(i) = ui.slot(id) else { return (0, 0) }
+    match ui.nodes[i].widget {
+        .Text(s) => (s.scroll_x, s.scroll_y),
+        _ => (0, 0),
+    }
+}
+
+/// Scrolls a `Text`'s content, as far as it goes. Only text that does not wrap scrolls sideways. Returns
+/// whether it moved.
+pub fn Ui.set_text_scroll(mut ui: Ui, id: NodeId, x: i32, y: i32) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let area = content_rect(ui.nodes[i].layout, ui.nodes[i].rect)
+    let moved = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Text(state) => {
+            let s = move state
+            s.cache.wrap(s.runs, area.w, s.wrap)
+            let before = (s.scroll_x, s.scroll_y)
+            s.scroll_y = std.num.clamp(y, 0, std.num.max(s.cache.lines.len().to_i32() - area.h, 0))
+            s.scroll_x = if s.wrap == WrapMode.None && !s.truncate { std.num.clamp(x, 0, std.num.max(s.cache.widest - area.w, 0)) } else { 0 }
+            moved = before.0 != s.scroll_x || before.1 != s.scroll_y
+            Widget.Text(move s)
+        },
+        other => move other,
+    }
+    if moved { ui.repaint() }
+    moved
+}

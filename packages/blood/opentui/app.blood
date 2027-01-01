@@ -156,6 +156,9 @@ priv fn mouse_kind(kind: u8) -> MouseKind {
     else { .Move }
 }
 
+/// Buttons past the third are 8 and up, as OpenTUI counts them.
+priv fn app_button(button: u8) -> u8 { if button >= 4 { button + 4 } else { button } }
+
 /// Copies what the terminal can do from `screen` and queues `Event.Capabilities` if its graphics or
 /// links changed. The first call always queues it.
 pub fn Ui.sync_caps(mut view: Ui, screen: terminal.Screen) -> bool {
@@ -177,24 +180,31 @@ priv const KITTY_GRAPHICS_QUERY: [u8] = b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAA
 /// Decodes what was read from a terminal and dispatches it, for `run` and for callers with their
 /// own transport, such as an SSH channel.
 pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut Ui, Event) -> Action) -> Action {
+    view.feed_at(mut screen, input, std.perf.now_ns(), on)
+}
+
+/// `Ui.feed` at a time of the caller's, in nanoseconds: an Escape that begins no sequence counts as the key
+/// once its time has passed, which takes another call.
+pub fn Ui.feed_at(mut view: Ui, mut screen: terminal.Screen, input: [u8], now: u64, on: (mut Ui, Event) -> Action) -> Action {
+    prepare_decoder(mut screen.keys)
     if view.palette_due() > 0 {
         view.expire_palette(std.perf.now_ns())
         if view.drain(on) == Action.Quit { return .Quit }
     }
     loop {
-        let ev = screen.read_event(input)
+        let heard = next_heard(mut screen, input, now)
+        let ev = heard.ev
         let quit = false
+        if heard.before is .Some(key) && view.dispatch_key(key, on) == Action.Quit { return .Quit }
         match ev {
             .None => break,
-            .Key { code, mods, kind, key: unshifted, us_key } => {
-                if kind == terminal.KEY_RELEASE {
-                    // A release types nothing, so it goes by the key itself.
-                    if view.key_releases && KeyEvent.from_terminal(if unshifted != 0 { unshifted } else { code }, mods, terminal.KEY_PRESS, us_key) is .Some(key) {
-                        key.text = ""
-                        if on(mut view, Event.KeyRelease(key)) == Action.Quit || view.drain(on) == Action.Quit { quit = true }
+            .Key { .. } => {
+                if heard.key is .Some(key) {
+                    if key.released {
+                        if view.key_releases && (on(mut view, Event.KeyRelease(key)) == Action.Quit || view.drain(on) == Action.Quit) { quit = true }
+                    } else if view.dispatch_key(key, on) == Action.Quit {
+                        quit = true
                     }
-                } else if KeyEvent.from_terminal(code, mods, kind, us_key) is .Some(key) {
-                    if view.dispatch_key(key, on) == Action.Quit { quit = true }
                 }
             },
             .Mouse { kind, button, col, row, mods, .. } => {
@@ -203,14 +213,20 @@ pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut 
                 }
                 // Above a footer the mouse is not the app's.
                 if row >= view.split.offset {
-                    view.mouse(mouse_kind(kind), button, col.to_i64().to_i32(), (row - view.split.offset).to_i64().to_i32(), modifiers)
+                    view.mouse(mouse_kind(kind), app_button(button), col.to_i64().to_i32(), (row - view.split.offset).to_i64().to_i32(), modifiers)
                     if view.drain(on) == Action.Quit { quit = true }
                 }
             },
             .Paste { span } => {
-                let text = std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()])
-                let _ = view.paste(text)
-                if view.drain(on) == Action.Quit { quit = true }
+                // A long paste comes in parts. Past the most that is kept, the rest is dropped.
+                if (screen.keys.paste_flags & terminal.PASTE_START) != 0 { view.pasting.clear() }
+                let from = span.off.to_u64()
+                let kept = std.num.min(span.len.to_u64(), PASTE_BYTES_MAX - view.pasting.len())
+                view.pasting.push_bytes(screen.rx.view_of()[from..from + kept])
+                if (screen.keys.paste_flags & terminal.PASTE_END) != 0 {
+                    let _ = view.paste(decode_paste_bytes(std.mem.replace(mut view.pasting, std.bytes.Bytes.new()).view_of()))
+                    if view.drain(on) == Action.Quit { quit = true }
+                }
             },
             _ => {},
         }

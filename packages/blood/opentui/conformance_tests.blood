@@ -1,0 +1,994 @@
+/// OpenTUI's own conformance vectors: `stdin-parser`, `paste`, `input-max-length`, `editor-controls` and
+/// `theme-mode.conformance.json` from `packages/core/src`. The rows are generated; the tests are at the end.
+namespace opentui
+
+/// A name, the reads in hex (`-` where the Escape timeout passes), the events, and the state it needs.
+priv const INPUT_ROWS: [(str, str, str, str); 663] = [
+    ("ESC + SGR mouse motion", "1b1b5b3c33353b31303b354d", "key(\"escape\") mouse(move 9,4 b0)", ""),
+    ("ESC, then SGR mouse motion in a 2nd read", "1b 1b5b3c33353b31303b354d", "key(\"escape\") mouse(move 9,4 b0)", ""),
+    ("ESC + X10 press", "1b1b5b4d202121", "key(\"escape\") mouse(down 0,0 b0)", ""),
+    ("ESC + Kitty flags reply", "1b1b5b3f3175", "key(\"escape\") response(\"\\u001b[?1u\")", ""),
+    ("ESC + bracketed paste", "1b1b5b3230307e68691b5b3230317e", "key(\"escape\") paste(\"hi\")", ""),
+    ("ESC + OSC 11 reply", "1b1b5d31313b7267623a303030302f303030302f3030303007", "key(\"escape\") response(\"\\u001b]11;rgb:0000/0000/0000\\u0007\")", ""),
+    ("ESC + cursor position report", "1b1b5b31323b3152", "key(\"escape\") response(\"\\u001b[12;1R\")", ""),
+    ("ESC + DA1 reply", "1b1b5b3f36323b323263", "key(\"escape\") response(\"\\u001b[?62;22c\")", ""),
+    ("ESC + focus-in", "1b1b5b49", "key(\"escape\") response(\"\\u001b[I\")", ""),
+    ("ESC + Alt+a", "1b1b61", "key(\"escape\") key(\"a\" meta)", ""),
+    ("ESC ESC ESC", "1b1b1b", "key(\"escape\") key(\"escape\" meta)", ""),
+    ("ESC + mouse, ESC + reply", "1b1b5b3c303b313b314d1b1b5b3f3175", "key(\"escape\") mouse(down 0,0 b0) key(\"escape\") response(\"\\u001b[?1u\")", ""),
+    ("ESC + Alt+!", "1b1b21", "key(\"escape\") key(\"!\" meta)", ""),
+    ("Alt+.", "1b2e", "key(\".\" meta)", ""),
+    ("Alt+/", "1b2f", "key(\"/\" meta)", ""),
+    ("Alt+,", "1b2c", "key(\",\" meta)", ""),
+    ("Alt+;", "1b3b", "key(\";\" meta)", ""),
+    ("Alt+<", "1b3c", "key(\"<\" meta)", ""),
+    ("Alt+>", "1b3e", "key(\">\" meta)", ""),
+    ("Alt+!", "1b21", "key(\"!\" meta)", ""),
+    ("8-bit Alt+@ (0xC0), then A", "c041", "key(\"@\" meta) key(\"a\" shift)", ""),
+    ("Alt+\u{e9}", "1bc3a9", "key(\"\u{e9}\" meta)", ""),
+    ("Alt+\u{436}", "1bd0b6", "key(\"\u{436}\" meta)", ""),
+    ("Alt+\u{4e2d}", "1be4b8ad", "key(\"\u{4e2d}\" meta)", ""),
+    ("SGR wheel-up release", "1b5b3c36343b31313b366d", "response(\"\\u001b[<64;11;6m\")", ""),
+    ("SGR wheel-down release", "1b5b3c36353b31313b366d", "response(\"\\u001b[<65;11;6m\")", ""),
+    ("press, drag, wheel-up, its release, drag", "1b5b3c303b313b314d1b5b3c33323b343b314d1b5b3c36343b343b314d1b5b3c36343b343b316d1b5b3c33323b393b314d", "mouse(down 0,0 b0) mouse(drag 3,0 b0) mouse(scroll 3,0 b0) response(\"\\u001b[<64;4;1m\") mouse(drag 8,0 b0)", ""),
+    ("X10 press at column and row 223 (byte 0)", "1b5b4d200000", "mouse(down 223,223 b0)", ""),
+    ("X10 report cut short by ESC [ A", "1b5b4d201b5b41", "response(\"\\u001b[M \") key(\"up\")", ""),
+    ("OSC string cut short by ESC [ A", "1b5d666f6f1b5b41", "response(\"\\u001b]foo\") key(\"up\")", ""),
+    ("unrecognized CSI ESC [ < 0 M", "1b5b3c304d", "response(\"\\u001b[<0M\")", ""),
+    ("unrecognized CSI ESC [ h", "1b5b68", "response(\"\\u001b[h\")", ""),
+    ("SGR mouse motion", "1b5b3c33353b31303b354d", "mouse(move 9,4 b0)", ""),
+    ("Alt+a", "1b61", "key(\"a\" meta)", ""),
+    ("ESC ESC (Alt+Escape)", "1b1b", "key(\"escape\" meta)", ""),
+    ("ESC ESC [A (Alt+Up)", "1b1b5b41", "key(\"up\" meta)", ""),
+    ("ESC, timeout, ESC, timeout, ESC", "1b - 1b - 1b", "key(\"escape\") key(\"escape\") key(\"escape\")", ""),
+    ("ESC, timeout, SGR wheel-up without ESC", "1b - 5b3c36343b33383b31354d", "key(\"escape\") mouse(scroll 37,14 b0)", ""),
+    ("UTF-8 character split by a pause", "e2 - 9c93", "key(\"\u{2713}\")", ""),
+    ("4-byte character, a pause after every byte", "f0 - 9f - 91 - 8d", "key(\"\u{1f44d}\")", ""),
+    ("Shift+F3, xterm form", "1b5b313b3252", "key(\"f3\" shift)", ""),
+    ("Alt+F3, xterm form", "1b5b313b3352", "key(\"f3\" meta)", ""),
+    ("Ctrl+F3, xterm form", "1b5b313b3552", "key(\"f3\" ctrl)", ""),
+    ("Shift+F3 while only a pixel-size query is pending", "1b5b313b3252", "key(\"f3\" shift)", "pixel"),
+    ("F3 as bare CSI R", "1b5b52", "key(\"f3\")", ""),
+    ("F3 as bare CSI R while a cursor position request is pending", "1b5b52", "key(\"f3\")", "cpr"),
+    ("Kitty mode: bare CSI R is a reply", "1b5b52", "response(\"\\u001b[R\")", "kitty"),
+    ("CSI 1;2 R while a cursor position request is pending", "1b5b313b3252", "response(\"\\u001b[1;2R\")", "cpr"),
+    ("Kitty mode: CSI 1;2 R is a reply", "1b5b313b3252", "response(\"\\u001b[1;2R\")", "kitty"),
+    ("Kitty mode: Shift+F3 as CSI 13;2 ~", "1b5b31333b327e", "key(\"f3\" shift)", "kitty"),
+    ("cursor position report split by a timeout while a cursor position request is pending", "1b5b313b32 - 52", "response(\"\\u001b[1;2R\")", "cpr"),
+    ("row-12 cursor position report split by a timeout while a cursor position request is pending", "1b5b31323b35 - 52", "response(\"\\u001b[12;5R\")", "cpr"),
+    ("pixel-size reply split by a timeout while a pixel-size query is pending", "1b5b343b31303b3230 - 74", "response(\"\\u001b[4;10;20t\")", "pixel"),
+    ("Kitty mode: Shift+a as CSI u split by a timeout", "1b5b39373b32 - 75", "key(\"a\" shift)", "kitty"),
+    ("Kitty mode: Shift+a as CSI u split by a timeout before its first ;", "1b5b3937 - 3b3275", "key(\"a\" shift)", "kitty"),
+    ("partial CPR, pixel-size reply, and CSI u flush on timeout when nothing is pending", "1b5b313b32 - 521b5b343b31303b3230 - 741b5b39373b32 - 75", "response(\"\\u001b[1;2\") key(\"r\" shift) response(\"\\u001b[4;10;20\") key(\"t\") response(\"\\u001b[97;2\") key(\"u\")", ""),
+    ("cursor position report at home", "1b5b313b3152", "response(\"\\u001b[1;1R\")", ""),
+    ("cursor position report, row 12", "1b5b31323b3552", "response(\"\\u001b[12;5R\")", ""),
+    ("Shift+F2, xterm form", "1b5b313b3251", "key(\"f2\" shift)", ""),
+    ("F1 as bare CSI P", "1b5b50", "key(\"f1\")", ""),
+    ("F2 as bare CSI Q", "1b5b51", "key(\"f2\")", ""),
+    ("F4 as bare CSI S", "1b5b53", "key(\"f4\")", ""),
+    ("F3 as SS3", "1b4f52", "key(\"f3\")", ""),
+    ("typed private-use characters are not functional keys", "ee8080ee80841b5b32373b353b35373334387e", "key(\"\u{e000}\") key(\"\u{e004}\") key(\"\u{e004}\" ctrl)", ""),
+    ("Escape forms: ESC | pause | ESC ESC | pause", "1b - 1b1b -", "key(\"escape\") key(\"escape\" meta)", ""),
+    ("presses: a | pause", "61 -", "key(\"a\")", ""),
+    ("presses: A | pause", "41 -", "key(\"a\" shift)", ""),
+    ("presses: 1 | pause", "31 -", "key(\"1\")", ""),
+    ("presses: ! | pause", "21 -", "key(\"!\")", ""),
+    ("presses: ^I | pause", "09 -", "key(\"tab\")", ""),
+    ("presses: ^M | pause", "0d -", "key(\"return\")", ""),
+    ("presses: ^J | pause", "0a -", "key(\"linefeed\")", ""),
+    ("presses:  | pause", "20 -", "key(\"space\")", ""),
+    ("presses: ESC | pause", "1b -", "key(\"escape\")", ""),
+    ("presses: ^A | pause", "01 -", "key(\"a\" ctrl)", ""),
+    ("presses: ESC a | pause", "1b61 -", "key(\"a\" meta)", ""),
+    ("presses: ESC [A | pause", "1b5b41 -", "key(\"up\")", ""),
+    ("presses: ESC [11~ | pause", "1b5b31317e -", "key(\"f1\")", ""),
+    ("presses: ESC [1;2A | pause", "1b5b313b3241 -", "key(\"up\" shift)", ""),
+    ("presses: ESC [3~ | pause", "1b5b337e -", "key(\"delete\")", ""),
+    ("presses: x | pause", "78 -", "key(\"x\")", ""),
+    ("legacy keys: ESC OP", "1b4f50", "key(\"f1\")", ""),
+    ("legacy keys: ESC [11~", "1b5b31317e", "key(\"f1\")", ""),
+    ("legacy keys: ESC [24~", "1b5b32347e", "key(\"f12\")", ""),
+    ("legacy keys: ESC [A", "1b5b41", "key(\"up\")", ""),
+    ("legacy keys: ESC [B", "1b5b42", "key(\"down\")", ""),
+    ("legacy keys: ESC [C", "1b5b43", "key(\"right\")", ""),
+    ("legacy keys: ESC [D", "1b5b44", "key(\"left\")", ""),
+    ("legacy keys: ESC [H", "1b5b48", "key(\"home\")", ""),
+    ("legacy keys: ESC [F", "1b5b46", "key(\"end\")", ""),
+    ("legacy keys: ESC [2~", "1b5b327e", "key(\"insert\")", ""),
+    ("legacy keys: ESC [5~", "1b5b357e", "key(\"pageup\")", ""),
+    ("legacy keys: ESC [6~", "1b5b367e", "key(\"pagedown\")", ""),
+    ("legacy keys: ESC OA", "1b4f41", "key(\"up\")", ""),
+    ("legacy keys: ESC OB", "1b4f42", "key(\"down\")", ""),
+    ("legacy keys: ESC [1;2A", "1b5b313b3241", "key(\"up\" shift)", ""),
+    ("legacy keys: ESC [1;3A", "1b5b313b3341", "key(\"up\" meta)", ""),
+    ("legacy keys: ESC [1;4A", "1b5b313b3441", "key(\"up\" meta shift)", ""),
+    ("legacy keys: ESC [1;5A", "1b5b313b3541", "key(\"up\" ctrl)", ""),
+    ("legacy keys: ESC [1;7A", "1b5b313b3741", "key(\"up\" ctrl meta)", ""),
+    ("legacy keys: ESC [1;8A", "1b5b313b3841", "key(\"up\" ctrl meta shift)", ""),
+    ("legacy keys: ESC [1;9A", "1b5b313b3941", "key(\"up\" super)", ""),
+    ("legacy keys: ESC [1;10A", "1b5b313b313041", "key(\"up\" shift super)", ""),
+    ("legacy keys: ESC [1;11A", "1b5b313b313141", "key(\"up\" meta super)", ""),
+    ("legacy keys: ESC [1;13A", "1b5b313b313341", "key(\"up\" ctrl super)", ""),
+    ("legacy keys: ESC [1;16A", "1b5b313b313641", "key(\"up\" ctrl meta shift super)", ""),
+    ("legacy keys: ESC [1;3C", "1b5b313b3343", "key(\"right\" meta)", ""),
+    ("legacy keys: ESC [1;9C", "1b5b313b3943", "key(\"right\" super)", ""),
+    ("legacy keys: ESC [1;11C", "1b5b313b313143", "key(\"right\" meta super)", ""),
+    ("legacy keys: ESC [3~", "1b5b337e", "key(\"delete\")", ""),
+    ("legacy keys: ESC [3;2~", "1b5b333b327e", "key(\"delete\" shift)", ""),
+    ("legacy keys: ESC [3;3~", "1b5b333b337e", "key(\"delete\" meta)", ""),
+    ("legacy keys: ESC [3;5~", "1b5b333b357e", "key(\"delete\" ctrl)", ""),
+    ("legacy keys: ESC [3;4~", "1b5b333b347e", "key(\"delete\" meta shift)", ""),
+    ("legacy keys: ESC [3;7~", "1b5b333b377e", "key(\"delete\" ctrl meta)", ""),
+    ("legacy keys: ESC [11;5~", "1b5b31313b357e", "key(\"f1\" ctrl)", ""),
+    ("legacy keys: ESC [11;3~", "1b5b31313b337e", "key(\"f1\" meta)", ""),
+    ("legacy keys: ESC [11;9~", "1b5b31313b397e", "key(\"f1\" super)", ""),
+    ("legacy keys: ESC [11;6~", "1b5b31313b367e", "key(\"f1\" ctrl shift)", ""),
+    ("legacy keys: ESC [a", "1b5b61", "key(\"up\" shift)", ""),
+    ("legacy keys: ESC [2$$", "1b5b3224", "key(\"insert\" shift)", ""),
+    ("legacy keys: ESC Oa", "1b4f61", "key(\"up\" ctrl)", ""),
+    ("legacy keys: ESC [2^", "1b5b325e", "key(\"insert\" ctrl)", ""),
+    ("legacy keys: ESC ESC [1;5A", "1b1b5b313b3541", "key(\"up\" ctrl meta)", ""),
+    ("legacy keys: ESC OM", "1b4f4d", "key(\"return\")", ""),
+    ("legacy keys: ESC Op", "1b4f70", "key(\"0\")", ""),
+    ("legacy keys: ESC Oq", "1b4f71", "key(\"1\")", ""),
+    ("legacy keys: ESC Or", "1b4f72", "key(\"2\")", ""),
+    ("legacy keys: ESC Os", "1b4f73", "key(\"3\")", ""),
+    ("legacy keys: ESC Ot", "1b4f74", "key(\"4\")", ""),
+    ("legacy keys: ESC Ou", "1b4f75", "key(\"5\")", ""),
+    ("legacy keys: ESC Ov", "1b4f76", "key(\"6\")", ""),
+    ("legacy keys: ESC Ow", "1b4f77", "key(\"7\")", ""),
+    ("legacy keys: ESC Ox", "1b4f78", "key(\"8\")", ""),
+    ("legacy keys: ESC Oy", "1b4f79", "key(\"9\")", ""),
+    ("legacy keys: ESC Oj", "1b4f6a", "key(\"*\")", ""),
+    ("legacy keys: ESC Ok", "1b4f6b", "key(\"+\")", ""),
+    ("legacy keys: ESC Ol", "1b4f6c", "key(\",\")", ""),
+    ("legacy keys: ESC Om", "1b4f6d", "key(\"-\")", ""),
+    ("legacy keys: ESC On", "1b4f6e", "key(\".\")", ""),
+    ("legacy keys: ESC Oo", "1b4f6f", "key(\"/\")", ""),
+    ("legacy keys: ESC OX", "1b4f58", "key(\"=\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;49~", "1b5b32373b323b34397e", "key(\"1\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;97~", "1b5b32373b323b39377e", "key(\"a\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;13~", "1b5b32373b323b31337e", "key(\"return\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;13~", "1b5b32373b353b31337e", "key(\"return\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;3;13~", "1b5b32373b333b31337e", "key(\"return\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;6;13~", "1b5b32373b363b31337e", "key(\"return\" ctrl shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;4;13~", "1b5b32373b343b31337e", "key(\"return\" meta shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;7;13~", "1b5b32373b373b31337e", "key(\"return\" ctrl meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;8;13~", "1b5b32373b383b31337e", "key(\"return\" ctrl meta shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;27~", "1b5b32373b353b32377e", "key(\"escape\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;27~", "1b5b32373b323b32377e", "key(\"escape\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;3;27~", "1b5b32373b333b32377e", "key(\"escape\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;6;27~", "1b5b32373b363b32377e", "key(\"escape\" ctrl shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;9~", "1b5b32373b353b397e", "key(\"tab\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;9~", "1b5b32373b323b397e", "key(\"tab\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;32~", "1b5b32373b353b33327e", "key(\"space\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;32~", "1b5b32373b323b33327e", "key(\"space\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;3;32~", "1b5b32373b333b33327e", "key(\"space\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;127~", "1b5b32373b323b3132377e", "key(\"backspace\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;127~", "1b5b32373b353b3132377e", "key(\"backspace\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;3;127~", "1b5b32373b333b3132377e", "key(\"backspace\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;8~", "1b5b32373b353b387e", "key(\"backspace\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;57348~", "1b5b32373b353b35373334387e", "key(\"\u{e004}\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;5;57399~", "1b5b32373b353b35373339397e", "key(\"\u{e037}\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [57349u", "1b5b353733343975", "key(\"delete\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [57349;2u", "1b5b35373334393b3275", "key(\"delete\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [57349;3u", "1b5b35373334393b3375", "key(\"delete\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [57349;5u", "1b5b35373334393b3575", "key(\"delete\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [127;5u", "1b5b3132373b3575", "key(\"backspace\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [127;3u", "1b5b3132373b3375", "key(\"backspace\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [127;2u", "1b5b3132373b3275", "key(\"backspace\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [97u", "1b5b393775", "key(\"a\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [57352u", "1b5b353733353275", "key(\"up\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [57364u", "1b5b353733363475", "key(\"f1\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [97;5u", "1b5b39373b3575", "key(\"a\" ctrl)", ""),
+    ("replies, focus, mouse: ESC [4;1782;3012t", "1b5b343b313738323b3330313274", "response(\"\\u001b[4;1782;3012t\")", ""),
+    ("replies, focus, mouse: ESC [4;800;600t", "1b5b343b3830303b36303074", "response(\"\\u001b[4;800;600t\")", ""),
+    ("replies, focus, mouse: ESC [8;24;80t", "1b5b383b32343b383074", "response(\"\\u001b[8;24;80t\")", ""),
+    ("replies, focus, mouse: ESC [10;25R", "1b5b31303b323552", "response(\"\\u001b[10;25R\")", ""),
+    ("replies, focus, mouse: ESC [?1;2c", "1b5b3f313b3263", "response(\"\\u001b[?1;2c\")", ""),
+    ("replies, focus, mouse: ESC [?62;c", "1b5b3f36323b63", "response(\"\\u001b[?62;c\")", ""),
+    ("replies, focus, mouse: ESC [?1;0;6;9;15c", "1b5b3f313b303b363b393b313563", "response(\"\\u001b[?1;0;6;9;15c\")", ""),
+    ("replies, focus, mouse: ESC [>41;1;0c", "1b5b3e34313b313b3063", "response(\"\\u001b[>41;1;0c\")", ""),
+    ("replies, focus, mouse: ESC [?1;2$$y", "1b5b3f313b322479", "response(\"\\u001b[?1;2$$y\")", ""),
+    ("replies, focus, mouse: ESC [?25;1$$y", "1b5b3f32353b312479", "response(\"\\u001b[?25;1$$y\")", ""),
+    ("replies, focus, mouse: ESC ]11;rgb:0000/0000/0000ESC \\", "1b5d31313b7267623a303030302f303030302f303030301b5c", "response(\"\\u001b]11;rgb:0000/0000/0000\\u001b\\\\\")", ""),
+    ("replies, focus, mouse: ESC ]10;rgb:ffff/ffff/ffff^G", "1b5d31303b7267623a666666662f666666662f6666666607", "response(\"\\u001b]10;rgb:ffff/ffff/ffff\\u0007\")", ""),
+    ("replies, focus, mouse: ESC [201~", "1b5b3230317e", "response(\"\\u001b[201~\")", ""),
+    ("replies, focus, mouse: ESC [I", "1b5b49", "response(\"\\u001b[I\")", ""),
+    ("replies, focus, mouse: ESC [O", "1b5b4f", "response(\"\\u001b[O\")", ""),
+    ("replies, focus, mouse: ESC [200~", "1b5b3230307e", "", ""),
+    ("replies, focus, mouse: ESC [<35;", "1b5b3c33353b", "", ""),
+    ("replies, focus, mouse: ESC [<35;20", "1b5b3c33353b3230", "", ""),
+    ("replies, focus, mouse: ESC [<35;20;", "1b5b3c33353b32303b", "", ""),
+    ("replies, focus, mouse: ESC [<35;20;5", "1b5b3c33353b32303b35", "", ""),
+    ("replies, focus, mouse: ESC [<", "1b5b3c", "", ""),
+    ("replies, focus, mouse: ESC [<0", "1b5b3c30", "", ""),
+    ("replies, focus, mouse: ESC [<64;20;10", "1b5b3c36343b32303b3130", "", ""),
+    ("replies, focus, mouse: ESC [<0;10;5M", "1b5b3c303b31303b354d", "mouse(down 9,4 b0)", ""),
+    ("replies, focus, mouse: ESC [<0;10;5m", "1b5b3c303b31303b356d", "mouse(up 9,4 b0)", ""),
+    ("replies, focus, mouse: ESC [<32;15;8M", "1b5b3c33323b31353b384d", "mouse(drag 14,7 b0)", ""),
+    ("replies, focus, mouse: ESC [<64;20;10M", "1b5b3c36343b32303b31304d", "mouse(scroll 19,9 b0)", ""),
+    ("replies, focus, mouse: ESC [M abc", "1b5b4d20616263", "mouse(down 64,65 b0) key(\"c\")", ""),
+    ("text, controls, Alt: a", "61", "key(\"a\")", ""),
+    ("text, controls, Alt: A", "41", "key(\"a\" shift)", ""),
+    ("text, controls, Alt: 1", "31", "key(\"1\")", ""),
+    ("text, controls, Alt: !", "21", "key(\"!\")", ""),
+    ("text, controls, Alt: @", "40", "key(\"@\")", ""),
+    ("text, controls, Alt: ", "20", "key(\"space\")", ""),
+    ("text, controls, Alt: \u{e9}", "c3a9", "key(\"\u{e9}\")", ""),
+    ("text, controls, Alt: \u{4e2d}", "e4b8ad", "key(\"\u{4e2d}\")", ""),
+    ("text, controls, Alt: \u{1f44d}", "f09f918d", "key(\"\u{1f44d}\")", ""),
+    ("text, controls, Alt: ^M", "0d", "key(\"return\")", ""),
+    ("text, controls, Alt: ^J", "0a", "key(\"linefeed\")", ""),
+    ("text, controls, Alt: ^I", "09", "key(\"tab\")", ""),
+    ("text, controls, Alt: ^H", "08", "key(\"backspace\")", ""),
+    ("text, controls, Alt: DEL", "7f", "key(\"backspace\")", ""),
+    ("text, controls, Alt: ^A", "01", "key(\"a\" ctrl)", ""),
+    ("text, controls, Alt: ^Z", "1a", "key(\"z\" ctrl)", ""),
+    ("text, controls, Alt: ^G", "07", "key(\"g\" ctrl)", ""),
+    ("text, controls, Alt: ^@", "00", "key(\"space\" ctrl)", ""),
+    ("text, controls, Alt: ^\\", "1c", "key(\"\\\\\" ctrl)", ""),
+    ("text, controls, Alt: ^]", "1d", "key(\"]\" ctrl)", ""),
+    ("text, controls, Alt: ^^", "1e", "key(\"^\" ctrl)", ""),
+    ("text, controls, Alt: ^_", "1f", "key(\"_\" ctrl)", ""),
+    ("text, controls, Alt: ESC ^M", "1b0d", "key(\"return\" meta)", ""),
+    ("text, controls, Alt: ESC ^J", "1b0a", "key(\"linefeed\" meta)", ""),
+    ("text, controls, Alt: ESC", "1b20", "key(\"space\" meta)", ""),
+    ("text, controls, Alt: ESC A", "1b41", "key(\"A\" meta shift)", ""),
+    ("text, controls, Alt: ESC U", "1b55", "key(\"U\" meta shift)", ""),
+    ("text, controls, Alt: ESC N", "1b4e", "key(\"N\" meta shift)", ""),
+    ("text, controls, Alt: ESC f", "1b66", "key(\"f\" meta)", ""),
+    ("text, controls, Alt: ESC b", "1b62", "key(\"b\" meta)", ""),
+    ("text, controls, Alt: ESC ^A", "1b01", "key(\"a\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC ^U", "1b15", "key(\"u\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC ^Z", "1b1a", "key(\"z\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC ^\\", "1b1c", "key(\"\\\\\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC ^]", "1b1d", "key(\"]\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC ^^", "1b1e", "key(\"^\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC ^_", "1b1f", "key(\"_\" ctrl meta)", ""),
+    ("text, controls, Alt: ESC F", "1b46", "key(\"right\" meta)", ""),
+    ("text, controls, Alt: ESC B", "1b42", "key(\"left\" meta)", ""),
+    ("text, controls, Alt: 0xa0", "a0", "key(\"space\" meta)", ""),
+    ("text, controls, Alt: \u{e000}", "ee8080", "key(\"\u{e000}\")", ""),
+    ("text, controls, Alt: \u{e004}", "ee8084", "key(\"\u{e004}\")", ""),
+    ("text, controls, Alt: \u{e020}", "ee80a0", "key(\"\u{e020}\")", ""),
+    ("text, controls, Alt: \u{e06e}", "ee81ae", "key(\"\u{e06e}\")", ""),
+    ("text, controls, Alt: ESC \u{e000}", "1bee8080", "key(\"\u{e000}\" meta)", ""),
+    ("text, controls, Alt: ESC \u{e004}", "1bee8084", "key(\"\u{e004}\" meta)", ""),
+    ("text, controls, Alt: ESC \u{e037}", "1bee80b7", "key(\"\u{e037}\" meta)", ""),
+    ("text, controls, Alt: ESC \u{e048}", "1bee8188", "key(\"\u{e048}\" meta)", ""),
+    ("Kitty keys: ESC [97:65;2u", "1b5b39373a36353b3275", "key(\"a\" shift)", ""),
+    ("Kitty keys: ESC [97;3u", "1b5b39373b3375", "key(\"a\" meta)", ""),
+    ("Kitty keys: ESC [32;2u", "1b5b33323b3275", "key(\"space\" shift)", ""),
+    ("Kitty keys: ESC [32;5u", "1b5b33323b3575", "key(\"space\" ctrl)", ""),
+    ("Kitty keys: ESC [97;1:1u", "1b5b39373b313a3175", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97;1:2u", "1b5b39373b313a3275", "key(\"a\" repeat)", ""),
+    ("Kitty keys: ESC [97;1:3u", "1b5b39373b313a3375", "key(\"a\" release)", ""),
+    ("Kitty keys: ESC [97;5:2u", "1b5b39373b353a3275", "key(\"a\" ctrl repeat)", ""),
+    ("Kitty keys: ESC [97;2:3u", "1b5b39373b323a3375", "key(\"a\" shift release)", ""),
+    ("Kitty keys: ESC [97;1:9u", "1b5b39373b313a3975", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97;1:u", "1b5b39373b313a75", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97;1;97u", "1b5b39373b313b393775", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97;6u", "1b5b39373b3675", "key(\"a\" ctrl shift)", ""),
+    ("Kitty keys: ESC [97;4u", "1b5b39373b3475", "key(\"a\" meta shift)", ""),
+    ("Kitty keys: ESC [97;9u", "1b5b39373b3975", "key(\"a\" super)", ""),
+    ("Kitty keys: ESC [97;17u", "1b5b39373b313775", "key(\"a\" hyper)", ""),
+    ("Kitty keys: ESC [97:65u", "1b5b39373a363575", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97:65:97u", "1b5b39373a36353a393775", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97:65:113u", "1b5b39373a36353a31313375", "key(\"a\")", ""),
+    ("Kitty keys: ESC [97;65u", "1b5b39373b363575", "key(\"a\" capslock)", ""),
+    ("Kitty keys: ESC [97;129u", "1b5b39373b31323975", "key(\"a\" numlock)", ""),
+    ("Kitty keys: ESC [57358u", "1b5b353733353875", "key(\"capslock\")", ""),
+    ("Kitty keys: ESC [57359u", "1b5b353733353975", "key(\"scrolllock\")", ""),
+    ("Kitty keys: ESC [57360u", "1b5b353733363075", "key(\"numlock\")", ""),
+    ("Kitty keys: ESC [233u", "1b5b32333375", "key(\"\u{e9}\")", ""),
+    ("Kitty keys: ESC [128512u", "1b5b31323835313275", "key(\"\u{1f600}\")", ""),
+    ("Kitty keys: ESC [57399u", "1b5b353733393975", "key(\"kp0\")", ""),
+    ("Kitty keys: ESC [57400u", "1b5b353734303075", "key(\"kp1\")", ""),
+    ("Kitty keys: ESC [57401u", "1b5b353734303175", "key(\"kp2\")", ""),
+    ("Kitty keys: ESC [57402u", "1b5b353734303275", "key(\"kp3\")", ""),
+    ("Kitty keys: ESC [57403u", "1b5b353734303375", "key(\"kp4\")", ""),
+    ("Kitty keys: ESC [57404u", "1b5b353734303475", "key(\"kp5\")", ""),
+    ("Kitty keys: ESC [57405u", "1b5b353734303575", "key(\"kp6\")", ""),
+    ("Kitty keys: ESC [57406u", "1b5b353734303675", "key(\"kp7\")", ""),
+    ("Kitty keys: ESC [57407u", "1b5b353734303775", "key(\"kp8\")", ""),
+    ("Kitty keys: ESC [57408u", "1b5b353734303875", "key(\"kp9\")", ""),
+    ("Kitty keys: ESC [57409u", "1b5b353734303975", "key(\"kpdecimal\")", ""),
+    ("Kitty keys: ESC [57410u", "1b5b353734313075", "key(\"kpdivide\")", ""),
+    ("Kitty keys: ESC [57411u", "1b5b353734313175", "key(\"kpmultiply\")", ""),
+    ("Kitty keys: ESC [57412u", "1b5b353734313275", "key(\"kpminus\")", ""),
+    ("Kitty keys: ESC [57413u", "1b5b353734313375", "key(\"kpplus\")", ""),
+    ("Kitty keys: ESC [57415u", "1b5b353734313575", "key(\"kpequal\")", ""),
+    ("Kitty keys: ESC [57416u", "1b5b353734313675", "key(\"kpseparator\")", ""),
+    ("Kitty keys: ESC [57414u", "1b5b353734313475", "key(\"kpenter\")", ""),
+    ("Kitty keys: ESC [57400;5u", "1b5b35373430303b3575", "key(\"kp1\" ctrl)", ""),
+    ("Kitty keys: ESC [57417u", "1b5b353734313775", "key(\"kpleft\")", ""),
+    ("Kitty keys: ESC [57428u", "1b5b353734323875", "key(\"mediaplay\")", ""),
+    ("Kitty keys: ESC [57439u", "1b5b353734333975", "key(\"volumeup\")", ""),
+    ("Kitty keys: ESC [57441u", "1b5b353734343175", "key(\"leftshift\")", ""),
+    ("Kitty keys: ESC [57448u", "1b5b353734343875", "key(\"rightctrl\")", ""),
+    ("Kitty keys: ESC [57364;1:2u", "1b5b35373336343b313a3275", "key(\"f1\" repeat)", ""),
+    ("Kitty keys: ESC [57364;1:3u", "1b5b35373336343b313a3375", "key(\"f1\" release)", ""),
+    ("Kitty keys: ESC [57352;5:2u", "1b5b35373335323b353a3275", "key(\"up\" ctrl repeat)", ""),
+    ("Kitty keys: ESC [57353;1:3u", "1b5b35373335333b313a3375", "key(\"down\" release)", ""),
+    ("Kitty keys: ESC [1;1:1A", "1b5b313b313a3141", "key(\"up\")", ""),
+    ("Kitty keys: ESC [1;1:3A", "1b5b313b313a3341", "key(\"up\" release)", ""),
+    ("Kitty keys: ESC [1;1:2B", "1b5b313b313a3242", "key(\"down\" repeat)", ""),
+    ("Kitty keys: ESC [1;1:1D", "1b5b313b313a3144", "key(\"left\")", ""),
+    ("Kitty keys: ESC [1;1:3C", "1b5b313b313a3343", "key(\"right\" release)", ""),
+    ("Kitty keys: ESC [1;2:1A", "1b5b313b323a3141", "key(\"up\" shift)", ""),
+    ("Kitty keys: ESC [1;5:3B", "1b5b313b353a3342", "key(\"down\" ctrl release)", ""),
+    ("Kitty keys: ESC [5;1:1~", "1b5b353b313a317e", "key(\"pageup\")", ""),
+    ("Kitty keys: ESC [5;1:2~", "1b5b353b313a327e", "key(\"pageup\" repeat)", ""),
+    ("Kitty keys: ESC [5;1:3~", "1b5b353b313a337e", "key(\"pageup\" release)", ""),
+    ("Kitty keys: ESC [6;1:2~", "1b5b363b313a327e", "key(\"pagedown\" repeat)", ""),
+    ("Kitty keys: ESC [2;2:1~", "1b5b323b323a317e", "key(\"insert\" shift)", ""),
+    ("Kitty keys: ESC [3;5:1~", "1b5b333b353a317e", "key(\"delete\" ctrl)", ""),
+    ("Kitty keys: ESC [1;1:1~", "1b5b313b313a317e", "key(\"home\")", ""),
+    ("Kitty keys: ESC [4;1:3~", "1b5b343b313a337e", "key(\"end\" release)", ""),
+    ("Kitty keys: ESC [15;1:1~", "1b5b31353b313a317e", "key(\"f5\")", ""),
+    ("Kitty keys: ESC [24;1:2~", "1b5b32343b313a327e", "key(\"f12\" repeat)", ""),
+    ("Kitty keys: ESC [1;2:2A", "1b5b313b323a3241", "key(\"up\" shift repeat)", ""),
+    ("Kitty keys: ESC [3;5:3~", "1b5b333b353a337e", "key(\"delete\" ctrl release)", ""),
+    ("Kitty keys: ESC [97:65:113;5:2;97u", "1b5b39373a36353a3131333b353a323b393775", "key(\"a\" ctrl repeat)", ""),
+    ("Kitty keys: ESC [97;2u", "1b5b39373b3275", "key(\"a\" shift)", ""),
+    ("Kitty keys: ESC [1072;2u", "1b5b313037323b3275", "key(\"\u{430}\" shift)", ""),
+    ("Kitty keys: ESC [122u", "1b5b31323275", "key(\"z\")", ""),
+    ("Kitty keys: ESC [48u", "1b5b343875", "key(\"0\")", ""),
+    ("Kitty keys: ESC [57u", "1b5b353775", "key(\"9\")", ""),
+    ("Kitty keys: ESC [1114112u", "1b5b3131313431313275", "response(\"\\u001b[1114112u\")", ""),
+    ("Kitty aliases: ESC [E", "1b5b45", "key(\"clear\")", ""),
+    ("Kitty aliases: ESC OQ", "1b4f51", "key(\"f2\")", ""),
+    ("Kitty aliases: ESC OS", "1b4f53", "key(\"f4\")", ""),
+    ("Kitty aliases: ESC [7~", "1b5b377e", "key(\"home\")", ""),
+    ("Kitty aliases: ESC [8~", "1b5b387e", "key(\"end\")", ""),
+    ("Kitty aliases: ESC [12~", "1b5b31327e", "key(\"f2\")", ""),
+    ("Kitty aliases: ESC [13~", "1b5b31337e", "key(\"f3\")", ""),
+    ("Kitty aliases: ESC [14~", "1b5b31347e", "key(\"f4\")", ""),
+    ("Kitty aliases: ESC [15~", "1b5b31357e", "key(\"f5\")", ""),
+    ("Kitty aliases: ESC [17~", "1b5b31377e", "key(\"f6\")", ""),
+    ("Kitty aliases: ESC [18~", "1b5b31387e", "key(\"f7\")", ""),
+    ("Kitty aliases: ESC [19~", "1b5b31397e", "key(\"f8\")", ""),
+    ("Kitty aliases: ESC [20~", "1b5b32307e", "key(\"f9\")", ""),
+    ("Kitty aliases: ESC [21~", "1b5b32317e", "key(\"f10\")", ""),
+    ("Kitty aliases: ESC [23~", "1b5b32337e", "key(\"f11\")", ""),
+    ("Kitty aliases: ESC [29~", "1b5b32397e", "key(\"menu\")", ""),
+    ("Kitty aliases: ESC [57427~", "1b5b35373432377e", "key(\"clear\")", ""),
+    ("Kitty aliases: ESC [1;1:1B", "1b5b313b313a3142", "key(\"down\")", ""),
+    ("Kitty aliases: ESC [1;1:1C", "1b5b313b313a3143", "key(\"right\")", ""),
+    ("Kitty aliases: ESC [1;1:1E", "1b5b313b313a3145", "key(\"clear\")", ""),
+    ("Kitty aliases: ESC [1;1:1F", "1b5b313b313a3146", "key(\"end\")", ""),
+    ("Kitty aliases: ESC [1;1:1H", "1b5b313b313a3148", "key(\"home\")", ""),
+    ("Kitty aliases: ESC [1;1:1P", "1b5b313b313a3150", "key(\"f1\")", ""),
+    ("Kitty aliases: ESC [1;1:1Q", "1b5b313b313a3151", "key(\"f2\")", ""),
+    ("Kitty aliases: ESC [1;1:1S", "1b5b313b313a3153", "key(\"f4\")", ""),
+    ("Kitty aliases: ESC [1;2P", "1b5b313b3250", "key(\"f1\" shift)", ""),
+    ("Kitty aliases: ESC [1;5Q", "1b5b313b3551", "key(\"f2\" ctrl)", ""),
+    ("Kitty aliases: ESC [1;3S", "1b5b313b3353", "key(\"f4\" meta)", ""),
+    ("Kitty aliases: ESC [2;1:1~", "1b5b323b313a317e", "key(\"insert\")", ""),
+    ("Kitty aliases: ESC [3;1:1~", "1b5b333b313a317e", "key(\"delete\")", ""),
+    ("Kitty aliases: ESC [6;1:1~", "1b5b363b313a317e", "key(\"pagedown\")", ""),
+    ("Kitty aliases: ESC [7;1:1~", "1b5b373b313a317e", "key(\"home\")", ""),
+    ("Kitty aliases: ESC [8;1:1~", "1b5b383b313a317e", "key(\"end\")", ""),
+    ("Kitty aliases: ESC [11;1:1~", "1b5b31313b313a317e", "key(\"f1\")", ""),
+    ("Kitty aliases: ESC [12;1:1~", "1b5b31323b313a317e", "key(\"f2\")", ""),
+    ("Kitty aliases: ESC [13;1:1~", "1b5b31333b313a317e", "key(\"f3\")", ""),
+    ("Kitty aliases: ESC [14;1:1~", "1b5b31343b313a317e", "key(\"f4\")", ""),
+    ("Kitty aliases: ESC [17;1:1~", "1b5b31373b313a317e", "key(\"f6\")", ""),
+    ("Kitty aliases: ESC [18;1:1~", "1b5b31383b313a317e", "key(\"f7\")", ""),
+    ("Kitty aliases: ESC [19;1:1~", "1b5b31393b313a317e", "key(\"f8\")", ""),
+    ("Kitty aliases: ESC [20;1:1~", "1b5b32303b313a317e", "key(\"f9\")", ""),
+    ("Kitty aliases: ESC [21;1:1~", "1b5b32313b313a317e", "key(\"f10\")", ""),
+    ("Kitty aliases: ESC [23;1:1~", "1b5b32333b313a317e", "key(\"f11\")", ""),
+    ("Kitty aliases: ESC [24;1:1~", "1b5b32343b313a317e", "key(\"f12\")", ""),
+    ("Kitty aliases: ESC [29;1:1~", "1b5b32393b313a317e", "key(\"menu\")", ""),
+    ("Kitty aliases: ESC [57427;1:1~", "1b5b35373432373b313a317e", "key(\"clear\")", ""),
+    ("Kitty aliases: ESC [1;1:1R", "1b5b313b313a3152", "response(\"\\u001b[1;1:1R\")", ""),
+    ("Kitty aliases: ESC [;5R", "1b5b3b3552", "response(\"\\u001b[;5R\")", ""),
+    ("Kitty keys: ESC [97;33u", "1b5b39373b333375", "key(\"a\" meta)", ""),
+    ("Kitty keys: ESC [97;256u", "1b5b39373b32353675", "key(\"a\" ctrl meta shift super hyper capslock numlock)", ""),
+    ("Kitty keys: ESC [9;2u", "1b5b393b3275", "key(\"tab\" shift)", ""),
+    ("Kitty keys: ESC [57419;5u", "1b5b35373431393b3575", "key(\"kpup\" ctrl)", ""),
+    ("Kitty keys: ESC [32u", "1b5b333275", "key(\"space\")", ""),
+    ("Kitty keys: ESC [32:32:32;5u", "1b5b33323a33323a33323b3575", "key(\"space\" ctrl)", ""),
+    ("Kitty keys: ESC [97::113u", "1b5b39373a3a31313375", "key(\"a\")", ""),
+    ("Kitty keys: ESC [0;;229u", "1b5b303b3b32323975", "key(\"\u{e5}\")", ""),
+    ("mouse: ESC [<0;11;6M", "1b5b3c303b31313b364d", "mouse(down 10,5 b0)", ""),
+    ("mouse: ESC [<32;70;50MESC [<32;69;50M", "1b5b3c33323b37303b35304d1b5b3c33323b36393b35304d", "mouse(drag 69,49 b0) mouse(drag 68,49 b0)", ""),
+    ("mouse: ESC [<32;70;50MESC [<32;69;50MESC [<32;69;49MESC [<32;68;49M", "1b5b3c33323b37303b35304d1b5b3c33323b36393b35304d1b5b3c33323b36393b34394d1b5b3c33323b36383b34394d", "mouse(drag 69,49 b0) mouse(drag 68,49 b0) mouse(drag 68,48 b0) mouse(drag 67,48 b0)", ""),
+    ("mouse: ESC [<0;11;11MESC [<32;13;11MESC [<0;13;11m", "1b5b3c303b31313b31314d1b5b3c33323b31333b31314d1b5b3c303b31333b31316d", "mouse(down 10,10 b0) mouse(drag 12,10 b0) mouse(up 12,10 b0)", ""),
+    ("mouse: ESC [<64;83;68MESC [<64;83;68MESC [<65;83;68M", "1b5b3c36343b38333b36384d1b5b3c36343b38333b36384d1b5b3c36353b38333b36384d", "mouse(scroll 82,67 b0) mouse(scroll 82,67 b0) mouse(scroll 82,67 b1)", ""),
+    ("mouse: ESC [<64;83;68MESC [<96;82;68MESC [<97;81;68M", "1b5b3c36343b38333b36384d1b5b3c39363b38323b36384d1b5b3c39373b38313b36384d", "mouse(scroll 82,67 b0) mouse(move 81,67 b0) mouse(move 80,67 b0)", ""),
+    ("mouse: ESC [<0;6;6MESC [<32;9;6M", "1b5b3c303b363b364d1b5b3c33323b393b364d", "mouse(down 5,5 b0) mouse(drag 8,5 b0)", ""),
+    ("mouse: ESC [<0;11;6m", "1b5b3c303b31313b366d", "mouse(up 10,5 b0)", ""),
+    ("mouse: ESC [<1;11;6M", "1b5b3c313b31313b364d", "mouse(down 10,5 b1)", ""),
+    ("mouse: ESC [<2;11;6M", "1b5b3c323b31313b364d", "mouse(down 10,5 b2)", ""),
+    ("mouse: ESC [<2;11;6m", "1b5b3c323b31313b366d", "mouse(up 10,5 b2)", ""),
+    ("mouse: ESC [<64;11;6M", "1b5b3c36343b31313b364d", "mouse(scroll 10,5 b0)", ""),
+    ("mouse: ESC [<65;11;6M", "1b5b3c36353b31313b364d", "mouse(scroll 10,5 b1)", ""),
+    ("mouse: ESC [<66;11;6M", "1b5b3c36363b31313b364d", "mouse(scroll 10,5 b2)", ""),
+    ("mouse: ESC [<67;11;6M", "1b5b3c36373b31313b364d", "mouse(scroll 10,5 b0)", ""),
+    ("mouse: ESC [<96;81;67M", "1b5b3c39363b38313b36374d", "mouse(move 80,66 b0)", ""),
+    ("mouse: ESC [<97;81;67M", "1b5b3c39373b38313b36374d", "mouse(move 80,66 b0)", ""),
+    ("mouse: ESC [<35;11;6m", "1b5b3c33353b31313b366d", "mouse(move 10,5 b0)", ""),
+    ("mouse: ESC [<32;13;6m", "1b5b3c33323b31333b366d", "mouse(drag 12,5 b0)", ""),
+    ("mouse: ESC [<4;11;6M", "1b5b3c343b31313b364d", "mouse(down 10,5 b0 shift)", ""),
+    ("mouse: ESC [<8;11;6M", "1b5b3c383b31313b364d", "mouse(down 10,5 b0 meta)", ""),
+    ("mouse: ESC [<16;11;6M", "1b5b3c31363b31313b364d", "mouse(down 10,5 b0 ctrl)", ""),
+    ("mouse: ESC [<28;11;6M", "1b5b3c32383b31313b364d", "mouse(down 10,5 b0 shift meta ctrl)", ""),
+    ("mouse: ESC [<0;1;1M", "1b5b3c303b313b314d", "mouse(down 0,0 b0)", ""),
+    ("mouse: ESC [<0;501;301M", "1b5b3c303b3530313b3330314d", "mouse(down 500,300 b0)", ""),
+    ("mouse: ESC [<129;1;1M", "1b5b3c3132393b313b314d", "mouse(down 0,0 b9)", ""),
+    ("mouse: ESC [<0;1;1", "1b5b3c303b313b31", "", ""),
+    ("mouse: ESC [<0;6;6MESC [<32;9;6m", "1b5b3c303b363b364d1b5b3c33323b393b366d", "mouse(down 5,5 b0) mouse(drag 8,5 b0)", ""),
+    ("mouse: ESC [<0;6;6MESC [<32;9;6mESC [<0;9;6mESC [<35;11;6m", "1b5b3c303b363b364d1b5b3c33323b393b366d1b5b3c303b393b366d1b5b3c33353b31313b366d", "mouse(down 5,5 b0) mouse(drag 8,5 b0) mouse(up 8,5 b0) mouse(move 10,5 b0)", ""),
+    ("mouse: ESC [<0;6;6MESC [<2;6;6MESC [<2;6;6mESC [<32;9;6m", "1b5b3c303b363b364d1b5b3c323b363b364d1b5b3c323b363b366d1b5b3c33323b393b366d", "mouse(down 5,5 b0) mouse(down 5,5 b2) mouse(up 5,5 b2) mouse(drag 8,5 b0)", ""),
+    ("mouse: ESC [M +&", "1b5b4d202b26", "mouse(down 10,5 b0)", ""),
+    ("mouse: ESC [M!+&", "1b5b4d212b26", "mouse(down 10,5 b1)", ""),
+    ("mouse: ESC [M\"+&", "1b5b4d222b26", "mouse(down 10,5 b2)", ""),
+    ("mouse: ESC [M#+&", "1b5b4d232b26", "mouse(up 10,5 b0)", ""),
+    ("mouse: ESC [M`+&", "1b5b4d602b26", "mouse(scroll 10,5 b0)", ""),
+    ("mouse: ESC [Mc+&", "1b5b4d632b26", "mouse(scroll 10,5 b0)", ""),
+    ("mouse: ESC [Md+&", "1b5b4d642b26", "mouse(scroll 10,5 b0 shift)", ""),
+    ("mouse: ESC [Mp+&", "1b5b4d702b26", "mouse(scroll 10,5 b0 ctrl)", ""),
+    ("mouse: ESC [M$$+&", "1b5b4d242b26", "mouse(down 10,5 b0 shift)", ""),
+    ("mouse: ESC [M(+&", "1b5b4d282b26", "mouse(down 10,5 b0 meta)", ""),
+    ("mouse: ESC [M0+&", "1b5b4d302b26", "mouse(down 10,5 b0 ctrl)", ""),
+    ("mouse: ESC [M<+&", "1b5b4d3c2b26", "mouse(down 10,5 b0 shift meta ctrl)", ""),
+    ("mouse: ESC [M2+&", "1b5b4d322b26", "mouse(down 10,5 b2 ctrl)", ""),
+    ("mouse: ESC [M@+&", "1b5b4d402b26", "mouse(drag 10,5 b0)", ""),
+    ("mouse: ESC [MA+&", "1b5b4d412b26", "mouse(drag 10,5 b1)", ""),
+    ("mouse: ESC [MB+&", "1b5b4d422b26", "mouse(drag 10,5 b2)", ""),
+    ("mouse: ESC [M !!", "1b5b4d202121", "mouse(down 0,0 b0)", ""),
+    ("mouse: ESC [M p8", "1b5b4d207038", "mouse(down 79,23 b0)", ""),
+    ("mouse: ESC [M DELDEL", "1b5b4d207f7f", "mouse(down 94,94 b0)", ""),
+    ("mouse: ESC [M 0x80!", "1b5b4d208021", "mouse(down 95,0 b0)", ""),
+    ("mouse: ESC [M 0xff\"", "1b5b4d20ff22", "mouse(down 222,1 b0)", ""),
+    ("mouse: ", "", "", ""),
+    ("mouse: ESC [M !!x", "1b5b4d20212178", "mouse(down 0,0 b0) key(\"x\")", ""),
+    ("mouse: ESC [M\"!!ESC [M#!!", "1b5b4d2221211b5b4d232121", "mouse(down 0,0 b2) mouse(up 0,0 b2)", ""),
+    ("mouse: ESC [M +&ESC [M#+&", "1b5b4d202b261b5b4d232b26", "mouse(down 10,5 b0) mouse(up 10,5 b0)", ""),
+    ("mouse: ESC [M | !!", "1b5b4d 202121", "mouse(down 0,0 b0)", ""),
+    ("Alt keys: ESC c", "1b63", "key(\"c\" meta)", ""),
+    ("Alt keys: ESC d", "1b64", "key(\"d\" meta)", ""),
+    ("Alt keys: ESC e", "1b65", "key(\"e\" meta)", ""),
+    ("Alt keys: ESC g", "1b67", "key(\"g\" meta)", ""),
+    ("Alt keys: ESC h", "1b68", "key(\"h\" meta)", ""),
+    ("Alt keys: ESC i", "1b69", "key(\"i\" meta)", ""),
+    ("Alt keys: ESC j", "1b6a", "key(\"j\" meta)", ""),
+    ("Alt keys: ESC k", "1b6b", "key(\"k\" meta)", ""),
+    ("Alt keys: ESC l", "1b6c", "key(\"l\" meta)", ""),
+    ("Alt keys: ESC m", "1b6d", "key(\"m\" meta)", ""),
+    ("Alt keys: ESC o", "1b6f", "key(\"o\" meta)", ""),
+    ("Alt keys: ESC q", "1b71", "key(\"q\" meta)", ""),
+    ("Alt keys: ESC r", "1b72", "key(\"r\" meta)", ""),
+    ("Alt keys: ESC s", "1b73", "key(\"s\" meta)", ""),
+    ("Alt keys: ESC t", "1b74", "key(\"t\" meta)", ""),
+    ("Alt keys: ESC u", "1b75", "key(\"u\" meta)", ""),
+    ("Alt keys: ESC v", "1b76", "key(\"v\" meta)", ""),
+    ("Alt keys: ESC w", "1b77", "key(\"w\" meta)", ""),
+    ("Alt keys: ESC x", "1b78", "key(\"x\" meta)", ""),
+    ("Alt keys: ESC y", "1b79", "key(\"y\" meta)", ""),
+    ("Alt keys: ESC z", "1b7a", "key(\"z\" meta)", ""),
+    ("Alt keys: ESC n", "1b6e", "key(\"n\" meta)", ""),
+    ("Alt keys: ESC p", "1b70", "key(\"p\" meta)", ""),
+    ("Alt keys: ESC DEL", "1b7f", "key(\"backspace\" meta)", ""),
+    ("Alt keys: ESC ^H", "1b08", "key(\"backspace\" meta)", ""),
+    ("Alt keys: ESC 5", "1b35", "key(\"5\" meta)", ""),
+    ("Alt keys: ESC ESC | pause", "1b1b -", "key(\"escape\" meta)", ""),
+    ("paste: ESC [200~helloESC [201~", "1b5b3230307e68656c6c6f1b5b3230317e", "paste(\"hello\")", ""),
+    ("paste: ESC [200~ESC [201~", "1b5b3230307e1b5b3230317e", "paste(\"\")", ""),
+    ("paste: ESC [200~line1^Jline2ESC [201~", "1b5b3230307e6c696e65310a6c696e65321b5b3230317e", "paste(\"line1\\nline2\")", ""),
+    ("paste: ESC [200~a^IbESC [201~", "1b5b3230307e6109621b5b3230317e", "paste(\"a\\tb\")", ""),
+    ("paste: ESC [200~abcESC defESC [201~", "1b5b3230307e6162631b6465661b5b3230317e", "paste(\"abc\\u001bdef\")", ""),
+    ("paste: ESC [200~abcESC [202~defESC [201~", "1b5b3230307e6162631b5b3230327e6465661b5b3230317e", "paste(\"abc\\u001b[202~def\")", ""),
+    ("paste: ESC [200~^MESC [AESC [201!ESC ESC [201~", "1b5b3230307e0d1b5b411b5b323031211b1b5b3230317e", "paste(\"\\r\\u001b[A\\u001b[201!\\u001b\")", ""),
+    ("paste: ESC [200~helloESC [201~ESC [A", "1b5b3230307e68656c6c6f1b5b3230317e1b5b41", "paste(\"hello\") key(\"up\")", ""),
+    ("paste: ESC [200~firstESC [201~ESC [200~secondESC [201~", "1b5b3230307e66697273741b5b3230317e1b5b3230307e7365636f6e641b5b3230317e", "paste(\"first\") paste(\"second\")", ""),
+    ("paste: ESC [200~\u{65e5}\u{672c}\u{8a9e}\u{1f44d}ESC [201~", "1b5b3230307ee697a5e69cace8aa9ef09f918d1b5b3230317e", "paste(\"\u{65e5}\u{672c}\u{8a9e}\u{1f44d}\")", ""),
+    ("paste: ESC | [200~hiESC [201~", "1b 5b3230307e68691b5b3230317e", "paste(\"hi\")", ""),
+    ("paste: ESC [ | 200~hiESC [201~", "1b5b 3230307e68691b5b3230317e", "paste(\"hi\")", ""),
+    ("paste: ESC [2 | 00~hiESC [201~", "1b5b32 30307e68691b5b3230317e", "paste(\"hi\")", ""),
+    ("paste: ESC [20 | 0~hiESC [201~", "1b5b3230 307e68691b5b3230317e", "paste(\"hi\")", ""),
+    ("paste: ESC [200 | ~hiESC [201~", "1b5b323030 7e68691b5b3230317e", "paste(\"hi\")", ""),
+    ("paste: ESC [200~hello | ESC | [201~", "1b5b3230307e68656c6c6f 1b 5b3230317e", "paste(\"hello\")", ""),
+    ("paste: ESC [200~hello | ESC [ | 201~", "1b5b3230307e68656c6c6f 1b5b 3230317e", "paste(\"hello\")", ""),
+    ("paste: ESC [200~hello | ESC [2 | 01~", "1b5b3230307e68656c6c6f 1b5b32 30317e", "paste(\"hello\")", ""),
+    ("paste: ESC [200~hello | ESC [20 | 1~", "1b5b3230307e68656c6c6f 1b5b3230 317e", "paste(\"hello\")", ""),
+    ("paste: ESC [200~hello | ESC [201 | ~", "1b5b3230307e68656c6c6f 1b5b323031 7e", "paste(\"hello\")", ""),
+    ("paste: ESC [200~abcESC | ESC [201~", "1b5b3230307e6162631b 1b5b3230317e", "paste(\"abc\\u001b\")", ""),
+    ("paste: ESC [200~ | 0xf0 0x9f | 0x91 0x8d | ESC [201~", "1b5b3230307e f09f 918d 1b5b3230317e", "paste(\"\u{1f44d}\")", ""),
+    ("paste: ESC [200~partial | pause | ESC [201~", "1b5b3230307e7061727469616c - 1b5b3230317e", "paste(\"partial\")", ""),
+    ("interrupted units: ESC [<35;ESC [<35;20;5m", "1b5b3c33353b1b5b3c33353b32303b356d", "response(\"\\u001b[<35;\") mouse(move 19,4 b0)", ""),
+    ("interrupted units: ESC ]fooESC \\", "1b5d666f6f1b5c", "response(\"\\u001b]foo\\u001b\\\\\")", ""),
+    ("interrupted units: ESC OESC [A", "1b4f1b5b41", "response(\"\\u001bO\") key(\"up\")", ""),
+    ("interrupted units: ESC OESC OA", "1b4f1b4f41", "response(\"\\u001bO\") key(\"up\")", ""),
+    ("interrupted units: ESC [123ESC | pause", "1b5b3132331b -", "response(\"\\u001b[123\") key(\"escape\")", ""),
+    ("interleaved: xESC [<64;10;5M", "781b5b3c36343b31303b354d", "key(\"x\") mouse(scroll 9,4 b0)", ""),
+    ("interleaved: ESC [<64;10;5Mx", "1b5b3c36343b31303b354d78", "mouse(scroll 9,4 b0) key(\"x\")", ""),
+    ("interleaved: aESC [Ib", "611b5b4962", "key(\"a\") response(\"\\u001b[I\") key(\"b\")", ""),
+    ("interleaved: ESC [200~hiESC [201~z", "1b5b3230307e68691b5b3230317e7a", "paste(\"hi\") key(\"z\")", ""),
+    ("interleaved: abc", "616263", "key(\"a\") key(\"b\") key(\"c\")", ""),
+    ("interleaved: ESC [AxESC [<0;1;1M", "1b5b41781b5b3c303b313b314d", "key(\"up\") key(\"x\") mouse(down 0,0 b0)", ""),
+    ("interleaved: ESC ]4;0;#fff^GaESC [<0;1;1MESC [200~pESC [201~", "1b5d343b303b2366666607611b5b3c303b313b314d1b5b3230307e701b5b3230317e", "response(\"\\u001b]4;0;#fff\\u0007\") key(\"a\") mouse(down 0,0 b0) paste(\"p\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [27u", "1b5b323775", "key(\"escape\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [13u", "1b5b313375", "key(\"return\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [9u", "1b5b3975", "key(\"tab\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [127u", "1b5b31323775", "key(\"backspace\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [57348u", "1b5b353733343875", "key(\"insert\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [57375u", "1b5b353733373575", "key(\"f12\")", ""),
+    ("modifyOtherKeys and Kitty: ESC [1;5:1C", "1b5b313b353a3143", "key(\"right\" ctrl)", ""),
+    ("modifyOtherKeys and Kitty: ESC [1;2:1D", "1b5b313b323a3144", "key(\"left\" shift)", ""),
+    ("modifyOtherKeys and Kitty: ESC [1;1:3F", "1b5b313b313a3346", "key(\"end\" release)", ""),
+    ("modifyOtherKeys and Kitty: ESC [2;1:3~", "1b5b323b313a337e", "key(\"insert\" release)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;3;9~", "1b5b32373b333b397e", "key(\"tab\" meta)", ""),
+    ("modifyOtherKeys and Kitty: ESC [27;2;53~", "1b5b32373b323b35337e", "key(\"5\" shift)", ""),
+    ("mouse: ESC [<0;1;1m", "1b5b3c303b313b316d", "mouse(up 0,0 b0)", ""),
+    ("mouse: ESC [<1;1;1M", "1b5b3c313b313b314d", "mouse(down 0,0 b1)", ""),
+    ("mouse: ESC [<1;1;1m", "1b5b3c313b313b316d", "mouse(up 0,0 b1)", ""),
+    ("mouse: ESC [<2;1;1M", "1b5b3c323b313b314d", "mouse(down 0,0 b2)", ""),
+    ("mouse: ESC [<2;1;1m", "1b5b3c323b313b316d", "mouse(up 0,0 b2)", ""),
+    ("mouse: ESC [<64;10;5M", "1b5b3c36343b31303b354d", "mouse(scroll 9,4 b0)", ""),
+    ("mouse: ESC [<65;10;5M", "1b5b3c36353b31303b354d", "mouse(scroll 9,4 b1)", ""),
+    ("mouse: ESC [<66;10;5M", "1b5b3c36363b31303b354d", "mouse(scroll 9,4 b2)", ""),
+    ("mouse: ESC [<67;10;5M", "1b5b3c36373b31303b354d", "mouse(scroll 9,4 b0)", ""),
+    ("mouse: ESC [<35;20;10M", "1b5b3c33353b32303b31304d", "mouse(move 19,9 b0)", ""),
+    ("mouse: ESC [<0;300;200M", "1b5b3c303b3330303b3230304d", "mouse(down 299,199 b0)", ""),
+    ("mouse: ESC [<4;1;1M", "1b5b3c343b313b314d", "mouse(down 0,0 b0 shift)", ""),
+    ("mouse: ESC [<8;1;1M", "1b5b3c383b313b314d", "mouse(down 0,0 b0 meta)", ""),
+    ("mouse: ESC [<16;1;1M", "1b5b3c31363b313b314d", "mouse(down 0,0 b0 ctrl)", ""),
+    ("mouse: ESC [<0;5;5MESC [<32;6;5M", "1b5b3c303b353b354d1b5b3c33323b363b354d", "mouse(down 4,4 b0) mouse(drag 5,4 b0)", ""),
+    ("mouse: ESC [<0;1;1MESC [<0;2;1MESC [<0;2;1m", "1b5b3c303b313b314d1b5b3c303b323b314d1b5b3c303b323b316d", "mouse(down 0,0 b0) mouse(down 1,0 b0) mouse(up 1,0 b0)", ""),
+    ("mouse: ESC [<64;10; | 5M", "1b5b3c36343b31303b 354d", "mouse(scroll 9,4 b0)", ""),
+    ("mouse: ESC [M!!!", "1b5b4d212121", "mouse(down 0,0 b1)", ""),
+    ("mouse: ESC [M\"!!", "1b5b4d222121", "mouse(down 0,0 b2)", ""),
+    ("mouse: ESC [M#!!", "1b5b4d232121", "mouse(up 0,0 b0)", ""),
+    ("mouse: ESC [M +5", "1b5b4d202b35", "mouse(down 10,20 b0)", ""),
+    ("mouse: ESC [M`#$$", "1b5b4d602324", "mouse(scroll 2,3 b0)", ""),
+    ("mouse: ESC [M$$!!", "1b5b4d242121", "mouse(down 0,0 b0 shift)", ""),
+    ("mouse: ESC [Mp()", "1b5b4d702829", "mouse(scroll 7,8 b0 ctrl)", ""),
+    ("legacy keys: ESC [1~", "1b5b317e", "key(\"home\")", ""),
+    ("legacy keys: ESC [4~", "1b5b347e", "key(\"end\")", ""),
+    ("legacy keys: ESC [[A", "1b5b5b41", "key(\"f1\")", ""),
+    ("legacy keys: ESC [[B", "1b5b5b42", "key(\"f2\")", ""),
+    ("legacy keys: ESC [[C", "1b5b5b43", "key(\"f3\")", ""),
+    ("legacy keys: ESC [[D", "1b5b5b44", "key(\"f4\")", ""),
+    ("legacy keys: ESC [[E", "1b5b5b45", "key(\"f5\")", ""),
+    ("legacy keys: ESC [[5~", "1b5b5b357e", "key(\"pageup\")", ""),
+    ("legacy keys: ESC [[6~", "1b5b5b367e", "key(\"pagedown\")", ""),
+    ("legacy keys: ESC OC", "1b4f43", "key(\"right\")", ""),
+    ("legacy keys: ESC OD", "1b4f44", "key(\"left\")", ""),
+    ("legacy keys: ESC OH", "1b4f48", "key(\"home\")", ""),
+    ("legacy keys: ESC OF", "1b4f46", "key(\"end\")", ""),
+    ("legacy keys: ESC OE", "1b4f45", "key(\"clear\")", ""),
+    ("legacy keys: ESC [b", "1b5b62", "key(\"down\" shift)", ""),
+    ("legacy keys: ESC [c", "1b5b63", "key(\"right\" shift)", ""),
+    ("legacy keys: ESC [d", "1b5b64", "key(\"left\" shift)", ""),
+    ("legacy keys: ESC Ob", "1b4f62", "key(\"down\" ctrl)", ""),
+    ("legacy keys: ESC Oc", "1b4f63", "key(\"right\" ctrl)", ""),
+    ("legacy keys: ESC Od", "1b4f64", "key(\"left\" ctrl)", ""),
+    ("legacy keys: ESC [3$$", "1b5b3324", "key(\"delete\" shift)", ""),
+    ("legacy keys: ESC [5$$", "1b5b3524", "key(\"pageup\" shift)", ""),
+    ("legacy keys: ESC [6$$", "1b5b3624", "key(\"pagedown\" shift)", ""),
+    ("legacy keys: ESC [3^", "1b5b335e", "key(\"delete\" ctrl)", ""),
+    ("legacy keys: ESC [5^", "1b5b355e", "key(\"pageup\" ctrl)", ""),
+    ("legacy keys: ESC [6^", "1b5b365e", "key(\"pagedown\" ctrl)", ""),
+    ("legacy keys: ESC [1;2B", "1b5b313b3242", "key(\"down\" shift)", ""),
+    ("legacy keys: ESC [1;2C", "1b5b313b3243", "key(\"right\" shift)", ""),
+    ("legacy keys: ESC [1;2D", "1b5b313b3244", "key(\"left\" shift)", ""),
+    ("legacy keys: ESC [1;3B", "1b5b313b3342", "key(\"down\" meta)", ""),
+    ("legacy keys: ESC [1;3D", "1b5b313b3344", "key(\"left\" meta)", ""),
+    ("legacy keys: ESC [1;4B", "1b5b313b3442", "key(\"down\" meta shift)", ""),
+    ("legacy keys: ESC [1;4C", "1b5b313b3443", "key(\"right\" meta shift)", ""),
+    ("legacy keys: ESC [1;4D", "1b5b313b3444", "key(\"left\" meta shift)", ""),
+    ("legacy keys: ESC [1;5B", "1b5b313b3542", "key(\"down\" ctrl)", ""),
+    ("legacy keys: ESC [1;5C", "1b5b313b3543", "key(\"right\" ctrl)", ""),
+    ("legacy keys: ESC [1;5D", "1b5b313b3544", "key(\"left\" ctrl)", ""),
+    ("legacy keys: ESC [1;6A", "1b5b313b3641", "key(\"up\" ctrl shift)", ""),
+    ("legacy keys: ESC [1;6B", "1b5b313b3642", "key(\"down\" ctrl shift)", ""),
+    ("legacy keys: ESC [1;6C", "1b5b313b3643", "key(\"right\" ctrl shift)", ""),
+    ("legacy keys: ESC [1;6D", "1b5b313b3644", "key(\"left\" ctrl shift)", ""),
+    ("legacy keys: ESC [1;7B", "1b5b313b3742", "key(\"down\" ctrl meta)", ""),
+    ("legacy keys: ESC [1;7C", "1b5b313b3743", "key(\"right\" ctrl meta)", ""),
+    ("legacy keys: ESC [1;7D", "1b5b313b3744", "key(\"left\" ctrl meta)", ""),
+    ("text and controls: abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$$%^&*()-_=+[]{}|;':,./<>?`~", "6162636465666768696a6b6c6d6e6f707172737475767778797a4142434445464748494a4b4c4d4e4f505152535455565758595a3031323334353637383921402324255e262a28292d5f3d2b5b5d7b7d7c3b273a2c2e2f3c3e3f607e20", "key(\"a\") key(\"b\") key(\"c\") key(\"d\") key(\"e\") key(\"f\") key(\"g\") key(\"h\") key(\"i\") key(\"j\") key(\"k\") key(\"l\") key(\"m\") key(\"n\") key(\"o\") key(\"p\") key(\"q\") key(\"r\") key(\"s\") key(\"t\") key(\"u\") key(\"v\") key(\"w\") key(\"x\") key(\"y\") key(\"z\") key(\"a\" shift) key(\"b\" shift) key(\"c\" shift) key(\"d\" shift) key(\"e\" shift) key(\"f\" shift) key(\"g\" shift) key(\"h\" shift) key(\"i\" shift) key(\"j\" shift) key(\"k\" shift) key(\"l\" shift) key(\"m\" shift) key(\"n\" shift) key(\"o\" shift) key(\"p\" shift) key(\"q\" shift) key(\"r\" shift) key(\"s\" shift) key(\"t\" shift) key(\"u\" shift) key(\"v\" shift) key(\"w\" shift) key(\"x\" shift) key(\"y\" shift) key(\"z\" shift) key(\"0\") key(\"1\") key(\"2\") key(\"3\") key(\"4\") key(\"5\") key(\"6\") key(\"7\") key(\"8\") key(\"9\") key(\"!\") key(\"@\") key(\"#\") key(\"$$\") key(\"%\") key(\"^\") key(\"&\") key(\"*\") key(\"(\") key(\")\") key(\"-\") key(\"_\") key(\"=\") key(\"+\") key(\"[\") key(\"]\") key(\"{\") key(\"}\") key(\"|\") key(\";\") key(\"'\") key(\":\") key(\",\") key(\".\") key(\"/\") key(\"<\") key(\">\") key(\"?\") key(\"`\") key(\"~\") key(\"space\")", ""),
+    ("text and controls: ^B", "02", "key(\"b\" ctrl)", ""),
+    ("text and controls: ^C", "03", "key(\"c\" ctrl)", ""),
+    ("text and controls: ^D", "04", "key(\"d\" ctrl)", ""),
+    ("text and controls: ^E", "05", "key(\"e\" ctrl)", ""),
+    ("text and controls: ^F", "06", "key(\"f\" ctrl)", ""),
+    ("text and controls: ^K", "0b", "key(\"k\" ctrl)", ""),
+    ("text and controls: ^L", "0c", "key(\"l\" ctrl)", ""),
+    ("text and controls: ^N", "0e", "key(\"n\" ctrl)", ""),
+    ("text and controls: ^O", "0f", "key(\"o\" ctrl)", ""),
+    ("text and controls: ^P", "10", "key(\"p\" ctrl)", ""),
+    ("text and controls: ^Q", "11", "key(\"q\" ctrl)", ""),
+    ("text and controls: ^R", "12", "key(\"r\" ctrl)", ""),
+    ("text and controls: ^S", "13", "key(\"s\" ctrl)", ""),
+    ("text and controls: ^T", "14", "key(\"t\" ctrl)", ""),
+    ("text and controls: ^U", "15", "key(\"u\" ctrl)", ""),
+    ("text and controls: ^V", "16", "key(\"v\" ctrl)", ""),
+    ("text and controls: ^W", "17", "key(\"w\" ctrl)", ""),
+    ("text and controls: ^X", "18", "key(\"x\" ctrl)", ""),
+    ("text and controls: ^Y", "19", "key(\"y\" ctrl)", ""),
+    ("text and controls: ESC [Z", "1b5b5a", "key(\"tab\" shift)", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [<35;20;5m", "1b - 5b3c33353b32303b356d", "key(\"escape\") mouse(move 19,4 b0)", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [<0;10;5M", "1b - 5b3c303b31303b354d", "key(\"escape\") mouse(down 9,4 b0)", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [ | <35;20;5m", "1b - 5b 3c33353b32303b356d", "key(\"escape\") mouse(move 19,4 b0)", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [M | !!", "1b - 5b4d 202121", "key(\"escape\") mouse(down 0,0 b0)", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [<x", "1b - 5b3c78", "key(\"escape\") response(\"[<\") key(\"x\")", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [<0M", "1b - 5b3c304d", "key(\"escape\") response(\"[<0M\")", ""),
+    ("mouse after a timed-out ESC: ESC | pause | [A", "1b - 5b41", "key(\"escape\") key(\"[\") key(\"a\" shift)", ""),
+    ("mouse after a timed-out ESC: [<35;20;5m", "5b3c33353b32303b356d", "key(\"[\") key(\"<\") key(\"3\") key(\"5\") key(\";\") key(\"2\") key(\"0\") key(\";\") key(\"5\") key(\"m\")", ""),
+    ("mouse after a timed-out ESC: [ | <", "5b 3c", "key(\"[\") key(\"<\")", ""),
+    ("replies and partial units: ESC ]4;0;#ffffff^G", "1b5d343b303b2366666666666607", "response(\"\\u001b]4;0;#ffffff\\u0007\")", ""),
+    ("replies and partial units: ESC ]4;0;rgb:ff/ff/ffESC \\", "1b5d343b303b7267623a66662f66662f66661b5c", "response(\"\\u001b]4;0;rgb:ff/ff/ff\\u001b\\\\\")", ""),
+    ("replies and partial units: ESC P>|kitty(0.40.1)ESC \\", "1b503e7c6b6974747928302e34302e31291b5c", "response(\"\\u001bP>|kitty(0.40.1)\\u001b\\\\\")", ""),
+    ("replies and partial units: ESC _Gi=1;OKESC \\", "1b5f47693d313b4f4b1b5c", "response(\"\\u001b_Gi=1;OK\\u001b\\\\\")", ""),
+    ("replies and partial units: ESC Pa^GbESC \\q", "1b506107621b5c71", "response(\"\\u001bPa\\u0007b\\u001b\\\\\") key(\"q\")", ""),
+    ("replies and partial units: ESC [?62;1;2;6;7;8;9;15;22c", "1b5b3f36323b313b323b363b373b383b393b31353b323263", "response(\"\\u001b[?62;1;2;6;7;8;9;15;22c\")", ""),
+    ("replies and partial units: ESC [24;80R", "1b5b32343b383052", "response(\"\\u001b[24;80R\")", ""),
+    ("replies and partial units: ESC [4;600;800t", "1b5b343b3630303b38303074", "response(\"\\u001b[4;600;800t\")", ""),
+    ("replies and partial units: ESC [?2004;1$$y", "1b5b3f323030343b312479", "response(\"\\u001b[?2004;1$$y\")", ""),
+    ("replies and partial units: ESC ]4;0;#fff^GESC P>|testESC \\ESC _OKESC \\", "1b5d343b303b23666666071b503e7c746573741b5c1b5f4f4b1b5c", "response(\"\\u001b]4;0;#fff\\u0007\") response(\"\\u001bP>|test\\u001b\\\\\") response(\"\\u001b_OK\\u001b\\\\\")", ""),
+    ("replies and partial units: aESC [IbESC [Oc", "611b5b49621b5b4f63", "key(\"a\") response(\"\\u001b[I\") key(\"b\") response(\"\\u001b[O\") key(\"c\")", ""),
+    ("replies and partial units: ESC [?997;1n", "1b5b3f3939373b316e", "response(\"\\u001b[?997;1n\")", ""),
+    ("replies and partial units: ESC ]4;0; | #ffffff^G", "1b5d343b303b 2366666666666607", "response(\"\\u001b]4;0;#ffffff\\u0007\")", ""),
+    ("replies and partial units: ESC PtestESC | \\", "1b50746573741b 5c", "response(\"\\u001bPtest\\u001b\\\\\")", ""),
+    ("replies and partial units: ESC O | pause | a", "1b4f - 61", "response(\"\\u001bO\") key(\"a\")", ""),
+    ("replies and partial units: ESC ]incomplete | pause | a", "1b5d696e636f6d706c657465 - 61", "response(\"\\u001b]incomplete\") key(\"a\")", ""),
+    ("replies and partial units: ESC Ppartial | pause | a", "1b507061727469616c - 61", "response(\"\\u001bPpartial\") key(\"a\")", ""),
+    ("replies and partial units: ESC _partial | pause | a", "1b5f7061727469616c - 61", "response(\"\\u001b_partial\") key(\"a\")", ""),
+    ("replies and partial units: ESC [123 | pause | a", "1b5b313233 - 61", "response(\"\\u001b[123\") key(\"a\")", ""),
+    ("replies and partial units: ESC [80;120 | pause | a", "1b5b38303b313230 - 61", "response(\"\\u001b[80;120\") key(\"a\")", ""),
+    ("replies and partial units: ESC [1;5 | pause | A", "1b5b313b35 - 41", "response(\"\\u001b[1;5\") key(\"a\" shift)", ""),
+    ("replies and partial units: ESC [24;80 | pause | R", "1b5b32343b3830 - 52", "response(\"\\u001b[24;80\") key(\"r\" shift)", ""),
+    ("replies and partial units: ESC ]52;c; | pause | ESC [A", "1b5d35323b633b - 1b5b41", "response(\"\\u001b]52;c;\") key(\"up\")", ""),
+    ("replies and partial units: ESC [118;5 | pause | a", "1b5b3131383b35 - 61", "response(\"\\u001b[118;5\") key(\"a\")", ""),
+    ("replies and partial units: ESC [<35;20 | pause | ;5m", "1b5b3c33353b3230 - 3b356d", "mouse(move 19,4 b0)", ""),
+    ("replies and partial units: ESC [118;5 | pause | ;3u", "1b5b3131383b35 - 3b3375", "key(\"v\" ctrl)", "kitty"),
+    ("replies and partial units: ESC [97; | pause | 2u", "1b5b39373b - 3275", "key(\"a\" shift)", "kitty"),
+    ("replies and partial units: ESC [97:65; | pause | 6:1u", "1b5b39373a36353b - 363a3175", "key(\"a\" ctrl shift)", "kitty"),
+    ("replies and partial units: ESC [97;9 | pause | u", "1b5b39373b39 - 75", "key(\"a\" super)", "kitty"),
+    ("replies and partial units: ESC [1;1: | pause | 3A", "1b5b313b313a - 3341", "key(\"up\" release)", "kitty"),
+    ("replies and partial units: ESC [27;5 | pause | u", "1b5b32373b35 - 75", "key(\"escape\" ctrl)", "kitty"),
+    ("replies and partial units: ESC [118;5 | pause | ESC [A", "1b5b3131383b35 - 1b5b41", "response(\"\\u001b[118;5\") key(\"up\")", "kitty"),
+    ("replies and partial units: ESC [118;5 | pause | a", "1b5b3131383b35 - 61", "response(\"\\u001b[118;5\") key(\"a\")", "kitty"),
+    ("replies and partial units: ESC [1;5 | pause | A", "1b5b313b35 - 41", "response(\"\\u001b[1;5\") key(\"a\" shift)", "kitty"),
+    ("replies and partial units: ESC [?1016;2$$ | pause | y", "1b5b3f313031363b3224 - 79", "response(\"\\u001b[?1016;2$$y\")", "cpr"),
+    ("replies and partial units: ESC [?62; | pause | c", "1b5b3f36323b - 63", "response(\"\\u001b[?62;c\")", "cpr"),
+    ("replies and partial units: ESC [?997;1 | pause | n", "1b5b3f3939373b31 - 6e", "response(\"\\u001b[?997;1n\")", "cpr"),
+    ("UTF-8 and eight-bit Alt: \u{65e5}\u{672c}\u{8a9e}", "e697a5e69cace8aa9e", "key(\"\u{65e5}\") key(\"\u{672c}\") key(\"\u{8a9e}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xff", "ff", "key(\"backspace\" meta)", ""),
+    ("UTF-8 and eight-bit Alt: 0xc3 | 0xa9", "c3 a9", "key(\"\u{e9}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xe4 | 0xb8 0xad", "e4 b8ad", "key(\"\u{4e2d}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xe4 0xb8 | 0xad", "e4b8 ad", "key(\"\u{4e2d}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xf0 | 0x9f 0x91 0x8d", "f0 9f918d", "key(\"\u{1f44d}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xf0 0x9f | 0x91 0x8d", "f09f 918d", "key(\"\u{1f44d}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xf0 0x9f 0x91 | 0x8d", "f09f91 8d", "key(\"\u{1f44d}\")", ""),
+    ("UTF-8 and eight-bit Alt: 0xe9 | x", "e9 78", "key(\"i\" meta) key(\"x\")", ""),
+]
+
+/// A name, the paste, and what a textarea and an input that held `x` hold after it.
+priv const PASTE_ROWS: [(str, str, str, str); 18] = [
+    ("nothing", "", "x", "x"),
+    ("plain text", " World", "x World", "x World"),
+    ("lines", "\u{a}Line 2\u{a}Line 3", "x\u{a}Line 2\u{a}Line 3", "xLine 2Line 3"),
+    ("wide characters", " \u{1f31f}\u{4e16}\u{754c}\u{1f44d}", "x \u{1f31f}\u{4e16}\u{754c}\u{1f44d}", "x \u{1f31f}\u{4e16}\u{754c}\u{1f44d}"),
+    ("control sequences, one cut off", "a \u{1b}[31mred\u{1b}[0m\u{1b}[2 q\u{1b}[31", "xa red", "xa red"),
+    ("form feed and NUL", "a\u{c}b\u{0}c", "xabc", "xabc"),
+    ("C1 control strings", "\u{1b}]0;title\u{7}y\u{9d}0;t\u{9c}z\u{90}q\u{9c}\u{98}s\u{9c}\u{9e}p\u{9c}\u{9f}a\u{7}w", "xyzw", "xyzw"),
+    ("a lone ESC", "\u{1b}", "x", "x"),
+    ("escapes with a digit or = final byte (DECSC, DECKPAM)", "a\u{1b}7b\u{1b}=c", "xabc", "xabc"),
+    ("ESC-form strings, CSI in C1 form, and a BEL after ESC", "a\u{1b}P1$$r\u{1b}\\b\u{1b}Xs\u{1b}\\c\u{1b}(Bd\u{9b}1me\u{1b}^p\u{1b}\\\u{1b}_a\u{1b}\\\u{1b}\u{7}", "xabcde", "xabcde"),
+    ("hyperlinks and a cut-off OSC", "\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\\u{1b}]0;cut", "xlink", "xlink"),
+    ("NEL and DEL", "p\u{85}q\u{7f}", "xpq", "xpq"),
+    ("tab and CR LF", "\u{9}y\u{d}\u{a}z", "x\u{9}y\u{a}z", "x\u{9}yz"),
+    ("every other C0 control", "a\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{b}\u{c}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1c}\u{1d}\u{1e}\u{1f}b", "xab", "xab"),
+    ("C1 controls that open no sequence", "a\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8a}\u{8b}\u{8c}\u{8d}\u{8e}\u{8f}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{99}\u{9a}\u{9c}b", "xab", "xab"),
+    ("a control character ends an escape before it goes", "\u{1b}\u{0}[31m", "x[31m", "x[31m"),
+    ("U+200B, U+FEFF and U+00AD (format characters) stay", "a\u{200b}b\u{feff}c\u{ad}d", "xa\u{200b}b\u{feff}c\u{ad}d", "xa\u{200b}b\u{feff}c\u{ad}d"),
+    ("lone CRs end lines, U+2028 and U+2029 stay", "a\u{d}b\u{2028}c\u{2029}d\u{d}e\u{d}\u{d}\u{a}f", "xa\u{a}b\u{2028}c\u{2029}d\u{a}e\u{a}\u{a}f", "xab\u{2028}c\u{2029}def"),
+]
+
+/// A name, the value, the limit, the characters selected at its end, what is typed, and the value after.
+priv const LENGTH_ROWS: [(str, str, u64, u64, str, str); 17] = [
+    ("ASCII value", "hello world", 5, 0, "", "hello"),
+    ("an insert fills the room", "abc", 5, 0, "defg", "abcde"),
+    ("an insert into a full value", "abc", 3, 0, "d", "abc"),
+    ("a selection frees its length", "hello", 5, 2, "xyz", "helxy"),
+    ("a CJK character counts one unit", "\u{65e5}\u{672c}\u{8a9e}", 2, 0, "", "\u{65e5}\u{672c}"),
+    ("an emoji counts two units", "\u{1f600}\u{1f600}", 2, 0, "", "\u{1f600}"),
+    ("an emoji across the limit", "ab\u{1f600}", 3, 0, "", "ab"),
+    ("an emoji across the limit after a CJK character", "hel\u{65e5}\u{1f600}", 5, 0, "", "hel\u{65e5}"),
+    ("an inserted emoji with one unit of room", "hell", 5, 0, "\u{1f600}", "hell"),
+    ("an inserted emoji with two units of room", "hel", 5, 0, "\u{1f600}", "hel\u{1f600}"),
+    ("a selected emoji frees two units", "ab\u{1f600}", 4, 1, "xyz", "abxy"),
+    ("a two-cell CJK selection frees one unit", "a\u{754c}", 2, 1, "xy", "ax"),
+    ("a one-cell combining sequence frees two units", "ae\u{301}", 3, 1, "xyz", "axy"),
+    ("newlines go before the cut", "a\u{a}bc", 3, 0, "", "abc"),
+    ("a flag across the limit", "a\u{1f1fa}\u{1f1f8}", 3, 0, "", "a"),
+    ("a ZWJ sequence across the limit", "a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 4, 0, "", "a"),
+    ("a combining sequence across the limit", "ae\u{301}", 2, 0, "", "a"),
+]
+
+/// A name, the widget, how the text gets in, the text, and the value after `!` is typed at its end.
+priv const CONTROL_ROWS: [(str, str, str, str, str); 10] = [
+    ("form feed and NEL", "input", "constructor", "a\u{c}b\u{85}c", "a\u{c}b\u{85}c!"),
+    ("form feed and NEL", "input", "value", "a\u{c}b\u{85}c", "a\u{c}b\u{85}c!"),
+    ("wide characters", "input", "constructor", "\u{65e5}\u{672c}", "\u{65e5}\u{672c}!"),
+    ("NUL before wide characters", "input", "value", "\u{0}\u{65e5}\u{672c}", "\u{0}\u{65e5}\u{672c}!"),
+    ("controls fill maxLength", "input", "value", "a\u{c}b\u{85}c\u{7f}", "a\u{c}b\u{85}c\u{7f}"),
+    ("an escape sequence counts each character", "input", "value", "\u{1b}[31mred", "\u{1b}[31mr"),
+    ("an insert drops line breaks and keeps BEL", "input", "insert", "a\u{d}\u{a}b\u{7}", "ab\u{7}!"),
+    ("BEL, ESC, form feed and NEL", "textarea", "value", "A\u{7}B\u{1b}C\u{c}D\u{85}E", "A\u{7}B\u{1b}C\u{c}D\u{85}E!"),
+    ("BEL, ESC, form feed and NEL", "textarea", "insert", "A\u{7}B\u{1b}C\u{c}D\u{85}E", "A\u{7}B\u{1b}C\u{c}D\u{85}E!"),
+    ("an OSC sequence and a tab", "textarea", "insert", "\u{1b}]0;t\u{7}\u{9}x", "\u{1b}]0;t\u{7}\u{9}x!"),
+]
+
+/// A name, the reply to `OSC 11`, and the theme it means.
+priv const THEME_ROWS: [(str, str, str); 11] = [
+    ("black", "\u{1b}]11;rgb:0000/0000/0000\u{7}", "dark"),
+    ("white, ended by ST", "\u{1b}]11;rgb:ffff/ffff/ffff\u{1b}\\", "light"),
+    ("dark gray, #rrggbb", "\u{1b}]11;#1e1e1e\u{7}", "dark"),
+    ("Solarized light", "\u{1b}]11;#fdf6e3\u{7}", "light"),
+    ("pure blue", "\u{1b}]11;rgb:00/00/ff\u{7}", "dark"),
+    ("one hex digit per channel", "\u{1b}]11;rgb:8/8/8\u{7}", "light"),
+    ("brightness 128", "\u{1b}]11;rgb:8080/8080/8080\u{7}", "dark"),
+    ("brightness 128.299", "\u{1b}]11;rgb:8181/8080/8080\u{7}", "light"),
+    ("brightness 128.587", "\u{1b}]11;rgb:8080/8181/8080\u{7}", "light"),
+    ("brightness 128.114", "\u{1b}]11;#808081\u{7}", "light"),
+    ("brightness 129", "\u{1b}]11;rgb:8181/8181/8181\u{7}", "light"),
+]
+
+/// `s` as `JSON.stringify` writes it.
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let code: u32 = c
+        if code == '"' || code == '\\' {
+            out.push("\\")
+            push_scalar(mut out, code)
+        } else if code == 8 { out.push("\\b") }
+        else if code == 9 { out.push("\\t") }
+        else if code == 10 { out.push("\\n") }
+        else if code == 12 { out.push("\\f") }
+        else if code == 13 { out.push("\\r") }
+        else if code < 0x20 {
+            let digits = "0123456789abcdef"
+            let k = code.to_u64()
+            out.push("\\u00${digits[k / 16..k / 16 + 1]}${digits[k % 16..k % 16 + 1]}")
+        } else { push_scalar(mut out, code) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn bytes_of_hex(hex: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let digit: fn(u8) -> u8 = { c => if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+    for i in 0..hex.len() / 2 { out.push_byte(digit(hex.byte(i * 2)) * 16 + digit(hex.byte(i * 2 + 1))) }
+    out
+}
+
+priv fn add(mut out: str, event: str) {
+    if out.len() > 0 { out.push(" ") }
+    out.push(event)
+}
+
+priv fn flag(mut out: str, on: bool, name: str) {
+    if on {
+        out.push(" ")
+        out.push(name)
+    }
+}
+
+priv fn key_line(k: KeyEvent) -> str {
+    let text = "key(${quoted(k.name)}"
+    flag(mut text, k.ctrl, "ctrl")
+    flag(mut text, k.meta, "meta")
+    flag(mut text, k.shift, "shift")
+    flag(mut text, k.super_key, "super")
+    flag(mut text, k.hyper, "hyper")
+    flag(mut text, k.caps_lock, "capslock")
+    flag(mut text, k.num_lock, "numlock")
+    flag(mut text, k.released, "release")
+    flag(mut text, k.repeated, "repeat")
+    text.push(")")
+    text
+}
+
+/// Every event in a row's reads, as the vectors write them.
+priv fn input_events(row: (str, str, str, str), split: bool) -> str {
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), ui.tokens.Theme.Dark, 80, 24)
+    screen.fit(80, 24)
+    prepare_decoder(mut screen.keys)
+    screen.keys.form.kitty_active = row.3.contains("kitty")
+    screen.keys.form.expect_cpr = row.3.contains("cpr")
+    let now: u64 = 1_000_000_000
+    let out = ""
+    let pasted = std.bytes.Bytes.new()
+    let reads: Vec<std.bytes.Bytes> = []
+    for step in row.1.split(" ") {
+        if step == "-" {
+            reads.push(std.bytes.Bytes.new())
+            continue
+        }
+        let bytes = bytes_of_hex(step)
+        if !split {
+            reads.push(bytes)
+            continue
+        }
+        for i in 0..bytes.len() {
+            let one = std.bytes.Bytes.new()
+            one.push_byte(bytes.byte(i))
+            reads.push(one)
+        }
+    }
+    reads.push(std.bytes.Bytes.new())
+    for read in reads {
+        now += if read.len() == 0 { 40_000_000u64 } else { 1000 }
+        screen.keys_from_start()
+        loop {
+            let heard = next_heard(mut screen, read.view_of(), now)
+            let ev = heard.ev
+            if heard.before is .Some(k) { add(mut out, key_line(k)) }
+            let input = screen.rx.view_of()
+            let span = screen.keys.last_span
+            match ev {
+                .None => break,
+                .Key { .. } => { if heard.key is .Some(k) { add(mut out, key_line(k)) } },
+                .Mouse { kind, button, col, row: line, mods, .. } => {
+                    let (name, b) = match mouse_kind(kind) {
+                        .Press => ("down", app_button(button)),
+                        .Release => ("up", app_button(button)),
+                        .Drag => ("drag", app_button(button)),
+                        .Move | .Leave => ("move", 0u8),
+                        .ScrollUp | .ScrollRight => ("scroll", 0u8),
+                        .ScrollDown => ("scroll", 1u8),
+                        .ScrollLeft => ("scroll", 2u8),
+                    }
+                    let text = "mouse($name $col,$line b$b"
+                    flag(mut text, (mods & terminal.MOD_SHIFT) != 0, "shift")
+                    flag(mut text, (mods & terminal.MOD_ALT) != 0, "meta")
+                    flag(mut text, (mods & terminal.MOD_CTRL) != 0, "ctrl")
+                    text.push(")")
+                    add(mut out, text)
+                },
+                .Paste { span: part } => {
+                    pasted.push_bytes(input[part.off.to_u64()..(part.off + part.len).to_u64()])
+                    if (screen.keys.paste_flags & terminal.PASTE_END) != 0 {
+                        add(mut out, "paste(${quoted(decode_paste_bytes(pasted.view_of()))})")
+                        pasted.clear()
+                    }
+                },
+                _ => {
+                    let latin = ""
+                    for c in input[span.off.to_u64()..(span.off + span.len).to_u64()] { push_scalar(mut latin, c.to_u32()) }
+                    add(mut out, "response(${quoted(latin)})")
+                },
+            }
+        }
+    }
+    out
+}
+
+/// Rows where Blood's decoder does otherwise: it waits longer for the rest of a cut sequence, drops a control
+/// string that was cut short, tells of a reply before the Escape in front of it, and takes three Escapes the other way
+/// round.
+priv const DECODER_DIFFERS: [str; 17] = [
+    "ESC + Kitty flags reply", "ESC + OSC 11 reply", "ESC + DA1 reply", "ESC ESC ESC", "ESC + mouse, ESC + reply",
+    "OSC string cut short by ESC [ A", "partial CPR, pixel-size reply, and CSI u flush on timeout when nothing is pending",
+    "mouse after a timed-out ESC: ESC | pause | [<x", "mouse after a timed-out ESC: ESC | pause | [<0M",
+    "replies and partial units: ESC O | pause | a", "replies and partial units: ESC ]incomplete | pause | a",
+    "replies and partial units: ESC Ppartial | pause | a", "replies and partial units: ESC _partial | pause | a",
+    "replies and partial units: ESC [1;5 | pause | A", "replies and partial units: ESC [24;80 | pause | R",
+    "replies and partial units: ESC ]52;c; | pause | ESC [A", "legacy keys: ESC ESC [1;5A",
+]
+
+test "input decodes as in OpenTUI's parser vectors" {
+    let wrong = ""
+    for row in INPUT_ROWS {
+        let known = false
+        for name in DECODER_DIFFERS { if name == row.0 { known = true } }
+        for split in [false, true] {
+            let got = input_events(row, split)
+            if got != row.2 && !known { wrong.push("${row.0} (split $split)\n  want ${row.2}\n  got  $got\n") }
+        }
+    }
+    assert wrong == ""
+}
+
+test "a key tells where it came from" {
+    let view = Ui.new(10, 1)
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), ui.tokens.Theme.Dark, 10, 1)
+    screen.fit(10, 1)
+    screen.keys_from_start()
+    let keys: Vec<KeyEvent> = []
+    let _ = view.feed(mut screen, b"\x1b[1;3A\x1bx7\x1b[57399u\x1b[49:33;2u\x1b[97;81:2;97u\x1b[13~") { _, ev =>
+        if ev is .Key(k) { keys.push(k.clone()) }
+        .Continue
+    }
+    assert keys.len() == 7
+    assert keys[0].name == "up" && keys[0].option && keys[0].meta && keys[0].code == "[A" && keys[0].raw == "\x1b[1;3A" && keys[0].text == ""
+    assert keys[1].name == "x" && keys[1].meta && !keys[1].option && keys[1].raw == "\x1bx" && keys[1].code == ""
+    assert keys[2].number && keys[2].sequence == "7" && keys[2].source == KeySource.Raw
+    assert keys[3].name == "kp0" && keys[3].text == "0" && keys[3].code == "[57399u" && keys[3].source == KeySource.Kitty
+    assert keys[4].name == "1" && keys[4].shift && keys[4].text == "!" && keys[4].sequence == "!"
+    assert keys[5].hyper && keys[5].caps_lock && keys[5].repeated && keys[5].text == ""
+    assert keys[6].name == "f3" && keys[6].code == "[13~"
+}
+
+test "function, lock, media and keypad keys have names and type nothing odd" {
+    let ui = Ui.new(20, 1)
+    let field = ui.input(ui.root(), InputOptions {})
+    ui.focus(field)
+    let names: Vec<str> = []
+    for code in [57376u32, 57398, 57358, 57360, 57428, 57439, 57441, 57400, 57410] {
+        let .Some(key) = KeyEvent.from_terminal(code, 0, terminal.KEY_PRESS) else { continue }
+        names.push(key.name.clone())
+        let _ = ui.press(key)
+    }
+    assert names == ["f13", "f35", "capslock", "numlock", "mediaplay", "volumeup", "leftshift", "kp1", "kpdivide"]
+    assert ui.value(field) == "1/"
+}
+
+test "a paste is cleaned as in OpenTUI's vectors" {
+    for row in PASTE_ROWS {
+        let ui = Ui.new(40, 8)
+        let area = ui.textarea(ui.root(), TextareaOptions { initial_value: "x" })
+        let field = ui.input(ui.root(), InputOptions { value: "x" })
+        ui.focus(area)
+        let _ = ui.press_key("end")
+        let _ = ui.paste(row.1)
+        ui.focus(field)
+        let _ = ui.paste(row.1)
+        assert "${row.0}: ${quoted(ui.value(area))} ${quoted(ui.value(field))}" == "${row.0}: ${quoted(row.2)} ${quoted(row.3)}"
+    }
+}
+
+test "max_length counts as in OpenTUI's vectors" {
+    for row in LENGTH_ROWS {
+        let ui = Ui.new(40, 1)
+        let field = ui.input(ui.root(), InputOptions { value: row.1.clone(), max_length: row.2 })
+        ui.focus(field)
+        // A selection takes in the character under the cursor, so start before the last one.
+        if row.3 > 0 { let _ = ui.press_key("left") }
+        for _ in 1..row.3 { let _ = ui.press_key("shift+left") }
+        if row.3 == 1 {
+            let e = Editor.new(row.1, false, row.2)
+            e.range = .Some((e.text.len() - 1, e.text.len()))
+            let _ = e.insert(row.4)
+            assert "${row.0}: ${e.value()}" == "${row.0}: ${row.5}"
+            continue
+        }
+        if row.4.len() > 0 { let _ = ui.press(KeyEvent { name: "x", text: row.4.clone() }) }
+        assert "${row.0}: ${ui.value(field)}" == "${row.0}: ${row.5}"
+    }
+}
+
+test "control characters stay in a text field as in OpenTUI's vectors" {
+    for row in CONTROL_ROWS {
+        let ui = Ui.new(40, 2)
+        let single = row.1 == "input"
+        let start = if row.2 == "constructor" { row.3.clone() } else { "" }
+        let field = if single { ui.input(ui.root(), InputOptions { value: start, max_length: 6 }) } else { ui.textarea(ui.root(), TextareaOptions { initial_value: start }) }
+        ui.focus(field)
+        if row.2 == "value" { ui.set_text(field, row.3) }
+        if row.2 == "insert" { let _ = ui.press(KeyEvent { name: "x", text: row.3.clone() }) }
+        let _ = ui.press_key("end")
+        ui.type_text("!")
+        assert "${row.0}: ${quoted(ui.value(field))}" == "${row.0}: ${quoted(row.4)}"
+    }
+}
+
+test "the theme follows the background as in OpenTUI's vectors" {
+    for row in THEME_ROWS {
+        let view = Ui.new(4, 1)
+        let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), ui.tokens.Theme.Dark, 4, 1)
+        screen.fit(4, 1)
+        screen.keys_from_start()
+        let _ = view.feed(mut screen, row.1) { _, _ => .Continue }
+        assert "${row.0} ${view.theme_mode() == .Some(.Light)}" == "${row.0} ${row.2 == "light"}"
+    }
+}

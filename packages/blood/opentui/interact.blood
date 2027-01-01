@@ -147,6 +147,15 @@ priv fn scroll_state_by(mut s: ScrollState, delta: i32) {
 
 /// Offers a key to the focused renderable. Returns whether it used it.
 pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
+    if ui.press_named(key) { return true }
+    // A text field looks at both names itself, before it types the key.
+    if ui.focused is .Some(id) && ui.exists(id) && !(ui.nodes[id.index.to_u64()].widget is .Editor(_)) && key.on_base_layout() is .Some(other) {
+        return ui.press_named(other)
+    }
+    false
+}
+
+priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
     ui.touch()
     let .Some(id) = ui.focused else { return false }
     if !ui.exists(id) { return false }
@@ -219,7 +228,7 @@ pub fn Ui.paste(mut ui: Ui, text: str) -> bool {
         .Editor(state) => {
             let s = move state
             replaces = s.editor.selection() is .Some(_)
-            if s.editor.insert(text) { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
+            if s.editor.insert(clean_paste(text)) { ui.events.push(Event.Input { node: id, value: s.editor.value() }) }
             used = true
             Widget.Editor(move s)
         },
@@ -296,11 +305,19 @@ priv fn slider_drag(mut ui: Ui, id: NodeId, x: i32, y: i32, kind: MouseKind) {
     }
 }
 
-/// Scrolls the innermost code or scroll box around `id` that can still move that way.
+/// Scrolls the innermost text, text field, code or scroll box around `id` that can still move that way.
 priv fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32) {
     let i = id.index.to_u64()
     loop {
-        if ui.nodes[i].widget is .Code(_) && ui.wheel_code(i, dx, dy) { return }
+        match ui.nodes[i].widget {
+            .Code(_) => { if ui.wheel_code(i, dx, dy) { return } },
+            .Editor(_) => { if ui.wheel_editor(i, dx, dy) { return } },
+            .Text(_) => {
+                let (x, y) = ui.text_scroll(id_of(ui, i))
+                if ui.set_text_scroll(id_of(ui, i), x + dx, y + dy) { return }
+            },
+            _ => {},
+        }
         if ui.nodes[i].widget is .ScrollBox(_) && dy != 0 {
             let node = id_of(ui, i)
             let before = ui.scroll_top(node)
@@ -375,7 +392,7 @@ pub fn Ui.dispatch_key(mut ui: Ui, key: KeyEvent, on: (mut Ui, Event) -> Action)
     let first = on(mut ui, Event.Key(key.clone()))
     if first == Action.Quit { return .Quit }
     if first == Action.Continue {
-        if ui.exit_on_ctrl_c && key.ctrl && key.name == "c" { return .Quit }
+        if ui.exit_on_ctrl_c && key.matches("c", ctrl: true) { return .Quit }
         let _ = ui.press(key)
     }
     ui.drain(on)

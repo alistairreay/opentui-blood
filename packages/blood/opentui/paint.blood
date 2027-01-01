@@ -104,7 +104,7 @@ priv fn Ui.measure_leaf(mut ui: Ui, i: u64, limit: f64) -> (f64, f64) {
 priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
     if !s.editor.multiline {
         let w: i32 = 0
-        for c in s.editor.text { w += cluster_width(c) }
+        for c in s.editor.text { w += edit_width(c) }
         let p: i32 = 0
         for c in split_clusters(s.placeholder) { p += cluster_width(c) }
         return (std.num.max(w + 1, p).to_f64(), 1.0)
@@ -113,7 +113,7 @@ priv fn measure_editor(s: EditorState, most: i32) -> (f64, f64) {
     let widest: i32 = 0
     for row in rows {
         let w: i32 = 0
-        for k in row.0..row.1 { w += cluster_width(s.editor.text[k]) }
+        for k in row.0..row.1 { w += edit_width(s.editor.text[k]) }
         widest = std.num.max(widest, w)
     }
     ((widest + 1).to_f64(), rows.len().to_f64())
@@ -629,8 +629,8 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<High
     if culled(b, r) { return }
     s.cache.wrap(s.runs, r.w, s.wrap)
     b.push_scissor(r)
-    for row in 0..s.cache.lines.len() {
-        let y = r.y + row.to_i32()
+    for row in s.scroll_y.to_u64()..s.cache.lines.len() {
+        let y = r.y + row.to_i32() - s.scroll_y
         if y >= r.y + r.h { break }
         if y < 0 { continue }
         if s.truncate && s.cache.lines[row].width > r.w {
@@ -653,7 +653,7 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<High
             }
             continue
         }
-        let x = r.x + align_offset(s.align, r.w, s.cache.lines[row].width)
+        let x = r.x - s.scroll_x + align_offset(s.align, r.w, s.cache.lines[row].width)
         let from = x - s.cache.lines[row].offset
         for piece in s.cache.lines[row].pieces {
             let k = piece.run
@@ -727,7 +727,7 @@ priv fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chos
             let x = r.x - s.editor.scroll_x
             for k in from..to {
                 let c: str = s.editor.text[k].clone()
-                let w = cluster_width(c)
+                let w = edit_width(c)
                 if x + w > r.x && x < r.x + r.w {
                     let front = fg
                     let back = TRANSPARENT
@@ -742,7 +742,7 @@ priv fn paint_editor(mut b: Buffer, r: Rect, s: EditorState, focused: bool, chos
                         front = swapped.0
                         back = swapped.1
                     }
-                    let _ = b.draw_text(x, r.y + row - s.editor.scroll_y, c, front, back, attrs)
+                    let _ = b.draw_text(x, r.y + row - s.editor.scroll_y, edit_glyphs(c), front, back, attrs)
                 }
                 x += w
             }

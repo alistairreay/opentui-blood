@@ -88,6 +88,21 @@ pub fn break_kind(cluster: str) -> u8 {
     GLYPH
 }
 
+/// The columns of `^G` or `<85>`, which stand for a control character in a text field, or 0 for any other
+/// cluster, a tab and a newline included.
+fn control_width(c: str) -> i32 {
+    if c.len() == 1 {
+        let b = c.byte(0)
+        return if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f { 2 } else { 0 }
+    }
+    if c.len() == 2 && c.byte(0) == 0xc2 && c.byte(1) < 0xa0 { 4 } else { 0 }
+}
+
+/// The columns a cluster takes in text that is only shown, where control characters are hidden.
+fn text_cluster_width(c: str) -> i32 {
+    if c == "\t" { 2 } else if c == "\r\n" || c == "\r" || control_width(c) > 0 { 0 } else { cluster_width(c) }
+}
+
 /// Whether a word may end between two clusters of these kinds.
 priv fn may_break(kind: u8, next: u8) -> bool {
     if kind == PUNCT || kind == CLOSE { return next != CLOSE && next != QUOTE }
@@ -198,6 +213,8 @@ pub struct Line {
     pub offset: i32 = 0
     /// The text ran on into the next line, with no newline between.
     pub wrapped: bool = false
+    /// The columns where tabs begin, which cutting the line must not split.
+    tabs: Vec<i32> = []
 }
 
 /// The runs broken into visual lines `width` columns wide.
@@ -214,9 +231,9 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec
             let c: str = text[at..info.end].clone()
             at = info.end
             let kind = break_kind(c)
-            widths.push(if kind == BREAK { 0 } else if c == "\t" { 2 } else { cluster_width(c) })
+            widths.push(text_cluster_width(c))
             kinds.push(kind)
-            clusters.push(if c == "\t" { "  " } else { c.clone() })
+            clusters.push(if c == "\t" { "  " } else if control_width(c) > 0 { "" } else { c.clone() })
             owners.push(r)
         }
     }
@@ -242,6 +259,7 @@ pub fn wrap_runs(runs: [Run], width: i32, mode: WrapMode, first: i32 = 0) -> Vec
                 piece_width = 0
             }
             owner = owners[i]
+            if widths[i] == 2 && clusters[i] == "  " { line.tabs.push(line.width) }
             piece.push(clusters[i])
             piece_width += widths[i]
             line.width += widths[i]

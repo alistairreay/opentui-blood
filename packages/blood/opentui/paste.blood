@@ -1,0 +1,134 @@
+/// What a paste holds and how its text is cleaned (`lib/paste.ts`).
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum PasteKind { Text, Binary, Unknown }
+
+/// A paste on its way in. An app's or a renderable's handler can keep it from the focused renderable with
+/// `prevent_default`, and from later handlers with `stop_propagation`.
+pub struct PasteEvent {
+    /// The bytes as the terminal sent them, at most `PASTE_BYTES_MAX`.
+    pub bytes: std.bytes.Bytes
+    /// What an app that made the paste itself says it is. A terminal's paste leaves these alone.
+    pub kind: PasteKind = PasteKind.Unknown
+    pub mime_type: str = ""
+    default_prevented: bool = false
+    propagation_stopped: bool = false
+}
+
+/// The most of one paste that is kept. The rest is dropped.
+pub const PASTE_BYTES_MAX: u64 = 4_194_304
+
+pub fn PasteEvent.from_text(text: str) -> PasteEvent {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    PasteEvent { bytes }
+}
+
+pub fn PasteEvent.text(p: PasteEvent) -> str { decode_paste_bytes(p.bytes.view_of()) }
+
+pub fn PasteEvent.prevent_default(mut p: PasteEvent) { p.default_prevented = true }
+
+pub fn PasteEvent.stop_propagation(mut p: PasteEvent) { p.propagation_stopped = true }
+
+pub fn PasteEvent.is_default_prevented(p: PasteEvent) -> bool { p.default_prevented }
+
+pub fn PasteEvent.is_propagation_stopped(p: PasteEvent) -> bool { p.propagation_stopped }
+
+/// A paste's bytes as text, with U+FFFD for what is not UTF-8.
+pub fn decode_paste_bytes(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// The scalar at `at`, or 0 past the end, and its length.
+priv fn scalar_at(text: str, at: u64) -> (u32, u64) {
+    if at >= text.len() { return (0, 0) }
+    let d = std.text.decode_char(text, at)
+    let c: u32 = d.c
+    (c, d.len)
+}
+
+/// Past a control sequence whose parameters start at `at`.
+priv fn past_csi(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) >= 0x30 && text.byte(at) <= 0x3f { at += 1 }
+    while at < text.len() && text.byte(at) >= 0x20 && text.byte(at) <= 0x2f { at += 1 }
+    if at < text.len() && text.byte(at) >= 0x40 && text.byte(at) <= 0x7e { at + 1 } else { at }
+}
+
+/// Past a control string whose contents start at `at`: through BEL or ST, or up to what cuts it short.
+priv fn past_string(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let (c, n) = scalar_at(text, at)
+        if c == 7 || c == 0x9c { return at + n }
+        if c == 27 { return if at + 1 < text.len() && text.byte(at + 1) == '\\' { at + 2 } else { at } }
+        at += n
+    }
+    at
+}
+
+/// `text` without terminal escape sequences, in their Escape and C1 forms. A lone Escape and a sequence cut
+/// short go too.
+pub fn strip_ansi(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != 27 && b != 0xc2 {
+            at += 1
+            continue
+        }
+        let start = at
+        let end = at
+        if b == 27 {
+            let next = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+            if next == '[' {
+                end = past_csi(text, at + 2)
+            } else if next == 'P' || next == ']' || next == 'X' || next == '^' || next == '_' {
+                end = past_string(text, at + 2)
+            } else {
+                end = at + 1
+                while end < text.len() && text.byte(end) >= 0x20 && text.byte(end) <= 0x2f { end += 1 }
+                if end < text.len() && text.byte(end) >= 0x30 && text.byte(end) <= 0x7e { end += 1 }
+            }
+        } else {
+            let c = text.byte(at + 1)
+            if c == 0x9b { end = past_csi(text, at + 2) }
+            else if c == 0x90 || c == 0x98 || (c >= 0x9d && c <= 0x9f) { end = past_string(text, at + 2) }
+            else {
+                at += 2
+                continue
+            }
+        }
+        out.push(text[kept..start])
+        at = end
+        kept = end
+    }
+    if kept == 0 { return text.clone() }
+    out.push(text[kept..text.len()])
+    out
+}
+
+/// The text a text field takes from a paste: no escape sequences, and no control characters but tabs and line
+/// breaks.
+pub fn clean_paste(text: str) -> str {
+    let plain = strip_ansi(text)
+    let out = ""
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at < plain.len() {
+        let b = plain.byte(at)
+        let n: u64 = if b == 0xc2 && plain.byte(at + 1) < 0xa0 { 2 }
+            else if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f { 1 } else { 0 }
+        if n == 0 {
+            at += 1
+            continue
+        }
+        out.push(plain[kept..at])
+        at += n
+        kept = at
+    }
+    if kept == 0 { return plain }
+    out.push(plain[kept..plain.len()])
+    out
+}
