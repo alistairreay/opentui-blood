@@ -139,6 +139,37 @@ pub fn ScrollBar.set_show_arrows(mut bar: ScrollBar, mut ui: opentui.Ui, show: b
     if !show { bar.held = .None }
 }
 
+/// How the two arrows look. Empty parts stay as they are.
+pub struct ArrowLook {
+    pub color: str = ""
+    pub background_color: str = ""
+    pub attributes: Option<u16> = Option<u16>.None
+    /// The arrow towards the start and the one towards the end.
+    pub start: str = ""
+    pub end: str = ""
+}
+
+/// Changes how the arrows look.
+pub fn ScrollBar.set_arrows(bar: ScrollBar, mut ui: opentui.Ui, look: ArrowLook) {
+    let fg: Option<str> = if look.color.len() > 0 { .Some(look.color.clone()) } else { .None }
+    let bg: Option<str> = if look.background_color.len() > 0 { .Some(look.background_color.clone()) } else { .None }
+    for arrow in [bar.start_arrow, bar.end_arrow] { ui.set_text_style(arrow, fg, bg, look.attributes) }
+    if look.start.len() > 0 { ui.set_text(bar.start_arrow, look.start) }
+    if look.end.len() > 0 { ui.set_text(bar.end_arrow, look.end) }
+}
+
+/// Changes the track's and the thumb's colours. Empty ones stay as they are.
+pub fn ScrollBar.set_track(bar: ScrollBar, mut ui: opentui.Ui, track_color: str = "", thumb_color: str = "") {
+    let (track, thumb) = (track_color.clone(), thumb_color.clone())
+    ui.change_slider(bar.slider) { mut o =>
+        if track.len() > 0 { o.background_color = track.clone() }
+        if thumb.len() > 0 { o.foreground_color = thumb.clone() }
+    }
+}
+
+/// What `.Step` scrolls by.
+pub fn ScrollBar.set_scroll_step(mut bar: ScrollBar, step: f64) { bar.scroll_step = step }
+
 /// Shows or hides the bar whatever its sizes; `None` lets the sizes decide again.
 pub fn ScrollBar.set_visible(mut bar: ScrollBar, mut ui: opentui.Ui, visible: Option<bool>) {
     bar.visible = visible

@@ -76,6 +76,8 @@ pub fn main() -> u8 {
         match args[0] {
             "scroll" => scroll_script(script, mut out),
             "text" => text_script(script, mut out),
+            "tables" => tables_script(script, mut out),
+            "lists" => lists_script(script, mut out),
             "editor" => editor_script(script, mut out),
             _ => return 2,
         }

@@ -1,0 +1,366 @@
+/// `Select` and `TabSelect`: making and changing them, and what keys do (`renderables/Select.ts`, `TabSelect.ts`).
+namespace opentui
+
+/// What a key can do in a `Select`.
+@derive(Copy, Eq, Show)
+pub enum SelectAction { MoveUp, MoveDown, MoveUpFast, MoveDownFast, SelectCurrent }
+
+/// What a key can do in a `TabSelect`.
+@derive(Copy, Eq, Show)
+pub enum TabSelectAction { MoveLeft, MoveRight, SelectCurrent }
+
+pub fn default_select_bindings() -> Vec<KeyBinding<SelectAction>> {
+    [
+        .{ name: "up", action: .MoveUp }, .{ name: "k", action: .MoveUp }, .{ name: "down", action: .MoveDown }, .{ name: "j", action: .MoveDown },
+        .{ name: "up", shift: true, action: .MoveUpFast }, .{ name: "down", shift: true, action: .MoveDownFast },
+        .{ name: "return", action: .SelectCurrent }, .{ name: "kpenter", action: .SelectCurrent }, .{ name: "linefeed", action: .SelectCurrent },
+    ]
+}
+
+pub fn default_tab_select_bindings() -> Vec<KeyBinding<TabSelectAction>> {
+    [
+        .{ name: "left", action: .MoveLeft }, .{ name: "[", action: .MoveLeft }, .{ name: "right", action: .MoveRight }, .{ name: "]", action: .MoveRight },
+        .{ name: "return", action: .SelectCurrent }, .{ name: "kpenter", action: .SelectCurrent }, .{ name: "linefeed", action: .SelectCurrent },
+    ]
+}
+
+priv fn select_state(o: SelectOptions) -> SelectState {
+    let last = o.options.len().saturating_sub(1)
+    let s = SelectState {
+        options: o.options.clone(),
+        selected: std.num.min(o.selected_index, last),
+        bg: color_or(o.background_color, TRANSPARENT),
+        fg: color_or(o.text_color, WHITE),
+        focused_bg: color_or(o.focused_background_color, rgb(26, 26, 26)),
+        focused_fg: color_or(o.focused_text_color, WHITE),
+        selected_bg: color_or(o.selected_background_color, rgb(51, 68, 85)),
+        selected_fg: color_or(o.selected_text_color, rgb(255, 255, 0)),
+        description: color_or(o.description_color, rgb(136, 136, 136)),
+        selected_description: color_or(o.selected_description_color, rgb(204, 204, 204)),
+        scroll_indicator: o.show_scroll_indicator,
+        wrap: o.wrap_selection,
+        show_description: o.show_description,
+        show_indicator: o.show_selection_indicator,
+        spacing: o.item_spacing,
+        fast_step: o.fast_scroll_step,
+        font: o.font,
+        bindings: merge_bindings(default_select_bindings(), o.key_bindings, o.key_aliases),
+        given: o.clone(),
+    }
+    s.given.options = []
+    s
+}
+
+
+pub fn Ui.select(mut ui: Ui, parent: NodeId, options: SelectOptions) -> NodeId {
+    ui.touch()
+    ui.attach(parent, Node {
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: options.layout, parent: 0,
+        widget: Widget.Select(select_state(options)),
+    })
+}
+
+/// A `Select`'s options as they are now, with the entry that is highlighted.
+pub fn Ui.select_options(ui: Ui, id: NodeId) -> SelectOptions {
+    let .Some(i) = ui.slot(id) else { return SelectOptions {} }
+    let .Select(s) = ui.nodes[i].widget else { return SelectOptions {} }
+    let o = s.given.clone()
+    o.options = s.options.clone()
+    o.selected_index = s.selected
+    o.layout = ui.nodes[i].layout
+    o.visible = ui.nodes[i].visible
+    o.opacity = ui.nodes[i].opacity
+    o.z_index = ui.nodes[i].z_index
+    o.buffered = ui.nodes[i].buffered
+    o.focusable = ui.nodes[i].focusable
+    o
+}
+
+/// Gives a `Select` new options. `Ui.change_select` changes some of them.
+pub fn Ui.update_select(mut ui: Ui, id: NodeId, options: SelectOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Select(_)) { return }
+    ui.take_node_options(id, options.layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.nodes[i].widget = Widget.Select(select_state(options))
+}
+
+/// Changes options of a `Select`: `ui.change_select(id) { mut o => o.font = .Some(.Tiny) }`.
+@inline
+pub fn Ui.change_select(mut ui: Ui, id: NodeId, change: (mut SelectOptions) -> ()) {
+    let o = ui.select_options(id)
+    change(mut o)
+    ui.update_select(id, o)
+}
+
+/// Sets what every kind of node has.
+fn Ui.take_node_options(mut ui: Ui, id: NodeId, layout: Layout, visible: bool, opacity: f64, z_index: i32, buffered: bool, focusable: bool) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].layout = layout
+    ui.nodes[i].opacity = opacity
+    ui.nodes[i].z_index = z_index
+    ui.nodes[i].buffered = buffered
+    ui.set_focusable(id, focusable)
+    if ui.nodes[i].visible != visible { ui.set_visible(id, visible) }
+}
+
+priv fn tabs_state(options: TabSelectOptions, selected: u64) -> TabsState {
+    let s = TabsState {
+        options: options.options.clone(),
+        selected: std.num.min(selected, options.options.len().saturating_sub(1)),
+        tab_width: std.num.max(options.tab_width, 1),
+        bg: color_or(options.background_color, TRANSPARENT),
+        fg: color_or(options.text_color, WHITE),
+        focused_bg: color_or(options.focused_background_color, color_or(options.background_color, rgb(26, 26, 26))),
+        focused_fg: color_or(options.focused_text_color, color_or(options.text_color, WHITE)),
+        selected_bg: color_or(options.selected_background_color, rgb(51, 68, 85)),
+        selected_fg: color_or(options.selected_text_color, rgb(255, 255, 0)),
+        selected_description: color_or(options.selected_description_color, rgb(204, 204, 204)),
+        arrows: options.show_scroll_arrows,
+        show_description: options.show_description,
+        underline: options.show_underline,
+        wrap: options.wrap_selection,
+        bindings: merge_bindings(default_tab_select_bindings(), options.key_bindings, options.key_aliases),
+        given: options.clone(),
+    }
+    s.given.options = []
+    s
+}
+
+/// The layout of a `TabSelect`, whose height goes by what it shows.
+priv fn tabs_layout(options: TabSelectOptions) -> Layout {
+    let layout = options.layout
+    layout.height = cells(1 + (if options.show_underline { 1 } else { 0 }) + (if options.show_description { 1 } else { 0 }))
+    layout
+}
+
+pub fn Ui.tab_select(mut ui: Ui, parent: NodeId, options: TabSelectOptions) -> NodeId {
+    ui.touch()
+    ui.attach(parent, Node {
+        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout: tabs_layout(options), parent: 0, widget: Widget.Tabs(tabs_state(options, 0)),
+    })
+}
+
+/// A `TabSelect`'s options as they are now.
+pub fn Ui.tab_select_options(ui: Ui, id: NodeId) -> TabSelectOptions {
+    let .Some(i) = ui.slot(id) else { return TabSelectOptions {} }
+    let .Tabs(s) = ui.nodes[i].widget else { return TabSelectOptions {} }
+    let o = s.given.clone()
+    o.options = s.options.clone()
+    o.layout = ui.nodes[i].layout
+    o.visible = ui.nodes[i].visible
+    o.opacity = ui.nodes[i].opacity
+    o.z_index = ui.nodes[i].z_index
+    o.buffered = ui.nodes[i].buffered
+    o.focusable = ui.nodes[i].focusable
+    o
+}
+
+/// Gives a `TabSelect` new options, and keeps the tab that is highlighted.
+pub fn Ui.update_tab_select(mut ui: Ui, id: NodeId, options: TabSelectOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    if !(ui.nodes[i].widget is .Tabs(_)) { return }
+    let selected = ui.selected(id)
+    ui.take_node_options(id, tabs_layout(options), options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    ui.nodes[i].widget = Widget.Tabs(tabs_state(options, selected))
+}
+
+/// Changes options of a `TabSelect`: `ui.change_tab_select(id) { mut o => o.tab_width = 12 }`.
+@inline
+pub fn Ui.change_tab_select(mut ui: Ui, id: NodeId, change: (mut TabSelectOptions) -> ()) {
+    let o = ui.tab_select_options(id)
+    change(mut o)
+    ui.update_tab_select(id, o)
+}
+
+/// The highlighted entry of a `Select` or `TabSelect`.
+pub fn Ui.selected(ui: Ui, id: NodeId) -> u64 {
+    let .Some(i) = ui.slot(id) else { return 0 }
+    match ui.nodes[i].widget {
+        .Select(s) => s.selected,
+        .Tabs(s) => s.selected,
+        _ => 0,
+    }
+}
+
+pub fn Ui.set_selected(mut ui: Ui, id: NodeId, index: u64) {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Select(state) => {
+            let s = move state
+            s.selected = std.num.min(index, s.options.len().saturating_sub(1))
+            Widget.Select(move s)
+        },
+        .Tabs(state) => {
+            let s = move state
+            s.selected = std.num.min(index, s.options.len().saturating_sub(1))
+            Widget.Tabs(move s)
+        },
+        other => move other,
+    }
+}
+
+pub fn Ui.set_options(mut ui: Ui, id: NodeId, options: [Choice]) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Select(state) => {
+            let s = move state
+            s.options = options.to_vec()
+            s.selected = std.num.min(s.selected, s.options.len().saturating_sub(1))
+            Widget.Select(move s)
+        },
+        .Tabs(state) => {
+            let s = move state
+            s.options = options.to_vec()
+            s.selected = std.num.min(s.selected, s.options.len().saturating_sub(1))
+            Widget.Tabs(move s)
+        },
+        other => move other,
+    }
+}
+
+/// The highlighted entry itself, unless there are none.
+pub fn Ui.selected_option(ui: Ui, id: NodeId) -> Option<Choice> {
+    let .Some(i) = ui.slot(id) else { return .None }
+    match ui.nodes[i].widget {
+        .Select(s) => if s.selected < s.options.len() { .Some(s.options[s.selected].clone()) } else { .None },
+        .Tabs(s) => if s.selected < s.options.len() { .Some(s.options[s.selected].clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn move_selection(mut selected: u64, delta: i64, count: u64, wrap: bool) -> bool {
+    if count == 0 { return false }
+    let next = selected.to_i64() + delta
+    let n = count.to_i64()
+    let target = if next >= 0 && next < n {
+        next
+    } else if next < 0 {
+        if wrap { n - 1 } else { 0 }
+    } else {
+        if wrap { 0 } else { n - 1 }
+    }
+    selected = target.to_u64()
+    true
+}
+
+/// Moves the highlight of a `Select` or `TabSelect` by `steps`, as its keys do, and tells of it. Returns whether there
+/// was anything to move.
+pub fn Ui.move_selected(mut ui: Ui, id: NodeId, steps: i64) -> bool {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return false }
+    let told: Option<u64> = .None
+    let any = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Select(state) => {
+            let s = move state
+            any = move_selection(mut s.selected, steps, s.options.len(), s.wrap)
+            if any { told = .Some(s.selected) }
+            Widget.Select(move s)
+        },
+        .Tabs(state) => {
+            let s = move state
+            let before = s.selected
+            any = move_selection(mut s.selected, steps, s.options.len(), s.wrap)
+            // Going round a single tab counts as a move.
+            if s.selected != before || (any && s.wrap) { told = .Some(s.selected) }
+            Widget.Tabs(move s)
+        },
+        other => move other,
+    }
+    if told is .Some(index) { ui.events.push(Event.SelectionChanged { node: id, index }) }
+    any
+}
+
+/// Moves the highlight up, or left in a `TabSelect`.
+pub fn Ui.move_up(mut ui: Ui, id: NodeId, steps: i64 = 1) -> bool { ui.move_selected(id, 0 - steps) }
+
+/// Moves the highlight down, or right in a `TabSelect`.
+pub fn Ui.move_down(mut ui: Ui, id: NodeId, steps: i64 = 1) -> bool { ui.move_selected(id, steps) }
+
+/// Chooses the highlighted entry, as Enter does. Returns false when there are none.
+pub fn Ui.select_current(mut ui: Ui, id: NodeId) -> bool {
+    if ui.selected_option(id) is .None { return false }
+    ui.events.push(Event.ItemSelected { node: id, index: ui.selected(id) })
+    true
+}
+
+/// A key for the focused `Select` or `TabSelect`.
+fn Ui.list_key(mut ui: Ui, id: NodeId, key: KeyEvent) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let steps: i64 = 0
+    match ui.nodes[i].widget {
+        .Select(s) => {
+            let .Some(action) = bound_to(s.bindings, key) else { return false }
+            steps = match action { .MoveUp => -1, .MoveDown => 1, .MoveUpFast => 0 - s.fast_step.to_i64(), .MoveDownFast => s.fast_step.to_i64(), .SelectCurrent => 0 }
+        },
+        .Tabs(s) => {
+            let .Some(action) = bound_to(s.bindings, key) else { return false }
+            steps = match action { .MoveLeft => -1, .MoveRight => 1, .SelectCurrent => 0 }
+        },
+        _ => return false,
+    }
+    if steps == 0 { let _ = ui.select_current(id) } else { let _ = ui.move_selected(id, steps) }
+    true
+}
+
+/// The rows of an entry's name, and of an entry with its description and the space after it.
+priv fn select_name_rows(s: SelectState) -> i32 { if s.font is .Some(font) { measure_font("A", font).1 } else { 1 } }
+
+fn select_item_rows(s: SelectState) -> i32 { std.num.max(select_name_rows(s) + (if s.show_description { 1 } else { 0 }) + s.spacing, 1) }
+
+fn paint_select(mut b: Buffer, r: Rect, s: SelectState, focused: bool) {
+    if r.w <= 0 || r.h <= 0 { return }
+    let bg = if focused { s.focused_bg } else { s.bg }
+    let per = select_item_rows(s)
+    let selected_rows = per - s.spacing
+    let visible = std.num.max(r.h / per, 1).to_u64()
+    let n = s.options.len()
+    let scrolls = s.scroll_indicator && n > visible
+    let indicator_y = if scrolls {
+        let percent = s.offset.to_f64() / (n - visible).to_f64()
+        r.y + 1 + (percent * std.num.max(1, r.h - 2).to_f64()).to_i32()
+    } else {
+        -1
+    }
+    b.push_scissor(r)
+    b.fill_rect(r, bg)
+    for k in 0..visible {
+        let index = s.offset + k
+        if index >= n { break }
+        let item_y = r.y + k.to_i32() * per
+        if item_y + per - 1 >= r.y + r.h { break }
+        let chosen = index == s.selected
+        if chosen { b.fill_rect(Rect { x: r.x, y: item_y, w: r.w, h: selected_rows }, s.selected_bg) }
+        let base = if focused { s.focused_fg } else { s.fg }
+        let name_color = if chosen { s.selected_fg } else { base }
+        let text_x = r.x + 1 + (if s.show_indicator { 2 } else { 0 })
+        let rows = select_name_rows(s)
+        let label = if s.show_indicator { if chosen { "\u{25b6} " } else { "  " } } else { "" }
+        let end_x = r.x + r.w
+        let stop = if item_y == indicator_y { end_x - 1 } else { end_x }
+        if s.font is .Some(font) {
+            if label.len() > 0 { draw_until(mut b, r.x + 1, item_y, stop, label, name_color) }
+            let _ = draw_font(mut b, s.options[index].name, text_x, item_y, font, [name_color])
+        } else if label.len() == 0 {
+            // Without a marker to join on, the name is drawn as it is.
+            draw_until(mut b, r.x + 1, item_y, stop, s.options[index].name, name_color)
+        } else {
+            let line = "$label${s.options[index].name}"
+            draw_until(mut b, r.x + 1, item_y, stop, line, name_color)
+        }
+        if s.show_description && item_y + rows < r.y + r.h {
+            let color = if chosen { s.selected_description } else { s.description }
+            draw_until(mut b, text_x, item_y + rows, if item_y + rows == indicator_y { end_x - 1 } else { end_x }, s.options[index].description, color)
+        }
+    }
+    if scrolls { let _ = b.draw_text(r.x + r.w - 1, indicator_y, "\u{2588}", rgb(0x66, 0x66, 0x66), TRANSPARENT, 0) }
+    b.pop_scissor()
+}

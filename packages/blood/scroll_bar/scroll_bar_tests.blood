@@ -65,3 +65,17 @@ test "the bar hides while everything fits, unless told otherwise" {
     bar.set_sizes(mut ui, 8.0, 4.0)
     assert ui.capture_char_frame() == "█\n█\n \n \n"
 }
+
+test "the arrows and the track can change their looks" {
+    let ui = opentui.Ui.new(1, 6)
+    let bar = ScrollBar.new(mut ui, ui.root(), .{ scroll_size: 12.0, viewport_size: 6.0, show_arrows: true, layout: .{ flex_grow: 1.0 } })
+    bar.set_position(mut ui, 3)
+    bar.set_arrows(mut ui, .{ color: "#ff0000", background_color: "#0000ff", start: "^", end: "v" })
+    bar.set_track(mut ui, "#111111", "#00ff00")
+    let frame = ui.capture_char_frame()
+    assert frame.starts_with("^\n") && frame.ends_with("v\n")
+    assert ui.buffer.get(0, 0).fg == opentui.rgb(255, 0, 0) && ui.buffer.get(0, 5).bg == opentui.rgb(0, 0, 255)
+    assert ui.buffer.get(0, 1).bg == opentui.rgb(17, 17, 17) && ui.buffer.get(0, 3).fg == opentui.rgb(0, 255, 0)
+    // The thumb keeps its place.
+    assert ui.slider_value(bar.slider) == 3.0 && bar.position() == 3
+}

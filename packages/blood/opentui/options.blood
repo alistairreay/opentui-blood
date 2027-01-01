@@ -147,8 +147,13 @@ pub struct SelectOptions {
     pub wrap_selection: bool = false
     pub show_description: bool = true
     pub show_selection_indicator: bool = true
+    /// Draws the names in large letters.
+    pub font: Option<Font> = Option<Font>.None
     pub item_spacing: i32 = 0
     pub fast_scroll_step: u64 = 5
+    /// Bindings over the defaults, and other names for keys.
+    pub key_bindings: Vec<KeyBinding<SelectAction>> = []
+    pub key_aliases: Vec<KeyAlias> = []
 }
 
 pub struct TabSelectOptions {
@@ -177,6 +182,9 @@ pub struct TabSelectOptions {
     pub show_description: bool = true
     pub show_underline: bool = true
     pub wrap_selection: bool = false
+    /// Bindings over the defaults, and other names for keys.
+    pub key_bindings: Vec<KeyBinding<TabSelectAction>> = []
+    pub key_aliases: Vec<KeyAlias> = []
 }
 
 @derive(Copy, Eq, Show)

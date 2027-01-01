@@ -88,8 +88,16 @@ Package {
   removal), and `Ui.custom` makes a renderable of your own. Each is a plain function with a number for context, as Blood
   cannot keep a closure that captures. `Event.PasteStart` lets the app keep a paste; `Ui.add_input_handler` and
   `Ui.subscribe_osc` see the terminal's input before it is decoded.
-- Text selection with the mouse or Shift and the arrows, across renderables: `Event.Selection`, `Ui.selected_text`,
-  `Ui.set_selection_colors`, and `Ui.copy_to_clipboard` (OSC 52).
+- Text selection with the mouse or Shift and the arrows, across renderables and by the cells of a table: `Event.Selection`,
+  `Ui.selected_text`, `Ui.selection`, `Ui.set_selection_colors`, and `Ui.copy_to_clipboard` (OSC 52).
+- Scroll boxes that scroll both ways, with bars to drag, arrows, a start that sticks to an edge, scrolling to a child,
+  anchors and acceleration.
+- Text fields an app can drive (`opentui/text_field.blood`): key bindings, editing, selecting, cursor places, highlights with
+  named styles (`StyleSet`), and traits. `Event.CursorChange` tells where the cursor went.
+- Styled text in short, `styled("Hello {}", [bold(red("you"))])`, and a `Text` as a tree of nodes that take over their
+  parent's style (`Ui.edit_text_tree`). `TextBuffer`, `TextBufferView` and `Editor` do without a `Ui`.
+- Options that change after creation: `ui.change_select(id) { mut o => o.wrap_selection = true }`, and the same for tab
+  selects, sliders and ASCII fonts.
 - `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
 - `Ui.line_numbers`: a gutter of numbers and signs, with a colour behind any line, beside code, text or a textarea.
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
@@ -121,7 +129,8 @@ Package {
   others through Blood's `terminal` package.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; [`bench/`](bench/README.md) times both.
   `core_parity/` compares wrapping and layout over random cases, and runs Yoga's own layout tests.
-  `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
+  `widgets_parity/` does the same for scroll boxes, text, text fields, lists and selecting in tables, `selection_parity/` for
+  selecting, `markdown_parity/` for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
 
 ## Not ported
 
@@ -131,7 +140,7 @@ Package {
 - Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
 - Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
-- Scroll acceleration, `detectLinks`, setting the terminal's own background colour,
+- `detectLinks`, setting the terminal's own background colour,
   and images in scrollback.
 
 One limit of the compiler shows in apps: a function that takes `ui` and a closure, such as `Keymap.tick`, cannot be given a

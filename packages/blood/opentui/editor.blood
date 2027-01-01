@@ -792,7 +792,7 @@ pub fn Editor.apply(mut e: Editor, action: EditAction, width: i32, wrap: WrapMod
             }
         },
     }
-    if !action.selects() && e.has_virtual() { e.keep_outside(0) }
+    if !action.selects() && !idle && action != EditAction.Submit && e.has_virtual() { e.keep_outside(0) }
     false
 }
 

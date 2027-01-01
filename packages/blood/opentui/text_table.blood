@@ -49,11 +49,17 @@ pub struct TextTableOptions {
     pub fg: str = ""
     pub bg: str = ""
     pub attributes: u16 = 0
+    /// Whether the mouse can select in it. Empty selection colours take the `Ui`'s, or swap the text's own.
+    pub selectable: bool = true
+    pub selection_bg: str = ""
+    pub selection_fg: str = ""
 }
 
 priv struct TableCell {
     runs: Vec<Run> = []
     cache: WrapCache = WrapCache {}
+    /// The columns of its text that are selected, counting one for each newline.
+    picked: Option<(i32, i32)> = Option<(i32, i32)>.None
 }
 
 priv struct TableStyle {
@@ -327,7 +333,7 @@ priv fn table_offsets(parts: [i32], outer: bool, inner: bool, gap: i32) -> Vec<i
 }
 
 /// The index in `s.plans` of the plan for a table `width` columns wide (0 or less: as it likes).
-priv fn plan_table(mut s: TableState, width: i32) -> u64 {
+fn plan_table(mut s: TableState, width: i32) -> u64 {
     let limit = if width > 0 && (s.style.wrap != WrapMode.None || s.style.mode == ColumnWidthMode.Full) { width } else { 0 }
     for i in 0..s.plans.len() {
         if s.plans[i].limit == limit { return i }
@@ -422,7 +428,7 @@ priv fn paint_grid(mut b: Buffer, x: i32, y: i32, s: TableStyle, plan: TablePlan
     }
 }
 
-priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
+priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState, colors: Highlight) {
     if culled(b, r) { return }
     let k = plan_table(mut s, r.w)
     b.push_scissor(r)
@@ -444,10 +450,16 @@ priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
                 b.push_scissor(Rect { x, y, w: width, h: height })
                 for n in 0..s.cells[i].cache.lines.len() {
                     let at = x + align_offset(align, width, s.cells[i].cache.lines[n].width)
+                    let from = at - s.cells[i].cache.lines[n].offset
                     for piece in s.cells[i].cache.lines[n].pieces {
                         let p = piece.run
                         let link = b.link_slot(s.cells[i].runs[p].link)
-                        at += b.draw_text(at, y + n.to_i32(), piece.text, s.cells[i].runs[p].fg, s.cells[i].runs[p].bg, s.cells[i].runs[p].attrs, 1_000_000, link)
+                        at += if s.cells[i].picked is .Some((a, z)) {
+                            let chosen = Highlight { start: a, end: z, bg: colors.bg, fg: colors.fg }
+                            draw_selected(mut b, at, y + n.to_i32(), piece.text, s.cells[i].runs[p].fg, s.cells[i].runs[p].bg, s.cells[i].runs[p].attrs, at - from, chosen, link)
+                        } else {
+                            b.draw_text(at, y + n.to_i32(), piece.text, s.cells[i].runs[p].fg, s.cells[i].runs[p].bg, s.cells[i].runs[p].attrs, 1_000_000, link)
+                        }
                     }
                 }
                 b.pop_scissor()
@@ -465,7 +477,8 @@ pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> N
     let layout = options.layout
     if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
     ui.attach(parent, Node { name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
-        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Table(move state) })
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, selectable: options.selectable, selection_bg: color_opt(options.selection_bg),
+        selection_fg: color_opt(options.selection_fg), widget: Widget.Table(move state) })
 }
 
 /// Replaces a table's rows. Cells that stay the same keep their measurements.
@@ -487,6 +500,11 @@ pub fn Ui.set_table_content(mut ui: Ui, id: NodeId, content: [Vec<Vec<Span>>]) {
 pub fn Ui.set_table_options(mut ui: Ui, id: NodeId, options: TextTableOptions) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
+    if ui.nodes[i].widget is .Table(_) {
+        ui.nodes[i].selectable = options.selectable
+        ui.nodes[i].selection_bg = color_opt(options.selection_bg)
+        ui.nodes[i].selection_fg = color_opt(options.selection_fg)
+    }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Table(state) => {

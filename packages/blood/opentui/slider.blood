@@ -1,0 +1,112 @@
+/// `Slider`: making and changing it (`renderables/Slider.ts`).
+namespace opentui
+
+priv fn slider_state(options: SliderOptions) -> SliderState {
+    let range = options.max - options.min
+    let viewport = if options.viewport_size > 0.0 { options.viewport_size } else { std.num.max(1.0, range * 0.1) }
+    SliderState {
+        orientation: options.orientation,
+        value: std.num.clamp(options.value, options.min, std.num.max(options.min, options.max)),
+        min: options.min,
+        max: options.max,
+        viewport,
+        bg: color_or(options.background_color, rgb(0x25, 0x25, 0x27)),
+        fg: color_or(options.foreground_color, rgb(0x9a, 0x9e, 0xa3)),
+        given: options.clone(),
+    }
+}
+
+pub fn Ui.slider(mut ui: Ui, parent: NodeId, options: SliderOptions) -> NodeId {
+    ui.touch()
+    let layout = options.layout
+    if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
+    ui.attach(parent, Node { name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Slider(slider_state(options)) })
+}
+
+/// A slider's options as they are now, with its value.
+pub fn Ui.slider_options(ui: Ui, id: NodeId) -> SliderOptions {
+    let .Some(i) = ui.slot(id) else { return SliderOptions {} }
+    let .Slider(s) = ui.nodes[i].widget else { return SliderOptions {} }
+    let o = s.given.clone()
+    o.value = s.value
+    o.layout = ui.nodes[i].layout
+    o.visible = ui.nodes[i].visible
+    o.opacity = ui.nodes[i].opacity
+    o.z_index = ui.nodes[i].z_index
+    o.buffered = ui.nodes[i].buffered
+    o.focusable = ui.nodes[i].focusable
+    o
+}
+
+/// Gives a slider new options. A drag goes on.
+pub fn Ui.update_slider(mut ui: Ui, id: NodeId, options: SliderOptions) {
+    let .Some(i) = ui.slot(id) else { return }
+    let .Slider(old) = ui.nodes[i].widget else { return }
+    let held = (old.grab, old.applied, old.dragged)
+    // The thumb keeps its size when only the range changes, and a new size is at most the range.
+    let viewport = if options.viewport_size == old.given.viewport_size { old.viewport } else if options.viewport_size > 0.0 {
+        std.num.max(0.01, std.num.min(options.viewport_size, options.max - options.min))
+    } else {
+        std.num.max(1.0, (options.max - options.min) * 0.1)
+    }
+    ui.take_node_options(id, options.layout, options.visible, options.opacity, options.z_index, options.buffered, options.focusable)
+    let s = slider_state(options)
+    s.viewport = viewport
+    s.grab = held.0
+    s.applied = held.1
+    s.dragged = held.2
+    ui.nodes[i].widget = Widget.Slider(s)
+}
+
+/// Changes options of a slider: `ui.change_slider(id) { mut o => o.max = 20.0 }`.
+@inline
+pub fn Ui.change_slider(mut ui: Ui, id: NodeId, change: (mut SliderOptions) -> ()) {
+    let o = ui.slider_options(id)
+    change(mut o)
+    ui.update_slider(id, o)
+}
+
+pub fn Ui.slider_value(ui: Ui, id: NodeId) -> f64 {
+    let .Some(i) = ui.slot(id) else { return 0.0 }
+    match ui.nodes[i].widget {
+        .Slider(s) => s.value,
+        _ => 0.0,
+    }
+}
+
+pub fn Ui.set_slider(mut ui: Ui, id: NodeId, value: f64) {
+    ui.repaint()
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Slider(state) => {
+            let s = move state
+            s.value = std.num.clamp(value, s.min, s.max)
+            Widget.Slider(move s)
+        },
+        other => move other,
+    }
+}
+
+/// Changes what a slider spans, keeping its value inside. A `viewport_size` at least as big as the
+/// range makes the thumb that big too.
+pub fn Ui.set_slider_range(mut ui: Ui, id: NodeId, min: f64, max: f64, viewport_size: f64) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Slider(state) => {
+            let s = move state
+            s.min = min
+            s.max = std.num.max(max, min)
+            s.viewport = std.num.max(viewport_size, 0.01)
+            s.value = std.num.clamp(s.value, s.min, s.max)
+            s.given.min = s.min
+            s.given.max = s.max
+            s.given.viewport_size = s.viewport
+            Widget.Slider(move s)
+        },
+        other => move other,
+    }
+}

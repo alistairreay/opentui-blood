@@ -93,21 +93,6 @@ pub fn Ui.focus_next(mut ui: Ui) { step_focus(mut ui, 1) }
 
 pub fn Ui.focus_prev(mut ui: Ui) { step_focus(mut ui, -1) }
 
-priv fn move_selection(mut selected: u64, delta: i64, count: u64, wrap: bool) -> bool {
-    if count == 0 { return false }
-    let next = selected.to_i64() + delta
-    let n = count.to_i64()
-    let target = if next >= 0 && next < n {
-        next
-    } else if next < 0 {
-        if wrap { n - 1 } else { 0 }
-    } else {
-        if wrap { 0 } else { n - 1 }
-    }
-    selected = target.to_u64()
-    true
-}
-
 /// Offers a key to the focused renderable. Returns whether it used it.
 pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
     if ui.focused is .Some(id) && ui.hooks_of(id).on_key_down is .Some(f) {
@@ -140,47 +125,9 @@ priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
     if !ui.exists(id) { return false }
     let i = id.index.to_u64()
     let name: str = key.name.clone()
-    let plain = !key.ctrl && !key.meta && !key.super_key
-    let used = false
     if ui.nodes[i].widget is .ScrollBox(_) { return ui.scroll_key(id, name) }
     if ui.nodes[i].widget is .Editor(_) { return ui.field_key(id, key) }
-    let w = take_widget(mut ui, i)
-    ui.nodes[i].widget = match move w {
-        .Select(state) => {
-            let s = move state
-            let step: i64 = if name == "up" { if key.shift { 0 - s.fast_step.to_i64() } else { -1 } }
-                else if name == "down" { if key.shift { s.fast_step.to_i64() } else { 1 } }
-                else if name == "k" && !key.shift { -1 }
-                else if name == "j" && !key.shift { 1 }
-                else { 0 }
-            if plain && step != 0 {
-                if move_selection(mut s.selected, step, s.options.len(), s.wrap) {
-                    ui.events.push(Event.SelectionChanged { node: id, index: s.selected })
-                }
-                used = true
-            } else if plain && (name == "return" || name == "kpenter" || name == "linefeed") {
-                if s.options.len() > 0 { ui.events.push(Event.ItemSelected { node: id, index: s.selected }) }
-                used = true
-            }
-            Widget.Select(move s)
-        },
-        .Tabs(state) => {
-            let s = move state
-            let step: i64 = if name == "left" || name == "[" { -1 } else if name == "right" || name == "]" { 1 } else { 0 }
-            if plain && step != 0 {
-                let before = s.selected
-                let _ = move_selection(mut s.selected, step, s.options.len(), s.wrap)
-                if s.selected != before { ui.events.push(Event.SelectionChanged { node: id, index: s.selected }) }
-                used = true
-            } else if plain && (name == "return" || name == "kpenter" || name == "linefeed") {
-                if s.options.len() > 0 { ui.events.push(Event.ItemSelected { node: id, index: s.selected }) }
-                used = true
-            }
-            Widget.Tabs(move s)
-        },
-        other => move other,
-    }
-    used
+    ui.list_key(id, key)
 }
 
 /// Pastes text into the focused text field, or hands it to the app as `Event.Paste` for a focused

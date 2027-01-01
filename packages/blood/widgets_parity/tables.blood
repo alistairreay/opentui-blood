@@ -1,0 +1,80 @@
+/// Replays `tables.ts`.
+namespace widgets_parity
+
+priv fn show_table(mut ui: opentui.Ui, id: opentui.NodeId, mut out: std.bytes.Bytes) {
+    ui.render()
+    let range = if ui.selection_of(id) is .Some((a, z)) { "$a-$z" } else { "none" }
+    out.push_str("text ${escape(ui.selected_text_of(id))} ${range != "none"} $range\n")
+    if ui.selection() is .Some(s) {
+        let b = s.bounds
+        let way = match s.behavior { .Cell => "cell", .Word => "word", .Line => "line" }
+        out.push_str("selection ${s.anchor.0},${s.anchor.1} ${s.focus.0},${s.focus.1} ${b.x},${b.y},${b.w},${b.h} ${s.dragging} $way ${s.touched.len()} ${s.selected.len()}\n")
+    } else {
+        out.push_str("selection none\n")
+    }
+    dump(ui, mut out)
+}
+
+fn tables_script(script: str, mut out: std.bytes.Bytes) {
+    let ui = opentui.Ui.new(1, 1)
+    let id = ui.root()
+    let scene: u64 = 0
+    let step = ""
+    let picked = ""
+    for text in script.split("\n") {
+        if text.len() == 0 { continue }
+        let w = text.split("|")
+        let a = if w.len() > 1 { number(w[1]) } else { 0 }
+        let b = if w.len() > 2 { number(w[2]) } else { 0 }
+        match w[0] {
+            "scene" => {
+                ui = opentui.Ui.new(a.to_u32(), b.to_u32())
+                ui.clock = .Some(10_000)
+                out.push_str("## scene $scene\n")
+                scene += 1
+                step = ""
+            },
+            "table" => {
+                let o = w[1].split(",")
+                let content: Vec<Vec<Vec<opentui.Span>>> = []
+                for row in w[2].split(";") {
+                    let cells: Vec<Vec<opentui.Span>> = []
+                    for cell in row.split(",") { cells.push([opentui.Span { text: unescape(cell) }]) }
+                    content.push(cells)
+                }
+                id = ui.text_table(ui.root(), .{
+                    content, layout: .{ width: size(o[0]), flex_shrink: 0.0 }, wrap_mode: wrap_mode(o[1]), column_width_mode: if o[2] == "full" { .Full } else { .Content },
+                    cell_padding_x: number(o[3]), cell_padding_y: number(o[4]), border: o[5] == "true", outer_border: .Some(o[6] == "true"), column_gap: number(o[7]),
+                    selection_bg: o[8].clone(), selection_fg: o[9].clone(), column_alignments: [match o[10] { "center" => .Center, "right" => .Right, _ => .Left }],
+                })
+                let _ = ui.text(ui.root(), .{ content: "text below it", layout: .{ flex_shrink: 0.0 } })
+            },
+            "show" => {
+                if step.starts_with("again") { step = "release" }
+                if step.len() > 0 { out.push_str("# $step\n") }
+                if step == "release" { out.push_str("event ${escape(picked)}\n") }
+                show_table(mut ui, id, mut out)
+            },
+            "press" => {
+                // Presses at one place in a row are one script step.
+                let now = "press $a $b"
+                let count = if step.starts_with("again $now ") { number(step[step.len() - 1..step.len()]) + 1 } else { 1 }
+                ui.clock = .Some((ui.clock ?? 0) + (if count == 1 { 1000 } else { 20 }))
+                ui.mouse(.Press, 0, a, b)
+                step = "$now $count"
+            },
+            "drag" => {
+                ui.mouse(.Drag, 0, a, b)
+                step = "drag $a $b"
+            },
+            "release" => {
+                let _ = ui.take_events()
+                ui.mouse(.Release, 0, a, b)
+                picked = ""
+                for ev in ui.take_events() { if ev is .Selection { text } { picked = text.clone() } }
+                step = if step.starts_with("press") { "again $step" } else { "release" }
+            },
+            _ => {},
+        }
+    }
+}

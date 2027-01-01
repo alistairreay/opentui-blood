@@ -1,0 +1,124 @@
+namespace opentui
+
+priv fn moves(mut ui: Ui) -> str {
+    let out = ""
+    for ev in ui.take_events() {
+        match ev {
+            .SelectionChanged { index, .. } => out.push("$index "),
+            .ItemSelected { index, .. } => out.push("!$index "),
+            _ => {},
+        }
+    }
+    out
+}
+
+test "a select takes key bindings, and moves from code" {
+    let ui = Ui.new(20, 8)
+    let list = ui.select(ui.root(), .{
+        options: [.{ name: "a", value: "1" }, .{ name: "b" }, .{ name: "c" }, .{ name: "d" }], layout: .{ height: .Cells(8.0) },
+        key_bindings: [.{ name: "x", ctrl: true, action: .SelectCurrent }, .{ name: "j", action: .MoveDownFast }], key_aliases: [.{ name: "up", means: "w" }], fast_scroll_step: 2,
+    })
+    ui.focus(list)
+    for key in ["j", "down", "w", "ctrl+x", "k"] { assert ui.press_key(key) }
+    assert !ui.press_key("z") && moves(mut ui) == "2 3 2 !2 1 "
+    assert ui.move_down(list, 9) && ui.move_up(list) && ui.select_current(list) && moves(mut ui) == "3 2 !2 "
+    assert ui.selected_option(list) is .Some(c) && c.name == "c"
+    ui.set_options(list, [])
+    assert ui.selected_option(list) is .None && !ui.select_current(list) && !ui.move_down(list)
+}
+
+test "a select's options can change" {
+    let ui = Ui.new(16, 6)
+    let list = ui.select(ui.root(), .{ options: [.{ name: "ab", description: "first" }, .{ name: "c" }], selected_index: 1, layout: .{ height: .Cells(6.0) } })
+    assert ui.capture_char_frame().starts_with("   ab           \n   first        \n ▶ c ")
+    ui.change_select(list) { mut o =>
+        o.show_description = false
+        o.selected_text_color = "#00ff00"
+        o.show_selection_indicator = false
+        o.item_spacing = 1
+    }
+    assert ui.capture_char_frame().starts_with(" ab             \n                \n c ") && ui.buffer.get(1, 2).fg == rgb(0, 255, 0) && ui.selected(list) == 1
+    ui.change_select(list) { mut o =>
+        o.font = .Some(.Tiny)
+        o.item_spacing = 0
+    }
+    let frame = ui.capture_char_frame()
+    assert frame.starts_with(" ▄▀█ █▄▄        \n █▀█ █▄█") && ui.select_options(list).font == .Some(.Tiny)
+}
+
+test "a tab select's options can change" {
+    let ui = Ui.new(24, 4)
+    let tabs = ui.tab_select(ui.root(), .{ options: [.{ name: "one", description: "d" }, .{ name: "two two two" }], tab_width: 12, key_bindings: [.{ name: "n", action: .MoveRight }] })
+    ui.focus(tabs)
+    assert ui.press_key("n") && ui.press_key("n") && moves(mut ui) == "1 "
+    ui.change_tab_select(tabs) { mut o =>
+        o.tab_width = 8
+        o.show_underline = false
+        o.wrap_selection = true
+    }
+    assert ui.capture_char_frame().starts_with(" one     two t…") && ui.rect_of(tabs).h == 2 && ui.selected(tabs) == 1
+    assert ui.press_key("right") && moves(mut ui) == "0 "
+}
+
+test "a slider's options can change" {
+    let ui = Ui.new(10, 1)
+    let slider = ui.slider(ui.root(), .{ value: 50.0, layout: .{ width: .Cells(10.0), height: .Cells(1.0) } })
+    ui.change_slider(slider) { mut o =>
+        o.max = 40.0
+        o.foreground_color = "#ff0000"
+    }
+    ui.render()
+    assert ui.slider_value(slider) == 40.0 && ui.slider_options(slider).max == 40.0 && ui.buffer.get(9, 0).fg == rgb(255, 0, 0)
+}
+
+test "an ascii font can change, and says where its letters are" {
+    let ui = Ui.new(30, 8)
+    let font = ui.ascii_font(ui.root(), .{ text: "AB" })
+    ui.render()
+    assert ui.rect_of(font).w == measure_font("AB", .Tiny).0
+    ui.change_ascii_font(font) { mut o =>
+        o.font = .Block
+        o.colors = ["#ff0000", "#00ff00"]
+    }
+    ui.render()
+    assert ui.rect_of(font).h == measure_font("AB", .Block).1 && ui.ascii_font_options(font).text == "AB"
+    let starts = character_positions("AB")
+    assert starts.len() == 3 && starts[0] == 0 && starts[2] == measure_font("AB", .Tiny).0
+    assert character_at_column(-1, "AB") == 0 && character_at_column(starts[1], "AB") == 1 && character_at_column(99, "AB") == 2
+    let cells = Buffer.new(12, 3)
+    assert draw_font(mut cells, "AB", 1, 1, .Tiny, [rgb(0, 0, 255)]) == measure_font("AB", .Tiny)
+    assert cells.get(0, 1).ch == ' ' && cells.get(1, 2).ch != ' ' && cells.get(1, 2).fg == rgb(0, 0, 255)
+}
+
+priv fn grid(rows: [[str; 2]]) -> Vec<Vec<Vec<Span>>> {
+    let out: Vec<Vec<Vec<Span>>> = []
+    for r in rows { out.push([[plain(r[0])], [plain(r[1])]]) }
+    out
+}
+
+test "selecting in a table goes by cells and columns" {
+    let ui = Ui.new(20, 9)
+    let table = ui.text_table(ui.root(), .{ content: grid([["one", "two"], ["three", "four"], ["five", "six"]]), column_width_mode: .Content, selection_bg: "#0000ff", selection_fg: "#ffffff" })
+    ui.render()
+    // Within a cell it takes text.
+    ui.mouse(.Press, 0, 1, 3)
+    ui.mouse(.Drag, 0, 2, 3)
+    assert ui.selected_text_of(table) == "th" && ui.table_selection(table) == [(1, 0, 0, 2)]
+    ui.render()
+    assert ui.buffer.get(2, 3).bg == rgb(0, 0, 255) && ui.buffer.get(3, 3).bg != rgb(0, 0, 255)
+    // Down a column it takes the cells of that column.
+    ui.mouse(.Drag, 0, 2, 5)
+    assert ui.selected_text_of(table) == "three\nfi"
+    // Anywhere else it takes rows.
+    ui.mouse(.Drag, 0, 8, 5)
+    assert ui.selected_text_of(table) == "three\tfour\nfive\tsi"
+    assert ui.selection() is .Some(s) && s.dragging && s.anchor == (1, 3) && s.bounds == Rect { x: 1, y: 3, w: 8, h: 3 } && s.origin == table && s.selected.len() == 1 && s.touched.len() == 1
+    ui.mouse(.Release, 0, 8, 5)
+    assert ui.selection() is .Some(s) && !s.dragging
+    ui.clear_selection()
+    assert ui.table_selection(table).len() == 0 && ui.selection() is .None
+    // A press on a border selects nothing.
+    ui.mouse(.Press, 0, 0, 0)
+    ui.mouse(.Drag, 0, 8, 5)
+    assert !ui.has_selection()
+}
