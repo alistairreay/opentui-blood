@@ -1,0 +1,51 @@
+namespace opentui.view_keymap
+
+priv fn screen(left: bool, right: bool) -> opentui.view.Element {
+    let parts: Vec<opentui.view.Element> = []
+    if left { parts.push(opentui.view.input(.{}, "left")) }
+    if right { parts.push(opentui.view.input(.{}, "right")) }
+    opentui.view.group(.{}, move parts)
+}
+
+priv fn keys(cmd: str) -> keymap.Layer { .{ bindings: [keymap.Binding { key: "ctrl+x", action: cmd.clone() }] } }
+
+priv fn ran(mut map: keymap.Keymap, mut ui: opentui.Ui) -> str {
+    let out = ""
+    let _ = map.handle_key(mut ui, opentui.KeyEvent.named("ctrl+x")) { _, _, call =>
+        out = call.command.clone()
+        .Handled
+    }
+    out
+}
+
+priv fn show(mut layers: KeyLayers, mut map: keymap.Keymap, mut tree: opentui.view.Tree, mut ui: opentui.Ui, left: bool, version: u64) {
+    tree.render(mut ui, screen(left, true))
+    layers.begin()
+    layers.use_global(mut map, "app", keys("anywhere"))
+    let _ = layers.use_layer(mut map, tree, "left", keys(if version == 0 { "on the left" } else { "changed" }), version)
+    layers.finish(mut map)
+}
+
+priv fn focus(mut ui: opentui.Ui, tree: opentui.view.Tree, key: str) { if tree.node_of(key) is .Some(id) { ui.focus(id) } }
+
+test "a layer follows its element, and goes with it" {
+    let ui = opentui.Ui.new(20, 6)
+    let tree = opentui.view.Tree.new()
+    let map = keymap.Keymap.new(.{})
+    let layers = KeyLayers.new()
+    show(mut layers, mut map, mut tree, mut ui, true, 0)
+    assert ran(mut map, mut ui) == "anywhere"
+    focus(mut ui, tree, "left")
+    assert ran(mut map, mut ui) == "on the left"
+    show(mut layers, mut map, mut tree, mut ui, true, 1)
+    assert ran(mut map, mut ui) == "changed"
+    focus(mut ui, tree, "right")
+    assert ran(mut map, mut ui) == "anywhere"
+    show(mut layers, mut map, mut tree, mut ui, false, 1)
+    assert layers.kept.len() == 1
+    show(mut layers, mut map, mut tree, mut ui, true, 1)
+    focus(mut ui, tree, "left")
+    assert ran(mut map, mut ui) == "changed"
+    layers.close(mut map)
+    assert ran(mut map, mut ui) == ""
+}

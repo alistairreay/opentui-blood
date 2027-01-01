@@ -1,0 +1,104 @@
+/// A view with a keymap (`opentui.view_keymap`), as `useBindings`, `useActiveKeys` and `usePendingSequence` do in the
+/// original: each list has keys of its own while it has focus, and the line below tells what can be pressed now.
+/// Tab changes the list, space is the leader key.
+namespace which_key
+
+struct App {
+    map: keymap.Keymap
+    layers: opentui.view_keymap.KeyLayers
+    tree: opentui.view.Tree
+    fruit: i64 = 3
+    boats: i64 = 1
+    shows_boats: bool = true
+    quit: bool = false
+}
+
+fn App.new() -> App {
+    let map = keymap.Keymap.new(.{ escape_clears_pending: true })
+    let _ = map.register_leader("space")
+    App { map, layers: opentui.view_keymap.KeyLayers.new(), tree: opentui.view.Tree.new() }
+}
+
+fn bind(key: str, action: str, desc: str) -> keymap.Binding { .{ key: key.clone(), action: action.clone(), desc: desc.clone() } }
+
+fn pane(title: str, count: i64, key: str) -> opentui.view.Element {
+    opentui.view.box(
+        .{ focusable: true, border: true, border_style: .Rounded, title: " $title ", focused_border_color: "#facc15", layout: .{ width: .Cells(24.0), height: .Cells(5.0), padding: 1 } },
+        opentui.view.one(opentui.view.label("$count of them")), key)
+}
+
+fn App.show(mut app: App, mut ui: opentui.Ui) {
+    // The keys first: what they are now is part of the picture.
+    let before = keymap.sequence_text(app.map.pending_sequence(ui), " ", true)
+    let hints: Vec<str> = []
+    for key in app.map.active_keys(ui) {
+        let desc = if key.continues { "…" } else if key.bindings.len() > 0 { keymap.attr(key.bindings[0].attrs, "desc") } else { "" }
+        hints.push("${key.display} $desc")
+    }
+    let panes: Vec<opentui.view.Element> = []
+    panes.push(pane("Fruit", app.fruit, "fruit"))
+    if app.shows_boats { panes.push(pane("Boats", app.boats, "boats")) }
+    let all: Vec<opentui.view.Element> = []
+    all.push(opentui.view.group(.{ flex_direction: .Row, gap: 1 }, move panes))
+    all.push(opentui.view.label(if before.len() > 0 { "$before, then: ${std.text.join(hints, "   ")}" } else { std.text.join(hints, "   ") }, "hints"))
+    app.tree.render(mut ui, opentui.view.group(.{ gap: 1 }, move all))
+
+    app.layers.begin()
+    app.layers.use_global(mut app.map, "app", .{ bindings: [bind("q", "quit", "quit"), bind("tab", "next", "the other list"), bind("<leader>b", "boats", "boats on or off"), bind("<leader>r", "reset", "start again")] })
+    let _ = app.layers.use_layer(mut app.map, app.tree, "fruit", .{ bindings: [bind("p", "pick", "pick one"), bind("e", "eat", "eat one")] })
+    let _ = app.layers.use_layer(mut app.map, app.tree, "boats", .{ bindings: [bind("l", "launch", "launch one"), bind("s", "sink", "sink one")] })
+    app.layers.finish(mut app.map)
+}
+
+fn App.act(mut app: App, name: str) {
+    match name {
+        "pick" => app.fruit += 1,
+        "eat" => app.fruit = std.num.max(0i64, app.fruit - 1),
+        "launch" => app.boats += 1,
+        "sink" => app.boats = std.num.max(0i64, app.boats - 1),
+        "boats" => app.shows_boats = !app.shows_boats,
+        "reset" => { app.fruit = 3; app.boats = 1 },
+        "quit" => app.quit = true,
+        _ => {},
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    let asked: Vec<str> = []
+    let action = opentui.Action.Continue
+    if ev is .Key(key) {
+        action = app.map.handle_key(mut ui, key) { _, _, call =>
+            asked.push(call.command.clone())
+            .Handled
+        }.action()
+    }
+    for name in asked.clone() { if name == "next" { ui.focus_next() } else { app.act(name) } }
+    // Twice, as new elements bring new keys.
+    app.show(mut ui)
+    app.show(mut ui)
+    if app.quit { .Quit } else { action }
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = App.new()
+    app.show(mut ui)
+    if app.tree.node_of("fruit") is .Some(id) { ui.focus(id) }
+    app.show(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the keys shown are those of the focused list" {
+    let ui = opentui.Ui.new(80, 12)
+    let app = App.new()
+    app.show(mut ui)
+    if app.tree.node_of("fruit") is .Some(id) { ui.focus(id) }
+    let _ = app.on(mut ui, .Key { key: opentui.KeyEvent.named("p") })
+    assert app.fruit == 4
+    assert ui.capture_char_frame().contains("p pick one") && !ui.capture_char_frame().contains("launch")
+    let _ = app.on(mut ui, .Key { key: opentui.KeyEvent.named("space") })
+    assert ui.capture_char_frame().contains("then: b boats on or off")
+    let _ = app.on(mut ui, .Key { key: opentui.KeyEvent.named("b") })
+    assert !ui.capture_char_frame().contains("Boats")
+}

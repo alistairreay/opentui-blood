@@ -33,6 +33,7 @@ fn entries() -> Vec<Entry> {
         ("review", "A diff that follows an editor", ""),
         ("viewer", "A file in the colours of its grammar", "a source file"),
         ("showcase", "A tour: fonts, tabs, code, a log", ""),
+        ("which_key", "Keys that come and go with the parts of a view, and a line that tells them", ""),
         ("keys", "Key sequences, a leader key, a QR code", ""),
         ("keylog", "Every key as it was sent and as it is read", ""),
         ("live_demo", "Who keeps frames coming", ""),

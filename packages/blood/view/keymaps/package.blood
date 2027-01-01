@@ -1,0 +1,12 @@
+/// `opentui.view_keymap`: key layers for the elements of an `opentui.view`.
+Package {
+    name: "opentui.view_keymap"
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+        Dep { name: "keymap", caps: [.Env], allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

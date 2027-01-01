@@ -77,5 +77,8 @@ Plugin methods run before the built-in work of their kind. Values of fields, dat
   terminal itself and has no place for that.
 - A pending sequence that changes more than once within one call is told to the plugin once.
 
-Not here: the HTML host, which needs a browser's DOM, and the React and Solid adapters.
+In an `opentui.view`, `opentui.view_keymap` (`view/keymaps`) keeps layers on elements, as `useBindings` does; `active_keys` and
+`pending_sequence` are asked while the view is drawn.
+
+Not here: the HTML host, which needs a browser's DOM.
 `Release` bindings work through `handle_release`: run with `RunOptions.key_releases` and pass it each `Event.KeyRelease`.

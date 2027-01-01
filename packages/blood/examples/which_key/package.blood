@@ -1,0 +1,12 @@
+Package {
+    name: "which_key"
+    caps: [.Env]
+    entry: "which_key.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "keymap", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.view_keymap", caps: [.Env], allow_ffi: true },
+    ]
+}

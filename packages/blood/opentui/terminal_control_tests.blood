@@ -75,6 +75,7 @@ test "titles, pointers and the cursor's look go out as escapes" {
     ui.set_cursor_color("#ff8000")
     ui.set_mouse_pointer(.NotAllowed)
     assert ui.take_raw() == "\x1b[5 q\x1b]12;#ff8000\x07\x1b]22;not-allowed\x1b\\"
+    assert ui.cursor_state() == CursorState { at: .None, style: .Line, blinking: true, color: .Some(rgb(255, 128, 0)) }
     ui.set_cursor_style(.Line, true)
     ui.set_mouse_pointer(.NotAllowed)
     assert ui.take_raw() == ""

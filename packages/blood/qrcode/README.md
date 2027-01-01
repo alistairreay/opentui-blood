@@ -13,4 +13,4 @@ code.fit(mut ui)
 cannot measure itself during layout. Set `RunOptions.tick_ms` if the code must fit before the first key: `opentui.run`
 sends no `Resize` for the window's starting size.
 
-The React and Solid bindings of the original have no counterpart: an app or a `view` component keeps the `View`.
+In an `opentui.view`, `opentui.view.qr_code` is the element, as in the original's React and Solid bindings.

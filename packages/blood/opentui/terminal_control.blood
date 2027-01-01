@@ -179,6 +179,21 @@ pub fn Ui.set_cursor_color(mut ui: Ui, color: str) {
     ui.term.cursor_color_due = true
 }
 
+/// The terminal cursor as it was last asked for (`getCursorState`).
+@derive(Copy, Eq, Show)
+pub struct CursorState {
+    /// Its cell after the last `render`; none while it is hidden.
+    pub at: Option<(i32, i32)>
+    pub style: CursorStyle
+    pub blinking: bool
+    /// None for the terminal's own.
+    pub color: Option<Rgba>
+}
+
+pub fn Ui.cursor_state(ui: Ui) -> CursorState {
+    CursorState { at: ui.cursor, style: ui.term.cursor_style, blinking: ui.term.cursor_blinking, color: ui.term.cursor_color }
+}
+
 /// The mouse pointer's shape while it is over the terminal.
 pub fn Ui.set_mouse_pointer(mut ui: Ui, pointer: MousePointer) {
     if ui.term.pointer is .Some(old) && old == pointer { return }

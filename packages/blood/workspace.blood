@@ -23,6 +23,7 @@ Workspace {
         "view/video",
         "view/terminals",
         "view/plugins",
+        "view/keymaps",
         "plugins",
         "plugins/test_plugin",
         "clipboard",

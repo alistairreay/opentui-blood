@@ -29,6 +29,7 @@ pub fn main() -> u8 {
 From `packages/blood`:
 
 ```bash
+blood run menu.main        # all of these in a list: type to filter, Enter runs one
 blood run hello.main
 blood run form.main       # inputs, a select, Tab and Enter
 blood run showcase.main   # ASCII font, tabs, highlighted code, scrolling log, slider
@@ -54,6 +55,26 @@ blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
 blood run radio.main -- http://station/stream cover.jpg   # internet radio with titles
+blood run layout_demo.main # flexbox: the same boxes in a few arrangements, wrapped and placed
+blood run layers.main     # z-order, opacity, see-through colours and dialogs
+blood run mouse_demo.main # a trail, drag and drop, and pointer shapes
+blood run sticky.main     # a log that stays at its end, in a scroll box
+blood run words.main      # wrapping, ellipses, styles and links
+blood run table_demo.main # a table whose options switch while it shows
+blood run controls.main   # sliders, lists, tabs and large letters, as a view
+blood run components.main # components, signals, a timeline, a portal and an error boundary
+blood run which_key.main  # keys that come and go with the parts of a view
+blood run editor.main     # a text field with undo, and ranges that act as one character
+blood run blocks.main     # a Markdown code block shown as a widget
+blood run keylog.main     # every key as the terminal sent it
+blood run live_demo.main  # who keeps frames coming, and the debug overlay
+blood run desktop.main    # title, notifications, program status, cursor and theme
+blood run palette_demo.main  # the terminal's own colours
+blood run easing.main     # every easing curve, and nested timelines
+blood run canvas.main     # shades, pixels and grids drawn by hand
+blood run puzzle.main     # a sliding puzzle whose tiles are one video (-- film.mp4, needs ffmpeg)
+blood run recorder.main   # a level meter for the microphone, and its playback
+blood run sprites.main    # sprite animation, a burst and a fountain of particles
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood run ssh_lobby.main  # middleware, several questions at login, several shells over one connection
 blood test                # every package; needs a C compiler, libssh-dev, libtree-sitter-dev and ffmpeg
@@ -109,7 +130,11 @@ Package {
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
 - `clipboard/`: this machine's clipboard too, text and pictures, over X11, Wayland and Windows. `console/`: the log overlay,
   which can also catch what is written to standard output and standard error.
-- `view/`: describe the screen from your state and only what changed is applied, as with the React bindings.
+- [`view/`](view/README.md): describe the screen from your state and only what changed is applied, as with the React and Solid
+  bindings: an element for every renderable, inline text, components with state, signals, portals, error boundaries, timelines,
+  several roots, a view in the scrollback and a test helper. `view/images`, `view/video`, `view/terminals`, `view/plugins` and
+  `view/keymaps` add pictures, videos, terminals, plugin slots and key layers. `Ui.update_input` and its like
+  (`opentui/update.blood`) change a renderable's options in place without a view.
 - `keymap/`, `animation/`, `qrcode/`: the keymap package with plugins of your own, timelines and easing, and QR codes.
 - `testing/`: runs an app with no terminal, with keys and the mouse as real bytes, waits, a clock and a frame recorder.
 - `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine. On
@@ -153,10 +178,14 @@ Package {
 
 ## Not ported
 
-- React and Solid themselves (`view/` is the Blood way to describe a view).
+- React and Solid themselves, and JSX (`view/` is the Blood way to describe a view). It has no `createEffect`, and a component is
+  the smallest part that is drawn again.
 - three.js itself: `three/` draws on the CPU and leaves out environment maps, morph targets and a few other parts
   ([its README](three/README.md) lists them).
-- The original's built-in grammars: `tree_sitter/` opens grammars you build, and downloads none.
+- The original's built-in grammars: `tree_sitter/` opens grammars you build, and downloads none, so there is no `updateAssets`.
+- What only JavaScript needs: the runtime plugins for Bun, the bundler helpers, the handles of the native library, and option
+  names parsed from strings (`parseAlign` and its like), which are enums here.
+- The keymap's HTML host, which needs a browser.
 
 Where `run` differs from `createCliRenderer` on purpose: the Kitty keyboard is asked for everything unless
 `kitty_keyboard` says otherwise, `resize_debounce_ms` is 0 and not 100, and errors in hooks reach `Event.HandlerError` or

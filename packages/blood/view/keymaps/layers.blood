@@ -1,0 +1,71 @@
+/// Key layers that come and go with the elements of a view: the original's `useBindings`. The rest of its React and Solid
+/// adapters needs nothing here, as the keymap can be asked while the view is drawn: `active_keys` and `pending_sequence`.
+namespace opentui.view_keymap
+
+priv struct KeptLayer {
+    /// What the app calls it, and the node it is on.
+    name: str
+    node: Option<opentui.NodeId>
+    version: u64
+    layer: keymap.LayerId
+    wanted: bool
+}
+
+/// The layers in use. Say after each `tree.render` which there should be:
+///
+/// ```blood
+/// layers.begin()
+/// layers.use_layer(mut map, tree, "sidebar", side_keys())   // while the element "sidebar" or something in it has focus
+/// layers.use_global(mut map, "app", app_keys())             // anywhere
+/// layers.finish(mut map)                                    // the others are taken off
+/// ```
+pub struct KeyLayers { kept: Vec<KeptLayer> = [] }
+
+pub fn KeyLayers.new() -> KeyLayers { KeyLayers {} }
+
+pub fn KeyLayers.begin(mut l: KeyLayers) { for i in 0..l.kept.len() { l.kept[i].wanted = false } }
+
+/// Keeps `layer` on the element with the key `element` for as long as it shows, and moves it when the element is made anew.
+/// `layer` itself is looked at again only when `version` changes. Returns false while there is no such element.
+pub fn KeyLayers.use_layer(mut l: KeyLayers, mut map: keymap.Keymap, tree: opentui.view.Tree, element: str, move layer: keymap.Layer, version: u64 = 0) -> bool {
+    let .Some(node) = tree.node_of(element) else { return false }
+    l.keep(mut map, element, .Some(node), move layer, version)
+    true
+}
+
+/// Keeps `layer` active whatever has focus.
+pub fn KeyLayers.use_global(mut l: KeyLayers, mut map: keymap.Keymap, name: str, move layer: keymap.Layer, version: u64 = 0) {
+    l.keep(mut map, name, .None, move layer, version)
+}
+
+/// Takes off the layers that were not asked for since `begin`.
+pub fn KeyLayers.finish(mut l: KeyLayers, mut map: keymap.Keymap) {
+    let i: u64 = 0
+    while i < l.kept.len() {
+        if l.kept[i].wanted { i += 1; continue }
+        map.unregister_layer(l.kept[i].layer)
+        let _ = try l.kept.remove(i)
+    }
+}
+
+/// Takes all of them off.
+pub fn KeyLayers.close(mut l: KeyLayers, mut map: keymap.Keymap) {
+    l.begin()
+    l.finish(mut map)
+}
+
+priv fn KeyLayers.keep(mut l: KeyLayers, mut map: keymap.Keymap, name: str, node: Option<opentui.NodeId>, move layer: keymap.Layer, version: u64) {
+    for i in 0..l.kept.len() {
+        if l.kept[i].name != name || l.kept[i].node.is_some() != node.is_some() { continue }
+        l.kept[i].wanted = true
+        if l.kept[i].node == node && l.kept[i].version == version { return }
+        map.unregister_layer(l.kept[i].layer)
+        layer.target = node
+        l.kept[i].layer = map.register_layer(layer)
+        l.kept[i].node = node
+        l.kept[i].version = version
+        return
+    }
+    layer.target = node
+    l.kept.push(KeptLayer { name: name.clone(), node, version, layer: map.register_layer(layer), wanted: true })
+}

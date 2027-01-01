@@ -94,6 +94,21 @@ Limits:
 - Children that were shown in an outlet and hidden come back with the app's next `render`; `tree.wants_render()` says when one
   is needed.
 
+## Keys
+
+`opentui.view_keymap` (`keymaps/`) keeps the layers of a `keymap.Keymap` on elements, as `useBindings` does. Say after each render
+which there should be; those not named any more are taken off:
+
+```blood
+layers.begin()
+layers.use_layer(mut map, tree, "sidebar", side_layer())   // while "sidebar" or something in it has focus
+layers.use_global(mut map, "app", app_layer())
+layers.finish(mut map)
+```
+
+`useActiveKeys` and `usePendingSequence` are `map.active_keys(ui)` and `map.pending_sequence(ui)`, asked while you draw.
+`examples/which_key` shows all three.
+
 ## Pictures, videos, terminals and plugins
 
 These need files, programs or devices, which a tree cannot reach, so each has a package of its own with an element and a host to
