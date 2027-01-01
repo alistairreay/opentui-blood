@@ -1,0 +1,38 @@
+/// Colour profiles and resizing, for comparison with `pictures.ts`. Usage: pictures <dir of PNGs> <out dir>
+namespace media_parity.pictures
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let kernels: [(str, opentui.images.ResizeKernel); 7] = [
+            ("default", .Default), ("area", .Area), ("triangle", .Triangle), ("cubic-bspline", .CubicBSpline),
+            ("catmull-rom", .CatmullRom), ("mitchell", .Mitchell), ("nearest", .Nearest),
+        ]
+        let files = std.sys.Fs.list(args[0]) catch { _ => return 1 }
+        for f in files {
+            let name = f.name.clone()
+            if !name.ends_with(".png") { continue }
+            try {
+                let bytes = std.sys.Fs.read("${args[0]}/$name")?
+                let i = opentui.images.picture_info(bytes)?
+                let p = opentui.images.Picture.decode(bytes)?
+                say("$name ${i.width} ${i.height} ${i.source_width} ${i.source_height} png ${if i.explicit_srgb { "explicit-srgb" } else { "assumed-srgb" }} ${i.orientation} ${i.has_alpha}")
+                std.sys.Fs.write("${args[1]}/$name.rgba", p.pixels)?
+                for (kernel_name, kernel) in kernels {
+                    for (w, h) in [(20u32, 31u32), (100, 90), (64, 17), (40, 64)] {
+                        std.sys.Fs.write("${args[1]}/$name.$kernel_name.${w}x$h", p.resize(w, h, kernel)?.raw(.Bgra))?
+                    }
+                }
+            } catch {
+                std.sys.IoError { .. } => return 1,
+                opentui.images.PictureError.UnsupportedColorSpace => say("$name unsupported-color-space"),
+                opentui.images.PictureError.MalformedData => say("$name malformed-data"),
+                _ => say("$name other"),
+            }
+        }
+        0
+    }
+}

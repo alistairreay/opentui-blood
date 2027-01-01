@@ -26,13 +26,13 @@ pub struct ImageOptions {
     /// The part of the picture to show, in its pixels; `fit` applies to it.
     pub crop: Option<Region> = Option<Region>.None
     pub protocol: Protocol = Protocol.Auto
-    /// Opacity of this picture alone. In Kitty and Sixel, `Ui.set_opacity` does not fade it.
+    /// Opacity of this picture alone. `Ui.set_opacity` on its node or above fades it further.
     pub opacity: f64 = 1.0
 }
 
 /// Where a picture goes and how, for one frame. `at` is relative to the node.
 @derive(Copy, Eq)
-priv struct Plan {
+struct Plan {
     protocol: Protocol
     cols: i32
     rows: i32
@@ -47,7 +47,7 @@ priv struct Plan {
 
 /// What a Kitty upload depends on. `part`, `width` and `height` are 0 for a whole picture.
 @derive(Copy, Eq)
-priv struct Upload {
+struct Upload {
     revision: u64
     opacity: u32
     part: Region
@@ -55,7 +55,7 @@ priv struct Upload {
     height: u32
 }
 
-priv struct Slot {
+struct Slot {
     node: opentui.NodeId
     /// Written in the high byte of a reserved cell's attributes, to find it again after layout.
     mark: u32
@@ -77,12 +77,23 @@ priv struct Slot {
     /// The cells the terminal shows the picture in.
     runs: Vec<opentui.Rect> = []
     background: u64 = 0
+    /// A picture on its way, to replace this one.
+    download: Option<Download> = Option<Download>.None
+    load_error: Option<LoadError> = Option<LoadError>.None
+}
+
+/// Forgets a picture on its way and leaves its request to be given up.
+fn Slot.abandon(mut s: Slot, mut orphans: Vec<opentui.fetch.Ticket>) {
+    if s.download is .Some(d) && d.ticket is .Some(t) { orphans.push(t) }
+    s.download = .None
 }
 
 pub struct Images {
     slots: Vec<Slot> = []
     width: u32 = 0
     height: u32 = 0
+    /// Requests nobody waits for any more; `poll_loads` gives them up.
+    orphans: Vec<opentui.fetch.Ticket> = []
 }
 
 /// Both draw nothing in one column; Sixel swaps them to make the terminal clear the cells.
@@ -111,15 +122,24 @@ priv fn Images.has_mark(images: Images, mark: u32) -> bool {
     false
 }
 
-priv fn Images.find(images: Images, node: opentui.NodeId) -> Option<u64> {
+fn Images.find(images: Images, node: opentui.NodeId) -> Option<u64> {
     for i in 0..images.slots.len() { if images.slots[i].node == node { return .Some(i) } }
     .None
 }
 
-/// Shows `picture` in place of the current one.
+/// Shows `picture` in place of the current one, and ends a load that was under way.
 pub fn Images.set_picture(mut images: Images, node: opentui.NodeId, move picture: Picture) {
     let (w, h) = (picture.width, picture.height)
+    if images.find(node) is .Some(i) { images.slots[i].abandon(mut images.orphans) }
     images.set_frame(node, picture, w, h)
+}
+
+/// As `set_picture`, and returns the picture that showed, such as for `PicturePool.give_back`.
+pub fn Images.exchange(mut images: Images, node: opentui.NodeId, move picture: Picture) -> Option<Picture> {
+    let i = images.find(node)?
+    let old = std.mem.replace(mut images.slots[i].picture, Option<Picture>.None)
+    images.set_picture(node, picture)
+    old
 }
 
 /// Shows a scaled copy of a `width` by `height` source. Fit and crop count in source pixels, so
@@ -132,9 +152,11 @@ pub fn Images.set_frame(mut images: Images, node: opentui.NodeId, move picture: 
     images.slots[i].revision += 1
 }
 
-/// Shows nothing.
+/// Shows nothing, and ends a load that was under way.
 pub fn Images.clear_picture(mut images: Images, node: opentui.NodeId) {
     let .Some(i) = images.find(node) else { return }
+    images.slots[i].abandon(mut images.orphans)
+    images.slots[i].load_error = .None
     images.slots[i].picture = .None
     images.slots[i].revision += 1
 }
@@ -287,9 +309,11 @@ priv fn make_plan(ui: opentui.Ui, s: Slot) -> Option<Plan> {
             ph = fit_pixels(ph, h, ui.pixel_height, ui.height())
         }
     }
+    // Blocks fade when they are painted; the terminal draws the others, so they fade before.
+    let opacity = if protocol == Protocol.Blocks { s.opacity } else { (s.opacity * ui.combined_opacity(s.node) + 127) / 255 }
     .Some(Plan {
         protocol, cols: r.w, rows: r.h, at: opentui.Rect { x: floor_half(r.w - w), y: floor_half(r.h - h), w, h }, part,
-        pixel_width: pw, pixel_height: ph, revision: s.revision, opacity: s.opacity, glyph: BLANK,
+        pixel_width: pw, pixel_height: ph, revision: s.revision, opacity, glyph: BLANK,
     })
 }
 
@@ -395,7 +419,7 @@ priv fn sync_kitty(mut ui: opentui.Ui, mut s: Slot, plan: Plan, move runs: Vec<o
         s.second_id = !s.second_id
         let id = kitty_id(s.mark, s.second_id)
         let picture = if copy {
-            p.scaled(plan.part, plan.pixel_width, plan.pixel_height, .Area) ?? p.clone()
+            p.scaled(plan.part, plan.pixel_width, plan.pixel_height) ?? p.clone()
         } else {
             p.clone()
         }
@@ -477,7 +501,7 @@ priv fn sync_sixel(ui: opentui.Ui, mut s: Slot, plan: Plan, move runs: Vec<opent
     }
     let left = origin.x + plan.at.x
     let top = origin.y + plan.at.y
-    let full = p.scaled(plan.part, plan.pixel_width, plan.pixel_height, .Area) ?? return
+    let full = p.scaled(plan.part, plan.pixel_width, plan.pixel_height) ?? return
     let x0 = pixel_edge(box.x - left, plan.pixel_width, plan.at.w)
     let y0 = pixel_edge(box.y - top, plan.pixel_height, plan.at.h)
     let x1 = pixel_edge(box.x + box.w - left, plan.pixel_width, plan.at.w)
@@ -566,6 +590,7 @@ pub fn Images.sync(mut images: Images, mut ui: opentui.Ui) {
             i += 1
         } else {
             drop_kitty(mut images.slots[i], mut out)
+            images.slots[i].abandon(mut images.orphans)
             let _ = try images.slots.remove(i)
         }
     }

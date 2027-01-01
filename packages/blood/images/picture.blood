@@ -8,10 +8,16 @@ pub const MAX_ENCODED_BYTES: u64 = 67_108_864
 @derive(Copy, Eq, Show)
 pub enum PictureError {
     UnsupportedFormat
+    /// Colours that are not sRGB, with no profile to explain them or one for another kind of device.
+    UnsupportedColorSpace
+    /// A colour profile of a kind this cannot read.
+    UnsupportedFeature
     MalformedData
     DimensionLimit
     MemoryLimit
     InvalidArgument
+    /// The place to copy pixels to does not hold them all.
+    OutputTooSmall
     FileRead
 }
 
@@ -24,6 +30,47 @@ pub struct Picture {
     /// EXIF orientation of the file, already applied to `pixels`; 1 is upright.
     pub orientation: u32 = 1
     png: Vec<u8> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureFormat { Png, Jpeg, Webp, Gif, Other }
+
+/// What `picture_info` tells about an encoded picture.
+@derive(Copy, Eq, Show)
+pub struct PictureInfo {
+    /// As it shows, after turning it upright.
+    pub width: u32
+    pub height: u32
+    /// As it is stored.
+    pub source_width: u32
+    pub source_height: u32
+    pub format: PictureFormat
+    /// Whether the file says what its colours are, rather than leaving sRGB to be assumed.
+    pub explicit_srgb: bool
+    /// EXIF orientation; 1 is upright.
+    pub orientation: u32
+    pub has_alpha: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum PixelFormat { Rgba, Bgra }
+
+/// How pixels lie in memory.
+@derive(Copy)
+pub struct PixelLayout {
+    /// Bytes from one row to the next; 0 for rows without gaps.
+    pub stride: u32 = 0
+    pub format: PixelFormat = PixelFormat.Rgba
+    /// Takes every pixel as solid, whatever its fourth byte says.
+    pub solid: bool = false
+}
+
+/// The largest picture, as in OpenTUI.
+priv const MAX_SIDE: u32 = 16384
+priv const MAX_PIXELS: u64 = 25_000_000
+
+fn check_size(width: u64, height: u64) fails { PictureError } {
+    if width == 0 || height == 0 || width > MAX_SIDE.to_u64() || height > MAX_SIDE.to_u64() || width * height > MAX_PIXELS { fail .DimensionLimit }
 }
 
 /// A region in source pixels.
@@ -41,14 +88,10 @@ pub fn Region.fits(r: Region, width: u32, height: u32) -> bool {
         && r.top.to_u64() + r.height.to_u64() <= height.to_u64()
 }
 
-/// OpenTUI's `cubic-bspline` and `mitchell` have no counterpart in Blood's `image` package.
-@derive(Copy, Eq, Show)
-pub enum ResizeKernel { Area, Triangle, CatmullRom, Nearest, Lanczos }
-
 @derive(Copy, Eq, Show)
 pub enum BlendMode { SourceOver, Source, DestinationOver }
 
-priv fn transparent(pixels: [u8]) -> bool {
+fn transparent(pixels: [u8]) -> bool {
     let i: u64 = 3
     let n = pixels.len()
     while i < n {
@@ -125,24 +168,45 @@ priv fn png_orientation(d: [u8]) -> u32 {
     1
 }
 
-/// Decodes PNG, JPEG, WebP, GIF (its first frame), BMP, QOI, PPM, TGA 2.0 or TIFF, and turns the
-/// picture upright. Embedded colour profiles are not applied.
-pub fn Picture.decode(bytes: [u8]) -> Picture fails { PictureError } {
+/// What a file's header says, its orientation, and for a PNG its colours.
+priv fn read_head(bytes: [u8]) -> (PictureInfo, PngColor) fails { PictureError } {
     if bytes.len() == 0 { fail .InvalidArgument }
     if bytes.len() > MAX_ENCODED_BYTES { fail .MemoryLimit }
-    let head = try { image.inspect(bytes, image.Caps.default())? } catch { e => fail picture_error(e) }
-    let img = try { image.decode(bytes, image.Caps.default())? } catch { e => fail picture_error(e) }
-    let turn = if head.format == image.Format.Jpeg { jpeg_orientation(bytes) }
-        else if head.format == image.Format.Png { png_orientation(bytes) }
-        else { 1 }
+    let head = try { image.inspect(bytes, .{ max_pixels: MAX_PIXELS })? } catch { e => fail picture_error(e) }
+    check_size(head.w.to_u64(), head.h.to_u64())?
+    let format = match head.format { .Png => PictureFormat.Png, .Jpeg => PictureFormat.Jpeg, .Webp => PictureFormat.Webp, .Gif => PictureFormat.Gif, _ => PictureFormat.Other }
+    let color = if format == PictureFormat.Png { png_color(bytes)? } else { PngColor {} }
+    let turn = if format == PictureFormat.Jpeg { jpeg_orientation(bytes) } else if format == PictureFormat.Png { png_orientation(bytes) } else { 1 }
+    let (w, h) = if turn >= 5 { (head.h, head.w) } else { (head.w, head.h) }
+    (PictureInfo {
+        width: w, height: h, source_width: head.w, source_height: head.h, format, explicit_srgb: color.explicit, orientation: turn,
+        has_alpha: head.has_alpha,
+    }, color)
+}
+
+/// Reads size, format and orientation from an encoded picture. Only one that may have see-through pixels is decoded, to
+/// say whether it has any.
+pub fn picture_info(bytes: [u8]) -> PictureInfo fails { PictureError } {
+    let (info, color) = read_head(bytes)?
+    if info.has_alpha { info.has_alpha = Picture.decode(bytes)?.has_alpha } else { let _ = color.profile(bytes)? }
+    info
+}
+
+/// Decodes PNG, JPEG, WebP, GIF (its first frame), BMP, QOI, PPM, TGA 2.0 or TIFF, turns the picture upright, and turns
+/// a PNG's colours into sRGB when it has a colour profile.
+pub fn Picture.decode(bytes: [u8]) -> Picture fails { PictureError } {
+    let (info, color) = read_head(bytes)?
+    let profile = color.profile(bytes)?
+    let img = try { image.decode(bytes, .{ max_pixels: MAX_PIXELS })? } catch { e => fail picture_error(e) }
+    if profile is .Some(p) { p.apply(mut img.pixels) }
     let has_alpha = transparent(img.pixels)
     let plain = Picture { width: img.w, height: img.h, pixels: img.pixels, has_alpha }
-    if turn != 1 {
-        let up = plain.orient(turn)
-        up.orientation = turn
+    if info.orientation != 1 {
+        let up = plain.orient(info.orientation)
+        up.orientation = info.orientation
         return up
     }
-    if head.format == image.Format.Png { plain.png = bytes.to_vec() }
+    if info.format == PictureFormat.Png && profile.is_none() { plain.png = bytes.to_vec() }
     plain
 }
 
@@ -157,6 +221,87 @@ pub fn Picture.from_rgba(move pixels: Vec<u8>, width: u32, height: u32) -> Pictu
     if width == 0 || height == 0 || pixels.len() != width.to_u64() * height.to_u64() * 4 { fail .InvalidArgument }
     let has_alpha = transparent(pixels)
     Picture { width, height, pixels, has_alpha }
+}
+
+/// The bytes a row takes and the bytes from one row to the next.
+fn row_bytes(width: u32, height: u32, layout: PixelLayout, len: u64) -> (u64, u64) fails { PictureError } {
+    let row = width.to_u64() * 4
+    let stride = if layout.stride == 0 { row } else { layout.stride.to_u64() }
+    if width == 0 || height == 0 || stride < row || stride * (height.to_u64() - 1) + row > len { fail .InvalidArgument }
+    (row, stride)
+}
+
+/// Copies `width` by `height` pixels into `out`, as tight RGBA. Answers whether any is see-through.
+fn take_pixels(from: [u8], mut out: Vec<u8>, width: u32, height: u32, layout: PixelLayout) -> bool fails { PictureError } {
+    let (row, stride) = row_bytes(width, height, layout, from.len())?
+    let (r, b): (u64, u64) = if layout.format == PixelFormat.Bgra { (2, 0) } else { (0, 2) }
+    out.clear()
+    let least: u8 = 255
+    for y in 0..height.to_u64() {
+        let line = from[y * stride..y * stride + row]
+        if layout.format == PixelFormat.Rgba && !layout.solid {
+            out.push_bytes(line)
+            continue
+        }
+        let x: u64 = 0
+        while x < row {
+            out.push(line[x + r])
+            out.push(line[x + 1])
+            out.push(line[x + b])
+            let a: u8 = if layout.solid { 255 } else { line[x + 3] }
+            out.push(a)
+            least = std.num.min(least, a)
+            x += 4
+        }
+    }
+    if layout.format == PixelFormat.Rgba && !layout.solid { transparent(out) } else { least != 255 }
+}
+
+/// A copy of pixels that may be BGRA or have gaps between their rows.
+pub fn Picture.from_pixels(from: [u8], width: u32, height: u32, layout: PixelLayout = PixelLayout {}) -> Picture fails { PictureError } {
+    let _ = row_bytes(width, height, layout, from.len())?
+    check_size(width.to_u64(), height.to_u64())?
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    let has_alpha = take_pixels(from, mut pixels, width, height, layout)?
+    Picture { width, height, pixels, has_alpha }
+}
+
+/// Writes the pixels into `out`, as RGBA or BGRA with any stride. Gaps between rows are left as they are.
+pub fn Picture.copy_to(p: Picture, mut out: [u8], stride: u32 = 0, format: PixelFormat = .Rgba) fails { PictureError } {
+    let (row, step) = row_bytes(p.width, p.height, PixelLayout { stride }, std.u64.MAX)?
+    if step * (p.height.to_u64() - 1) + row > out.len() { fail .OutputTooSmall }
+    let (r, b): (u64, u64) = if format == PixelFormat.Bgra { (2, 0) } else { (0, 2) }
+    for y in 0..p.height.to_u64() {
+        let (from, to) = (y * row, y * step)
+        let x: u64 = 0
+        while x < row {
+            out[to + x + r] = p.pixels[from + x]
+            out[to + x + 1] = p.pixels[from + x + 1]
+            out[to + x + b] = p.pixels[from + x + 2]
+            out[to + x + 3] = p.pixels[from + x + 3]
+            x += 4
+        }
+    }
+}
+
+/// The pixels without gaps, as RGBA or BGRA. `pixels` is the same without a copy for RGBA.
+pub fn Picture.raw(p: Picture, format: PixelFormat = .Rgba) -> Vec<u8> {
+    let out = p.pixels.clone()
+    if format == PixelFormat.Bgra {
+        let i: u64 = 0
+        while i < out.len() {
+            let red = out[i]
+            out[i] = out[i + 2]
+            out[i + 2] = red
+            i += 4
+        }
+    }
+    out
+}
+
+/// Makes the PNG now and keeps it, so that a Kitty upload in the escape codes can use it.
+pub fn Picture.ensure_png(mut p: Picture) fails { PictureError } {
+    if p.png.len() == 0 { p.png = p.encode_png()? }
 }
 
 /// The picture as a PNG file.
@@ -215,26 +360,22 @@ pub fn Picture.flip(p: Picture) -> Picture { p.orient(4) }
 /// Mirrored left to right.
 pub fn Picture.flop(p: Picture) -> Picture { p.orient(2) }
 
-/// Resized; a `width` or `height` of 0 keeps the aspect ratio.
+/// Resized in linear light, as in OpenTUI; a `width` or `height` of 0 keeps the aspect ratio. `Lanczos` is an addition and
+/// works on the bytes as they are.
 pub fn Picture.resize(p: Picture, width: u32, height: u32, kernel: ResizeKernel = .Area) -> Picture fails { PictureError } {
     if width == 0 && height == 0 { fail .InvalidArgument }
     let w = if width > 0 { width } else { round_u32(p.width.to_f64() * height.to_f64() / p.height.to_f64()) }
     let h = if height > 0 { height } else { round_u32(p.height.to_f64() * width.to_f64() / p.width.to_f64()) }
     if w == p.width && h == p.height { return p.clone() }
-    p.scaled(Region { left: 0, top: 0, width: p.width, height: p.height }, w, h, kernel)?
+    check_size(w.to_u64(), h.to_u64())?
+    if kernel != ResizeKernel.Lanczos { return resize_linear(p, w, h, kernel) }
+    try { of_image(image.resample(p.as_image(), w, h, .Lanczos)?) } catch { e => fail picture_error(e) }
 }
 
-/// `part` of the picture, resized to `w` by `h`.
-fn Picture.scaled(p: Picture, part: Region, w: u32, h: u32, kernel: ResizeKernel) -> Picture fails { PictureError } {
-    let filter = match kernel {
-        .Area => image.Filter.Box,
-        .Triangle => image.Filter.Bilinear,
-        .CatmullRom => image.Filter.Bicubic,
-        .Nearest => image.Filter.Nearest,
-        .Lanczos => image.Filter.Lanczos,
-    }
+/// `part` of the picture, averaged down or up to `w` by `h` quickly, without going through linear light.
+fn Picture.scaled(p: Picture, part: Region, w: u32, h: u32) -> Picture fails { PictureError } {
     let from = if part.width == p.width && part.height == p.height { p.as_image() } else { p.extract(part)?.as_image() }
-    let out = try { image.resample(from, w, h, filter)? } catch { e => fail picture_error(e) }
+    let out = try { image.resample(from, w, h, .Box)? } catch { e => fail picture_error(e) }
     of_image(out)
 }
 
@@ -258,7 +399,7 @@ pub fn Picture.extract(p: Picture, r: Region) -> Picture fails { PictureError } 
 pub fn Picture.extend(p: Picture, top: u32, right: u32, bottom: u32, left: u32, background: opentui.Rgba = opentui.TRANSPARENT) -> Picture fails { PictureError } {
     let w64 = p.width.to_u64() + left.to_u64() + right.to_u64()
     let h64 = p.height.to_u64() + top.to_u64() + bottom.to_u64()
-    if w64 * h64 > image.MAX_RASTER_PIXELS { fail .DimensionLimit }
+    check_size(w64, h64)?
     let out: Vec<u8> = Vec.with_capacity(w64 * h64 * 4)
     for _ in 0..w64 * h64 {
         out.push(background.r)
@@ -286,12 +427,13 @@ priv fn to_srgb(v: f64) -> u8 {
     (e * 255.0 + 0.5).to_u8()
 }
 
-/// Draws `over` with its top left corner at `(left, top)`, blending in linear light.
-pub fn Picture.composite(p: Picture, over: Picture, left: i32 = 0, top: i32 = 0, blend: BlendMode = .SourceOver, opacity: f64 = 1.0) -> Picture {
+/// Draws `over` with its top left corner at `(left, top)`, blending in linear light. Fails for an opacity outside 0 to 1.
+pub fn Picture.composite(p: Picture, over: Picture, left: i32 = 0, top: i32 = 0, blend: BlendMode = .SourceOver, opacity: f64 = 1.0) -> Picture fails { PictureError } {
+    if !(opacity >= 0.0 && opacity <= 1.0) { fail .InvalidArgument }
     let linear: Vec<f64> = Vec.with_capacity(256)
     for v in 0..256u32 { linear.push(to_linear(v.to_u8())) }
     let out = Picture { width: p.width, height: p.height, pixels: p.pixels.clone(), has_alpha: p.has_alpha }
-    let strength = (std.num.clamp(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u8().to_f64() / 255.0
+    let strength = (opacity * 255.0 + 0.5).to_u8().to_f64() / 255.0
     for y in 0..over.height {
         let dy = top.to_i64() + y.to_i64()
         if dy < 0 || dy >= p.height.to_i64() { continue }

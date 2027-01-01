@@ -104,15 +104,6 @@ pub fn percent_decode(text: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn base64_value(c: u8) -> Option<u32> {
-    if c >= 'A' && c <= 'Z' { .Some((c - 'A').to_u32()) }
-    else if c >= 'a' && c <= 'z' { .Some((c - 'a').to_u32() + 26) }
-    else if c >= '0' && c <= '9' { .Some((c - '0').to_u32() + 52) }
-    else if c == '+' || c == '-' { .Some(62) }
-    else if c == '/' || c == '_' { .Some(63) }
-    else { .None }
-}
-
 /// The bytes in a `data:` URL, or `None` when it is not one.
 pub fn data_url(url: str) -> Option<Vec<u8>> {
     if !(scheme_of(url) is .Some(s) && s == "data") { return .None }
@@ -120,21 +111,9 @@ pub fn data_url(url: str) -> Option<Vec<u8>> {
     let all: [u8] = url
     let raw = percent_decode(all[comma + 1..all.len()])
     if !url[0..comma].lower().ends_with(";base64") { return .Some(raw) }
-    let out: Vec<u8> = Vec.with_capacity(raw.len() * 3 / 4)
-    let bits: u32 = 0
-    let have: u32 = 0
-    for c in raw {
-        if c == '=' { break }
-        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { continue }
-        let .Some(v) = base64_value(c) else { return .None }
-        bits = ((bits << 6) | v) & 0xffffff
-        have += 6
-        if have >= 8 {
-            have -= 8
-            out.push(((bits >> have) & 0xff).to_u8())
-        }
-    }
-    .Some(out)
+    let tight = raw.filter { c => c != ' ' && c != '\n' && c != '\r' && c != '\t' && c != '=' }
+    while tight.len() % 4 != 0 { tight.push('=') }
+    (try std.enc.base64_decode_vec(tight, .Standard)).ok()
 }
 
 /// The path of a `file:` URL, or `None` when it is not one on this machine.

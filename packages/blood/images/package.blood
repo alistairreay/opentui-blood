@@ -6,6 +6,7 @@ Package {
     test_caps: [.Clock, .Scheduler, .Fs]
     deps: [
         Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.fetch" },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "image", source: .Blood },
         Dep { name: "ui.tokens", source: .Blood },

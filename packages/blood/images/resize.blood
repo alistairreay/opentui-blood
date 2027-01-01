@@ -1,0 +1,198 @@
+/// Resizing with the kernels and the arithmetic of `stb_image_resize2`, which OpenTUI uses: in linear light, with
+/// colours weighted by their alpha, and the edge pixels repeated outwards.
+namespace opentui.images
+
+/// How to weigh source pixels. `Default` is Catmull-Rom for growing and Mitchell for shrinking. `Nearest` repeats
+/// pixels when growing and averages the ones that fall together when shrinking.
+@derive(Copy, Eq, Show)
+pub enum ResizeKernel { Default, Area, Triangle, CubicBSpline, CatmullRom, Mitchell, Nearest, Lanczos }
+
+/// The source pixels behind one output pixel: `count` weights from `at` on, for pixels from `first`.
+@derive(Copy)
+priv struct Taps { first: u64, count: u64, at: u64 }
+
+priv struct Weights { taps: Vec<Taps>, values: Vec<f32> }
+
+priv fn support(kernel: ResizeKernel, scale: f64) -> f64 {
+    match kernel {
+        .Area => 0.5 + scale / 2.0,
+        .Triangle => 1.0,
+        .Nearest => 0.5,
+        _ => 2.0,
+    }
+}
+
+/// The kernel's height at `at`, a distance in the larger of the two pixels. `scale` is the smaller over the larger.
+priv fn height(kernel: ResizeKernel, at: f64, scale: f64) -> f64 {
+    let x = std.f64.abs(at)
+    match kernel {
+        .Area => {
+            // A box with ramps one pixel wide.
+            let t = 0.5 + scale / 2.0
+            if x >= t { 0.0 } else if x <= 0.5 - scale / 2.0 { 1.0 } else { (t - x) / scale }
+        },
+        .Triangle => std.num.max(1.0 - x, 0.0),
+        .Nearest => 1.0,
+        .CubicBSpline => if x < 1.0 { (4.0 + x * x * (3.0 * x - 6.0)) / 6.0 }
+            else if x < 2.0 { (8.0 + x * (-12.0 + x * (6.0 - x))) / 6.0 } else { 0.0 },
+        .Mitchell => if x < 1.0 { (16.0 + x * x * (21.0 * x - 36.0)) / 18.0 }
+            else if x < 2.0 { (32.0 + x * (-60.0 + x * (36.0 - 7.0 * x))) / 18.0 } else { 0.0 },
+        _ => if x < 1.0 { 1.0 - x * x * (2.5 - 1.5 * x) }
+            else if x < 2.0 { 2.0 - x * (4.0 + x * (0.5 * x - 2.5)) } else { 0.0 },
+    }
+}
+
+/// The weights that turn `from` pixels into `to`.
+priv fn weigh(asked: ResizeKernel, from: u32, to: u32) -> Weights {
+    let grow = to >= from
+    let kernel = if asked != ResizeKernel.Default { asked } else if to == from { ResizeKernel.Nearest } else if grow { ResizeKernel.CatmullRom } else { ResizeKernel.Mitchell }
+    let scale = to.to_f64() / from.to_f64()
+    let ratio = if grow { 1.0 / scale } else { scale }
+    let radius = if grow { support(kernel, ratio) } else { support(kernel, ratio) / scale }
+    let last = from.to_i64() - 1
+    let taps: Vec<Taps> = Vec.with_capacity(to.to_u64())
+    let values: Vec<f32> = []
+    for n in 0..to {
+        let middle = (n.to_f64() + 0.5) / scale
+        if kernel == ResizeKernel.Nearest && !grow {
+            // Each source pixel goes to the one output pixel it lies in, so shrinking averages.
+            let at = values.len()
+            let low: i64 = -1
+            let count: u64 = 0
+            for i in std.num.max((n.to_f64() / scale).to_i64() - 1, 0)..=std.num.min(((n.to_f64() + 1.0) / scale).to_i64() + 1, last) {
+                if std.f64.floor((i.to_f64() + 0.5) * scale).to_i64() != n.to_i64() { continue }
+                if low < 0 { low = i }
+                count += 1
+            }
+            for _ in 0..count { values.push((1.0 / count.to_f64()).to_f32()) }
+            taps.push(Taps { first: std.num.max(low, 0).to_u64(), count, at })
+            continue
+        }
+        if kernel == ResizeKernel.Nearest {
+            let pixel = std.num.clamp(std.f64.floor(middle).to_i64(), 0, last).to_u64()
+            taps.push(Taps { first: pixel, count: 1, at: values.len() })
+            values.push(1.0f32)
+            continue
+        }
+        let first = std.f64.floor(middle - radius + 0.5).to_i64()
+        let end = std.num.max(std.f64.floor(middle + radius - 0.5).to_i64(), first)
+        let low = std.num.clamp(first, 0, last)
+        let high = std.num.clamp(end, 0, last)
+        let row: Vec<f64> = Vec.filled((high - low + 1).to_u64(), 0.0)
+        let total = 0.0
+        for i in first..=end {
+            let away = middle - (i.to_f64() + 0.5)
+            let w = height(kernel, if grow { away } else { away * scale }, ratio)
+            row[(std.num.clamp(i, 0, last) - low).to_u64()] += w
+            total += w
+        }
+        taps.push(Taps { first: low.to_u64(), count: row.len(), at: values.len() })
+        for w in row { values.push((if total == 0.0 { 0.0 } else { w / total }).to_f32()) }
+    }
+    Weights { taps, values }
+}
+
+/// Linear light for every sRGB byte.
+fn linear_table() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(256)
+    for v in 0..256u32 {
+        let n = v.to_f64() / 255.0
+        out.push((if n <= 0.04045 { n / 12.92 } else { std.f64.pow((n + 0.055) / 1.055, 2.4) }).to_f32())
+    }
+    out
+}
+
+/// The sRGB byte nearest to a linear value, by looking up a first guess and stepping to the right one.
+struct Encoder { edges: Vec<f32>, guess: Vec<u8> }
+
+priv const GUESSES: u64 = 4096
+
+fn Encoder.new() -> Encoder {
+    // `edges[v]` is where `v` rounds up to `v + 1`.
+    let edges: Vec<f32> = []
+    for v in 0..255u32 {
+        let n = (v.to_f64() + 0.5) / 255.0
+        edges.push((if n <= 0.04045 { n / 12.92 } else { std.f64.pow((n + 0.055) / 1.055, 2.4) }).to_f32())
+    }
+    edges.push(9.0f32)
+    let guess: Vec<u8> = []
+    let v: u64 = 0
+    for g in 0..=GUESSES {
+        let at = (g.to_f64() / GUESSES.to_f64()).to_f32()
+        while edges[v] <= at { v += 1 }
+        guess.push(v.to_u8())
+    }
+    Encoder { edges, guess }
+}
+
+fn Encoder.byte(e: Encoder, linear: f32) -> u8 {
+    if !(linear > 0.0f32) { return 0 }
+    if linear >= 1.0f32 { return 255 }
+    let v = e.guess[(linear * GUESSES.to_f32()).to_u64()].to_u64()
+    while e.edges[v] <= linear { v += 1 }
+    v.to_u8()
+}
+
+/// The rows `taps` of `rows` added up by weight, `width` values each.
+priv fn add_rows(rows: [f32], width: u64, w: Weights, n: u64, mut out: [f32]) {
+    let t = w.taps[n]
+    for i in 0..width { out[i] = 0.0f32 }
+    for k in 0..t.count {
+        let weight = w.values[t.at + k]
+        let from = rows[(t.first + k) * width..(t.first + k + 1) * width]
+        for i in 0..width { out[i] += from[i] * weight }
+    }
+}
+
+/// `p` at `w` by `h` pixels. Seven channels when something is see-through: plain colours, alpha, and colours weighted by
+/// alpha, so that colours behind alpha 0 stay out of their neighbours but are not lost.
+fn resize_linear(p: Picture, w: u32, h: u32, kernel: ResizeKernel) -> Picture {
+    let across = weigh(kernel, p.width, w)
+    let down = weigh(kernel, p.height, h)
+    // The original leaves linear light and alpha out of its nearest kernel, whose averages are then of the bytes.
+    let plain = kernel == ResizeKernel.Nearest
+    let linear: Vec<f32> = if plain { [] } else { linear_table() }
+    if plain { for v in 0..256u32 { linear.push(v.to_f32() / 255.0f32) } }
+    let encode = Encoder.new()
+    let n: u64 = if !p.has_alpha { 3 } else if plain { 4 } else { 7 }
+    let wide = w.to_u64() * n
+    let source: Vec<f32> = Vec.filled(p.width.to_u64() * n, 0.0f32)
+    let rows: Vec<f32> = Vec.filled(wide * p.height.to_u64(), 0.0f32)
+    for y in 0..p.height.to_u64() {
+        let from = y * p.width.to_u64() * 4
+        for x in 0..p.width.to_u64() {
+            for c in 0..3u64 { source[x * n + c] = linear[p.pixels[from + x * 4 + c].to_u64()] }
+            if n > 3 { source[x * n + 3] = p.pixels[from + x * 4 + 3].to_f32() / 255.0f32 }
+            if n == 7 {
+                let a = source[x * n + 3]
+                for c in 0..3u64 { source[x * n + 4 + c] = source[x * n + c] * a }
+            }
+        }
+        for x in 0..w.to_u64() {
+            let t = across.taps[x]
+            let at = y * wide + x * n
+            for k in 0..t.count {
+                let weight = across.values[t.at + k]
+                let s = (t.first + k) * n
+                for c in 0..n { rows[at + c] += source[s + c] * weight }
+            }
+        }
+    }
+    let line: Vec<f32> = Vec.filled(wide, 0.0f32)
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        add_rows(rows, wide, down, y, mut line)
+        for x in 0..w.to_u64() {
+            let at = x * n
+            let a = if n > 3 { line[at + 3] } else { 1.0f32 }
+            let seen = n == 7 && a > 0.0f32
+            for c in 0..3u64 {
+                let v = if seen { line[at + 4 + c] / a } else { line[at + c] }
+                out.push(if plain { (v * 255.0f32 + 0.5f32).to_u8() } else { encode.byte(v) })
+            }
+            out.push((std.num.clamp(a.to_f64(), 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    let has_alpha = p.has_alpha && transparent(out)
+    Picture { width: w, height: h, pixels: out, has_alpha }
+}

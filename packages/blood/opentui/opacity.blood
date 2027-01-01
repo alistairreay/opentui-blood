@@ -1,0 +1,21 @@
+/// What is left of a node's colours after it and everything above it faded.
+namespace opentui
+
+/// A node's opacity and its ancestors', multiplied as painting does it: 255 is solid. 0 for a removed node.
+pub fn Ui.combined_opacity(ui: Ui, id: NodeId) -> u32 {
+    let .Some(at) = ui.slot(id) else { return 0 }
+    let chain: Vec<u64> = []
+    while true {
+        if ui.nodes[at].opacity < 1.0 { chain.push(at) }
+        if ui.nodes[at].parent == NO_NODE { break }
+        at = ui.nodes[at].parent.to_u64()
+    }
+    let out: u32 = 255
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let own = (std.num.clamp(ui.nodes[chain[k]].opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+        out = (out * own + 127) / 255
+    }
+    out
+}
