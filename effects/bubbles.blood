@@ -1,16 +1,139 @@
-/// bubbles: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/bubbles.rs`)
+/// bubbles: the text floats down in bubbles that pop on reaching their lowest row; the characters
+/// fly out and on to their places. (`effects/bubbles.rs`)
 namespace saver.effects
 
-pub const Bubbles.PORTED: bool = false
+const BUBBLES_COLOURS: [u32; 4] = [0x1d33aff, 0x17395c4, 0x143c2a7, 0x102ff7f]
 
-@derive(Copy)
-pub struct Bubbles {
-    placeholder: Placeholder = .{}
+const BUBBLES_POP_COLOUR: u32 = 0x1ffffff
+
+const BUBBLES_DELAY: i64 = 20
+
+/// Scene and paths: the bubble pops, its characters fly out and go home.
+const BUBBLES_POP: u32 = 1000
+
+const BUBBLES_OUT: u32 = 1001
+
+const BUBBLES_HOME: u32 = 1002
+
+pub const Bubbles.PORTED: bool = true
+
+struct Bubble {
+    ids: Vec<u64>
+    radius: i64
+    /// An invisible character at the centre, which the bubble follows.
+    anchor: u64
+    lowest_row: i64
+    landed: bool = false
 }
 
-pub fn Bubbles.new() -> Bubbles { Bubbles {} }
+pub struct Bubbles {
+    bubbles: Vec<Bubble>
+    /// Bubbles that have set off.
+    started: u64 = 0
+    /// The bubbles in flight, by index.
+    flying: Vec<u64>
+    since_last: i64 = 0
+}
 
-pub fn Bubbles.build(mut x: Bubbles, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Bubbles.new() -> Bubbles { Bubbles { bubbles: [], flying: [] } }
 
-pub fn Bubbles.next_frame(mut x: Bubbles, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Puts the characters on the circle round the anchor and notes whether one touches the lowest row.
+priv fn bubble_arrange(mut b: Bubble, mut ctx: saver.engine.Ctx) {
+    let points = saver.engine.coords_on_circle(ctx.chars[b.anchor].coord, b.radius, b.ids.len().to_i64(), false)
+    for i in 0..b.ids.len() {
+        ctx.chars[b.ids[i]].coord = points[i]
+        if points[i].row == b.lowest_row { b.landed = true }
+    }
+}
+
+priv fn bubble_new(mut ctx: saver.engine.Ctx, origin: saver.engine.Coord, move ids: Vec<u64>) -> Bubble {
+    let lowest_row = ctx.chars[ids[0]].home.row
+    for id in ids { lowest_row = saver.engine.min_of(lowest_row, ctx.chars[id].home.row) }
+    let radius = saver.engine.max_of(ids.len().to_i64() / 5, 1)
+    let anchor = ctx.add_character(' ', origin)
+    let b = Bubble { ids: move ids, radius, anchor, lowest_row }
+    bubble_arrange(mut b, mut ctx)
+    b.landed = false
+    let column = ctx.rng.randint(ctx.canvas.left, ctx.canvas.right)
+    let path = ctx.chars[anchor].new_path(speed: 0.5)
+    ctx.chars[anchor].path_to(path, at(column, lowest_row))
+    ctx.activate_path(anchor, path)
+    let colour = ctx.rng.choice(BUBBLES_COLOURS)
+    for id in b.ids {
+        let symbol = ctx.chars[id].symbol
+        let sheen = ctx.chars[id].new_scene()
+        ctx.chars[id].add_frame(sheen, symbol, 1, colour)
+        ctx.activate_scene(id, sheen)
+    }
+    b
+}
+
+priv fn bubble_pop(b: Bubble, mut ctx: saver.engine.Ctx) {
+    let points = saver.engine.coords_on_circle(ctx.chars[b.anchor].coord, b.radius + 3, b.ids.len().to_i64(), true)
+    for i in 0..b.ids.len() {
+        let id = b.ids[i]
+        ctx.chars[id].new_path(id: BUBBLES_OUT, speed: 0.3, ease: .Some(.OutExpo))
+        ctx.chars[id].path_to(BUBBLES_OUT, points[i])
+        ctx.chars[id].on(.PathComplete, BUBBLES_OUT, .ActivatePath(BUBBLES_HOME))
+        ctx.activate_scene(id, BUBBLES_POP)
+        ctx.activate_path(id, BUBBLES_OUT)
+        ctx.active.insert(id)
+    }
+}
+
+pub fn Bubbles.build(mut b: Bubbles, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient([0x1d33aff, 0x102ff7f], [12]), .Diagonal)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].layer = 1
+        ctx.chars[id].new_scene(id: BUBBLES_POP)
+        ctx.chars[id].add_frame(BUBBLES_POP, '*', 9, BUBBLES_POP_COLOUR)
+        let droplet = ctx.chars[id].new_scene()
+        ctx.chars[id].add_frame(droplet, '\'', 9, BUBBLES_POP_COLOUR)
+        let settle = ctx.chars[id].new_scene()
+        ctx.chars[id].apply_gradient(settle, [symbol], 6, saver.engine.gradient([BUBBLES_POP_COLOUR, finals.at(home)], [8]))
+        ctx.chars[id].on(.SceneComplete, BUBBLES_POP, .ActivateScene(droplet))
+        ctx.chars[id].on(.SceneComplete, droplet, .ActivateScene(settle))
+        ctx.chars[id].new_path(id: BUBBLES_HOME, speed: 0.3, ease: .Some(.InOutExpo))
+        ctx.chars[id].path_to(BUBBLES_HOME, home)
+        ctx.chars[id].on(.PathComplete, BUBBLES_HOME, .SetLayer(0))
+    }
+    let waiting: Vec<u64> = []
+    for row in ctx.get_characters_grouped(.RowBottomToTop) { waiting.append_copy(row) }
+    let taken: u64 = 0
+    while taken < waiting.len() {
+        let left = waiting.len() - taken
+        let count = left
+        if left >= 5 { count = ctx.rng.randint(5, saver.engine.min_of(left.to_i64(), 20)).to_u64() }
+        let ids = waiting.slice(taken, taken + count)
+        taken += count
+        let column = ctx.rng.randint(ctx.canvas.left, ctx.canvas.right)
+        let origin = at(column, ctx.canvas.top + 10)
+        b.bubbles.push(bubble_new(mut ctx, origin, ids))
+    }
+}
+
+pub fn Bubbles.next_frame(mut b: Bubbles, mut ctx: saver.engine.Ctx) -> bool {
+    let waiting = b.started < b.bubbles.len()
+    if !waiting && b.flying.is_empty() && ctx.active.is_empty() { return false }
+    if waiting && b.since_last >= BUBBLES_DELAY {
+        for id in b.bubbles[b.started].ids { ctx.set_visible(id, true) }
+        b.flying.push(b.started)
+        b.started += 1
+        b.since_last = 0
+    }
+    b.since_last += 1
+    for i in b.flying {
+        if b.bubbles[i].landed { bubble_pop(b.bubbles[i], mut ctx) }
+    }
+    b.flying.retain { i => !b.bubbles[i].landed }
+    for i in b.flying {
+        ctx.move_one(b.bubbles[i].anchor)
+        bubble_arrange(mut b.bubbles[i], mut ctx)
+        for id in b.bubbles[i].ids { ctx.animate(id) }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}
