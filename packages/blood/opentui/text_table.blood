@@ -49,11 +49,26 @@ pub struct TextTableOptions {
     pub fg: str = ""
     pub bg: str = ""
     pub attributes: u16 = 0
+    /// Whether the mouse selects its cells' text: one cell's, a column's, or whole cells across columns.
+    pub selectable: bool = true
+    pub selection_bg: str = ""
+    pub selection_fg: str = ""
 }
 
-priv struct TableCell {
+struct TableCell {
     runs: Vec<Run> = []
     cache: WrapCache = WrapCache {}
+    /// The columns of its text that are selected.
+    picked_from: i32 = 0
+    picked_to: i32 = 0
+}
+
+/// Where a selection began: the cell, the column in its text, and how wide the table was.
+@derive(Copy)
+priv struct TablePress {
+    cell: u64
+    column: i32
+    width: i32
 }
 
 priv struct TableStyle {
@@ -88,12 +103,13 @@ priv struct TablePlan {
     height: i32 = 0
 }
 
-priv struct TableState {
+struct TableState {
     style: TableStyle
     /// `rows * columns` cells, row by row.
     cells: Vec<TableCell> = []
     rows: u64 = 0
     columns: u64 = 0
+    press: Option<TablePress> = Option<TablePress>.None
     /// The plans of the widths layout asked about last.
     plans: Vec<TablePlan> = []
 }
@@ -327,7 +343,7 @@ priv fn table_offsets(parts: [i32], outer: bool, inner: bool, gap: i32) -> Vec<i
 }
 
 /// The index in `s.plans` of the plan for a table `width` columns wide (0 or less: as it likes).
-priv fn plan_table(mut s: TableState, width: i32) -> u64 {
+fn plan_table(mut s: TableState, width: i32) -> u64 {
     let limit = if width > 0 && (s.style.wrap != WrapMode.None || s.style.mode == ColumnWidthMode.Full) { width } else { 0 }
     for i in 0..s.plans.len() {
         if s.plans[i].limit == limit { return i }
@@ -422,7 +438,7 @@ priv fn paint_grid(mut b: Buffer, x: i32, y: i32, s: TableStyle, plan: TablePlan
     }
 }
 
-priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
+priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState, chosen: Option<Highlight> = .None) {
     if culled(b, r) { return }
     let k = plan_table(mut s, r.w)
     b.push_scissor(r)
@@ -442,6 +458,11 @@ priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
                 s.cells[i].cache.wrap(s.cells[i].runs, width, s.style.wrap)
                 let align = if c < s.style.align.len() { s.style.align[c] } else { TextAlign.Left }
                 b.push_scissor(Rect { x, y, w: width, h: height })
+                if chosen is .Some(h) && s.cells[i].picked_from < s.cells[i].picked_to {
+                    paint_picked(mut b, x, y, width, align, s.cells[i], h)
+                    b.pop_scissor()
+                    continue
+                }
                 for n in 0..s.cells[i].cache.lines.len() {
                     let at = x + align_offset(align, width, s.cells[i].cache.lines[n].width)
                     for piece in s.cells[i].cache.lines[n].pieces {
@@ -457,6 +478,20 @@ priv fn paint_table(mut b: Buffer, r: Rect, mut s: TableState) {
     b.pop_scissor()
 }
 
+/// Draws a cell with the selected part of its text highlighted.
+priv fn paint_picked(mut b: Buffer, x: i32, y: i32, width: i32, align: TextAlign, cell: TableCell, h: Highlight) {
+    let part = Highlight { start: cell.picked_from, end: cell.picked_to, ..h }
+    for n in 0..cell.cache.lines.len() {
+        let pad = align_offset(align, width, cell.cache.lines[n].width)
+        let at: i32 = 0
+        for piece in cell.cache.lines[n].pieces {
+            let p = piece.run
+            let link = b.link_slot(cell.runs[p].link)
+            at += draw_selected(mut b, x + pad + at, y + n.to_i32(), piece.text, cell.runs[p].fg, cell.runs[p].bg, cell.runs[p].attrs, cell.cache.lines[n].offset + at, part, link)
+        }
+    }
+}
+
 /// A table of styled text, with a border grid and columns that fit the width it is given.
 pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> NodeId {
     ui.touch()
@@ -465,7 +500,8 @@ pub fn Ui.text_table(mut ui: Ui, parent: NodeId, options: TextTableOptions) -> N
     let layout = options.layout
     if layout.flex_shrink < 0.0 { layout.flex_shrink = 0.0 }
     ui.attach(parent, Node { name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
-        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Table(move state) })
+        buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Table(move state),
+        selectable: options.selectable, selection_bg: color_opt(options.selection_bg), selection_fg: color_opt(options.selection_fg) })
 }
 
 /// Replaces a table's rows. Cells that stay the same keep their measurements.
@@ -487,6 +523,9 @@ pub fn Ui.set_table_content(mut ui: Ui, id: NodeId, content: [Vec<Vec<Span>>]) {
 pub fn Ui.set_table_options(mut ui: Ui, id: NodeId, options: TextTableOptions) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].selectable = options.selectable
+    ui.nodes[i].selection_bg = color_opt(options.selection_bg)
+    ui.nodes[i].selection_fg = color_opt(options.selection_fg)
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Table(state) => {

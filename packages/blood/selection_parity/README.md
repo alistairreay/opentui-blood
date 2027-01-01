@@ -12,7 +12,8 @@ bun selection.ts /tmp 1 200 && /tmp/sp /tmp/selection-script.txt | diff /tmp/sel
 bun console.ts /tmp 1 60 && /tmp/sp /tmp/console-script.txt | diff /tmp/console-original.txt -
 ```
 
-The number after the folder is the seed.
+The number after the folder is the seed. `tables` after the number of scenes adds text tables: of 1,200 such scenes, 3
+differ, two of them by hanging spaces at the end of a right-aligned cell that wraps.
 
 On 31 December 2026, over seeds 1 to 20: 4,000 screens of `selection.ts` (62,590 steps) matched to the last cell except 38,
 which differ as listed below; 1,200 sessions of `console.ts` all matched.

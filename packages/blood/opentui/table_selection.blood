@@ -1,0 +1,174 @@
+/// Selecting text in a `text_table` with the mouse, as `TextTableRenderable` does: in one cell, down one column,
+/// or across columns, where the cell it began in is taken whole.
+namespace opentui
+
+priv fn TableState.column_width(s: TableState, k: u64, c: u64) -> i32 { std.num.max(s.plans[k].widths[c] - s.style.pad_x * 2, 1) }
+
+priv fn TableState.align_of(s: TableState, c: u64) -> TextAlign { if c < s.style.align.len() { s.style.align[c] } else { TextAlign.Left } }
+
+priv fn part_at(offsets: [i32], sizes: [i32], at: i32) -> Option<u64> {
+    for n in 0..sizes.len() { if at > offsets[n] && at <= offsets[n] + sizes[n] { return .Some(n) } }
+    .None
+}
+
+/// The cell, row and column, at a place counted from the table's corner. Borders are in none.
+priv fn TableState.cell_at(s: TableState, k: u64, x: i32, y: i32) -> Option<(u64, u64)> {
+    let .Some(row) = part_at(s.plans[k].rows, s.plans[k].heights, y) else { return .None }
+    let .Some(column) = part_at(s.plans[k].columns, s.plans[k].widths, x) else { return .None }
+    .Some((row, column))
+}
+
+/// The row at or above which a height lies.
+priv fn TableState.row_reaching(s: TableState, k: u64, y: i32) -> u64 {
+    for n in 0..s.rows { if y <= s.plans[k].rows[n] + s.plans[k].heights[n] { return n } }
+    s.rows - 1
+}
+
+priv fn TableCell.mark(mut c: TableCell, start: i32, end: i32) {
+    c.picked_from = start
+    c.picked_to = end
+}
+
+fn TableState.unselect(mut s: TableState) {
+    s.press = .None
+    s.clear_picks()
+}
+
+priv fn TableState.clear_picks(mut s: TableState) { for i in 0..s.cells.len() { s.cells[i].mark(0, 0) } }
+
+/// Selected cells of a row join with tabs, and rows with newlines.
+fn TableState.selected_text(s: TableState) -> str {
+    let out = ""
+    let any = false
+    for r in 0..s.rows {
+        let line = ""
+        let first = true
+        for c in 0..s.columns {
+            let i = r * s.columns + c
+            if s.cells[i].picked_from >= s.cells[i].picked_to { continue }
+            if !first { line.push("\t") }
+            first = false
+            line.push(text_between(s.cells[i].runs, s.cells[i].picked_from, s.cells[i].picked_to))
+        }
+        if first { continue }
+        if any { out.push("\n") }
+        any = true
+        out.push(line)
+    }
+    out
+}
+
+/// Where a cell's text starts, from the table's corner.
+priv fn TableState.cell_corner(s: TableState, k: u64, row: u64, column: u64) -> (i32, i32) {
+    (s.plans[k].columns[column] + 1 + s.style.pad_x, s.plans[k].rows[row] + 1 + s.style.pad_y)
+}
+
+priv fn TableState.pick(mut s: TableState, k: u64, row: u64, column: u64, anchor: (i32, i32), focus: (i32, i32), behavior: SelectionBehavior) {
+    let i = row * s.columns + column
+    let width = s.column_width(k, column)
+    let align = s.align_of(column)
+    s.cells[i].cache.wrap(s.cells[i].runs, width, s.style.wrap)
+    let (start, end) = select_in_lines(s.cells[i].runs, s.cells[i].cache.lines, width, align, anchor, focus, behavior) ?? (0, 0)
+    s.cells[i].mark(start, end)
+}
+
+/// Selects between two places counted from the table's corner. Returns how many cells have selected text.
+priv fn TableState.select(mut s: TableState, width: i32, from: (i32, i32), to: (i32, i32), behavior: SelectionBehavior, fresh: bool) -> i32 {
+    let k = plan_table(mut s, width)
+    if s.rows == 0 || s.columns == 0 { return 0 }
+    let anchor = from
+    if !fresh && s.press is .Some(p) && p.width != width && p.cell < s.cells.len() {
+        // The table got another width during the gesture: it goes on from where the pressed character is now.
+        let column = p.cell % s.columns
+        let room = s.column_width(k, column)
+        let align = s.align_of(column)
+        s.cells[p.cell].cache.wrap(s.cells[p.cell].runs, room, s.style.wrap)
+        let place = place_in_lines(s.cells[p.cell].cache.lines, room, align, p.column)
+        let corner = s.cell_corner(k, p.cell / s.columns, column)
+        anchor = (corner.0 + place.0, corner.1 + place.1)
+    }
+    s.clear_picks()
+    let start = s.cell_at(k, anchor.0, anchor.1)
+    if fresh {
+        s.press = .None
+        if start is .Some((row, column)) {
+            let i = row * s.columns + column
+            let room = s.column_width(k, column)
+            let align = s.align_of(column)
+            let corner = s.cell_corner(k, row, column)
+            s.cells[i].cache.wrap(s.cells[i].runs, room, s.style.wrap)
+            let at = column_in_lines(s.cells[i].runs, s.cells[i].cache.lines, room, align, (anchor.0 - corner.0, anchor.1 - corner.1))
+            s.press = .Some(TablePress { cell: i, column: at, width })
+        }
+    }
+    let end = s.cell_at(k, to.0, to.1)
+    if anchor == to {
+        if start is .Some((row, column)) {
+            let corner = s.cell_corner(k, row, column)
+            let at = (anchor.0 - corner.0, anchor.1 - corner.1)
+            s.pick(k, row, column, at, at, behavior)
+        }
+        return s.picked_cells()
+    }
+    let one = start is .Some(a) && end is .Some(b) && a == b
+    let column_from = part_at(s.plans[k].columns, s.plans[k].widths, anchor.0)
+    let column_to = part_at(s.plans[k].columns, s.plans[k].widths, to.0)
+    let locked = !one && column_from is .Some(a) && column_to is .Some(b) && a == b
+    let first = s.row_reaching(k, std.num.min(anchor.1, to.1))
+    let last = s.row_reaching(k, std.num.max(anchor.1, to.1))
+    for row in first..last + 1 {
+        for column in 0..s.columns {
+            if locked && column_from != .Some(column) { continue }
+            let home = start == .Some((row, column))
+            if one && !home { continue }
+            let corner = s.cell_corner(k, row, column)
+            let a = (anchor.0 - corner.0, anchor.1 - corner.1)
+            let b = (to.0 - corner.0, to.1 - corner.1)
+            if home && !one {
+                a = (-1, 0)
+                b = (s.column_width(k, column), std.num.max(s.plans[k].heights[row] - s.style.pad_y * 2, 1))
+            }
+            // Only the cell under the mouse grows to words or lines.
+            s.pick(k, row, column, a, b, if end == .Some((row, column)) { behavior } else { .Cell })
+        }
+    }
+    s.picked_cells()
+}
+
+priv fn TableState.picked_cells(s: TableState) -> i32 {
+    let n: i32 = 0
+    for c in s.cells { if c.picked_from < c.picked_to { n += 1 } }
+    n
+}
+
+fn Ui.select_cells(mut ui: Ui, i: u64, anchor: (i32, i32), focus: (i32, i32), behavior: SelectionBehavior, fresh: bool) -> i32 {
+    let width = ui.nodes[i].rect.w
+    let count: i32 = 0
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Table(state) => {
+            let s = move state
+            count = s.select(width, anchor, focus, behavior, fresh)
+            Widget.Table(move s)
+        },
+        other => move other,
+    }
+    count
+}
+
+/// Whether a screen cell is in a cell of the table, not on a border.
+fn Ui.on_table_cell(mut ui: Ui, i: u64, x: i32, y: i32) -> bool {
+    let r = ui.nodes[i].rect
+    let on = false
+    let w = take_widget(mut ui, i)
+    ui.nodes[i].widget = match move w {
+        .Table(state) => {
+            let s = move state
+            let k = plan_table(mut s, r.w)
+            on = s.rows > 0 && s.columns > 0 && s.cell_at(k, x - r.x, y - r.y) is .Some(_)
+            Widget.Table(move s)
+        },
+        other => move other,
+    }
+    on
+}

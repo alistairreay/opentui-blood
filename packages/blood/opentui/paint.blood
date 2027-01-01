@@ -371,7 +371,7 @@ fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
         },
         .Table(state) => {
             let s = move state
-            paint_table(mut ui.buffer, r, mut s)
+            paint_table(mut ui.buffer, r, mut s, chosen)
             Widget.Table(move s)
         },
         .Editor(state) => {

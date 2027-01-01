@@ -183,3 +183,32 @@ test "releases, repeats, base keys and mouse modifiers come through" {
     ui.key_releases = true
     assert fed(mut ui, b"\x1b[97;;97u\x1b[97;1:3u\x1b[13;1:3u") == ["press a false base=97 repeated=false", "release a text=", "release return text="]
 }
+
+test "a table selects text in a cell, and whole cells across columns" {
+    let ui = Ui.new(20, 8)
+    let t = ui.text_table(ui.root(), TextTableOptions {
+        content: [[[Span { text: "ab cd" }], [Span { text: "ef" }]], [[Span { text: "gh" }], [Span { text: "ij" }]]], column_width_mode: .Content,
+    })
+    ui.render()
+    // ┌─────┬──┐ then the first row's text on row 1.
+    ui.start_selection(t, 2, 1)
+    ui.update_selection(.Some(t), 4, 1)
+    assert ui.selected_text() == "b c"
+    ui.update_selection(.Some(t), 8, 3)
+    assert ui.selected_text() == "ab cd\tef\ngh\tij"
+    ui.update_selection(.Some(t), 2, 3)
+    assert ui.selected_text() == "ab cd\ngh"
+    ui.clear_selection()
+    // A press on a border selects nothing.
+    ui.mouse(.Press, 0, 6, 1)
+    assert !ui.has_selection()
+}
+
+test "the text column under a screen cell" {
+    let ui = Ui.new(10, 4)
+    let t = ui.text(ui.root(), TextOptions { content: "ab cd", layout: Layout { width: cells(3) } })
+    ui.render()
+    assert ui.text_column_at(t, 1, 0) == .Some(1)
+    assert ui.text_column_at(t, 0, 1) == .Some(3)
+    assert ui.text_column_at(t, 5, 0) is .None && ui.text_column_at(t, 0, 2) is .None
+}
