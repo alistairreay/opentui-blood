@@ -71,8 +71,13 @@ priv fn Ui.send(mut ui: Ui, mut event: MouseEvent) -> Option<NodeId> {
                 f(mut ui, mut event, ui.context_of(i))
                 if !ui.exists(at) { return .Some(at) }
             }
-            if event.propagation_stopped { return .Some(at) }
+            if event.propagation_stopped && !(ui.nodes[i].widget is .ScrollBox(_)) { return .Some(at) }
             above = ui.nodes[i].parent
+        }
+        if ui.nodes[i].widget is .ScrollBox(_) {
+            event.current_target = at
+            ui.scroll_mouse(i, mut event)
+            if !ui.exists(at) || event.propagation_stopped { return .Some(at) }
         }
         if above == NO_NODE { return .None }
         at = id_of(ui, above.to_u64())

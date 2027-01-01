@@ -136,29 +136,6 @@ priv fn editor_key(mut ui: Ui, id: NodeId, mut s: EditorState, key: KeyEvent, mu
     true
 }
 
-priv fn scroll_key(mut s: ScrollState, name: str) -> bool {
-    let fifth = std.num.max(s.view_height / 5, 1)
-    let half = std.num.max(s.view_height / 2, 1)
-    let delta: i32 = match name {
-        "up" | "k" => 0 - fifth,
-        "down" | "j" => fifth,
-        "pageup" => 0 - half,
-        "pagedown" => half,
-        "home" => 0 - s.content_height,
-        "end" => s.content_height,
-        _ => 0,
-    }
-    if delta == 0 { return false }
-    scroll_state_by(mut s, delta)
-    true
-}
-
-priv fn scroll_state_by(mut s: ScrollState, delta: i32) {
-    let most = std.num.max(s.content_height - s.view_height, 0)
-    s.scroll = std.num.clamp(s.scroll + delta, 0, most)
-    s.stuck = (s.sticky == StickyStart.Bottom && s.scroll >= most) || (s.sticky == StickyStart.Top && s.scroll == 0)
-}
-
 /// Offers a key to the focused renderable. Returns whether it used it.
 pub fn Ui.press(mut ui: Ui, key: KeyEvent) -> bool {
     if ui.focused is .Some(id) && ui.hooks_of(id).on_key_down is .Some(f) {
@@ -194,6 +171,7 @@ priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
     let plain = !key.ctrl && !key.meta && !key.super_key
     let used = false
     let moved = KeySelection.Keeps
+    if ui.nodes[i].widget is .ScrollBox(_) { return ui.scroll_key(id, name) }
     let w = take_widget(mut ui, i)
     ui.nodes[i].widget = match move w {
         .Editor(state) => {
@@ -232,11 +210,6 @@ priv fn Ui.press_named(mut ui: Ui, key: KeyEvent) -> bool {
                 used = true
             }
             Widget.Tabs(move s)
-        },
-        .ScrollBox(state) => {
-            let s = move state
-            if plain { used = scroll_key(mut s, name) }
-            Widget.ScrollBox(move s)
         },
         other => move other,
     }
@@ -362,13 +335,8 @@ fn wheel(mut ui: Ui, id: NodeId, dx: i32, dy: i32, top: Option<NodeId>) {
                 let (x, y) = ui.text_scroll(id_of(ui, i))
                 if ui.set_text_scroll(id_of(ui, i), x + dx, y + dy) { return }
             },
+            .ScrollBox(_) => { if ui.wheel_scroll_box(i, dx, dy) { return } },
             _ => {},
-        }
-        if ui.nodes[i].widget is .ScrollBox(_) && dy != 0 {
-            let node = id_of(ui, i)
-            let before = ui.scroll_top(node)
-            ui.scroll_by(node, dy)
-            if ui.scroll_top(node) != before { return }
         }
         let p = ui.nodes[i].parent
         if p == NO_NODE || top == Option<NodeId>.Some(id_of(ui, i)) { return }

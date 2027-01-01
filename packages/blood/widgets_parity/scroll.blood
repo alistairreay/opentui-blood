@@ -1,0 +1,148 @@
+/// Replays `scroll.ts`.
+namespace widgets_parity
+
+priv struct Boxes {
+    view: opentui.Ui
+    nodes: Vec<opentui.NodeId>
+    boxes: Vec<u64> = []
+    anchors: Vec<(u64, u64)> = []
+}
+
+priv fn bar_style(text: str) -> opentui.ScrollBarStyle {
+    let w = text.split(",")
+    opentui.ScrollBarStyle {
+        visible: if w[0].len() == 0 { .None } else { .Some(w[0] == "1") }, show_arrows: w[1] == "1", track_color: w[2].clone(), thumb_color: w[3].clone(),
+        arrow_color: w[4].clone(), arrow_background_color: w[5].clone(), thickness: number(w[6]), gap: number(w[7]), overlay: w[8] == "1", scroll_step: decimal(w[9]),
+    }
+}
+
+priv fn sticky(text: str) -> opentui.StickyStart { match text { "top" => .Top, "bottom" => .Bottom, "left" => .Left, "right" => .Right, _ => .Off } }
+
+priv fn axis(text: str) -> opentui.Orientation { if text == "x" { .Horizontal } else { .Vertical } }
+
+priv fn add_scroll(mut p: Boxes, w: [str]) {
+    let o = w[2].split(",")
+    let id = p.view.scroll_box(p.nodes[number(w[1]).to_u64()], .{
+        layout: .{ width: size(o[0]), height: size(o[1]), flex_shrink: 0.0 }, scroll_x: o[2] == "1", scroll_y: o[3] == "1", border: o[4] == "1",
+        background_color: o[5].clone(), sticky_scroll: o[6] == "1", sticky_start: sticky(o[7]),
+        content_layout: .Some(.{ flex_direction: if o[8] == "row" { .Row } else { .Column }, padding: number(o[9]), gap: number(o[10]) }),
+        wrapper_background: o[11].clone(), viewport_background: o[12].clone(), content_background: o[13].clone(),
+        viewport_padding: .{ top: number(o[14]), right: number(o[14]), bottom: number(o[14]), left: number(o[14]) }, viewport_culling: o[15] == "1",
+        horizontal_scrollbar: .Some(bar_style(w[3])), vertical_scrollbar: .Some(bar_style(w[4])),
+    })
+    p.boxes.push(p.nodes.len())
+    p.nodes.push(id)
+}
+
+priv fn place(mut p: Boxes, parent: str, at: str, id: opentui.NodeId) {
+    if number(at) >= 0 { let _ = p.view.add(p.nodes[number(parent).to_u64()], id, .Some(number(at).to_u64())) }
+    p.nodes.push(id)
+}
+
+priv fn show(mut p: Boxes, mut out: std.bytes.Bytes) {
+    p.view.render()
+    for ev in p.view.take_events() {
+        if ev is .ScrollChange { node, axis, position } {
+            for k in 0..p.nodes.len() {
+                if p.nodes[k] == node { out.push_str("change $k ${if axis == opentui.Orientation.Vertical { "y" } else { "x" }} $position\n") }
+            }
+        }
+    }
+    for k in p.boxes {
+        let id = p.nodes[k]
+        let v = p.view.viewport_rect(id)
+        let across = p.view.scrollbar_rect(id, .Horizontal) is .Some(_)
+        let down = p.view.scrollbar_rect(id, .Vertical) is .Some(_)
+        out.push_str("state $k ${p.view.scroll_left(id)} ${p.view.scroll_top(id)} ${p.view.scroll_width(id)} ${p.view.scroll_height(id)} ${v.w} ${v.h} $across $down\n")
+    }
+    dump(p.view, mut out)
+}
+
+priv fn fixed(v: f64) -> str {
+    let n = (v * 1_000_000.0 + 0.5).to_i64()
+    let rest = "${n % 1_000_000}"
+    while rest.len() < 6 { rest = "0$rest" }
+    "${n / 1_000_000}.$rest"
+}
+
+fn scroll_script(script: str, mut out: std.bytes.Bytes) {
+    let p = Boxes { view: opentui.Ui.new(1, 1), nodes: [] }
+    let scene: u64 = 0
+    let last = ""
+    let started = false
+    for text in script.split("\n") {
+        if text.len() == 0 { continue }
+        let w = text.split("|")
+        let k = if w.len() > 1 { std.num.max(number(w[1]), 0).to_u64() } else { 0u64 }
+        match w[0] {
+            "scene" => {
+                p = Boxes { view: opentui.Ui.new(number(w[1]).to_u32(), number(w[2]).to_u32()), nodes: [] }
+                p.view.clock = .Some(1000)
+                p.nodes.push(p.view.root())
+                out.push_str("## scene $scene\n")
+                scene += 1
+                started = false
+            },
+            "show" => {
+                if started { out.push_str("# $last\n") }
+                started = true
+                show(mut p, mut out)
+            },
+            "accel" => {
+                let a = opentui.Accelerator { kind: opentui.macos_acceleration(decimal(w[1]), decimal(w[2]), decimal(w[3])) }
+                let parts = ""
+                for t in w[4].split(",") { parts.push("${if parts.len() > 0 { " " } else { "" }}${fixed(a.tick(number(t).to_u64()))}") }
+                out.push_str("$parts\n")
+            },
+            "scroll" => add_scroll(mut p, w),
+            "box" => {
+                let o = w[3].split(",")
+                let id = p.view.box(p.nodes[k], .{ layout: .{ width: size(o[0]), height: size(o[1]), flex_shrink: 0.0 }, background_color: o[2].clone(), border: o[3] == "1" })
+                place(mut p, w[1], w[2], id)
+            },
+            "text" => {
+                let id = p.view.text(p.nodes[k], .{ content: unescape(w[4]), wrap_mode: wrap_mode(w[3]), layout: .{ flex_shrink: 0.0 } })
+                place(mut p, w[1], w[2], id)
+            },
+            "to" => p.view.scroll_to(p.nodes[k], number(w[2])),
+            "to2" => p.view.scroll_to(p.nodes[k], number(w[2]), .Some(number(w[3]))),
+            "by" => {
+                let unit: opentui.ScrollUnit = match w[4] { "viewport" => .Viewport, "content" => .Content, "step" => .Step, _ => .Absolute }
+                p.view.scroll_by_unit(p.nodes[k], decimal(w[2]), unit, decimal(w[3]))
+            },
+            "top" => p.view.set_scroll_top(p.nodes[k], number(w[2])),
+            "left" => p.view.set_scroll_left(p.nodes[k], number(w[2])),
+            "into" => {
+                let align: opentui.ScrollAlign = match w[3] { "start" => .Start, "end" => .End, _ => .Nearest }
+                let _ = p.view.scroll_child_into_view(p.nodes[k], p.nodes[number(w[2]).to_u64()], align, number(w[4]))
+            },
+            "remove" => p.view.remove(p.nodes[k]),
+            "height" => {
+                let layout = p.view.layout_of(p.nodes[k])
+                layout.height = size(w[2])
+                p.view.set_layout(p.nodes[k], layout)
+            },
+            "focus" => p.view.focus(p.nodes[k]),
+            "key" => { let _ = p.view.press(opentui.KeyEvent.named(w[1])) },
+            "wheel" => p.view.mouse(match w[3] { "up" => .ScrollUp, "down" => .ScrollDown, "left" => .ScrollLeft, _ => .ScrollRight }, 0, number(w[1]), number(w[2]), .{ shift: w[4] == "1" }),
+            "sticky" => p.view.set_sticky_scroll(p.nodes[k], w[2] == "1", sticky(w[3])),
+            "axes" => p.view.set_scroll_axes(p.nodes[k], w[2] == "1", w[3] == "1"),
+            "bar" => p.view.set_scrollbar_visible(p.nodes[k], axis(w[2]), if w[3].len() == 0 { .None } else { .Some(w[3] == "1") }),
+            "style" => p.view.set_scrollbar(p.nodes[k], axis(w[2]), bar_style(w[3])),
+            "vpad" => {
+                let n = number(w[2])
+                p.view.set_viewport_padding(p.nodes[k], .{ top: n, right: n, bottom: n, left: n })
+            },
+            "anchor" => p.anchors.push((k, p.view.anchor(p.nodes[k], p.nodes[number(w[2]).to_u64()]))),
+            "release-anchor" => {
+                for a in p.anchors { if a.0 == k { p.view.release_anchor(p.nodes[k], a.1) } }
+                p.anchors.retain { a => a.0 != k }
+            },
+            "press" => p.view.mouse(.Press, 0, number(w[1]), number(w[2])),
+            "drag" => p.view.mouse(.Drag, 0, number(w[1]), number(w[2])),
+            "release" => p.view.mouse(.Release, 0, number(w[1]), number(w[2])),
+            _ => {},
+        }
+        if w[0] != "scene" && w[0] != "show" { last = text.clone() }
+    }
+}

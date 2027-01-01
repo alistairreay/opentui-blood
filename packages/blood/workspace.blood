@@ -36,6 +36,7 @@ Workspace {
         "diff_parity",
         "markdown_parity",
         "selection_parity",
+        "widgets_parity",
         "renderer_parity",
         "retained",
         "examples/*",

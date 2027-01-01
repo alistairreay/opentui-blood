@@ -253,32 +253,6 @@ pub struct SliderOptions {
     pub foreground_color: str = ""
 }
 
-@derive(Copy, Eq, Show)
-pub enum StickyStart { Off, Top, Bottom }
-
-pub struct ScrollBoxOptions {
-    pub id: str = ""
-    pub layout: Layout = Layout {}
-    /// Hidden nodes take no room.
-    pub visible: bool = true
-    pub opacity: f64 = 1.0
-    /// Siblings with a higher one paint later and get the mouse first.
-    pub z_index: i32 = 0
-    /// Draws the node into cells of its own before they are laid over the screen, so that nothing it draws
-    /// leaves its box.
-    pub buffered: bool = false
-    /// Whether it can take focus.
-    pub focusable: bool = true
-    pub background_color: str = ""
-    pub border: bool = false
-    pub border_style: BorderStyle = BorderStyle.Unset
-    pub border_color: str = ""
-    pub focused_border_color: str = ""
-    pub title: str = ""
-    /// Keeps the view at this end while it is there, as content grows.
-    pub sticky_start: StickyStart = StickyStart.Off
-}
-
 pub struct AsciiFontOptions {
     pub id: str = ""
     pub layout: Layout = Layout {}

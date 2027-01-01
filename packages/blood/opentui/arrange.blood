@@ -23,7 +23,9 @@ priv struct BoxSource {
     layout: Layout = Layout {}
     border: Edges = Edges {}
     leaf: bool = false
-    bar: bool = false
+    /// The room that scrollbars take, and the padding of a scroll box's inside.
+    gutter: Edges = Edges {}
+    inset: Edges = Edges {}
     /// The last `round` that had it.
     seen: u32 = 0
 }
@@ -81,16 +83,23 @@ priv fn Ui.sync(mut ui: Ui, i: u64, mut frame: Frame) -> u32 {
         node: i.to_u32(), layout: ui.nodes[i].layout, border: ui.border_of(i),
         leaf: ui.nodes[i].widget is .Text(_) | .Editor(_) | .Code(_) | .Table(_) | .Gutter(_)
             || (ui.nodes[i].widget is .Custom(c) && c.measured && ui.nodes[i].children.len() == 0),
-        bar: ui.nodes[i].widget is .ScrollBox(s) && s.bar, seen: frame.round,
+        seen: frame.round,
     }
     let scrolls = ui.nodes[i].widget is .ScrollBox(_)
+    if ui.nodes[i].widget is .ScrollBox(s) {
+        source.gutter = Edges { right: scroll_gutter(s, 1), bottom: scroll_gutter(s, 0) }
+        source.inset = s.padding
+    }
     let index = frame.box_of[i]
     let old = if index == NO_BOX { source } else { frame.boxes[index.to_u64()] }
-    if index == NO_BOX || old.layout != source.layout || old.border != source.border || old.leaf != source.leaf || old.bar != source.bar {
+    if index == NO_BOX || old.layout != source.layout || old.border != source.border || old.leaf != source.leaf || old.gutter != source.gutter || old.inset != source.inset {
         let box = YogaNode.of(source.layout, source.border)
         box.measures = source.leaf
-        if source.bar {
-            box.padding[2] = YogaValue { unit: .Point, value: 1.0 }
+        if scrolls {
+            // Padding is the content's; the box only keeps room for its bars.
+            box.padding = [YogaValue { unit: .Point, value: 0.0 }; 4]
+            box.padding[2] = YogaValue { unit: .Point, value: source.gutter.right.to_f32() }
+            box.padding[3] = YogaValue { unit: .Point, value: source.gutter.bottom.to_f32() }
             sum_sides(mut box)
         }
         if index == NO_BOX {
@@ -121,6 +130,12 @@ priv fn Ui.sync(mut ui: Ui, i: u64, mut frame: Frame) -> u32 {
             frame.yoga.soil(b)
         }
         inside = frame.yoga.nodes[b].children[0].to_u64()
+        if frame.boxes[inside].inset != source.inset {
+            frame.boxes[inside].inset = source.inset
+            frame.yoga.soil(inside)
+            frame.yoga.nodes[inside].padding = four(source.inset)
+            sum_sides(mut frame.yoga.nodes[inside])
+        }
         frame.boxes[inside].seen = frame.round
     }
     let count: u64 = 0
@@ -176,11 +191,26 @@ fn Ui.rearrange(mut ui: Ui) {
     ui.solve()
 }
 
+/// Whether a node had a place in the last layout.
+fn Ui.was_laid(ui: Ui, i: u64) -> bool { i < ui.frame.box_of.len() && ui.frame.box_of[i] != NO_BOX }
+
+/// Where the viewport of scroll box `i` is, from the corner of the box; `None` while the box has no place.
+fn Ui.viewport_box(ui: Ui, i: u64) -> Option<Rect> {
+    if !ui.was_laid(i) { return .None }
+    let b = ui.frame.box_of[i].to_u64()
+    if ui.frame.yoga.nodes[b].children.len() == 0 { return .None }
+    let k = ui.frame.yoga.nodes[b].children[0].to_u64()
+    let at = ui.frame.yoga.nodes[k].at
+    let dim = ui.frame.yoga.nodes[k].dim
+    .Some(Rect { x: cell_of(at[0]), y: cell_of(at[1]), w: cell_of(dim[0]), h: cell_of(dim[1]) })
+}
+
 priv fn cell_of(v: f32) -> i32 { if std.f32.is_nan(v) { 0 } else { std.f32.clamp(v, -1.0e9, 1.0e9).to_i32() } }
 
 priv fn Ui.solve(mut ui: Ui) {
     let frame = std.mem.replace(mut ui.frame, Frame {})
     let boxes = std.mem.replace(mut frame.boxes, [])
+    if frame.yoga.nodes[0].dirty || frame.width != ui.buffer.width || frame.height != ui.buffer.height { ui.scrolling.layouts += 1 }
     yoga_layout(mut frame.yoga, 0, ui.buffer.width.to_f32(), ui.buffer.height.to_f32(), false, { id, width, mode, height, height_mode =>
         ui.measure_leaf(boxes[id.index.to_u64()].node.to_u64(), width, mode, height, height_mode)
     })

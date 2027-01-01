@@ -105,18 +105,6 @@ priv struct SliderState {
     fg: Rgba = WHITE
 }
 
-priv struct ScrollState {
-    frame: BoxState
-    content: u64
-    scroll: i32 = 0
-    content_height: i32 = 0
-    view_height: i32 = 0
-    bar: bool = false
-    sticky: StickyStart = StickyStart.Off
-    /// Still at the sticky end, so new content keeps it there.
-    stuck: bool = true
-}
-
 priv struct FontState {
     text: str = ""
     font: Font = Font.Tiny

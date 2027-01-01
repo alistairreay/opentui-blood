@@ -113,6 +113,8 @@ pub enum Event {
     Suspended
     /// The app has the terminal back.
     Resumed
+    /// A scroll box scrolled along `axis`, by itself or for the app.
+    ScrollChange { node: NodeId, axis: Orientation, position: i32 }
     /// Sent before the first frame, and when the terminal's replies change `Ui.caps`.
     Capabilities
     /// The terminal answered about a Kitty image; `Ui.take_graphics_reply` has what it said.
@@ -165,6 +167,7 @@ pub struct Ui {
     pasting: std.bytes.Bytes = std.bytes.Bytes.new()
     media: Media = Media {}
     selecting: Selecting = Selecting {}
+    scrolling: Scrolling = Scrolling {}
     /// The time in milliseconds that multiple clicks and scrolling go by; `None` asks the system.
     pub clock: Option<u64> = Option<u64>.None
     /// Whether key releases reach the app as `Event.KeyRelease`.
@@ -558,57 +561,6 @@ pub fn Ui.slider(mut ui: Ui, parent: NodeId, options: SliderOptions) -> NodeId {
         buffered: options.buffered, focusable: options.focusable, layout, parent: 0, widget: Widget.Slider(move state) })
 }
 
-/// A scrolling container. Children added to the returned node scroll; give it a height or
-/// `flex_grow`.
-pub fn Ui.scroll_box(mut ui: Ui, parent: NodeId, options: ScrollBoxOptions) -> NodeId {
-    ui.touch()
-    let frame = box_state(BoxOptions {
-        background_color: options.background_color.clone(), border: options.border, border_style: options.border_style,
-        border_color: options.border_color.clone(), focused_border_color: options.focused_border_color.clone(),
-        title: options.title.clone(),
-    })
-    let outer = options.layout
-    let content = Layout {
-        flex_direction: outer.flex_direction, flex_wrap: outer.flex_wrap, align_items: outer.align_items,
-        justify_content: outer.justify_content, gap: outer.gap, row_gap: outer.row_gap, column_gap: outer.column_gap,
-        padding: outer.padding, padding_x: outer.padding_x, padding_y: outer.padding_y, padding_top: outer.padding_top,
-        padding_right: outer.padding_right, padding_bottom: outer.padding_bottom, padding_left: outer.padding_left,
-        flex_shrink: 0.0, min_height: percent(100.0), min_width: percent(100.0), max_width: percent(100.0), align_self: Align.FlexStart,
-    }
-    outer.flex_direction = Direction.Column
-    outer.align_items = Align.Stretch
-    outer.justify_content = Justify.FlexStart
-    outer.padding = 0
-    outer.padding_x = UNSET
-    outer.padding_y = UNSET
-    outer.padding_top = UNSET
-    outer.padding_right = UNSET
-    outer.padding_bottom = UNSET
-    outer.padding_left = UNSET
-    outer.gap = 0
-    outer.row_gap = UNSET
-    outer.column_gap = UNSET
-    let id = ui.attach(parent, Node {
-        name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
-        buffered: options.buffered, focusable: options.focusable, layout: outer, parent: 0, widget: Widget.Group,
-    })
-    let inner = ui.attach(id, Node { layout: content, parent: 0, widget: Widget.Group })
-    ui.nodes[id.index.to_u64()].widget = Widget.ScrollBox(ScrollState {
-        frame, content: inner.index.to_u64(), sticky: options.sticky_start, stuck: options.sticky_start != StickyStart.Off,
-    })
-    id
-}
-
-/// The node new children of `id` go under: a scroll box's content, else `id`.
-fn Ui.host_of(ui: Ui, id: NodeId) -> NodeId {
-    let .Some(i) = ui.slot(id) else { return id }
-    if ui.nodes[i].widget is .ScrollBox(s) { return id_of(ui, s.content) }
-    id
-}
-
-/// Where to add the children of a scroll box.
-pub fn Ui.content_of(ui: Ui, id: NodeId) -> NodeId { ui.host_of(id) }
-
 pub fn Ui.ascii_font(mut ui: Ui, parent: NodeId, options: AsciiFontOptions) -> NodeId {
     ui.touch()
     let colors: Vec<Rgba> = []
@@ -729,14 +681,28 @@ priv fn Ui.replace_text(mut ui: Ui, i: u64, mut s: TextState, move runs: Vec<Run
 
 @inline
 priv fn Ui.edit_box(mut ui: Ui, i: u64, change: (mut BoxState) -> ()) {
-    let w = take_widget(mut ui, i)
-    ui.nodes[i].widget = match move w {
-        .Box(state) => {
-            let s = move state
-            change(mut s)
-            Widget.Box(move s)
-        },
-        other => move other,
+    let frame = BoxState {}
+    let found = false
+    for back in [false, true] {
+        // Out, changed in the one place that an inline closure may run, and in again.
+        let w = take_widget(mut ui, i)
+        ui.nodes[i].widget = match move w {
+            .Box(state) => {
+                let s = move state
+                std.mem.swap(mut s, mut frame)
+                found = true
+                Widget.Box(move s)
+            },
+            .ScrollBox(state) => {
+                let s = move state
+                std.mem.swap(mut s.frame, mut frame)
+                found = true
+                Widget.ScrollBox(move s)
+            },
+            other => move other,
+        }
+        if back || !found { break }
+        change(mut frame)
     }
 }
 
@@ -916,51 +882,15 @@ pub fn Ui.set_slider_range(mut ui: Ui, id: NodeId, min: f64, max: f64, viewport_
     }
 }
 
-/// Changes a box's title, border colour or background.
+/// Changes a box's or a scroll box's title, border colour or background.
 pub fn Ui.set_box(mut ui: Ui, id: NodeId, title: Option<str> = .None, border_color: Option<str> = .None, background_color: Option<str> = .None) {
     ui.touch()
     let .Some(i) = ui.slot(id) else { return }
-    let w = take_widget(mut ui, i)
-    ui.nodes[i].widget = match move w {
-        .Box(state) => {
-            let s = move state
-            if title is .Some(t) { s.title = t.clone() }
-            if border_color is .Some(c) { s.border_color = parse_color(c) }
-            if background_color is .Some(c) { s.bg = parse_color(c) }
-            Widget.Box(move s)
-        },
-        other => move other,
+    ui.edit_box(i) { mut s =>
+        if title is .Some(t) { s.title = t.clone() }
+        if border_color is .Some(c) { s.border_color = parse_color(c) }
+        if background_color is .Some(c) { s.bg = parse_color(c) }
     }
-}
-
-/// A scroll box's offset from the top, in rows.
-pub fn Ui.scroll_top(ui: Ui, id: NodeId) -> i32 {
-    let .Some(i) = ui.slot(id) else { return 0 }
-    match ui.nodes[i].widget {
-        .ScrollBox(s) => s.scroll,
-        _ => 0,
-    }
-}
-
-pub fn Ui.scroll_to(mut ui: Ui, id: NodeId, top: i32) {
-    ui.repaint()
-    let .Some(i) = ui.slot(id) else { return }
-    let w = take_widget(mut ui, i)
-    ui.nodes[i].widget = match move w {
-        .ScrollBox(state) => {
-            let s = move state
-            let most = std.num.max(s.content_height - s.view_height, 0)
-            s.scroll = std.num.clamp(top, 0, most)
-            s.stuck = (s.sticky == StickyStart.Bottom && s.scroll >= most) || (s.sticky == StickyStart.Top && s.scroll == 0)
-            Widget.ScrollBox(move s)
-        },
-        other => move other,
-    }
-}
-
-pub fn Ui.scroll_by(mut ui: Ui, id: NodeId, rows: i32) {
-    let top = ui.scroll_top(id)
-    ui.scroll_to(id, top + rows)
 }
 
 pub fn Ui.take_events(mut ui: Ui) -> Vec<Event> { std.mem.replace(mut ui.events, []) }

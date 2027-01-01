@@ -1,0 +1,8 @@
+/// Replays the scripts that the `.ts` files beside it ran through the original, and prints what came of each step.
+Package {
+    name: "widgets_parity"
+    caps: [.Env, .Clock, .Fs, .Stdio]
+    entry: "widgets_parity.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

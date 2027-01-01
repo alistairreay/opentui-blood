@@ -485,8 +485,8 @@ priv fn Ui.scroll_under_drag(mut ui: Ui, s: Selection) {
     ui.selecting.scroll_speed = speed
 }
 
-/// Whether a held drag is scrolling a text field, so frames should keep coming.
-pub fn Ui.drag_scrolling(ui: Ui) -> bool { ui.selecting.scroll_speed != 0.0 }
+/// Whether a held drag is scrolling a text field or a scroll box, or an arrow of a scrollbar is held, so frames should keep coming.
+pub fn Ui.drag_scrolling(ui: Ui) -> bool { ui.selecting.scroll_speed != 0.0 || ui.keeps_scrolling() }
 
 /// Scrolls the text field under a held drag for the time that passed. `render` calls it.
 fn Ui.scroll_drag(mut ui: Ui) {

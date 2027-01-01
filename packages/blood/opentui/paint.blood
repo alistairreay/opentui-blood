@@ -103,26 +103,13 @@ priv fn Ui.settle(mut ui: Ui) -> bool {
         if !ui.nodes[i].alive { continue }
         // Only these have anything to fit, and moving a widget out and back is not free.
         if !(ui.nodes[i].widget is .ScrollBox(_) | .Canvas(_) | .Select(_) | .Tabs(_) | .Editor(_)) { continue }
+        if ui.nodes[i].widget is .ScrollBox(_) {
+            if ui.settle_scroll(i) { relayout = true }
+            continue
+        }
         let rect = ui.nodes[i].rect
         let w = take_widget(mut ui, i)
         ui.nodes[i].widget = match move w {
-            .ScrollBox(state) => {
-                let s = move state
-                let inset_y = (if s.frame.top { 1 } else { 0 }) + (if s.frame.bottom { 1 } else { 0 })
-                s.view_height = std.num.max(rect.h - inset_y, 0)
-                let c = s.content
-                s.content_height = ui.nodes[c].rect.h
-                let most = std.num.max(s.content_height - s.view_height, 0)
-                if s.stuck && s.sticky == StickyStart.Bottom { s.scroll = most }
-                if s.stuck && s.sticky == StickyStart.Top { s.scroll = 0 }
-                s.scroll = std.num.clamp(s.scroll, 0, most)
-                let bar = most > 0
-                if bar != s.bar {
-                    s.bar = bar
-                    relayout = true
-                }
-                Widget.ScrollBox(move s)
-            },
             .Canvas(state) => {
                 let s = move state
                 // A hidden one has no size, and keeps its picture for when it shows again.
@@ -188,7 +175,10 @@ fn Ui.repaint(mut ui: Ui) { if ui.stale < STALE_PAINT { ui.stale = STALE_PAINT }
 /// Lays out and paints the tree into `ui.buffer`. It redoes only what changed since the last call:
 /// nothing, the rows of some texts, the painting, or layout and painting.
 pub fn Ui.render(mut ui: Ui) {
-    if ui.drag_scrolling() { ui.touch() }
+    if ui.drag_scrolling() {
+        ui.touch()
+        ui.step_scrolls()
+    }
     ui.scroll_drag()
     if ui.hooked.len() > 0 { ui.run_updates() }
     if ui.frame.width != ui.buffer.width || ui.frame.height != ui.buffer.height { ui.touch() }
@@ -204,22 +194,15 @@ pub fn Ui.render(mut ui: Ui) {
         ui.buffer.scribbled = false
         return
     }
-    let layout = if ui.stale == STALE_LAYOUT {
-        true
-    } else if ui.stale == STALE_SIZES {
-        ui.rearrange()
-        ui.settle()
-    } else {
-        ui.stale == STALE_PAINT && ui.settle()
+    ui.scrolling.frame += 1
+    ui.lay_out()
+    if ui.scroll_news() {
+        ui.stale = STALE_NOTHING
+        ui.tell_scrolls()
+        // What they change still belongs to this frame.
+        ui.lay_out()
     }
-    ui.resized.clear()
-    if layout {
-        // Bars, wrapping and gutters change each other's room; a few rounds settle them.
-        for _ in 0..4 {
-            ui.arrange()
-            if !ui.settle() { break }
-        }
-    }
+    ui.finish_scrolls()
     ui.buffer.clear(ui.background)
     if ui.unwritten { ui.buffer.clear_unwritten() }
     ui.buffer.backdrop = Rgba { r: ui.background.r, g: ui.background.g, b: ui.background.b }
@@ -235,6 +218,26 @@ pub fn Ui.render(mut ui: Ui) {
     // What these change shows in the next frame.
     if ui.hooked.len() > 0 { ui.tell_sizes() }
     if ui.pointer.seen { ui.recheck_hover() }
+}
+
+/// Brings sizes, places and scrolling up to date.
+priv fn Ui.lay_out(mut ui: Ui) {
+    let layout = if ui.stale == STALE_LAYOUT {
+        true
+    } else if ui.stale == STALE_SIZES {
+        ui.rearrange()
+        ui.settle()
+    } else {
+        ui.stale == STALE_PAINT && ui.settle()
+    }
+    ui.resized.clear()
+    if layout {
+        // Bars, wrapping and gutters change each other's room; a few rounds settle them.
+        for _ in 0..16 {
+            ui.arrange()
+            if !ui.settle() { break }
+        }
+    }
 }
 
 /// Repaints rows `from..to`, leaving the rest of the buffer as it is.
@@ -282,24 +285,8 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     }
 
     let clip = ui.nodes[i].layout.overflow != Overflow.Visible
-    let scroll: Option<(Rect, i32, bool, i32)> = match ui.nodes[i].widget {
-        .ScrollBox(s) => {
-            let inner = Rect {
-                x: r.x + (if s.frame.left { 1 } else { 0 }),
-                y: r.y + (if s.frame.top { 1 } else { 0 }),
-                w: r.w - (if s.frame.left { 1 } else { 0 }) - (if s.frame.right { 1 } else { 0 }),
-                h: s.view_height,
-            }
-            .Some((inner, s.scroll, s.bar, s.content_height))
-        },
-        _ => .None,
-    }
-
-    if scroll is .Some((inner, top, bar, content)) {
-        ui.buffer.push_scissor(inner)
-        ui.paint_children(i, shift_x, shift_y - top)
-        ui.buffer.pop_scissor()
-        if bar { ui.paint_scrollbar(Rect { x: inner.x + inner.w - 1, y: inner.y, w: 1, h: inner.h }, top, content) }
+    if ui.nodes[i].widget is .ScrollBox(_) {
+        ui.paint_scrolled(i, r, shift_x, shift_y)
     } else {
         if clip { ui.buffer.push_scissor(r) }
         ui.paint_children(i, shift_x, shift_y)
@@ -309,8 +296,9 @@ priv fn Ui.paint(mut ui: Ui, i: u64, dx: i32, dy: i32) {
 }
 
 /// Paints the children of `i` by z-index, ties in the order they were added.
-priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
+fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     let count = ui.nodes[i].children.len()
+    let window = if ui.scrolling.window is .Some(w) && w.content == i { ui.scrolling.window } else { Option<CullWindow>.None }
     let sorted = true
     let last: i32 = -2_147_483_647
     for c in ui.nodes[i].children {
@@ -325,6 +313,7 @@ priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
     if sorted {
         for k in 0..count {
             let child = ui.nodes[i].children[k].to_u64()
+            if window is .Some(w) && ui.cull(w, child, dx, dy) { continue }
             ui.paint(child, dx, dy)
         }
         return
@@ -344,13 +333,10 @@ priv fn Ui.paint_children(mut ui: Ui, i: u64, dx: i32, dy: i32) {
             k -= 1
         }
     }
-    for entry in order { ui.paint(entry.1, dx, dy) }
-}
-
-priv fn Ui.paint_scrollbar(mut ui: Ui, r: Rect, top: i32, content: i32) {
-    let range = std.num.max(content - r.h, 0)
-    paint_slider(mut ui.buffer, r, Orientation.Vertical, top.to_f64(), 0.0, range.to_f64(), r.h.to_f64(),
-        rgb(0x25, 0x25, 0x27), rgb(0x9a, 0x9e, 0xa3))
+    for entry in order {
+        if window is .Some(w) && ui.cull(w, entry.1, dx, dy) { continue }
+        ui.paint(entry.1, dx, dy)
+    }
 }
 
 fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
@@ -398,10 +384,15 @@ fn Ui.paint_self(mut ui: Ui, i: u64, r: Rect, focused: bool) {
             Widget.FirstDraw(move s)
         },
         other => {
-            ui.paint_other(r, other, focused)
+            ui.paint_other(r, other, focused || ui.lit_within(i))
             move other
         },
     }
+}
+
+/// Whether a box that takes focus has it somewhere inside, which colours its border too.
+priv fn Ui.lit_within(ui: Ui, i: u64) -> bool {
+    ui.nodes[i].focusable && ui.nodes[i].children.len() > 0 && ui.focused is .Some(f) && ui.exists(f) && ui.holds(i, f.index.to_u64())
 }
 
 priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
@@ -416,7 +407,10 @@ priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
             }
         },
         .Box(s) => paint_box(mut ui.buffer, r, s, focused),
-        .ScrollBox(s) => paint_box(mut ui.buffer, r, s.frame, focused),
+        .ScrollBox(s) => {
+            paint_box(mut ui.buffer, r, s.frame, focused)
+            paint_scroll_fills(mut ui.buffer, r, s)
+        },
         .Select(s) => paint_select(mut ui.buffer, r, s, focused),
         .Tabs(s) => paint_tabs(mut ui.buffer, r, s, focused),
         .Slider(s) => paint_slider(mut ui.buffer, r, s.orientation, s.value, s.min, s.max, s.viewport, s.bg, s.fg),
@@ -850,7 +844,7 @@ fn slider_thumb(orientation: Orientation, r: Rect, value: f64, min: f64, max: f6
     (start, size)
 }
 
-priv fn paint_slider(mut b: Buffer, r: Rect, orientation: Orientation, value: f64, min: f64, max: f64, viewport: f64, bg: Rgba, fg: Rgba) {
+fn paint_slider(mut b: Buffer, r: Rect, orientation: Orientation, value: f64, min: f64, max: f64, viewport: f64, bg: Rgba, fg: Rgba) {
     if r.w <= 0 || r.h <= 0 { return }
     let (start, size) = slider_thumb(orientation, r, value, min, max, viewport)
     b.fill_rect(r, bg)
