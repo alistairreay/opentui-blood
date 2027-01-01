@@ -1,0 +1,202 @@
+/// This machine's clipboard without waiting for it, as the original's `createHostClipboard`: `Host.start` returns at
+/// once, and `Host.poll` tells how it went. `Native` talks to X11, Wayland and Windows itself. Write a layer of your own
+/// for another clipboard.
+namespace opentui.clipboard
+
+@derive(Eq, Show)
+pub enum HostJob {
+    /// The first of `types`, such as `image/png` and `text/plain`, that the clipboard holds.
+    Read { types: Vec<str>, selection: Selection }
+    /// Text that is not empty and has no NUL characters.
+    Write { text: str, selection: Selection }
+    /// What the system calls clearing, not writing empty text.
+    Clear { selection: Selection }
+}
+
+@derive(Eq, Show)
+pub enum HostOutcome {
+    Read { mime: str, bytes: Vec<u8> }
+    /// None of the types asked for is there.
+    Empty
+    /// Written or cleared. Another program may replace it at any time.
+    Done
+    /// Nothing here can do it; `message` says what was missing, when that is known.
+    Unsupported { message: str }
+    Cancelled
+    TimedOut
+    TooLarge
+    Failed { message: str }
+}
+
+/// A job under way.
+@derive(Copy, Eq, Show)
+pub struct HostTicket { pub id: u64 }
+
+/// A clipboard that works in the background. `Clipboard` uses it.
+pub service Host {
+    /// Starts a job, or answers `None` when too many run already.
+    fn start(job: HostJob) -> Option<HostTicket>
+    /// How the job went, or `None` while it runs. Its ticket is spent afterwards.
+    fn poll(ticket: HostTicket) -> Option<HostOutcome>
+    /// Asks a job to stop. `poll` still tells how it went, which may be that it finished.
+    fn cancel(ticket: HostTicket)
+    /// Whether this process holds text that other programs may still paste.
+    fn owns() -> bool
+    /// Gives everything up and lets go of the clipboard. Jobs started later are refused.
+    fn close()
+}
+
+/// Limits for `Native`.
+pub struct HostOptions {
+    pub timeout_ms: u64 = 1000
+    pub max_read_bytes: u64 = 8_388_608
+    /// The largest picture to convert to PNG.
+    pub max_image_pixels: u64 = 67_108_864
+    /// The most bytes to hold of a picture before it is converted.
+    pub max_conversion_bytes: u64 = 536_870_912
+    pub max_operations: u32 = 16
+    /// How many programs may paste large text at the same time.
+    pub max_transfers: u32 = 16
+    /// The name of a Wayland seat. Without one it is `XDG_SEAT`'s, or the only one.
+    pub wayland_seat: str = ""
+}
+
+/// The C library behind `Native`. Provide it around that layer.
+pub extern service Library {
+    priv fn open(env: [u8], seat: [u8], max_ops: u32, max_transfers: u32) -> u64 = "otb_clipboard_open"
+    priv fn close_service(h: u64) = "otb_clipboard_close"
+    priv fn owns_any(h: u64) -> i32 = "otb_clipboard_owns"
+    priv fn begin(h: u64, kind: u32, primary: i32, data: [u8], max_bytes: u64, max_pixels: u64, max_conversion: u64, timeout_ms: u64) -> u64 = "otb_clipboard_start"
+    priv fn status(op: u64) -> i32 = "otb_clipboard_status"
+    priv fn stop(op: u64) = "otb_clipboard_cancel"
+    priv fn length(op: u64) -> u64 = "otb_clipboard_length"
+    priv fn type_index(op: u64) -> u32 = "otb_clipboard_type"
+    priv fn copy_out(op: u64, mut out: [u8]) = "otb_clipboard_copy"
+    priv fn message(op: u64, mut out: [u8]) -> u32 = "otb_clipboard_message"
+    priv fn free(op: u64) = "otb_clipboard_free"
+    priv fn bmp_to_png(bmp: [u8], has_file_header: i32, max_pixels: u64, mut out: [u8]) -> i64 = "otb_clipboard_bmp_to_png"
+}
+
+/// An uncompressed BMP of 16, 24 or 32 bits as a PNG, or `None` when it is damaged, of another kind or has more than
+/// `max_pixels`. `Host.read` does this by itself.
+pub fn bmp_to_png(bmp: [u8], max_pixels: u64 = 67_108_864) -> Option<Vec<u8>> needs { Library } {
+    // Fixed codes take at most 9 bits for a byte.
+    let out: Vec<u8> = Vec.filled(bmp.len() * 3 + 1024, 0)
+    let n = Library.bmp_to_png(bmp, 1, max_pixels, mut out)
+    if n < 0 { return .None }
+    .Some(out[0..n.to_u64()].to_vec())
+}
+
+priv struct Started { id: u64, op: u64, types: Vec<str> }
+
+priv struct Work {
+    options: HostOptions
+    env: Vec<u8>
+    service: u64 = 0
+    closed: bool = false
+    next: u64 = 1
+    started: Vec<Started> = []
+}
+
+priv fn new_work(options: HostOptions) -> std.sync.Mutex<Work> needs { std.sys.Env } {
+    let env: Vec<u8> = []
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "XDG_SEAT", "XAUTHORITY", "XAUTHLOCALHOSTNAME", "HOME", "WSL_DISTRO_NAME", "WSL_INTEROP"] {
+        let .Some(value) = std.sys.Env.var_non_empty(name) else { continue }
+        let bytes: [u8] = "$name=$value\0"
+        env.push_bytes(bytes)
+    }
+    std.sync.Mutex.new<Work>(Work { options: options.clone(), env })
+}
+
+/// Types as the library takes them, each ended by a NUL.
+priv fn type_list(types: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in types {
+        let bytes: [u8] = t
+        out.push_bytes(bytes)
+        out.push(0)
+    }
+    out
+}
+
+priv fn Work.start(mut w: Work, job: HostJob) -> Option<HostTicket> needs { Library } {
+    if w.closed { return .None }
+    if w.service == 0 { w.service = Library.open(w.env, w.options.wayland_seat, w.options.max_operations, w.options.max_transfers) }
+    if w.service == 0 { return .None }
+    let (kind, selection, data, types): (u32, Selection, Vec<u8>, Vec<str>) = match job {
+        .Read { types, selection } => (0, selection, type_list(types), types.clone()),
+        .Write { text, selection } => {
+            let bytes: [u8] = text
+            (1, selection, bytes.to_vec(), [])
+        },
+        .Clear { selection } => (2, selection, [], []),
+    }
+    let o = w.options
+    let op = Library.begin(w.service, kind, if selection == .Primary { 1 } else { 0 }, data, o.max_read_bytes, o.max_image_pixels, o.max_conversion_bytes, o.timeout_ms)
+    if op == 0 { return .None }
+    let id = w.next
+    w.next += 1
+    w.started.push(Started { id, op, types })
+    .Some(HostTicket { id })
+}
+
+priv fn Work.find(w: Work, id: u64) -> Option<u64> {
+    for i in 0..w.started.len() { if w.started[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Work.poll(mut w: Work, id: u64) -> Option<HostOutcome> needs { Library } {
+    let .Some(i) = w.find(id) else { return .Some(.Failed("no such clipboard job")) }
+    let op = w.started[i].op
+    let status = Library.status(op)
+    if status == 0 { return .None }
+    let said: [u8; 200] = [0; 200]
+    let n = Library.message(op, mut said).to_u64()
+    let message = std.text.from_utf8_lossy(said[0..n])
+    let outcome: HostOutcome = match status {
+        1 => {
+            let bytes: Vec<u8> = Vec.filled(Library.length(op), 0)
+            Library.copy_out(op, mut bytes)
+            .Read { mime: w.started[i].types[Library.type_index(op).to_u64()].clone(), bytes: bytes }
+        },
+        2 => .Empty,
+        3 | 4 => .Done,
+        5 => .Unsupported(message),
+        6 => .Cancelled,
+        7 => .TimedOut,
+        8 => .TooLarge,
+        _ => .Failed(message),
+    }
+    Library.free(op)
+    let _ = try w.started.remove(i)
+    .Some(outcome)
+}
+
+priv fn Work.close(mut w: Work) needs { Library } {
+    w.closed = true
+    if w.service == 0 { return }
+    // The worker ends first, and with it every job.
+    Library.close_service(w.service)
+    w.service = 0
+}
+
+/// The clipboard of X11, Wayland or Windows, on a thread of its own that starts with the first job. Where neither X11 nor
+/// a Wayland data-control protocol is there, it runs `wl-copy` and `wl-paste`, and on macOS `pbcopy`, `pbpaste` and
+/// `osascript`. Text written to X11 or Wayland can be pasted for as long as this process runs.
+pub layer Native(options: HostOptions): Host needs { Library, std.sys.Env } {
+    let work: std.sync.Mutex<Work> = new_work(options)
+    fn start(job: HostJob) -> Option<HostTicket> { work.with { mut w => w.start(job) } }
+    fn poll(ticket: HostTicket) -> Option<HostOutcome> { work.with { mut w => w.poll(ticket.id) } }
+    fn cancel(ticket: HostTicket) { work.with { mut w => for s in w.started { if s.id == ticket.id { Library.stop(s.op) } } } }
+    fn owns() -> bool { work.with { mut w => w.service != 0 && Library.owns_any(w.service) != 0 } }
+    fn close() { work.with { mut w => w.close() } }
+}
+
+/// No clipboard: every job ends `Unsupported`.
+pub layer NoHost: Host {
+    fn start(_job: HostJob) -> Option<HostTicket> { .Some(HostTicket { id: 0 }) }
+    fn poll(_ticket: HostTicket) -> Option<HostOutcome> { .Some(.Unsupported("")) }
+    fn cancel(_ticket: HostTicket) {}
+    fn owns() -> bool { false }
+    fn close() {}
+}

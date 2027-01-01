@@ -70,7 +70,7 @@ priv const DEFAULT_ANSI: [vt.Rgb; 16] = [
 
 /// Default colours for `EmbeddedTerminal.set_default_colors`; empty strings keep the built-in ones.
 pub struct TerminalColors {
-    /// Up to 16 ANSI colours.
+    /// Up to 256 colours: the 16 ANSI ones first.
     pub palette: Vec<str> = []
     pub default_foreground: str = ""
     pub default_background: str = ""
@@ -93,16 +93,25 @@ pub struct EmbeddedTerminal {
     priv last_bg: vt.Rgb = vt.Rgb { r: 0, g: 0, b: 0 }
     priv reversed: bool = false
     priv focused: bool = false
-    priv cursor_style: u8 = 0
+    /// Whether the terminal's cursor looks as the program wants it.
+    priv styled: bool = false
+    priv selectable_now: bool = false
+    /// The palette beyond the ANSI colours, when the app set one.
+    priv extended: Vec<Option<vt.Rgb>> = []
     /// The button a press in the pane holds down, so drags that leave it still arrive.
     priv held: Option<u8> = Option<u8>.None
     priv last_motion: Option<(u64, u64)> = Option<(u64, u64)>.None
-    priv anchor: Option<vt.AbsPoint> = Option<vt.AbsPoint>.None
+    /// The `Ui`'s selection as last followed, and the cell it began on here with the columns of its word.
+    priv reach: Option<opentui.CanvasSelection> = Option<opentui.CanvasSelection>.None
+    priv anchor: Option<Anchor> = Option<Anchor>.None
     priv selected: bool = false
     priv auto_scroll: i32 = 0
     priv auto_scroll_x: i32 = 0
     priv auto_scroll_from: u64 = 0
 }
+
+@derive(Copy)
+priv struct Anchor { row: u64, from: u64, to: u64, serial: u64 }
 
 priv fn to_vt_rgb(c: opentui.Rgba) -> vt.Rgb { vt.Rgb { r: c.r, g: c.g, b: c.b } }
 
@@ -186,7 +195,19 @@ pub fn EmbeddedTerminal.columns(t: EmbeddedTerminal) -> u32 { t.term.cols().to_u
 pub fn EmbeddedTerminal.rows(t: EmbeddedTerminal) -> u32 { t.term.rows().to_u32() }
 
 pub fn EmbeddedTerminal.set_default_colors(mut t: EmbeddedTerminal, colors: TerminalColors) {
-    t.term.set_palette(make_palette(colors))
+    // What the program set itself stays until it resets that.
+    let now = t.term.palette
+    let p = make_palette(colors)
+    p.overrides = now.overrides.clone()
+    p.fg_override = now.fg_override
+    p.bg_override = now.bg_override
+    p.cursor_override = now.cursor_override
+    t.term.set_palette(move p)
+    t.extended = []
+    for i in 16..std.num.min(colors.palette.len(), 256) {
+        while t.extended.len() < i { t.extended.push(.None) }
+        t.extended.push(if colors.palette[i].len() > 0 { .Some(to_vt_rgb(opentui.parse_color(colors.palette[i]))) } else { .None })
+    }
     t.force_redraw = true
 }
 
@@ -238,6 +259,7 @@ pub fn EmbeddedTerminal.selected_text(t: EmbeddedTerminal) -> str {
     if t.has_selection() { t.term.selected_text() } else { "" }
 }
 
+/// Drops what is selected here. `Ui.clear_selection` drops the whole selection, which this is a part of.
 pub fn EmbeddedTerminal.clear_selection(mut t: EmbeddedTerminal) {
     t.auto_scroll = 0
     if !t.selected { return }

@@ -1,0 +1,232 @@
+/// One clipboard over this machine's and the terminal's, as the original's `createClipboard`. Everything returns at once;
+/// `Clipboard.poll` tells how it went.
+namespace opentui.clipboard
+
+/// What `Clipboard.poll` answers, with the id that the call returned.
+@derive(Eq, Show)
+pub enum ClipboardEvent {
+    Read { id: u64, result: HostOutcome }
+    Written { id: u64, result: WriteResult }
+    Cleared { id: u64, result: WriteResult }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardError {
+    /// Empty text, or text with NUL characters.
+    Text
+    TooLarge
+    /// No types, more than 64, or one that is no plain `type/subtype`.
+    Types
+    Closed
+}
+
+/// What goes to the terminal: nothing, or text, where none clears. `Later` waits for this machine's answer.
+@derive(Copy, Eq)
+priv enum Plan { Nothing, Later, Send }
+
+priv struct Running {
+    id: u64
+    ticket: HostTicket
+    selection: Selection
+    /// `None` for a clear.
+    text: Option<str>
+    /// Whether the terminal comes after it.
+    shared: bool
+}
+
+/// For one selection, while this machine's clipboard is being written: how many such jobs run, the newest one whatever
+/// its destination, and whether the terminal took that one.
+priv struct Flight { count: u64 = 0, newest: u64 = 0, plan: Plan = .Nothing, text: Option<str> = .None, sent: bool = false }
+
+pub struct Clipboard {
+    pub max_write_bytes: u64 = 8_388_608
+    next: u64 = 1
+    closed: bool = false
+    reads: Vec<(u64, HostTicket)> = []
+    running: Vec<Running> = []
+    flights: Vec<Flight> = [Flight {}, Flight {}]
+    ready: Vec<ClipboardEvent> = []
+}
+
+pub fn Clipboard.new(max_write_bytes: u64 = 8_388_608) -> Clipboard { Clipboard { max_write_bytes } }
+
+priv fn slot(s: Selection) -> u64 { if s == .Primary { 1 } else { 0 } }
+
+priv fn is_essence(t: str) -> bool {
+    let b: [u8] = t
+    if b.len() == 0 || b.len() > 255 { return false }
+    let slashes: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '/' {
+            if i == 0 || i + 1 == b.len() { return false }
+            slashes += 1
+            continue
+        }
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && !"!#$$%&'*+.^_`|~-".contains(std.text.from_utf8_lossy([c])) { return false }
+    }
+    slashes == 1
+}
+
+priv fn Clipboard.take_id(mut c: Clipboard) -> u64 {
+    let id = c.next
+    c.next += 1
+    id
+}
+
+/// Reads the first of `preferred_types` that this machine's clipboard holds. Over SSH that is the far machine's.
+pub fn Clipboard.read(mut c: Clipboard, preferred_types: [str], selection: Selection = .Clipboard) -> u64 needs { Host } fails { ClipboardError } {
+    if c.closed { fail .Closed }
+    if preferred_types.len() == 0 || preferred_types.len() > 64 || !(preferred_types.all { t => is_essence(t) }) { fail .Types }
+    let types: Vec<str> = []
+    for t in preferred_types { types.push(t.lower()) }
+    let id = c.take_id()
+    match Host.start(.Read { types: types, selection }) {
+        .Some(ticket) => c.reads.push((id, ticket)),
+        .None => c.ready.push(.Read { id, result: .Failed("too many clipboard jobs") }),
+    }
+    id
+}
+
+/// Writes text where `destination` says. In a remote terminal this machine's clipboard is left alone unless
+/// `allow_remote_host`.
+pub fn Clipboard.write_text(
+    mut c: Clipboard, mut view: opentui.Ui, text: str, destination: Destination = .BestAvailable, selection: Selection = .Clipboard, allow_remote_host: bool = false,
+) -> u64 needs { Host } fails { ClipboardError } {
+    if c.closed { fail .Closed }
+    if text.len() == 0 || text.contains("\0") { fail .Text }
+    if text.len() > c.max_write_bytes { fail .TooLarge }
+    c.change(mut view, .Some(text.clone()), destination, selection, allow_remote_host)
+}
+
+/// Clears where `destination` says.
+pub fn Clipboard.clear(
+    mut c: Clipboard, mut view: opentui.Ui, destination: Destination = .BestAvailable, selection: Selection = .Clipboard, allow_remote_host: bool = false,
+) -> u64 needs { Host } fails { ClipboardError } {
+    if c.closed { fail .Closed }
+    c.change(mut view, .None, destination, selection, allow_remote_host)
+}
+
+priv fn send(mut view: opentui.Ui, text: Option<str>, selection: Selection) -> TerminalStatus {
+    if !view.can_copy() { return .NotAttempted }
+    let went = match text {
+        .Some(t) => view.copy_to_clipboard(t, terminal_target(selection)),
+        .None => view.clear_clipboard(terminal_target(selection)),
+    }
+    if went { .Attempted } else { .LocalFailure }
+}
+
+priv fn finished(id: u64, is_write: bool, move result: WriteResult) -> ClipboardEvent { if is_write { .Written { id, result } } else { .Cleared { id, result } } }
+
+/// Makes an operation the newest of its selection. The terminal then keeps to that one.
+priv fn Clipboard.replace(mut c: Clipboard, at: u64, id: u64, plan: Plan, text: Option<str>) {
+    c.flights[at].newest = id
+    c.flights[at].plan = plan
+    c.flights[at].text = text.clone()
+    c.flights[at].sent = false
+}
+
+/// Sends what the newest operation has for the terminal, once.
+priv fn Clipboard.send_newest(mut c: Clipboard, mut view: opentui.Ui, selection: Selection) -> TerminalStatus {
+    let at = slot(selection)
+    if c.flights[at].plan != .Send { return .NotAttempted }
+    if c.flights[at].sent { return .Attempted }
+    let status = send(mut view, c.flights[at].text, selection)
+    c.flights[at].sent = status == .Attempted
+    status
+}
+
+priv fn Clipboard.change(mut c: Clipboard, mut view: opentui.Ui, text: Option<str>, destination: Destination, selection: Selection, allow_remote_host: bool) -> u64 needs { Host } {
+    let id = c.take_id()
+    let at = slot(selection)
+    let writes = text.is_some()
+    let (host, terminal) = plan(view, destination, allow_remote_host)
+    if !host {
+        let result = WriteResult {}
+        // Only a terminal that takes part replaces what an earlier one is about to send.
+        if terminal {
+            c.replace(at, id, .Send, text)
+            result.terminal = c.send_newest(mut view, selection)
+        }
+        c.ready.push(finished(id, writes, move result))
+        return id
+    }
+    let job: HostJob = if text is .Some(t) { .Write { text: t.clone(), selection } } else { .Clear { selection } }
+    let plan: Plan = if destination == .HostOnly { .Nothing } else if destination == .BestAvailable { .Later } else { .Send }
+    let shared = destination != .HostOnly
+    c.replace(at, id, plan, text)
+    let started = Host.start(job)
+    let .Some(ticket) = started else {
+        let result = WriteResult { host: .Failed("too many clipboard jobs") }
+        if plan == .Later { c.flights[at].plan = .Send }
+        result.terminal = c.send_newest(mut view, selection)
+        c.ready.push(finished(id, writes, move result))
+        return id
+    }
+    if shared { c.flights[at].count += 1 }
+    c.running.push(Running { id, ticket, selection, text: text.clone(), shared })
+    id
+}
+
+/// Asks an operation to stop. Its event still comes, and may say that it finished.
+pub fn Clipboard.cancel(mut c: Clipboard, id: u64) needs { Host } {
+    for r in c.reads { if r.0 == id { Host.cancel(r.1) } }
+    for r in c.running { if r.id == id { Host.cancel(r.ticket) } }
+}
+
+/// Whether anything is still to be told.
+pub fn Clipboard.is_busy(c: Clipboard) -> bool { c.reads.len() + c.running.len() + c.ready.len() > 0 }
+
+/// What has finished since the last call. Call it on every event or tick while `is_busy`. This is also when the terminal
+/// gets its copy: under X11 and Wayland the last writer owns the clipboard, so the terminal comes last, and with several
+/// copies under way the newest wins.
+pub fn Clipboard.poll(mut c: Clipboard, mut view: opentui.Ui) -> Vec<ClipboardEvent> needs { Host } {
+    let out = std.mem.take(mut c.ready)
+    let reads: Vec<(u64, HostTicket)> = []
+    for r in c.reads {
+        match Host.poll(r.1) {
+            .Some(result) => out.push(.Read { id: r.0, result }),
+            .None => reads.push(r),
+        }
+    }
+    c.reads = reads
+    let running = std.mem.take(mut c.running)
+    for r in running {
+        let .Some(outcome) = Host.poll(r.ticket) else {
+            c.running.push(r.clone())
+            continue
+        }
+        let result = WriteResult { host: host_status(outcome) }
+        if r.shared { result.terminal = c.settle(mut view, r, result.host) }
+        out.push(finished(r.id, r.text is .Some(_), move result))
+    }
+    out
+}
+
+/// A job of this machine's clipboard is over, so the terminal may have to send the newest text, or send it again.
+priv fn Clipboard.settle(mut c: Clipboard, mut view: opentui.Ui, r: Running, host: HostStatus) -> TerminalStatus {
+    let at = slot(r.selection)
+    c.flights[at].count -= 1
+    if host is .Done { c.flights[at].sent = false }
+    if c.flights[at].newest == r.id && c.flights[at].plan == .Later { c.flights[at].plan = if host is .Unsupported | .Failed { .. } { .Send } else { .Nothing } }
+    c.send_newest(mut view, r.selection)
+}
+
+priv fn host_status(outcome: HostOutcome) -> HostStatus {
+    match outcome {
+        .Done => .Done,
+        .Unsupported { .. } => .Unsupported,
+        .Cancelled => .Cancelled,
+        .TimedOut => .TimedOut,
+        .TooLarge => .Failed("too large"),
+        .Failed { message } => .Failed(message.clone()),
+        .Read { .. } | .Empty => .Failed("the clipboard answered something else"),
+    }
+}
+
+/// Gives everything up and lets go of this machine's clipboard. What ran is told by one last `poll`.
+pub fn Clipboard.close(mut c: Clipboard) needs { Host } {
+    c.closed = true
+    Host.close()
+}

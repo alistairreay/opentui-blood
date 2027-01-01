@@ -1,0 +1,39 @@
+/// Reusing the memory of pictures that are replaced all the time: OpenTUI's `NativeImagePool`.
+namespace opentui.images
+
+/// Lends out up to `capacity` pictures of one size. Give a picture back once it no longer shows; `Images.exchange`
+/// returns the one it replaces.
+pub struct PicturePool {
+    pub width: u32
+    pub height: u32
+    pub capacity: u32
+    made: u32 = 0
+    free: Vec<Vec<u8>> = []
+}
+
+/// `capacity` is from 1 to 8.
+pub fn PicturePool.new(width: u32, height: u32, capacity: u32 = 3) -> PicturePool fails { PictureError } {
+    if capacity == 0 || capacity > 8 { fail .InvalidArgument }
+    check_size(width.to_u64(), height.to_u64())?
+    PicturePool { width, height, capacity }
+}
+
+/// A picture of these pixels, or `None` while all are out.
+pub fn PicturePool.publish(mut pool: PicturePool, pixels: [u8], layout: PixelLayout = PixelLayout {}) -> Option<Picture> fails { PictureError } {
+    let _ = row_bytes(pool.width, pool.height, layout, pixels.len())?
+    let buffer: Vec<u8> = []
+    if pool.free.len() > 0 { buffer = pool.free.pop() ?? [] }
+    else if pool.made < pool.capacity {
+        pool.made += 1
+        buffer = Vec.with_capacity(pool.width.to_u64() * pool.height.to_u64() * 4)
+    } else { return .None }
+    let has_alpha = take_pixels(pixels, mut buffer, pool.width, pool.height, layout)?
+    .Some(Picture { width: pool.width, height: pool.height, pixels: buffer, has_alpha })
+}
+
+/// Takes a picture back. False for one that cannot be the pool's.
+pub fn PicturePool.give_back(mut pool: PicturePool, move picture: Picture) -> bool {
+    if picture.width != pool.width || picture.height != pool.height || pool.free.len() >= pool.made.to_u64() { return false }
+    pool.free.push(picture.pixels)
+    true
+}

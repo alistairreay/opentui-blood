@@ -1,0 +1,570 @@
+/// Playing a stream from a URL or from a source of your own: titles, reconnecting and all. OpenTUI's `playStreamUrl`,
+/// `playStreamSource` and `playStream`.
+///
+/// A `StreamPlayer` never waits. Call `poll` on every event or tick; it moves things on and answers what happened.
+namespace opentui.audio
+
+/// What the player was doing when something went wrong.
+@derive(Copy, Eq, Show)
+pub enum StreamAction { Fetch, Response, Source, Demuxer, Create, Write, End, Restart, Decoder }
+
+@derive(Eq, Show)
+pub struct StreamError {
+    pub action: StreamAction
+    pub message: str
+    /// The HTTP status, when there was one.
+    pub status: Option<u16> = Option<u16>.None
+    /// How many reconnects in a row came before.
+    pub attempt: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RetryPhase { Connect, Read }
+
+@derive(Copy, Eq, Show)
+pub struct RetryContext {
+    /// 1 for the first retry since sound last came.
+    pub attempt: u32
+    /// `None` is without limit.
+    pub max_retries: Option<u32>
+    pub phase: RetryPhase
+}
+
+@derive(Copy, Eq, Show)
+pub enum RetryDecision {
+    /// Fail with the error.
+    GiveUp
+    /// Retry when the server asked for it, or else after the usual delay.
+    Retry
+    RetryAfter { delay_ms: u64 }
+}
+
+/// How to come back after a lost connection.
+@derive(Copy)
+pub struct Reconnect {
+    pub max_retries: Option<u32> = Option<u32>.None
+    pub initial_delay_ms: u64 = 1000
+    /// Also limits what `Retry-After` and `retry` ask for.
+    pub max_delay_ms: u64 = 15_000
+    /// Each delay over the one before.
+    pub backoff_factor: f64 = 2.0
+    /// Connect again after an end without an error, as live radio wants.
+    pub retry_on_end: bool = false
+    /// Decides on every error. Without it, connections that fail or break and the statuses 408, 425, 429 and 5xx are
+    /// retried. A function that captures nothing.
+    pub retry: Option<fn(StreamError, RetryContext) -> RetryDecision> = Option<fn(StreamError, RetryContext) -> RetryDecision>.None
+}
+
+@derive(Copy)
+pub struct PlayerOptions {
+    pub format: StreamFormat = StreamFormat.Mp3
+    pub volume: f64 = 1.0
+    pub pan: f64 = 0.0
+    pub group: Group = Group { id: 0 }
+    pub capacity_ms: u32 = 2000
+    pub startup_ms: u32 = 1000
+    pub resume_ms: u32 = 1000
+    pub max_probe_bytes: u32 = 1_048_576
+    /// `None` fails at the first error. Raw samples cannot reconnect.
+    pub reconnect: Option<Reconnect> = Option<Reconnect>.None
+    pub demuxer: DemuxerChoice = DemuxerChoice.Auto { encoding: TextEncoding.Latin1 }
+}
+
+@derive(Eq, Show)
+pub struct ContentTypeContext {
+    pub format: StreamFormat
+    pub content_type: Option<str>
+    pub status: u16
+    pub url: str
+}
+
+/// Which answers to take as sound.
+@derive(Copy)
+pub enum ContentTypePolicy {
+    /// The format's own types, `application/octet-stream`, and no type at all.
+    Validate
+    Ignore
+    /// A function that captures nothing.
+    Check { accept: fn(ContentTypeContext) -> bool }
+}
+
+/// How to ask for a URL.
+pub struct UrlRequest {
+    pub method: str = "GET"
+    /// `Icy-MetaData: 1` is added unless it is here.
+    pub headers: Vec<opentui.fetch.Header> = []
+    pub content_type: ContentTypePolicy = ContentTypePolicy.Validate
+    pub connect_ms: u64 = 10_000
+    pub headers_ms: u64 = 30_000
+    /// How long the server may send nothing before the connection counts as lost.
+    pub idle_ms: u64 = 60_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayerState { Initializing, Buffering, Playing, Reconnecting, Ended, Errored, Disposed }
+
+@derive(Eq, Show)
+pub enum StreamEvent {
+    /// For a source of your own: connect it now, then call `connected`, or `broke`.
+    Connect { attempt: u32 }
+    /// Sound in the right format came, for the first time.
+    Ready
+    Metadata { metadata: StreamMetadata }
+    Reconnecting { attempt: u32, delay_ms: u64, max_retries: Option<u32>, error: StreamError }
+    /// Everything was played.
+    Ended
+    Failed { error: StreamError }
+}
+
+@derive(Copy, Show)
+pub struct PlayerStats {
+    pub state: PlayerState
+    /// What the stream counted, up to its end. `None` before the first connection.
+    pub stream: Option<StreamStats>
+    pub buffered_ms: u64
+    pub reconnect_attempts: u32
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Connect, Connecting, Reading, Finishing, Waiting { until_ns: u64 }, Over }
+
+pub struct StreamPlayer {
+    options: PlayerOptions
+    url: Option<str>
+    request: UrlRequest
+    phase: Phase = Phase.Connect
+    stream: Option<Stream> = Option<Stream>.None
+    last: Option<StreamStats> = Option<StreamStats>.None
+    /// The stream's count of decoders found, when the latest connection began.
+    ready: u32 = 0
+    was_ready: bool = false
+    demuxer: Demuxer = Demuxer {}
+    metadata: Option<StreamMetadata> = Option<StreamMetadata>.None
+    /// Sound the stream had no room for yet.
+    waiting: Vec<u8> = []
+    written: u64 = 0
+    ended: bool = false
+    ticket: Option<opentui.fetch.Ticket> = Option<opentui.fetch.Ticket>.None
+    /// A request to give up at the next `poll`.
+    stale: Option<opentui.fetch.Ticket> = Option<opentui.fetch.Ticket>.None
+    retries: u32 = 0
+    /// Since sound last came.
+    in_a_row: u32 = 0
+    closed: bool = false
+    error: Option<StreamError> = Option<StreamError>.None
+    events: Vec<StreamEvent> = []
+}
+
+priv fn check_options(o: PlayerOptions) fails { AudioError } {
+    if o.capacity_ms == 0 || o.startup_ms == 0 || o.resume_ms == 0 || o.startup_ms > o.capacity_ms || o.resume_ms > o.capacity_ms { fail .Invalid }
+    if o.max_probe_bytes == 0 { fail .Invalid }
+    if o.format is .Pcm { sample_rate, channels } {
+        if sample_rate < 8000 || sample_rate > 192_000 || channels < 1 || channels > 2 || o.reconnect.is_some() { fail .Invalid }
+    }
+    if o.reconnect is .Some(r) && !(r.backoff_factor >= 1.0 && r.backoff_factor < 1.0e9) { fail .Invalid }
+}
+
+/// Plays a URL. Nothing happens until the first `poll`, which needs an `opentui.fetch.Fetcher` such as
+/// `opentui.fetch_http.Background`.
+pub fn Audio.play_stream_url(a: Audio, url: str, options: PlayerOptions = PlayerOptions {}, request: UrlRequest = UrlRequest {}) -> StreamPlayer fails { AudioError } {
+    let _ = a.live()?
+    check_options(options)?
+    let scheme = opentui.fetch.scheme_of(url) ?? ""
+    if scheme != "http" && scheme != "https" { fail .Invalid }
+    let asked = UrlRequest {
+        method: request.method.clone(), headers: request.headers.clone(), content_type: request.content_type,
+        connect_ms: request.connect_ms, headers_ms: request.headers_ms, idle_ms: request.idle_ms,
+    }
+    if opentui.fetch.header_of(asked.headers, "icy-metadata").is_none() {
+        asked.headers.push(opentui.fetch.Header { name: "Icy-MetaData", value: "1" })
+    }
+    StreamPlayer { options, url: .Some(url.clone()), request: asked }
+}
+
+/// Plays what your program feeds it. `poll` asks for each connection with `StreamEvent.Connect`; answer with `connected`,
+/// then `data` as it comes, and `finish` or `broke` at the end.
+pub fn Audio.play_stream(a: Audio, options: PlayerOptions = PlayerOptions {}) -> StreamPlayer fails { AudioError } {
+    let _ = a.live()?
+    check_options(options)?
+    StreamPlayer { options, url: .None, request: UrlRequest {} }
+}
+
+priv fn stream_error(action: StreamAction, message: str) -> StreamError { StreamError { action, message: message.clone() } }
+
+/// Closes the stream and keeps its last numbers.
+priv fn StreamPlayer.drop_stream(mut p: StreamPlayer, a: Audio) needs { Mixer } {
+    let .Some(s) = p.stream else { return }
+    if (try a.stream_stats(s)) is .Ok(stats) {
+        let final = stats
+        final.buffered_frames = 0
+        p.last = .Some(final)
+    }
+    let _ = try a.close_stream(s)
+    p.stream = .None
+}
+
+priv fn StreamPlayer.leave(mut p: StreamPlayer) {
+    if p.ticket.is_some() { p.stale = p.ticket }
+    p.ticket = .None
+    p.waiting = []
+    p.written = 0
+    p.ended = false
+}
+
+priv fn StreamPlayer.end(mut p: StreamPlayer, a: Audio, error: Option<StreamError>) needs { Mixer } {
+    if p.phase == Phase.Over { return }
+    p.leave()
+    p.drop_stream(a)
+    p.phase = Phase.Over
+    p.error = error.clone()
+    p.events.push(if error is .Some(e) { StreamEvent.Failed { error: e.clone() } } else { StreamEvent.Ended })
+}
+
+priv fn StreamPlayer.fail_with(mut p: StreamPlayer, a: Audio, action: StreamAction, message: str) needs { Mixer } {
+    p.end(a, .Some(stream_error(action, message)))
+}
+
+/// What the decoder says is wrong, if anything.
+priv fn StreamPlayer.look(mut p: StreamPlayer, a: Audio) -> bool needs { Mixer } {
+    let .Some(s) = p.stream else { return true }
+    let .Ok(stats) = try a.stream_stats(s) else {
+        p.stream = .None
+        p.fail_with(a, .Decoder, "the stream is gone")
+        return false
+    }
+    p.last = .Some(stats)
+    if stats.state() == .Failed || stats.state() == .Cancelled {
+        p.fail_with(a, .Decoder, "the input is not the stream's format")
+        return false
+    }
+    if stats.ready != p.ready && p.phase is .Reading | .Finishing {
+        p.ready = stats.ready
+        p.in_a_row = 0
+        if !p.was_ready {
+            p.was_ready = true
+            p.events.push(.Ready)
+        }
+    }
+    true
+}
+
+/// Waits for another try, or ends the player when there is none.
+priv fn StreamPlayer.again(mut p: StreamPlayer, a: Audio, error: StreamError, phase: Option<RetryPhase>, retryable: bool, after_ms: Option<u64>) needs { Mixer } {
+    // Sound that made it through counts, even if the connection broke before the next look.
+    if !p.look(a) { return }
+    let clean = phase.is_none()
+    let told = StreamError { action: error.action, message: error.message.clone(), status: error.status, attempt: p.in_a_row }
+    let .Some(plan) = p.options.reconnect else {
+        p.end(a, if clean { .None } else { .Some(told) })
+        return
+    }
+    if plan.max_retries is .Some(most) && p.in_a_row >= most {
+        p.end(a, if clean { .None } else { .Some(told) })
+        return
+    }
+    let delay = after_ms
+    if phase is .Some(ph) && plan.retry is .Some(decide) {
+        match decide(told, RetryContext { attempt: p.in_a_row + 1, max_retries: plan.max_retries, phase: ph }) {
+            .GiveUp => { p.end(a, .Some(told)); return },
+            .Retry => {},
+            .RetryAfter { delay_ms } => delay = .Some(delay_ms),
+        }
+    } else if !clean && !retryable {
+        p.end(a, .Some(told))
+        return
+    }
+    p.leave()
+    if p.stream is .Some(s) {
+        if (try a.restart_stream(s)).is_err() {
+            p.fail_with(a, .Restart, "the stream could not start over")
+            return
+        }
+    }
+    p.retries += 1
+    p.in_a_row += 1
+    let wait = delay ?? std.num.min(plan.initial_delay_ms.to_f64() * std.f64.pow(plan.backoff_factor, (p.in_a_row - 1).to_f64()), 1.0e15).to_u64()
+    wait = std.num.min(wait, plan.max_delay_ms)
+    p.events.push(.Reconnecting { attempt: p.in_a_row, delay_ms: wait, max_retries: plan.max_retries, error: told })
+    p.phase = .Waiting { until_ns: std.perf.now_ns() + std.num.min(wait, 1_000_000_000_000) * 1_000_000 }
+}
+
+/// Takes what a demuxer found.
+priv fn StreamPlayer.take(mut p: StreamPlayer, move found: Vec<DemuxOutput>) {
+    for o in move found {
+        match move o {
+            .Audio(bytes) => p.waiting.push_bytes(bytes),
+            .Metadata(m) => {
+                p.metadata = .Some(m.clone())
+                p.events.push(.Metadata { metadata: m })
+            },
+        }
+    }
+}
+
+/// Says that the source is there. `headers` are what a demuxer may look at.
+pub fn StreamPlayer.connected(mut p: StreamPlayer, a: Audio, headers: [Field] = []) needs { Mixer } {
+    if p.phase != Phase.Connecting { return }
+    let found: Vec<DemuxOutput> = []
+    let why = ""
+    p.demuxer = p.options.demuxer.open(headers, mut found, mut why)
+    if why != "" {
+        p.fail_with(a, if p.url.is_some() { .Response } else { .Demuxer }, why)
+        return
+    }
+    p.take(found)
+    if p.stream.is_none() {
+        let o = p.options
+        let made = try a.open_stream(.{
+            format: o.format, capacity_ms: o.capacity_ms, startup_ms: o.startup_ms, resume_ms: o.resume_ms,
+            max_probe_bytes: o.max_probe_bytes, volume: o.volume, pan: o.pan, group: o.group,
+        })
+        match made {
+            .Ok(s) => p.stream = .Some(s),
+            .Err(e) => { p.fail_with(a, .Create, "the stream could not be made: $e"); return },
+        }
+    }
+    p.phase = .Reading
+}
+
+/// Feeds the next bytes of the source. False when there is no room yet, or nothing is being read: keep them for later.
+pub fn StreamPlayer.data(mut p: StreamPlayer, a: Audio, bytes: [u8]) -> bool needs { Mixer } {
+    if p.phase != Phase.Reading || p.waiting.len() > 0 { return false }
+    let found: Vec<DemuxOutput> = []
+    let why = p.demuxer.feed(bytes, mut found)
+    p.take(found)
+    p.write(a)
+    if why is .Some(text) { p.fail_with(a, .Demuxer, text) }
+    true
+}
+
+/// Says that the source ended as it should. The rest plays out.
+pub fn StreamPlayer.finish(mut p: StreamPlayer, a: Audio) needs { Mixer } {
+    if p.phase != Phase.Reading { return }
+    let found: Vec<DemuxOutput> = []
+    let why = p.demuxer.end(mut found)
+    p.take(found)
+    if why is .Some(text) {
+        p.write(a)
+        p.again(a, stream_error(p.source_action(), text), .Some(.Read), true, .None)
+        return
+    }
+    p.phase = .Finishing
+}
+
+/// Says that the source could not connect, or broke off. `retryable` is whether to try again without a `Reconnect.retry`.
+pub fn StreamPlayer.broke(mut p: StreamPlayer, a: Audio, message: str, retryable: bool = true, after_ms: Option<u64> = .None) needs { Mixer } {
+    p.broke_with(a, stream_error(p.source_action(), message), retryable, after_ms)
+}
+
+priv fn StreamPlayer.source_action(p: StreamPlayer) -> StreamAction { if p.url.is_some() { .Fetch } else { .Source } }
+
+priv fn StreamPlayer.broke_with(mut p: StreamPlayer, a: Audio, error: StreamError, retryable: bool, after_ms: Option<u64>) needs { Mixer } {
+    let phase = if p.phase == Phase.Connecting { RetryPhase.Connect } else if p.phase == Phase.Reading { RetryPhase.Read } else { return }
+    p.again(a, error, .Some(phase), retryable, after_ms)
+}
+
+/// Moves waiting sound into the stream, and ends the stream after the last of it.
+priv fn StreamPlayer.write(mut p: StreamPlayer, a: Audio) needs { Mixer } {
+    let .Some(s) = p.stream else { return }
+    while p.written < p.waiting.len() {
+        match try a.write_stream(s, p.waiting.view_of()[p.written..p.waiting.len()]) {
+            .Ok(0) => return,
+            .Ok(n) => p.written += n,
+            .Err(e) => {
+                // A decoder that failed refuses input, and is the thing to report.
+                if p.look(a) { p.fail_with(a, .Write, "the stream took no more input: $e") }
+                return
+            },
+        }
+    }
+    p.waiting.clear()
+    p.written = 0
+    if p.phase == Phase.Finishing && !p.ended {
+        p.ended = true
+        if (try a.end_stream(s)).is_err() && p.look(a) { p.fail_with(a, .End, "the stream could not end") }
+    }
+}
+
+priv fn allowed(format: StreamFormat, content_type: str) -> bool {
+    let kind = content_type.split(";")[0].trim().lower()
+    let list = match format {
+        .Mp3 => ["audio/mpeg", "audio/mp3", "application/octet-stream", "application/mp3"],
+        .Flac => ["audio/flac", "audio/x-flac", "application/octet-stream", ""],
+        .Pcm { .. } => ["audio/pcm", "application/octet-stream", "", ""],
+    }
+    for t in list { if t != "" && t == kind { return true } }
+    false
+}
+
+priv fn StreamPlayer.take_head(mut p: StreamPlayer, a: Audio, head: opentui.fetch.Head) needs { Mixer } {
+    if !head.ok() {
+        let s = head.status
+        let error = StreamError { action: .Response, message: "Audio stream request failed with HTTP $s", status: .Some(s) }
+        let after = retry_after_ms(head.header("retry-after") ?? "", head.header("date") ?? "")
+        p.broke_with(a, error, s == 408 || s == 425 || s == 429 || (s >= 500 && s <= 599), after)
+        return
+    }
+    let content_type = head.header("content-type")
+    let fits = match p.request.content_type {
+        .Ignore => true,
+        .Validate => if content_type is .Some(t) { allowed(p.options.format, t) } else { true },
+        .Check { accept } => accept(ContentTypeContext {
+            format: p.options.format, content_type: content_type.clone(), status: head.status, url: p.url.clone() ?? "",
+        }),
+    }
+    if !fits {
+        let error = StreamError { action: .Response, message: "Unsupported audio stream Content-Type: ${content_type ?? "none"}", status: .Some(head.status) }
+        p.broke_with(a, error, false, .None)
+        return
+    }
+    let fields: Vec<Field> = []
+    for h in head.headers { fields.push(Field { name: h.name.clone(), value: h.value.clone() }) }
+    p.connected(a, fields)
+}
+
+/// Takes what came over the network, as long as there is room for it.
+priv fn StreamPlayer.fetch(mut p: StreamPlayer, a: Audio) needs { Mixer, opentui.fetch.Fetcher } {
+    while p.ticket is .Some(t) && p.waiting.len() == 0 {
+        match opentui.fetch.Fetcher.poll(t) {
+            .Pending => return,
+            .Head { head } => p.take_head(a, head),
+            .Data { bytes } => { let _ = p.data(a, bytes) },
+            .End => {
+                p.ticket = .None
+                p.finish(a)
+            },
+            .Failed { message } => {
+                p.ticket = .None
+                p.broke(a, message)
+            },
+        }
+        p.give_up_stale()
+    }
+}
+
+priv fn StreamPlayer.give_up_stale(mut p: StreamPlayer) needs { opentui.fetch.Fetcher } {
+    if p.stale is .Some(t) { opentui.fetch.Fetcher.cancel(t) }
+    p.stale = .None
+}
+
+/// Moves the stream on and answers what happened. Call it on every event or tick; every 50 ms is often enough.
+/// A player fed by your program needs no network: provide `opentui.fetch.Offline`.
+pub fn StreamPlayer.poll(mut p: StreamPlayer, a: Audio) -> Vec<StreamEvent> needs { Mixer, opentui.fetch.Fetcher } {
+    p.give_up_stale()
+    if p.phase != Phase.Over && p.look(a) {
+        if p.phase is .Waiting { until_ns } && std.perf.now_ns() >= until_ns { p.phase = .Connect }
+        if p.phase == Phase.Connect {
+            p.phase = .Connecting
+            if p.url is .Some(url) {
+                p.ticket = .Some(opentui.fetch.Fetcher.start(.{
+                    url: url.clone(), method: p.request.method.clone(), headers: p.request.headers.clone(),
+                    connect_ms: p.request.connect_ms, headers_ms: p.request.headers_ms, idle_ms: p.request.idle_ms,
+                }))
+            } else {
+                p.events.push(.Connect { attempt: p.in_a_row })
+            }
+        }
+        if p.phase is .Reading | .Finishing { p.write(a) }
+        p.fetch(a)
+        if p.phase == Phase.Finishing {
+            p.write(a)
+            if p.phase == Phase.Finishing && p.look(a) && p.last is .Some(stats) && stats.state() == .Ended {
+                if p.options.reconnect is .Some(r) && r.retry_on_end {
+                    p.again(a, stream_error(.Source, "Audio stream source ended"), .None, true, .None)
+                } else { p.end(a, .None) }
+            }
+        }
+    }
+    p.give_up_stale()
+    std.mem.replace(mut p.events, [])
+}
+
+/// Stops at once and frees the stream.
+pub fn StreamPlayer.close(mut p: StreamPlayer, a: Audio) needs { Mixer, opentui.fetch.Fetcher } {
+    if p.phase != Phase.Over { p.closed = true }
+    p.phase = .Over
+    p.leave()
+    p.drop_stream(a)
+    p.give_up_stale()
+    p.events = []
+}
+
+pub fn StreamPlayer.state(p: StreamPlayer) -> PlayerState {
+    if p.closed { return .Disposed }
+    if p.phase == Phase.Over { return if p.error.is_some() { .Errored } else { .Ended } }
+    let .Some(stats) = p.last else { return .Initializing }
+    match stats.state() {
+        .Initializing => .Initializing,
+        .Buffering => if p.phase is .Waiting { .. } { .Reconnecting } else { .Buffering },
+        .Playing => .Playing,
+        .Reconnecting => .Reconnecting,
+        .Ended => if p.phase == Phase.Finishing { .Ended } else { .Reconnecting },
+        _ => .Errored,
+    }
+}
+
+/// The station and the title that plays, once known.
+pub fn StreamPlayer.metadata(p: StreamPlayer) -> Option<StreamMetadata> { p.metadata.clone() }
+
+pub fn StreamPlayer.error(p: StreamPlayer) -> Option<StreamError> { p.error.clone() }
+
+pub fn StreamPlayer.stats(mut p: StreamPlayer, a: Audio) -> PlayerStats needs { Mixer } {
+    if p.stream is .Some(s) && (try a.stream_stats(s)) is .Ok(now) { p.last = .Some(now) }
+    let buffered_ms = if p.last is .Some(s) && s.sample_rate > 0 { s.buffered_frames.to_u64() * 1000 / s.sample_rate.to_u64() } else { 0u64 }
+    PlayerStats { state: p.state(), stream: p.last, buffered_ms, reconnect_attempts: p.retries }
+}
+
+pub fn StreamPlayer.set_volume(mut p: StreamPlayer, a: Audio, volume: f64) needs { Mixer } fails { AudioError } {
+    p.options.volume = volume
+    if p.stream is .Some(s) { a.set_stream_volume(s, volume)? }
+}
+
+pub fn StreamPlayer.set_pan(mut p: StreamPlayer, a: Audio, pan: f64) needs { Mixer } fails { AudioError } {
+    p.options.pan = pan
+    if p.stream is .Some(s) { a.set_stream_pan(s, pan)? }
+}
+
+pub fn StreamPlayer.set_group(mut p: StreamPlayer, a: Audio, group: Group) needs { Mixer } fails { AudioError } {
+    if p.stream is .Some(s) { a.set_stream_group(s, group)? }
+    p.options.group = group
+}
+
+/// Days from 1970 to a date.
+priv fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// Seconds since 1970 of a date as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
+priv fn http_date(text: str) -> Option<i64> {
+    let words = text.trim().split(" ")
+    if words.len() != 6 || words[5] != "GMT" { return .None }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month: i64 = 0
+    for i in 0..12u64 { if months[i] == words[2] { month = i.to_i64() + 1 } }
+    let clock = words[4].split(":")
+    if month == 0 || clock.len() != 3 { return .None }
+    let n: [i64; 5] = [0; 5]
+    let parts = [words[3].clone(), words[1].clone(), clock[0].clone(), clock[1].clone(), clock[2].clone()]
+    for i in 0..5u64 {
+        let v: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(k) = v else { return .None }
+        if k > 9999 { return .None }
+        n[i] = k.to_i64()
+    }
+    .Some(days_to(n[0], month, n[1]) * 86400 + n[2] * 3600 + n[3] * 60 + n[4])
+}
+
+/// What `Retry-After` asks for: seconds, or a date, which counts from the answer's own `Date`.
+fn retry_after_ms(value: str, date: str) -> Option<u64> {
+    let text = value.trim()
+    if text == "" { return .None }
+    let seconds: Option<f64> = try std.num.parse_f64(text)
+    if seconds is .Some(s) { return if s >= 0.0 && s < 1.0e12 { .Some(std.f64.ceil(s * 1000.0).to_u64()) } else { .None } }
+    let at = http_date(text)?
+    let now = http_date(date)?
+    .Some((std.num.max(at - now, 0) * 1000).to_u64())
+}

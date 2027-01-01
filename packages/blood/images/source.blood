@@ -1,0 +1,216 @@
+/// Loading a picture from a path, a URL, bytes or an answer that is already coming in, without stopping the event loop.
+namespace opentui.images
+
+pub enum Source {
+    Path(str)
+    /// `http:`, `https:`, `file:` or `data:`.
+    Url(str)
+    /// An encoded picture.
+    Bytes(Vec<u8>)
+    /// An answer whose head has come and whose body is still to be polled.
+    Response { name: str, head: opentui.fetch.Head, ticket: opentui.fetch.Ticket }
+}
+
+/// What a text stands for, as in OpenTUI: a URL when it has a scheme, and else a path.
+pub fn Source.of(text: str) -> Source { if opentui.fetch.scheme_of(text).is_some() { .Url(text.clone()) } else { .Path(text.clone()) } }
+
+/// Why a picture did not load.
+@derive(Eq, Show)
+pub enum LoadError {
+    FileRead { source: str, message: str }
+    Network { source: str, message: str }
+    HttpStatus { source: str, status: u16 }
+    UnsupportedUrlScheme { source: str }
+    /// It came, and is not a picture this can show.
+    Picture(PictureError)
+    /// It loaded, but the node's crop lies outside it, so all of it shows.
+    Crop
+}
+
+/// The name OpenTUI gives the error.
+pub fn LoadError.code(e: LoadError) -> str {
+    match e {
+        .FileRead { .. } => "file-read",
+        .Network { .. } => "network",
+        .HttpStatus { .. } => "http-status",
+        .UnsupportedUrlScheme { .. } => "unsupported-url-scheme",
+        .Crop => "invalid-argument",
+        .Picture(p) => match p {
+            .UnsupportedFormat => "unsupported-format",
+            .UnsupportedColorSpace => "unsupported-color-space",
+            .UnsupportedFeature => "unsupported-feature",
+            .MalformedData => "malformed-data",
+            .DimensionLimit => "dimension-limit",
+            .MemoryLimit => "memory-limit",
+            .InvalidArgument => "invalid-argument",
+            .OutputTooSmall => "output-too-small",
+            .FileRead => "file-read",
+        },
+    }
+}
+
+/// One picture on its way.
+pub struct Download {
+    name: str
+    ticket: Option<opentui.fetch.Ticket> = Option<opentui.fetch.Ticket>.None
+    got: Vec<u8> = []
+    done: Option<Result<Picture, LoadError>> = Option<Result<Picture, LoadError>>.None
+}
+
+priv fn decoded(bytes: [u8]) -> Result<Picture, LoadError> {
+    match try Picture.decode(bytes) {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err(.Picture(e)),
+    }
+}
+
+priv fn read_path(path: str) -> Result<Picture, LoadError> needs { std.sys.Fs } {
+    let bytes = try {
+        if std.sys.Fs.stat(path)?.len > MAX_ENCODED_BYTES { return .Err(.Picture(.MemoryLimit)) }
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { kind, .. } => return .Err(.FileRead { source: path.clone(), message: kind.message() }) }
+    decoded(bytes)
+}
+
+/// Starts to load `source`. Files and bytes are ready at the first `poll`.
+pub fn Download.start(move source: Source, headers: [opentui.fetch.Header] = []) -> Download needs { opentui.fetch.Fetcher, std.sys.Fs } {
+    match move source {
+        .Path(path) => Download { name: path.clone(), done: .Some(read_path(path)) },
+        .Bytes(bytes) => Download { name: "bytes", done: .Some(decoded(bytes)) },
+        .Response { name, head, ticket } => {
+            let d = Download { name, ticket: .Some(ticket) }
+            d.take_head(head)
+            d
+        },
+        .Url(url) => {
+            match opentui.fetch.scheme_of(url) ?? "" {
+                "http" | "https" => {
+                    let ticket = opentui.fetch.Fetcher.start(.{ url: url.clone(), headers: headers.to_vec() })
+                    Download { name: url.clone(), ticket: .Some(ticket) }
+                },
+                "data" => match opentui.fetch.data_url(url) {
+                    .Some(bytes) => Download { name: "data:", done: .Some(decoded(bytes)) },
+                    .None => Download { name: "data:", done: .Some(.Err(.Network { source: "data:", message: "not a valid data: URL" })) },
+                },
+                "file" => match opentui.fetch.file_url(url) {
+                    .Some(path) => Download { name: url.clone(), done: .Some(read_path(path)) },
+                    .None => Download { name: url.clone(), done: .Some(.Err(.FileRead { source: url.clone(), message: "not on this machine" })) },
+                },
+                _ => Download { name: url.clone(), done: .Some(.Err(.UnsupportedUrlScheme { source: url.clone() })) },
+            }
+        },
+    }
+}
+
+priv fn Download.end(mut d: Download, move with: Result<Picture, LoadError>) needs { opentui.fetch.Fetcher } {
+    if d.ticket is .Some(t) { opentui.fetch.Fetcher.cancel(t) }
+    d.ticket = .None
+    d.got = []
+    d.done = .Some(with)
+}
+
+priv fn Download.take_head(mut d: Download, head: opentui.fetch.Head) needs { opentui.fetch.Fetcher } {
+    if !head.ok() {
+        d.end(.Err(.HttpStatus { source: d.name.clone(), status: head.status }))
+        return
+    }
+    if head.header("content-length") is .Some(text) {
+        let n = std.num.parse_u64(text.trim()) ?? 0
+        if n > MAX_ENCODED_BYTES { d.end(.Err(.Picture(.MemoryLimit))) } else { d.got.reserve(n) }
+    }
+}
+
+/// Takes what has come since, without waiting. Answers the picture or the error once; `None` while it still loads.
+pub fn Download.poll(mut d: Download) -> Option<Result<Picture, LoadError>> needs { opentui.fetch.Fetcher } {
+    while d.ticket is .Some(t) {
+        match opentui.fetch.Fetcher.poll(t) {
+            .Pending => return .None,
+            .Head { head } => d.take_head(head),
+            .Data { bytes } => {
+                if d.got.len() + bytes.len() > MAX_ENCODED_BYTES { d.end(.Err(.Picture(.MemoryLimit))) } else { d.got.push_bytes(bytes) }
+            },
+            .End => {
+                d.ticket = .None
+                let all = std.mem.replace(mut d.got, [])
+                d.done = .Some(decoded(all))
+            },
+            .Failed { message } => {
+                d.ticket = .None
+                d.done = .Some(.Err(.Network { source: d.name.clone(), message: message.clone() }))
+            },
+        }
+    }
+    std.mem.replace(mut d.done, Option<Result<Picture, LoadError>>.None)
+}
+
+/// Gives a download up.
+pub fn Download.cancel(mut d: Download) needs { opentui.fetch.Fetcher } {
+    if d.ticket is .Some(t) { opentui.fetch.Fetcher.cancel(t) }
+    d.ticket = .None
+    d.done = .None
+}
+
+/// What became of a picture that was loading.
+@derive(Eq, Show)
+pub enum LoadEvent {
+    Loaded { node: opentui.NodeId, width: u32, height: u32 }
+    Failed { node: opentui.NodeId, error: LoadError }
+}
+
+/// Loads `source` and shows it on `node`; until then the old picture stays. Call `poll_loads` on every event or tick to
+/// move it on. What the node was loading before is given up.
+pub fn Images.set_source(mut images: Images, node: opentui.NodeId, move source: Source, headers: [opentui.fetch.Header] = [])
+    needs { opentui.fetch.Fetcher, std.sys.Fs }
+{
+    let .Some(i) = images.find(node) else { return }
+    images.cancel_load(node)
+    images.slots[i].load_error = .None
+    images.slots[i].download = .Some(Download.start(source, headers))
+}
+
+/// Stops loading; what shows stays.
+pub fn Images.cancel_load(mut images: Images, node: opentui.NodeId) needs { opentui.fetch.Fetcher } {
+    let .Some(i) = images.find(node) else { return }
+    images.slots[i].abandon(mut images.orphans)
+    images.cancel_orphans()
+}
+
+pub fn Images.is_loading(images: Images, node: opentui.NodeId) -> bool {
+    images.find(node) is .Some(i) && images.slots[i].download.is_some()
+}
+
+/// Why the last `set_source` failed, until the next one.
+pub fn Images.load_error(images: Images, node: opentui.NodeId) -> Option<LoadError> {
+    let .Some(i) = images.find(node) else { return .None }
+    images.slots[i].load_error.clone()
+}
+
+priv fn Images.cancel_orphans(mut images: Images) needs { opentui.fetch.Fetcher } {
+    for t in images.orphans { opentui.fetch.Fetcher.cancel(t) }
+    images.orphans.clear()
+}
+
+/// Moves every load on and tells which ended. Call it before `sync`.
+pub fn Images.poll_loads(mut images: Images) -> Vec<LoadEvent> needs { opentui.fetch.Fetcher } {
+    images.cancel_orphans()
+    let out: Vec<LoadEvent> = []
+    for i in 0..images.slots.len() {
+        let download = std.mem.replace(mut images.slots[i].download, Option<Download>.None)
+        let .Some(d) = download else { continue }
+        let node = images.slots[i].node
+        match d.poll() {
+            .None => images.slots[i].download = .Some(d),
+            .Some(.Err(error)) => {
+                images.slots[i].load_error = .Some(error.clone())
+                out.push(.Failed { node, error })
+            },
+            .Some(.Ok(picture)) => {
+                let (width, height) = (picture.width, picture.height)
+                images.set_picture(node, picture)
+                out.push(.Loaded { node, width, height })
+                if images.slots[i].crop is .Some(c) && !c.fits(width, height) { out.push(.Failed { node, error: .Crop }) }
+            },
+        }
+    }
+    out
+}

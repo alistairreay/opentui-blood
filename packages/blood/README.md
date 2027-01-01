@@ -46,6 +46,7 @@ blood run cube.main       # a 3D cube with post-processing effects
 blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
+blood run radio.main -- http://station/stream cover.jpg   # internet radio with titles
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
 blood run ssh_lobby.main  # middleware, several questions at login, several shells over one connection
 blood test                # every package; needs a C compiler, libssh-dev and ffmpeg
@@ -87,13 +88,15 @@ Package {
 - `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
 - `Ui.line_numbers`: a gutter of numbers and signs, with a colour behind any line, beside code, text or a textarea.
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
-- `clipboard/`: this machine's clipboard too. `console/`: the log overlay, which can also catch
-  what is written to standard output and standard error.
+- `clipboard/`: this machine's clipboard too, text and pictures, over X11, Wayland and Windows. `console/`: the log overlay,
+  which can also catch what is written to standard output and standard error.
 - `view/`: describe the screen from your state and only what changed is applied, as with the React bindings.
 - `keymap/`, `animation/`, `qrcode/`: the keymap package with plugins of your own, timelines and easing, and QR codes.
 - `testing/`: runs an app with no terminal, with keys and the mouse as real bytes, waits, a clock and a frame recorder.
 - `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine. On
   the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
+- `fetch/`, `fetch_http/`: getting URLs beside the event loop, for pictures and audio streams. HTTPS is Blood's own and early
+  pre-alpha.
 - `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - [`ssh/`](ssh/README.md): a server that gives each SSH client its own `Ui`, like `@opentui/ssh`, with middleware.
@@ -120,7 +123,6 @@ Package {
 - three.js itself, and so physics explosions, custom shaders, shadows, fog and PBR materials.
 - Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
-- Audio stream reconnect and record-to-file, loading pictures from a URL, and animated GIFs (the first frame shows).
 - Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
 - Scroll acceleration, `detectLinks`, setting the terminal's own background colour,
   and images in scrollback.

@@ -1,0 +1,45 @@
+/// A server on this machine that answers each connection from a script, for tests of code that loads URLs.
+namespace opentui.fetch_http.testing
+
+/// One connection's answer.
+pub struct Reply {
+    /// Sent as they are, one after the other with a pause between.
+    pub parts: Vec<Vec<u8>>
+    pub pause_ms: u64 = 0
+    /// Keeps the connection open and silent at the end until the client goes.
+    pub hang: bool = false
+}
+
+/// An answer with its length. `head` is what follows `HTTP/1.1 `, and may hold more headers.
+pub fn reply(head: str, body: [u8]) -> Reply {
+    Reply { parts: [std.bytes.of_str("HTTP/1.1 $head\r\nContent-Length: ${body.len()}\r\n\r\n"), body.to_vec()] }
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        let n = std.sys.Net.recv(fd, mut got) ?? 0
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Answers one connection for each reply, then returns what was asked.
+pub fn serve(listener: std.os.Fd, replies: [Reply]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let asked: Vec<str> = []
+    for r in replies {
+        let fd = std.sys.Net.accept(listener) catch { _ => return asked }
+        asked.push(read_request(fd))
+        for p in r.parts {
+            let sent = try std.sys.Net.send(fd, p)
+            if sent.is_err() { break }
+            if r.pause_ms > 0 { let _ = try std.tasks.sleep(std.time.millis(r.pause_ms.to_i64())) }
+        }
+        if r.hang {
+            let rest = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv(fd, mut rest)
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    asked
+}

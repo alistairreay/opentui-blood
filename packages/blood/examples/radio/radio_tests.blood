@@ -1,0 +1,112 @@
+/// Pictures and radio over a real connection to a server on this machine.
+namespace radio
+
+layer Local = { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, opentui.fetch_http.Background, opentui.audio.Mixer }
+
+fn to_localhost() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }
+
+fn read_fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+/// One chunk of a chunked body.
+fn chunk(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = data.len()
+    let digits: [u8] = b"0123456789abcdef"
+    for shift in [12u64, 8, 4, 0] { out.push(digits[(n >> shift) & 15]) }
+    out.push_bytes(b"\r\n")
+    out.push_bytes(data)
+    out.push_bytes(b"\r\n")
+    out
+}
+
+test "a picture comes from a URL, and a 404 is told" {
+    provide { Local, http.Client.Reactor(to_localhost()) } {
+        let file = read_fixture("images/fixtures/photo.jpg")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { opentui.fetch_http.testing.serve(listener, [opentui.fetch_http.testing.reply("200 OK\r\nContent-Type: image/jpeg", file), opentui.fetch_http.testing.reply("404 Not Found", b"no")]) }
+            opentui.fetch_http.run() {
+                let view = opentui.Ui.new(20, 10)
+                let pictures = opentui.images.Images.new()
+                let node = pictures.image(mut view, view.root(), .{ layout: .{ flex_grow: 1.0 } })
+                let codes: Vec<str> = []
+                for path in ["photo.jpg", "none.jpg"] {
+                    pictures.set_source(node, opentui.images.Source.of("http://127.0.0.1:$port/$path"))
+                    for _ in 0..3000 {
+                        for e in pictures.poll_loads() {
+                            match e {
+                                .Loaded { width, .. } => codes.push(if width > 0 { "loaded" } else { "empty" }),
+                                .Failed { error, .. } => codes.push(error.code()),
+                            }
+                        }
+                        if !pictures.is_loading(node) { break }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                }
+                assert codes == ["loaded", "http-status"]
+            }
+            let _ = server.join_ok()
+        }
+    }
+}
+
+struct Heard { again: u32 = 0, ended: bool = false, station: str = "", played: u64 = 0 }
+
+/// Plays the station to its end.
+fn listen(port: u16) -> Heard needs { opentui.audio.Mixer, opentui.fetch.Fetcher, std.sys.Clock } fails { opentui.audio.AudioError } {
+    let out = Heard {}
+    let a = opentui.audio.Audio.open(.{})?
+    a.start_mixer()?
+    let p = a.play_stream_url("http://127.0.0.1:$port/live", .{
+        startup_ms: 50, resume_ms: 50, reconnect: .Some(opentui.audio.Reconnect { max_retries: .Some(5), initial_delay_ms: 20 }),
+    })?
+    for _ in 0..10_000 {
+        for e in p.poll(a) {
+            match e {
+                .Reconnecting { .. } => out.again += 1,
+                .Metadata { metadata } => if metadata.field("StreamTitle") is .Some(t) { out.station = "${metadata.header("icy-name") ?? ""}: $t" },
+                .Ended | .Failed { .. } => out.ended = p.error().is_none(),
+                _ => {},
+            }
+        }
+        if p.state() is .Ended | .Errored { break }
+        let _ = a.mix(480, 2)?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if p.stats(a).stream is .Some(s) { out.played = s.frames_played }
+    a.close()
+    out
+}
+
+test "a radio station with titles comes back after the connection breaks" {
+    provide { Local, http.Client.Reactor(to_localhost()) } {
+        let sound = read_fixture("audio/fixtures/tone.mp3")?
+        let titled = sound[0..4000].to_vec()
+        let title: Vec<u8> = Vec.filled(33, 0)
+        title[0] = 2
+        let text = b"StreamTitle='Blood FM';"
+        for i in 0..text.len() { title[i + 1] = text[i] }
+        titled.push_bytes(title)
+        titled.push_bytes(sound[4000..sound.len()])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let replies = [
+                opentui.fetch_http.testing.reply("503 Busy\r\nRetry-After: 0", b""),
+                // Promises more than it sends, so the client sees the connection break.
+                opentui.fetch_http.testing.Reply { parts: [b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: Test\r\nicy-metaint: 4000\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    chunk(titled[0..3000]), chunk(titled[3000..titled.len()])], pause_ms: 30 },
+                opentui.fetch_http.testing.Reply { parts: [b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n", sound.clone()] },
+            ]
+            let server = fork { opentui.fetch_http.testing.serve(listener, replies) }
+            let heard = opentui.fetch_http.run() { try listen(port) }
+            let asked = server.join_ok()
+            assert asked[0].lower().contains("icy-metadata: 1")
+            let heard = heard?
+            assert heard.ended && heard.again == 2 && heard.station == "Test: Blood FM" && heard.played > 50_000
+        }
+    }
+}

@@ -7,6 +7,7 @@ struct App {
     /// What gets written past the app, such as `std.dbg`'s lines, goes to the console too.
     out: opentui.console.Outputs
     status: opentui.NodeId
+    clip: opentui.clipboard.Clipboard
 }
 
 const SAMPLE: str = "fn greet(name: str) -> str {\n\t\"Hello, $$name\"\n}\n"
@@ -22,18 +23,26 @@ fn build(mut ui: opentui.Ui, move out: opentui.console.Outputs) -> App needs { s
     let _ = ui.textarea(root, .{ initial_value: "A text field: shift and the arrows select here too.", layout: .{ height: .Cells(3.0) } })
     let status = ui.text(root, .{ content: "", selectable: false })
     ui.set_selection_colors("#3d59a1", "#ffffff")
-    App { log: opentui.console.Console.start(mut ui, .{ size_percent: 40 }), out, status }
+    App { log: opentui.console.Console.start(mut ui, .{ size_percent: 40 }), out, status, clip: opentui.clipboard.Clipboard.new() }
 }
 
-fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn App.copy_out(mut app: App, mut ui: opentui.Ui, text: str) needs { opentui.clipboard.Host, std.sys.Clock } {
     if text.len() == 0 { return }
-    let result = opentui.clipboard.copy(mut ui, text, .AllAvailable)
+    let _ = app.clip.write_text(mut ui, text, .AllAvailable) catch { _ => return }
     ui.set_text(app.status, "Copied ${text.len()} bytes")
     app.log.info("copied $text")
-    if result.host is .Failed { message } { app.log.error("this machine's clipboard: $message") }
+    app.hear(mut ui)
 }
 
-fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, opentui.CaptureSys } {
+/// Copies finish in the background, so look again soon while one runs.
+fn App.hear(mut app: App, mut ui: opentui.Ui) needs { opentui.clipboard.Host, std.sys.Clock } {
+    for e in app.clip.poll(mut ui) {
+        if e is .Written { result, .. } && result.host is .Failed { message } { app.log.error("this machine's clipboard: $message") }
+    }
+    if app.clip.is_busy() { ui.wake_after(10) }
+}
+
+fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { opentui.clipboard.Host, std.sys.Clock, std.sys.Fs, opentui.CaptureSys } {
     let action: opentui.Action = match app.log.handle(mut ui, ev) {
         .Handled => .Handled,
         .Copied { text } => {
@@ -55,6 +64,10 @@ fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Ac
                     .Handled
                 } else if key.name == "q" && ui.focused() is .None { .Quit } else { .Continue }
             },
+            .Tick(_) => {
+                app.hear(mut ui)
+                .Continue
+            },
             .Resize { width, height } => {
                 app.log.debug("the screen is $width by $height")
                 .Continue
@@ -69,17 +82,19 @@ fn App.handle(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Ac
 
 pub fn main() -> u8 {
     let ui = opentui.Ui.new(80, 24)
-    let status = provide { opentui.Live } {
-        let app = build(mut ui, move opentui.console.Outputs.open())
-        let done = opentui.run(mut ui, .{ output_fd: app.out.output_fd() }) { mut ui, ev => app.handle(mut ui, ev) }
-        app.out.close(mut app.log)
-        done
+    let status = provide { opentui.Live, opentui.clipboard.Library } {
+        provide { opentui.clipboard.Native(opentui.clipboard.HostOptions {}) } {
+            let app = build(mut ui, move opentui.console.Outputs.open())
+            let done = opentui.run(mut ui, .{ output_fd: app.out.output_fd() }) { mut ui, ev => app.handle(mut ui, ev) }
+            app.out.close(mut app.log)
+            done
+        }
     }
     if status == 0 { 0 } else { 1 }
 }
 
 test "a double click copies a word and the console says so" {
-    provide { opentui.Live } {
+    provide { opentui.Live, opentui.clipboard.NoHost } {
         let ui = opentui.Ui.new(70, 20)
         let app = build(mut ui, move opentui.console.Outputs {})
         ui.clock = .Some(1000)

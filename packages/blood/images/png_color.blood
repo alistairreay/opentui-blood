@@ -1,0 +1,73 @@
+/// What a PNG says about its colours, read as `scanPng` in `packages/native/src/image.zig` reads it.
+namespace opentui.images
+
+struct PngColor {
+    grey: bool = false
+    explicit: bool = false
+    /// Where the compressed profile lies in the file, or an empty range.
+    from: u64 = 0
+    to: u64 = 0
+}
+
+priv const SRGB_POINTS: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
+
+/// Fails for colours that are neither sRGB nor explained by a profile.
+fn png_color(d: [u8]) -> PngColor fails { PictureError } {
+    let out = PngColor {}
+    let (srgb, cicp, gamma, points) = (false, false, false, false)
+    let (gamma_fits, points_fit) = (true, true)
+    let profile: Option<(u64, u64)> = .None
+    let begun = false
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let size = u32_at(d, at, false).to_u64()
+        if at + 12 + size > d.len() { fail .MalformedData }
+        let kind = d[at + 4..at + 8]
+        let body = at + 8
+        if std.bytes.eq(kind, b"IHDR") && size == 13 { out.grey = d[body + 9] == 0 || d[body + 9] == 4 }
+        else if std.bytes.eq(kind, b"iCCP") {
+            if profile.is_some() || begun { fail .MalformedData }
+            profile = .Some((body, body + size))
+        } else if std.bytes.eq(kind, b"cICP") {
+            if size != 4 || begun { fail .MalformedData }
+            cicp = std.bytes.eq(d[body..body + 4], [1, 13, 0, 1])
+        } else if std.bytes.eq(kind, b"sRGB") {
+            if srgb || size != 1 || d[body] > 3 { fail .MalformedData }
+            srgb = true
+        } else if std.bytes.eq(kind, b"gAMA") {
+            if gamma || size != 4 { fail .MalformedData }
+            gamma = true
+            gamma_fits = u32_at(d, body, false) == 45455
+        } else if std.bytes.eq(kind, b"cHRM") {
+            if points || size != 32 { fail .MalformedData }
+            points = true
+            for i in 0..8u64 { if u32_at(d, body + i * 4, false) != SRGB_POINTS[i] { points_fit = false } }
+        } else if std.bytes.eq(kind, b"PLTE") || std.bytes.eq(kind, b"IDAT") { begun = true }
+        else if std.bytes.eq(kind, b"IEND") { break }
+        at += 12 + size
+    }
+    if cicp { out.explicit = true; return out }
+    if profile is .Some((from, to)) {
+        let name = from
+        while name < to && d[name] != 0 { name += 1 }
+        // A name, a zero, and compression method 0.
+        if name == from || name - from > 79 || name + 2 >= to || d[name + 1] != 0 { fail .MalformedData }
+        out.from = name + 2
+        out.to = to
+        out.explicit = true
+        return out
+    }
+    if srgb { out.explicit = true; return out }
+    if !gamma_fits || !points_fit { fail .UnsupportedColorSpace }
+    out.explicit = gamma || points
+    out
+}
+
+priv const MAX_PROFILE_BYTES: u64 = 8_000_000
+
+/// The profile a PNG carries, if any.
+fn PngColor.profile(c: PngColor, d: [u8]) -> Option<Profile> fails { PictureError } {
+    if c.to <= c.from { return .None }
+    let raw = std.compress.deflate.inflate_zlib(d[c.from..c.to], .{ max_out: MAX_PROFILE_BYTES }) catch { e => fail (if e == std.compress.deflate.Error.OutputTooLarge { PictureError.MemoryLimit } else { PictureError.MalformedData }) }
+    .Some(Profile.read(raw, c.grey)?)
+}

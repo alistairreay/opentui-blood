@@ -1,0 +1,114 @@
+/// Following the `Ui`'s selection: one drag may run from a text into the terminal and out of it again.
+namespace embedded_terminal
+
+/// The cell nearest to a point, where above is the first one and below the last.
+priv fn EmbeddedTerminal.nearest(t: EmbeddedTerminal, p: (i32, i32)) -> (u64, u64) {
+    let cols = t.term.cols()
+    let rows = t.term.rows()
+    if p.1 < 0 { return (0, 0) }
+    if p.1.to_u64() >= rows { return (cols - 1, rows - 1) }
+    (std.num.min(std.num.max(p.0, 0).to_u64(), cols - 1), p.1.to_u64())
+}
+
+/// 0 for blank cells, 1 for letters, digits and what belongs to names and paths, 2 for the rest.
+priv fn EmbeddedTerminal.class_at(t: EmbeddedTerminal, row: u64, col: u64) -> u8 {
+    let cell = t.term.cell(row, col)
+    if cell.width() is .WideTail { return 1 }
+    if cell.is_empty() { return 0 }
+    let c = cell.codepoint()
+    if c <= 32 { return 0 }
+    let word = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 128
+        || c == '_' || c == '-' || c == '.' || c == '/' || c == '~'
+    if word { 1 } else { 2 }
+}
+
+/// What a selection of this kind takes at a cell: itself, its word or its row.
+priv fn EmbeddedTerminal.grown(t: EmbeddedTerminal, row: u64, col: u64, behavior: opentui.SelectionBehavior) -> (u64, u64) {
+    match behavior {
+        .Cell => (col, col),
+        .Line => (0, t.term.cols() - 1),
+        .Word => {
+            let kind = t.class_at(row, col)
+            let from = col
+            let to = col
+            while from > 0 && t.class_at(row, from - 1) == kind { from -= 1 }
+            while to + 1 < t.term.cols() && t.class_at(row, to + 1) == kind { to += 1 }
+            (from, to)
+        },
+    }
+}
+
+/// Takes over what the `Ui` selects since the last call. Costs one comparison while nothing changes.
+fn EmbeddedTerminal.follow_selection(mut t: EmbeddedTerminal, mut view: opentui.Ui) {
+    if t.selectable != t.selectable_now {
+        t.selectable_now = t.selectable
+        view.set_selectable(t.node, t.selectable)
+    }
+    let reach: Option<opentui.CanvasSelection> = if t.selectable { view.canvas_selection(t.node) } else { .None }
+    if reach == t.reach { return }
+    let before = t.reach
+    t.reach = reach
+    let .Some(s) = reach else {
+        t.anchor = .None
+        t.clear_selection()
+        return
+    }
+    if before is .Some(b) && b.serial != s.serial { t.clear_selection() }
+    if t.anchor is .Some(a) && a.serial != s.serial { t.anchor = .None }
+    let (x, y) = t.nearest(s.anchor)
+    if s.starts_here && t.anchor is .None {
+        let (from, to) = t.grown(y, x, s.behavior)
+        t.anchor = .Some(Anchor { row: t.abs_row(y), from, to, serial: s.serial })
+    }
+    let outside: i32 = if s.focus.1 < 0 { -1 } else if s.focus.1 >= t.term.rows().to_i64().to_i32() { 1 } else { 0 }
+    let direction: i32 = if s.starts_here && s.dragging { outside } else { 0 }
+    if direction != t.auto_scroll {
+        t.auto_scroll = direction
+        t.auto_scroll_from = 0
+    }
+    // A press alone selects nothing; coming back to its cell after a drag does.
+    if !t.selected && s.behavior == .Cell && s.anchor == s.focus { return }
+    if !s.starts_here {
+        let (from, to) = t.grown(y, x, s.behavior)
+        t.anchor = .Some(Anchor { row: t.abs_row(y), from, to, serial: s.serial })
+        t.selected = false
+    }
+    let (col, row) = t.nearest(s.focus)
+    t.select_to(row, col, s.behavior)
+    view.set_canvas_text(t.node, t.selected_text())
+}
+
+/// Extends the selection to a visible cell. The emulator moves a selection as history is evicted, so once there is one
+/// its row is the one to keep.
+priv fn EmbeddedTerminal.select_to(mut t: EmbeddedTerminal, y: u64, x: u64, behavior: opentui.SelectionBehavior) {
+    let .Some(a) = t.anchor else { return }
+    let first = a.row
+    if t.selected && t.term.selection() is .Some(sel) { first = sel.anchor.abs_row }
+    let row = t.abs_row(y)
+    let (from, to) = t.grown(y, x, behavior)
+    let back = row < first || (row == first && from < a.from)
+    t.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(first, if back { a.to } else { a.from }), focus: vt.AbsPoint.new(row, if back { from } else { to }), kind: .Char,
+    })
+    t.selected = true
+    t.force_redraw = true
+}
+
+/// While a drag is held past an edge, scrolls the history that way and selects what comes in.
+fn EmbeddedTerminal.scroll_under_drag(mut t: EmbeddedTerminal, mut view: opentui.Ui, now_ms: u64) {
+    if t.auto_scroll == 0 { return }
+    if t.auto_scroll_from == 0 || now_ms < t.auto_scroll_from {
+        t.auto_scroll_from = now_ms
+        return
+    }
+    let rows = (now_ms - t.auto_scroll_from) * AUTO_SCROLL_SPEED / 1000
+    if rows == 0 { return }
+    t.auto_scroll_from += rows * 1000 / AUTO_SCROLL_SPEED
+    let before = t.term.viewport_offset()
+    t.scroll_by(rows.to_i64() * t.auto_scroll.to_i64())
+    if t.term.viewport_offset() == before { return }
+    let .Some(s) = t.reach else { return }
+    let (col, row) = t.nearest(s.focus)
+    t.select_to(row, col, s.behavior)
+    view.set_canvas_text(t.node, t.selected_text())
+}

@@ -1,5 +1,6 @@
-/// The host's clipboard goes through the programs that own it there: `pbcopy` and `pbpaste` on
-/// macOS, `wl-copy` and `wl-paste` under Wayland, `xclip` or `xsel` under X11.
+/// Here the host's clipboard goes through the programs that own it there, and calls wait for them: `pbcopy` and
+/// `pbpaste` on macOS, `wl-copy` and `wl-paste` under Wayland, `xclip` or `xsel` under X11. What they copy outlives this
+/// process. `Clipboard` and `Host` need no programs and wait for nothing.
 namespace opentui.clipboard
 
 /// The standard clipboard, or the one X11 and Wayland fill by selecting and paste with the middle
@@ -27,13 +28,18 @@ pub enum HostStatus {
     Done
     /// No clipboard here, or no program for it is installed.
     Unsupported
+    /// Only from `Clipboard`.
+    Cancelled
     TimedOut
     Failed { message: str }
 }
 
 @derive(Copy, Eq, Show)
 pub enum TerminalStatus {
+    /// Not asked for, or the terminal is known to have no OSC 52.
     NotAttempted
+    /// The text could not be sent.
+    LocalFailure
     /// Sent. Terminals do not say whether they took it.
     Attempted
 }

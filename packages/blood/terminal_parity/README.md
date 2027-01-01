@@ -10,6 +10,9 @@ cp terminal_parity/cases.ts /tmp/parity/                                      # 
 diff /tmp/original.txt /tmp/blood.txt
 ```
 
+`keys.cases` has the keypad, F13 to F27, locks and modifiers in five keyboard modes. Of its 350 lines 6 differ, all in
+Kitty's fullest mode: default event types left out, and the optional second character of keypad keys with modifiers.
+
 Known differences, all from the emulators: a lone regional indicator is one column here and two in Ghostty; Kitty's
 report of a plain arrow key omits a default event type; a CRLF paste sends one return; the version in the DA2 answer.
 The script's cell dump also groups emoji that share a cluster, which shows as moved cells on two lines.

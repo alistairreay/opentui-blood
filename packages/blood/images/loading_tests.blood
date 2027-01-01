@@ -1,0 +1,178 @@
+namespace opentui.images
+
+priv fn head(status: u16, headers: Vec<opentui.fetch.Header> = []) -> opentui.fetch.Step {
+    .Head { head: opentui.fetch.Head { status, headers: headers.clone() } }
+}
+
+priv fn png() -> Vec<u8> fails { PictureError } { quarters(8, 4)?.encode_png()? }
+
+priv fn one_node() -> (opentui.Ui, Images, opentui.NodeId) {
+    let view = opentui.Ui.new(8, 4)
+    let pictures = Images.new()
+    let node = pictures.image(mut view, view.root(), .{ layout: .{ width: opentui.cells(8), height: opentui.cells(4) }, fit: .Fill })
+    (view, pictures, node)
+}
+
+priv fn script() -> Vec<opentui.fetch.Script> fails { PictureError } {
+    let file = png()?
+    let (first, second) = (file[0..20].to_vec(), file[20..file.len()].to_vec())
+    [
+        opentui.fetch.Script { steps: [head(200), .Pending, .Data { bytes: first }, .Data { bytes: second }, .End] },
+        opentui.fetch.Script { steps: [head(404), .Data { bytes: [1] }, .End] },
+        opentui.fetch.Script { steps: [.Failed("no route")] },
+        opentui.fetch.Script { steps: [head(200, [opentui.fetch.Header { name: "Content-Length", value: "99999999" }])] },
+        opentui.fetch.Script { steps: [head(200), .Data { bytes: [1, 2, 3] }, .End] },
+        opentui.fetch.Script { steps: [head(200)] },
+    ]
+}
+
+test "a URL loads in steps, and every way to fail has its code" {
+    provide { std.sys.MemFs, opentui.fetch.Scripted(script()?) } {
+        let (view, pictures, node) = one_node()
+        pictures.set_source(node, Source.of("https://x/a.png"), [opentui.fetch.Header { name: "Accept", value: "image/*" }])
+        assert pictures.poll_loads() == [] && pictures.is_loading(node)
+        assert pictures.poll_loads() == [LoadEvent.Loaded { node, width: 8, height: 4 }]
+        assert !pictures.is_loading(node) && pictures.size_of(node) == (8, 4)
+        for want in ["http-status", "network", "memory-limit", "unsupported-format"] {
+            pictures.set_source(node, Source.of("https://x/b.png"))
+            let events = pictures.poll_loads()
+            assert events.len() == 1 && events[0] is .Failed { .. }
+            let code = if pictures.load_error(node) is .Some(e) { e.code() } else { "" }
+            assert code == want
+            // The picture from before stays.
+            assert pictures.size_of(node) == (8, 4)
+        }
+        // A newer source gives the older one up, and removing the node gives that up too.
+        pictures.set_source(node, Source.of("https://x/slow.png"))
+        assert pictures.poll_loads() == []
+        pictures.set_source(node, Source.of("ftp://x/c.png"))
+        let code = ""
+        if pictures.poll_loads()[0] is .Failed { error, .. } { code = error.code() }
+        assert code == "unsupported-url-scheme"
+        // The 404, the large one and the slow one.
+        assert opentui.fetch.ScriptedControl.cancelled() == 3
+        view.remove(node)
+        pictures.sync(mut view)
+    }
+}
+
+test "paths, file and data URLs, bytes and an answer under way" {
+    provide { std.sys.MemFs, opentui.fetch.Scripted([opentui.fetch.Script { steps: [head(200), .Data { bytes: png()? }, .End] }]) } {
+        let file = png()?
+        std.sys.Fs.write("/a b.png", file)?
+        let data = "data:image/png;base64,${std.enc.base64_str(file, .Standard)}"
+        for source in [Source.of("/a b.png"), Source.of("file:///a%20b.png"), Source.of(data), Source.Bytes(file)] {
+            let d = Download.start(source.clone())
+            assert d.poll() is .Some(.Ok(p)) && p.width == 8
+            assert d.poll().is_none()
+        }
+        let ticket = opentui.fetch.Fetcher.start(.{ url: "https://x/" })
+        let .Head { head: h } = opentui.fetch.Fetcher.poll(ticket) else { return }
+        let d = Download.start(.Response { name: "x", head: h, ticket })
+        assert d.poll() is .Some(.Ok(p)) && p.height == 4
+        let missing = Download.start(Source.of("/none.png"))
+        assert missing.poll() is .Some(.Err(e)) && e.code() == "file-read"
+    }
+}
+
+test "a crop that the loaded picture does not reach is told, and all of it shows" {
+    provide { std.sys.MemFs, opentui.fetch.Offline } {
+        let (_, pictures, node) = one_node()
+        assert pictures.set_crop(node, .Some(Region { left: 6, top: 0, width: 4, height: 1 }))
+        pictures.set_source(node, .Bytes(png()?))
+        assert pictures.poll_loads() == [LoadEvent.Loaded { node, width: 8, height: 4 }, LoadEvent.Failed { node, error: .Crop }]
+    }
+}
+
+test "pixels come and go as BGRA with gaps" {
+    let from: Vec<u8> = [1, 2, 3, 9, 4, 5, 6, 255, 0, 0, 7, 8, 9, 255, 10, 11, 12, 255]
+    let p = Picture.from_pixels(from, 2, 2, .{ stride: 10, format: .Bgra })?
+    assert p.pixels == [3, 2, 1, 9, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255] && p.has_alpha
+    assert !Picture.from_pixels(from, 2, 2, .{ stride: 10, format: .Bgra, solid: true })?.has_alpha
+    let back: Vec<u8> = Vec.filled(18, 0)
+    p.copy_to(mut back, 10, .Bgra)?
+    assert back == from
+    assert p.raw(.Bgra)[0..4] == [1, 2, 3, 9]
+    let small: Vec<u8> = Vec.filled(17, 0)
+    assert (try p.copy_to(mut small, 10)) == Result.Err(PictureError.OutputTooSmall)
+    assert (try Picture.from_pixels(from, 2, 2, .{ stride: 7 })).is_err()
+    assert (try Picture.from_pixels(from, 2, 2, .{ stride: 11 })).is_err()
+}
+
+test "a pool lends its pictures and takes them back" {
+    let pool = PicturePool.new(2, 1, 2)?
+    let a = pool.publish([1, 2, 3, 255, 4, 5, 6, 255])? ?? quarters(2, 2)?
+    let b = pool.publish([6, 5, 4, 0, 3, 2, 1, 0], .{ format: .Bgra, solid: true })? ?? quarters(2, 2)?
+    assert b.pixels == [4, 5, 6, 255, 1, 2, 3, 255] && !b.has_alpha
+    assert pool.publish([0, 0, 0, 0, 0, 0, 0, 0])?.is_none()
+    assert pool.give_back(a) && pool.publish([7, 7, 7, 7, 7, 7, 7, 7])?.is_some()
+    assert !pool.give_back(quarters(2, 2)?)
+    assert (try PicturePool.new(2, 1, 9)).is_err()
+    let (_, pictures, node) = one_node()
+    assert pictures.exchange(node, b).is_none()
+    assert pictures.exchange(node, quarters(4, 4)?) is .Some(old) && old.width == 2
+}
+
+test "what a file holds is told before decoding it" {
+    let p = quarters(6, 2)?
+    let info = picture_info(p.encode_png()?)?
+    assert info.width == 6 && info.height == 2 && info.format == PictureFormat.Png && !info.has_alpha && info.orientation == 1
+    p.pixels[3] = 0
+    assert picture_info(p.encode_png()?)?.has_alpha
+    assert (try picture_info([])) == Result.Err(PictureError.InvalidArgument)
+}
+
+test "composite refuses an opacity that is none" {
+    let p = quarters(2, 2)?
+    assert (try p.composite(p, 0, 0, .SourceOver, 1.5)).is_err()
+    assert (try p.composite(p, 0, 0, .SourceOver, std.f64.sqrt(-1.0))).is_err()
+}
+
+test "kernels: the b-spline blurs, Mitchell less, and a flat picture stays flat" {
+    let edge = Picture.from_rgba([0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255], 4, 1)?
+    let soft = edge.resize(8, 1, .CubicBSpline)?
+    let sharp = edge.resize(8, 1, .Mitchell)?
+    // What the original answers, `bun media_parity/pictures.ts` ran on the same pixels.
+    assert soft.pixels[12] > sharp.pixels[12] && soft.pixels[4] > 0
+    let flat = Picture.from_rgba(Vec.filled(400, 200), 10, 10)?
+    for kernel in [ResizeKernel.Default, .Area, .Triangle, .CubicBSpline, .CatmullRom, .Mitchell, .Nearest] {
+        let out = flat.resize(7, 13, kernel)?
+        for v in out.pixels { assert v == 200 }
+    }
+}
+
+test "Ui.set_opacity fades Kitty and Sixel pictures, from any node above" {
+    for protocol in [terminal.ImageProtocol.Kitty, terminal.ImageProtocol.Sixel] {
+        let view = terminal_ui(protocol)
+        let pictures = Images.new()
+        let holder = view.box(view.root(), .{ layout: .{ width: opentui.cells(2), height: opentui.cells(1) } })
+        let node = pictures.image(mut view, holder, .{ layout: .{ width: opentui.cells(2), height: opentui.cells(1) }, fit: .Fill })
+        pictures.set_picture(node, Picture.from_rgba(Vec.filled(4, 255), 1, 1)?)
+        pictures.sync(mut view)
+        let solid = view.take_raw()
+        view.set_opacity(holder, 0.5)
+        pictures.sync(mut view)
+        let faded = view.take_raw()
+        if protocol == terminal.ImageProtocol.Kitty {
+            assert solid.contains("a=t,f=24,") && faded.contains("a=t,f=32,")
+            // 255 and alpha 128.
+            assert faded.contains("////gA==")
+        } else {
+            assert solid.contains(";2;100;100;100") && faded.contains(";2;50;50;50")
+        }
+        view.set_opacity(node, 0.0)
+        pictures.sync(mut view)
+        let gone = view.take_raw()
+        assert !gone.contains("a=t,") && !gone.contains("\u{1b}P")
+        assert view.combined_opacity(node) == 0
+    }
+}
+
+test "blocks fade once" {
+    let (view, pictures, node) = one_node()
+    pictures.set_picture(node, Picture.from_rgba([255, 255, 255, 255], 1, 1)?)
+    view.set_opacity(node, 0.5)
+    pictures.sync(mut view)
+    let c = view.buffer.get(0, 0)
+    assert c.bg.r == 128 || c.fg.r == 128 || c.fg.a == 128 || c.bg.a == 128
+}

@@ -15,6 +15,18 @@ bun audio.ts a.wav b.mp3 c.flac > original.f32 && cmp original.f32 /tmp/blood.f3
 31 December 2026: PNG, WebP and GIF pictures match in every cell. JPEG pictures differ by a few levels in some cells,
 because the two sides use different JPEG decoders.
 
+`pictures` compares everything else pictures do, on files that `profiles.py` makes:
+
+```bash
+python3 media_parity/profiles.py /tmp/profiles               # PNG files with colour profiles; needs Pillow and Little CMS
+blood run media_parity.pictures.main -- /tmp/profiles /tmp/mine
+(cd /tmp/media && bun pictures.ts /tmp/profiles /tmp/theirs)
+```
+
+31 December 2026: what `picture_info` says and the error codes are the same for all 16 files. All resize kernels are within 1
+level of 255, `.Nearest` exact. Matrix and grey profiles are within 1 level. Lookup-table profiles are mostly within 2; a few
+colours outside sRGB differ by up to 20, where Little CMS first reduces the profile to a coarser table of its own.
+
 `terminal.py` stands in for a terminal: it runs an app, answers its start-up questions as Kitty, a Sixel terminal or
 neither, and rebuilds the picture from the bytes the app writes.
 

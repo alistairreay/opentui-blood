@@ -1,0 +1,248 @@
+namespace opentui.audio
+
+priv fn field(name: str, value: str) -> opentui.fetch.Header { opentui.fetch.Header { name: name.clone(), value: value.clone() } }
+
+priv fn head(status: u16, headers: Vec<opentui.fetch.Header>) -> opentui.fetch.Step {
+    .Head { head: opentui.fetch.Head { status, headers: headers.clone() } }
+}
+
+priv fn plays(steps: Vec<opentui.fetch.Step>) -> opentui.fetch.Script { opentui.fetch.Script { steps: steps.clone() } }
+
+priv fn tone() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("audio/fixtures/tone.mp3")? }
+
+/// A title block: its length in sixteens, then the text and zeros.
+priv fn block(bytes: [u8]) -> Vec<u8> {
+    let n = (bytes.len() + 15) / 16
+    let out: Vec<u8> = [n.to_u8()]
+    out.push_bytes(bytes)
+    while out.len() < n * 16 + 1 { out.push(0) }
+    out
+}
+
+priv fn open() -> Audio needs { Mixer } fails { AudioError } {
+    let a = Audio.open(.{})?
+    a.start_mixer()?
+    a
+}
+
+/// Polls and mixes until an event that ends the player, for at most about ten seconds, and names all events.
+priv fn play_out(mut p: StreamPlayer, a: Audio) -> Vec<str> needs { Mixer, opentui.fetch.Fetcher, std.sys.Clock } fails { AudioError } {
+    let seen: Vec<str> = []
+    for _ in 0..5000 {
+        for e in p.poll(a) {
+            match e {
+                .Connect { attempt } => seen.push("connect $attempt"),
+                .Ready => seen.push("ready"),
+                .Metadata { metadata } => seen.push("title ${metadata.field("StreamTitle") ?? "-"}"),
+                .Reconnecting { attempt, delay_ms, error, .. } => seen.push("again $attempt $delay_ms ${error.message}"),
+                .Ended => { seen.push("ended"); return seen },
+                .Failed { error } => { seen.push("failed ${error.message}"); return seen },
+            }
+        }
+        let _ = a.mix(480, 2)?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    seen
+}
+
+priv fn quick(max: u32) -> Reconnect { Reconnect { max_retries: .Some(max), initial_delay_ms: 10, max_delay_ms: 15 } }
+
+test "ICY titles are cut out wherever the chunks break" {
+    let input: Vec<u8> = []
+    for part in [b"aaaa".to_vec(), block(b"StreamTitle='One';X='2';"), b"bbbb".to_vec(), [0u8], b"cccc".to_vec(), block(b"StreamTitle='One';X='2';"), b"dddd".to_vec(), block(b"StreamTitle='Two\x92s';")] {
+        input.push_bytes(part)
+    }
+    for size in 1..40u64 {
+        let d = IcyDemuxer.new(4, [Field { name: "icy-name", value: "Radio" }])
+        let out: Vec<DemuxOutput> = []
+        let at: u64 = 0
+        while at < input.len() {
+            let n = std.num.min(size, input.len() - at)
+            d.push(input[at..at + n], mut out)
+            at += n
+        }
+        let sound: Vec<u8> = []
+        let titles: Vec<str> = []
+        for o in out {
+            match o {
+                .Audio(b) => sound.push_bytes(b),
+                .Metadata(m) => titles.push("${m.header("icy-name") ?? ""}: ${m.field("StreamTitle") ?? ""}"),
+            }
+        }
+        assert std.text.from_utf8_lossy(sound) == "aaaabbbbccccdddd"
+        // The same title twice is told once.
+        assert titles == ["Radio: One", "Radio: Two\u{2019}s"]
+        assert d.may_end()
+        d.push(b"eeee\x02St", mut out)
+        assert !d.may_end()
+    }
+}
+
+test "what is no title block is left alone" {
+    assert parse_icy(b"\0\0", .Latin1).is_none()
+    assert parse_icy(b"StreamTitle=One;", .Latin1).is_none()
+    assert parse_icy(b"A='1';A='2';B='it's';junk", .Latin1) == .Some([Field { name: "A", value: "2" }, Field { name: "B", value: "it's" }])
+    assert parse_icy(b"T='\xc3\xa9';", .Utf8) == .Some([Field { name: "T", value: "\u{e9}" }])
+    assert parse_icy(b"T='\xc3\xa9';", .Latin1) == .Some([Field { name: "T", value: "\u{c3}\u{a9}" }])
+}
+
+test "Retry-After in seconds and as a date" {
+    assert retry_after_ms("1.5", "") == .Some(1500)
+    assert retry_after_ms(" 3 ", "") == .Some(3000)
+    assert retry_after_ms("-3", "").is_none() && retry_after_ms("soon", "").is_none()
+    assert retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:30 GMT") == .Some(7000)
+    assert retry_after_ms("Thu, 01 Mar 2028 00:00:00 GMT", "Tue, 29 Feb 2028 23:59:59 GMT") == .Some(1000)
+    assert retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", "").is_none()
+}
+
+test "a URL plays with its titles, and a lost connection comes back" {
+    provide { std.sys.Host, Mixer } {
+        let sound = tone()?
+        let icy: Vec<opentui.fetch.Header> = [field("Content-Type", "audio/mpeg"), field("icy-metaint", "4000"), field("icy-name", "Radio")]
+        let first = sound[0..4000].to_vec()
+        first.push_bytes(block(b"StreamTitle='One';"))
+        let rest = sound[4000..sound.len()].to_vec()
+        // Time for the decoder to find its first frame.
+        let steps: Vec<opentui.fetch.Step> = [head(200, icy), .Data { bytes: first.clone() }]
+        for _ in 0..200 { steps.push(.Pending) }
+        steps.push(.Failed("connection reset"))
+        let broken = plays(steps)
+        provide { opentui.fetch.Scripted([
+            plays([head(503, [field("Retry-After", "0.005")])]),
+            broken,
+            plays([.Failed("no route")]),
+            plays([head(200, [field("content-type", "audio/mpeg; x=y")]), .Data { bytes: sound.clone() }, .End]),
+        ]) } {
+            let a = open()?
+            let p = a.play_stream_url("http://radio/", .{ startup_ms: 50, resume_ms: 50, reconnect: .Some(quick(3)) })?
+            assert p.state() == .Initializing
+            let seen = play_out(mut p, a)?
+            assert seen.len() == 7 && seen[0] == "again 1 5 Audio stream request failed with HTTP 503" && seen[1] == "title -"
+            assert seen.contains("title One") && seen.contains("ready")
+            assert seen[4] == "again 1 10 connection reset" && seen[5] == "again 2 15 no route" && seen[6] == "ended"
+            let stats = p.stats(a)
+            assert stats.state == .Ended && stats.reconnect_attempts == 3
+            // The whole second, and what was decoded before the connection broke.
+            let .Some(s) = stats.stream else { return }
+            assert s.frames_played == s.frames_decoded
+            assert s.frames_played > 50_000
+            let asked = opentui.fetch.ScriptedControl.requests()
+            assert opentui.fetch.header_of(asked[0].headers, "icy-metadata") == .Some("1")
+            p.close(a)
+            assert rest.len() > 0 && a.stats()?.voices_active == 0
+            a.close()
+        }
+    }
+}
+
+priv fn only_flaky(e: StreamError, c: RetryContext) -> RetryDecision {
+    if c.phase == RetryPhase.Connect && e.status is .Some(s) && s == 404 && c.attempt == 1 { return .RetryAfter { delay_ms: 3 } }
+    .GiveUp
+}
+
+priv fn take_html(c: ContentTypeContext) -> bool { c.content_type is .Some(t) && t == "text/html" && c.status == 200 && c.url == "http://x/" }
+
+test "content types, limits and a retry function decide what goes on" {
+    provide { std.sys.Host, Mixer } {
+        let sound = tone()?
+        let page = plays([head(200, [field("content-type", "text/html")]), .Data { bytes: sound.clone() }, .End])
+        provide { opentui.fetch.Scripted([
+            page.clone(), page.clone(), page.clone(), plays([head(404, [])]), plays([.Failed("a")]), plays([.Failed("b")]), plays([head(404, [])]), plays([head(404, [])]),
+            plays([head(200, [field("icy-metaint", "x")])]), plays([head(200, []), .Data { bytes: Vec.filled(9000, 7) }, .End]),
+        ]) } {
+            let a = open()?
+            let run = a.play_stream_url("http://x/", .{ reconnect: .Some(quick(9)) })?
+            assert play_out(mut run, a)? == ["failed Unsupported audio stream Content-Type: text/html"]
+            assert run.state() == .Errored && run.error() is .Some(e) && e.status == .Some(200)
+            for policy in [ContentTypePolicy.Ignore, ContentTypePolicy.Check { accept: take_html }] {
+                let p = a.play_stream_url("http://x/", .{ startup_ms: 50 }, .{ content_type: policy })?
+                assert play_out(mut p, a)? == ["ready", "ended"]
+            }
+            let gone = a.play_stream_url("http://x/", .{ reconnect: .Some(quick(9)) })?
+            assert play_out(mut gone, a)? == ["failed Audio stream request failed with HTTP 404"]
+            let twice = a.play_stream_url("http://x/", .{ reconnect: .Some(quick(1)) })?
+            assert play_out(mut twice, a)? == ["again 1 10 a", "failed b"]
+            let asked = a.play_stream_url("http://x/", .{ reconnect: .Some(Reconnect { retry: .Some(only_flaky) }) })?
+            assert play_out(mut asked, a)? == ["again 1 3 Audio stream request failed with HTTP 404", "failed Audio stream request failed with HTTP 404"]
+            let odd = a.play_stream_url("http://x/")?
+            assert play_out(mut odd, a)? == ["failed Invalid icy-metaint response header: x"]
+            // A decoder that finds no MP3 is not retried.
+            let junk = a.play_stream_url("http://x/", .{ reconnect: .Some(quick(9)) })?
+            assert play_out(mut junk, a)? == ["failed the input is not the stream's format"]
+            assert (try a.play_stream_url("file:///x")).is_err()
+            assert (try a.play_stream(.{ format: .Pcm { sample_rate: 48000, channels: 1 }, reconnect: .Some(quick(1)) })).is_err()
+            a.close()
+        }
+    }
+}
+
+/// A made-up format: each packet is a length, a kind and its bytes; kind 1 is a title.
+priv fn packets(mut s: DemuxState, chunk: [u8], mut out: Vec<DemuxOutput>) -> Option<str> {
+    s.bytes.push_bytes(chunk)
+    while s.bytes.len() >= 2 {
+        let n = s.bytes[0].to_u64()
+        if s.bytes[1] > 1 { return .Some("bad packet") }
+        if s.bytes.len() < n + 2 { break }
+        let body = s.bytes[2..n + 2].to_vec()
+        if s.bytes[1] == 1 {
+            s.numbers[0] += 1
+            out.push(.Metadata(StreamMetadata { fields: [Field { name: "StreamTitle", value: "${std.text.from_utf8_lossy(body)} ${s.numbers[0]} ${s.token}" }] }))
+        } else { out.push(.Audio(body)) }
+        s.bytes = s.bytes[n + 2..s.bytes.len()].to_vec()
+    }
+    .None
+}
+
+test "a source and a demuxer of one's own, live again after its end" {
+    provide { std.sys.Host, Mixer, opentui.fetch.Offline } {
+        let a = open()?
+        let p = a.play_stream(.{
+            startup_ms: 20, demuxer: .Custom { demuxer: CustomDemuxer { push: packets, token: 7 } },
+            reconnect: .Some(Reconnect { max_retries: .Some(1), initial_delay_ms: 5, retry_on_end: true }),
+        })?
+        let input: Vec<u8> = [2, 1, 'h', 'i']
+        let sound = tone()?
+        let at: u64 = 0
+        while at < sound.len() {
+            let n = std.num.min(200, sound.len() - at)
+            input.push(n.to_u8())
+            input.push(0)
+            input.push_bytes(sound[at..at + n])
+            at += n
+        }
+        let seen: Vec<str> = []
+        for _ in 0..8000 {
+            for e in p.poll(a) {
+                match e {
+                    .Connect { attempt } => {
+                        seen.push("connect $attempt")
+                        p.connected(a)
+                        assert p.data(a, input[0..999]) && p.data(a, input[999..input.len()])
+                        p.finish(a)
+                        assert !p.data(a, [1])
+                    },
+                    .Metadata { metadata } => seen.push(metadata.field("StreamTitle") ?? ""),
+                    .Reconnecting { error, .. } => seen.push(error.message.clone()),
+                    .Ended => seen.push("ended"),
+                    .Failed { error } => seen.push(error.message.clone()),
+                    .Ready => seen.push("ready"),
+                }
+            }
+            if seen.len() > 7 { break }
+            let _ = a.mix(480, 2)?
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert seen[0..8] == ["connect 0", "hi 1 7", "ready", "Audio stream source ended", "connect 1", "hi 1 7", "Audio stream source ended", "connect 1"]
+        assert p.stats(a).reconnect_attempts == 2
+        p.close(a)
+        let bad = a.play_stream(.{ demuxer: .Custom { demuxer: CustomDemuxer { push: packets } } })?
+        let _ = bad.poll(a)
+        bad.connected(a)
+        let _ = bad.data(a, [3, 9])
+        assert bad.error() is .Some(e) && e.action == StreamAction.Demuxer && e.message == "bad packet"
+        let closed = a.play_stream()?
+        closed.close(a)
+        assert closed.state() == .Disposed
+        a.close()
+    }
+}

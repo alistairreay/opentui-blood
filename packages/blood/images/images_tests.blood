@@ -63,7 +63,7 @@ test "extract, extend and resize" {
 test "composite blends in linear light and clips" {
     let base = Picture.from_rgba([0, 0, 0, 255, 0, 0, 0, 255], 2, 1)?
     let over = Picture.from_rgba([255, 255, 255, 255, 255, 255, 255, 255], 2, 1)?
-    let out = base.composite(over, 1, 0, .SourceOver, 0.5)
+    let out = base.composite(over, 1, 0, .SourceOver, 0.5)?
     assert color_at(out, 0, 0) == [0u8, 0, 0]
     // Half of white is 188 in sRGB, not 128.
     assert color_at(out, 1, 0) == [188u8, 188, 188]

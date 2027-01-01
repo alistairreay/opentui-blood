@@ -1,0 +1,76 @@
+namespace opentui.images
+
+/// What `NativeImage.decode` of @opentui/core 0.9.19 makes of the same files.
+const EXPECTED: [(str, [u8; 12]); 4] = [
+    ("matrix", [218, 0, 6, 0, 224, 67, 128, 128, 128, 34, 61, 250]),
+    ("table", [233, 25, 25, 0, 221, 77, 129, 129, 129, 24, 58, 245]),
+    ("mab", [236, 26, 21, 0, 224, 78, 131, 131, 131, 28, 58, 248]),
+    ("grey", [100, 100, 100, 159, 159, 159, 146, 146, 146, 93, 93, 93]),
+]
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("images/fixtures/icc_$name.png")? }
+
+test "colour profiles by matrix, by table and for grey come out as in the original" {
+    provide { std.sys.Host } {
+        for (name, want) in EXPECTED {
+            let bytes = fixture(name)?
+            assert picture_info(bytes)?.explicit_srgb
+            let p = Picture.decode(bytes)?
+            for i in 0..12u64 {
+                let off = p.pixels[i / 3 * 4 + i % 3].to_i64() - want[i].to_i64()
+                // Little CMS goes through a grid of its own for tables.
+                assert off >= -2 && off <= 2
+            }
+        }
+    }
+}
+
+test "a damaged profile and one for another kind of pixel are refused" {
+    provide { std.sys.Host } {
+        let good = fixture("matrix")?
+        let c = png_color(good)?
+        let raw = std.compress.deflate.inflate_zlib(good[c.from..c.to], .{})?
+        assert (try Profile.read(raw, false)).is_ok()
+        assert (try Profile.read(raw, true)).err() is .Some(.UnsupportedColorSpace)
+        assert (try Profile.read(raw[0..raw.len() - 4], false)).err() is .Some(.MalformedData)
+        // Cutting, and changing any byte, may fail but must not trap.
+        let table = fixture("mab")?
+        let t = png_color(table)?
+        let other = std.compress.deflate.inflate_zlib(table[t.from..t.to], .{})?
+        for i in 0..raw.len() + 600 {
+            let bad = if i < raw.len() { raw.clone() } else { other.clone() }
+            let at = if i < raw.len() { i } else { i - raw.len() }
+            bad[at] = 255 - bad[at]
+            if (try Profile.read(bad, false)) is .Ok(p) {
+                let pixels: Vec<u8> = [0, 100, 255, 255]
+                p.apply(mut pixels)
+            }
+        }
+    }
+}
+
+priv fn push_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    for shift in [24u32, 16, 8, 0] { out.push(((data.len().to_u32() >> shift) & 255).to_u8()) }
+    let body = std.bytes.of_str(kind)
+    body.push_bytes(data)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(body)
+    for shift in [24u32, 16, 8, 0] { out.push(((crc >> shift) & 255).to_u8()) }
+}
+
+/// `plain` with a chunk after its signature and IHDR.
+priv fn with(plain: [u8], kind: str, data: [u8]) -> Vec<u8> {
+    let out = plain[0..33].to_vec()
+    push_chunk(mut out, kind, data)
+    out.push_bytes(plain[33..plain.len()])
+    out
+}
+
+test "gamma and primaries other than sRGB's need a profile" {
+    let plain = quarters(2, 2)?.encode_png()?
+    assert !picture_info(plain)?.explicit_srgb
+    assert picture_info(with(plain, "gAMA", [0, 0, 0xb1, 0x8f]))?.explicit_srgb
+    assert (try picture_info(with(plain, "gAMA", [0, 0, 0xb1, 0x00]))).err() is .Some(.UnsupportedColorSpace)
+    assert picture_info(with(plain, "sRGB", [0]))?.explicit_srgb
+    assert (try picture_info(with(plain, "sRGB", [9]))).err() is .Some(.MalformedData)
+}

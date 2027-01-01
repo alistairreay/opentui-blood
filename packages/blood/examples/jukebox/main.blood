@@ -91,7 +91,7 @@ pub fn main() -> u8 {
         } catch {
             opentui.audio.AudioError.Device => { failed = "no sound device: is PulseAudio, PipeWire or ALSA running?" },
             opentui.audio.AudioError.Decode => { failed = "not a WAV, MP3 or FLAC file" },
-            opentui.audio.AudioError.Invalid | opentui.audio.AudioError.NotFound | opentui.audio.AudioError.NoSpace => { failed = "could not play" },
+            opentui.audio.AudioError.Invalid | opentui.audio.AudioError.NotFound | opentui.audio.AudioError.NoSpace | opentui.audio.AudioError.Busy => { failed = "could not play" },
             std.sys.IoError { path, .. } => { failed = "cannot read $path" },
         }
         if failed.len() == 0 { return 0 }

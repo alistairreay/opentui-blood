@@ -1,0 +1,198 @@
+/// Getting a URL without stopping the event loop. `Fetcher.start` returns at once; ask `Fetcher.poll` on every event or
+/// tick until it answers `End` or `Failed`.
+namespace opentui.fetch
+
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+/// The value of a header, whatever its case.
+pub fn header_of(headers: [Header], name: str) -> Option<str> {
+    let want = name.lower()
+    for h in headers { if h.name.lower() == want { return .Some(h.value.clone()) } }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Vec<Header> = []
+    /// 0 leaves a wait without end.
+    pub connect_ms: u64 = 10_000
+    pub headers_ms: u64 = 30_000
+    /// The longest wait for more of the body.
+    pub idle_ms: u64 = 60_000
+    pub total_ms: u64 = 0
+}
+
+/// What came before the body.
+@derive(Eq, Show)
+pub struct Head {
+    pub status: u16
+    pub headers: Vec<Header> = []
+}
+
+pub fn Head.ok(h: Head) -> bool { h.status >= 200 && h.status < 300 }
+
+pub fn Head.header(h: Head, name: str) -> Option<str> { header_of(h.headers, name) }
+
+/// One step of an answer. They come in this order: `Head`, any number of `Data`, then `End` or `Failed`.
+@derive(Eq, Show)
+pub enum Step {
+    /// Nothing new.
+    Pending
+    Head { head: Head }
+    Data { bytes: Vec<u8> }
+    End
+    /// The connection could not be made, or broke. A status such as 404 is no failure here.
+    Failed { message: str }
+}
+
+/// A request under way.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub id: u64 }
+
+/// Gets URLs in the background. `opentui.fetch_http` has a layer over HTTP; write one of your own to fetch another way,
+/// as with the original's `fetch` option.
+pub service Fetcher {
+    fn start(request: Request) -> Ticket
+    /// The next step, without waiting. After `End` or `Failed` the ticket is spent and answers `Failed`.
+    fn poll(ticket: Ticket) -> Step
+    /// Gives a request up. Its ticket is spent.
+    fn cancel(ticket: Ticket)
+}
+
+/// The scheme of a URL in lower case, or `None` for a path. A single letter is a Windows drive.
+pub fn scheme_of(source: str) -> Option<str> {
+    let b: [u8] = source
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if c == ':' {
+            if i < 2 { return .None }
+            let name = source[0..i].lower()
+            if name == "http" || name == "https" || name == "file" || name == "blob" || name == "data" { return .Some(name) }
+            return if i + 2 < b.len() && b[i + 1] == '/' && b[i + 2] == '/' { .Some(name) } else { .None }
+        }
+        if !letter && !(i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-')) { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+/// Undoes `%20` and the like.
+pub fn percent_decode(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '%' && i + 2 < text.len() && hex_value(text[i + 1]) is .Some(high) && hex_value(text[i + 2]) is .Some(low) {
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(text[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// The bytes in a `data:` URL, or `None` when it is not one.
+pub fn data_url(url: str) -> Option<Vec<u8>> {
+    if !(scheme_of(url) is .Some(s) && s == "data") { return .None }
+    let comma = url.find(",") ?? return .None
+    let all: [u8] = url
+    let raw = percent_decode(all[comma + 1..all.len()])
+    if !url[0..comma].lower().ends_with(";base64") { return .Some(raw) }
+    let tight = raw.filter { c => c != ' ' && c != '\n' && c != '\r' && c != '\t' && c != '=' }
+    while tight.len() % 4 != 0 { tight.push('=') }
+    (try std.enc.base64_decode_vec(tight, .Standard)).ok()
+}
+
+/// The path of a `file:` URL, or `None` when it is not one on this machine.
+pub fn file_url(url: str) -> Option<str> {
+    if !(scheme_of(url) is .Some(s) && s == "file") { return .None }
+    let rest = url[5..url.len()].clone()
+    if rest.starts_with("//localhost/") { rest = url[16..url.len()].clone() }
+    else if rest.starts_with("///") { rest = url[7..url.len()].clone() }
+    else if rest.starts_with("//") { return .None }
+    let end = rest.find("?") ?? rest.find("#") ?? rest.len()
+    let bytes: [u8] = rest
+    (try std.text.from_utf8_slice(percent_decode(bytes[0..end]))).ok()
+}
+
+// --- For tests ---
+
+/// What a `Scripted` fetcher answers to one request.
+pub struct Script {
+    /// The steps, one for each `poll`.
+    pub steps: Vec<Step>
+}
+
+/// Looks into a `Scripted` fetcher.
+pub service ScriptedControl {
+    fn requests() -> Vec<Request>
+    /// How many requests were given up before their end.
+    fn cancelled() -> u64
+}
+
+priv struct Play { id: u64, steps: Vec<Step>, at: u64 = 0 }
+
+priv struct Scene { scripts: Vec<Script>, next: u64 = 0, plays: Vec<Play> = [], seen: Vec<Request> = [], cancelled: u64 = 0 }
+
+priv fn Scene.start(mut s: Scene, request: Request) -> u64 {
+    s.seen.push(request.clone())
+    let id = s.seen.len()
+    let steps: Vec<Step> = if s.next < s.scripts.len() { s.scripts[s.next].steps.clone() } else { [Step.Failed { message: "no script left" }] }
+    s.next += 1
+    s.plays.push(Play { id, steps })
+    id
+}
+
+priv fn Scene.poll(mut s: Scene, id: u64) -> Step {
+    for i in 0..s.plays.len() {
+        if s.plays[i].id != id { continue }
+        let at = s.plays[i].at
+        if at >= s.plays[i].steps.len() { return .Pending }
+        s.plays[i].at += 1
+        let step = s.plays[i].steps[at].clone()
+        if step is .End | .Failed { .. } { let _ = try s.plays.remove(i) }
+        return step
+    }
+    .Failed("no such request")
+}
+
+priv fn Scene.cancel(mut s: Scene, id: u64) {
+    for i in 0..s.plays.len() {
+        if s.plays[i].id != id { continue }
+        let _ = try s.plays.remove(i)
+        s.cancelled += 1
+        return
+    }
+}
+
+priv fn new_scene(move scripts: Vec<Script>) -> std.sync.Mutex<Scene> { std.sync.Mutex.new<Scene>(Scene { scripts }) }
+
+/// Answers requests from a script, one after the other, with no network.
+pub layer Scripted(move scripts: Vec<Script>): Fetcher, ScriptedControl {
+    let scene: std.sync.Mutex<Scene> = new_scene(move scripts)
+    fn start(request: Request) -> Ticket { Ticket { id: scene.with { mut s => s.start(request) } } }
+    fn poll(ticket: Ticket) -> Step { scene.with { mut s => s.poll(ticket.id) } }
+    fn cancel(ticket: Ticket) { scene.with { mut s => s.cancel(ticket.id) } }
+    fn requests() -> Vec<Request> { scene.with { mut s => s.seen.clone() } }
+    fn cancelled() -> u64 { scene.with { mut s => s.cancelled } }
+}
+
+/// Answers nothing: every request fails. For an app that loads no URLs.
+pub layer Offline: Fetcher {
+    fn start(_request: Request) -> Ticket { Ticket { id: 0 } }
+    fn poll(_ticket: Ticket) -> Step { .Failed("this program fetches no URLs") }
+    fn cancel(_ticket: Ticket) {}
+}

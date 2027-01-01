@@ -21,7 +21,31 @@ let _ = opentui.run(mut ui, .{}) { mut ui, ev =>
 - `Picture` decodes PNG, JPEG, WebP, GIF, BMP, QOI, PPM, TGA and TIFF, applies EXIF orientation, and has `resize`,
   `extract`, `extend`, `rotate`, `flip`, `flop`, `composite` and `encode_png`.
 
+- `picture_info` reads a file's size, format, orientation and whether it has transparency or a profile without decoding it.
+- `Picture.from_pixels`, `copy_to` and `raw` take and give RGBA or BGRA with any stride. `PicturePool` lends buffers for
+  pictures that change all the time. `Images.exchange` shows a picture and returns the one before, for such a pool.
+- `resize` has the kernels `.Area`, `.Triangle`, `.CubicBSpline`, `.CatmullRom`, `.Mitchell`, `.Nearest` and `.Lanczos`.
+- PNG colour profiles (`iCCP`) are applied: matrix, grey and lookup-table ones, in Blood, without Little CMS. As in the
+  original, `gAMA` or `cHRM` values other than sRGB's with no profile are refused.
+- The opacity of a picture's renderable and of every one around it fades it in each protocol.
+
 `blood run gallery.main -- photo.png` is an example.
+
+## Loading without waiting
+
+`Images.set_source` takes a path, bytes, or an `http:`, `https:`, `file:` or `data:` URL. The picture before stays until the new
+one is there.
+
+```blood
+images.set_source(photo, .Url("https://example.com/photo.jpg"))
+// then on every event or tick:
+for e in images.poll_loads() {
+    match e { .Loaded { .. } => {}, .Failed { error, .. } => status = error.code() }
+}
+```
+
+`LoadError.code` gives the names the original uses, such as `http-status` or `malformed-data`. `cancel_load` gives up. URLs need a
+`Fetcher`: see [`fetch_http/`](../fetch_http/README.md), **whose HTTPS is early pre-alpha**, or provide `opentui.fetch.Offline`.
 
 ## How Kitty pictures reach the terminal
 
@@ -56,6 +80,5 @@ Run `blood run bench_images.main -- shm 1920 1080 60 out.txt` inside your termin
 macOS: the code compiles for it, but it has only been run on Linux. Windows is not supported; pictures go in the escape
 codes.
 
-Different from the original: colour profiles are not applied, only the first frame of an animation shows, `load` takes
-a path and not a URL, and the `cubic-bspline` and `mitchell` kernels are missing. In tmux pictures are blocks, as in
-the original, unless Sixel is forced.
+Different from the original: in tmux pictures are blocks, as in the original, unless Sixel is forced. `blob:` URLs are not
+supported. A PNG with a colour profile goes to Kitty as corrected pixels; the original also sends pixels then.
