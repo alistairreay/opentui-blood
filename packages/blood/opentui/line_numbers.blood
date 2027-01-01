@@ -50,6 +50,12 @@ pub struct LineNumberOptions {
     pub padding_right: i32 = UNSET
     pub line_number_offset: i64 = 0
     pub show_line_numbers: bool = true
+    /// Pairs of a line, from 0, and its colours, its sign or its number.
+    pub line_colors: Vec<(i64, LineColor)> = []
+    pub line_signs: Vec<(i64, LineSign)> = []
+    pub line_numbers: Vec<(i64, i64)> = []
+    /// Lines without a number.
+    pub hide_line_numbers: Vec<i64> = []
 }
 
 /// A `LineSign` with its colours resolved.
@@ -154,6 +160,10 @@ pub fn Ui.line_numbers(mut ui: Ui, parent: NodeId, options: LineNumberOptions) -
         fg: color_or(options.fg, rgb(0x88, 0x88, 0x88)), bg: color_or(options.bg, TRANSPARENT),
         gutter: gutter.index.to_u64(), layout, offset: options.line_number_offset,
     })
+    if options.line_colors.len() > 0 { ui.set_line_colors(id, options.line_colors) }
+    if options.line_signs.len() > 0 { ui.set_line_signs(id, options.line_signs) }
+    if options.line_numbers.len() > 0 { ui.set_line_numbers(id, options.line_numbers) }
+    if options.hide_line_numbers.len() > 0 { ui.set_hide_line_numbers(id, options.hide_line_numbers) }
     id
 }
 
@@ -176,6 +186,16 @@ priv fn Ui.edit_lines(mut ui: Ui, id: NodeId, change: (mut LinesState) -> ()) {
 pub fn Ui.set_line_color(mut ui: Ui, id: NodeId, line: i64, color: LineColor) {
     ui.touch()
     ui.highlight_lines(id, line, line, color)
+}
+
+/// Replaces the colours of every line with these: pairs of a line and its colours.
+pub fn Ui.set_line_colors(mut ui: Ui, id: NodeId, colors: [(i64, LineColor)]) {
+    ui.touch()
+    ui.edit_lines(id) { s =>
+        s.styles.gutter.clear()
+        s.styles.content.clear()
+        for c in colors { s.styles.put_color(c.0, c.1) }
+    }
 }
 
 pub fn Ui.clear_line_color(mut ui: Ui, id: NodeId, line: i64) { ui.clear_highlight_lines(id, line, line) }
@@ -225,6 +245,13 @@ pub fn Ui.set_line_sign(mut ui: Ui, id: NodeId, line: i64, sign: LineSign) {
     }
 }
 
+/// Replaces the signs of every line with these.
+pub fn Ui.set_line_signs(mut ui: Ui, id: NodeId, signs: [(i64, LineSign)]) {
+    ui.touch()
+    ui.edit_lines(id) { s => s.styles.signs.clear() }
+    for sign in signs { ui.set_line_sign(id, sign.0, sign.1) }
+}
+
 pub fn Ui.clear_line_sign(mut ui: Ui, id: NodeId, line: i64) {
     ui.touch()
     ui.edit_lines(id) { s => { let _ = s.styles.signs.remove(line) } }
@@ -258,6 +285,15 @@ pub fn Ui.set_line_styles(mut ui: Ui, id: NodeId, move styles: LineStyles) {
     let next = Option<LineStyles>.Some(move styles)
     ui.edit_lines(id) { s =>
         if std.mem.replace(mut next, .None) is .Some(all) { s.styles = move all }
+    }
+}
+
+/// Every line's colours, signs, number and hidden mark.
+pub fn Ui.line_styles(ui: Ui, id: NodeId) -> LineStyles {
+    let .Some(i) = ui.slot(id) else { return LineStyles {} }
+    match ui.nodes[i].widget {
+        .Lines(s) => s.styles.clone(),
+        _ => LineStyles {},
     }
 }
 
@@ -472,22 +508,23 @@ priv fn row_counts(lines: [Line]) -> Vec<i32> {
     out
 }
 
-/// Adds blank rows after each source line that has fewer rows than in the other pane.
+/// Adds blank rows after each source line that has fewer rows than in the other pane, or none because it is hidden.
 priv fn pad_lines(move lines: Vec<Line>, own: [i32], other: [i32]) -> Vec<Line> {
     let out: Vec<Line> = []
     let last: u64 = 0
     for line in move lines {
         let n = line.source.to_u64()
-        if n != last { pad_after(mut out, last, own, other) }
+        for k in last..n { pad_after(mut out, k, own, other) }
         last = n
         out.push(move line)
     }
-    pad_after(mut out, last, own, other)
+    for k in last..std.num.max(own.len(), other.len()) { pad_after(mut out, k, own, other) }
     out
 }
 
 priv fn pad_after(mut out: Vec<Line>, n: u64, own: [i32], other: [i32]) {
-    if n < other.len() { for _ in own[n]..other[n] { out.push(Line { source: NO_LINE }) } }
+    if n >= other.len() { return }
+    for _ in (if n < own.len() { own[n] } else { 0 })..other[n] { out.push(Line { source: NO_LINE }) }
 }
 
 @inline

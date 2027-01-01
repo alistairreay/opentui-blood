@@ -617,6 +617,14 @@ pub fn Ui.set_code_streaming(mut ui: Ui, id: NodeId, streaming: bool) {
     ui.with_code(i) { s => { s.more.streaming = streaming } }
 }
 
+/// The colours of this node's selected text; empty takes the `Ui`'s.
+pub fn Ui.set_code_selection_colors(mut ui: Ui, id: NodeId, bg: str, fg: str) {
+    ui.touch()
+    let .Some(i) = ui.slot(id) else { return }
+    ui.nodes[i].selection_bg = color_opt(bg)
+    ui.nodes[i].selection_fg = color_opt(fg)
+}
+
 /// Which highlighter a `Code` asks.
 pub fn Ui.set_highlighter(mut ui: Ui, id: NodeId, number: u32) {
     ui.touch()

@@ -67,3 +67,59 @@ test "highlighting lines colours both the gutter and the text" {
     assert ui.buffer.get(0, 1).bg == opentui.rgb(100, 100, 100)
     assert ui.buffer.get(20, 1).bg == opentui.rgb(80, 80, 80)
 }
+
+/// Hides every `*` and every line that starts with `%`, as a highlighter for Markdown might.
+priv fn hide_marks(mut ui: opentui.Ui) {
+    for r in ui.take_highlight_requests() {
+        let found: Vec<opentui.CodeHighlight> = []
+        let start: u64 = 0
+        for line in r.content.split("\n") {
+            if line.starts_with("%") {
+                found.push(.{ start, end: start + line.len(), group: "conceal", meta: .{ conceal: .Some(""), conceal_lines: true } })
+            }
+            for k in 0..line.len() {
+                if line.byte(k) == '*' { found.push(.{ start: start + k, end: start + k + 1, group: "conceal", meta: .{ conceal: .Some("") } }) }
+            }
+            start += line.len() + 1
+        }
+        let _ = ui.answer_highlight(r.node, r.version, .{ highlights: found, has_parser: true })
+    }
+}
+
+test "conceal hides marks, and split panes stay level" {
+    let patch = "@@ -1,3 +1,3 @@\n %% gone\n-*aaa* bbb\n+ccc\n end\n@@ -9,2 +9,2 @@\n-%% x\n+y\n z\n"
+    let ui = opentui.Ui.new(28, 10)
+    ui.connect_highlighter()
+    let view = DiffView.new(mut ui, ui.root(), .{ diff: patch, view: .Split, wrap_mode: .Word, filetype: "markdown", conceal: true })
+    hide_marks(mut ui)
+    assert rows(mut ui) == "  2 - aaabbb    2 + ccc\n  3   end       3   end\n                9 + y\n 10   z        10   z\n"
+    assert view.hunk_row_offsets(ui) == [0, 3]
+    view.change(mut ui) { o => o.conceal = false }
+    hide_marks(mut ui)
+    assert rows(mut ui).starts_with("  1   %% gone   1   %% gone\n  2 - *aaa*     2 + ccc\n      bbb\n")
+}
+
+test "line colours, selection colours and a style of its own" {
+    let ui = opentui.Ui.new(24, 10)
+    let style = opentui.SyntaxStyle.new()
+    style.set("keyword", .{ fg: "#010203" })
+    let view = DiffView.new(mut ui, ui.root(), .{
+        diff: "@@ -1 +1 @@\n-let a\n+let b\n", filetype: "blood", syntax_style: .Some(style), selection_bg: "#0000ff", show_line_numbers: false,
+    })
+    ui.render()
+    assert ui.buffer.get(0, 0).fg == opentui.rgb(1, 2, 3)
+    let .Some(left) = view.left else { return }
+    ui.start_selection(left.code, 0, 0)
+    ui.update_selection(.Some(left.code), 2, 0)
+    ui.render()
+    assert ui.buffer.get(1, 0).bg == opentui.rgb(0, 0, 255)
+    view.set_line_color(mut ui, 1, .{ content: "#101010" })
+    assert ui.line_colors(left.side, 1).1 == .Some(opentui.rgb(16, 16, 16))
+    view.set_line_colors(mut ui, [(0i64, opentui.LineColor { content: "#202020" })])
+    assert ui.line_colors(left.side, 0).1 == .Some(opentui.rgb(32, 32, 32)) && ui.line_colors(left.side, 1).1 is .None
+    view.clear_line_color(mut ui, 0)
+    assert ui.line_colors(left.side, 0).1 is .None
+    view.set_line_color(mut ui, 1, .{ content: "#101010" })
+    view.clear_all_line_colors(mut ui)
+    assert ui.line_colors(left.side, 1).1 is .None
+}

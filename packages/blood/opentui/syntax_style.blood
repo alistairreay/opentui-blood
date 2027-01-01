@@ -2,6 +2,7 @@
 namespace opentui
 
 /// How one scope looks. Empty colours, and attributes in neither set, let the style under it show.
+@derive(Eq)
 pub struct ScopeStyle {
     pub fg: str = ""
     pub bg: str = ""

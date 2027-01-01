@@ -42,6 +42,14 @@ pub struct DiffOptions {
     pub removed_sign_color: str = ""
     pub added_line_number_bg: str = ""
     pub removed_line_number_bg: str = ""
+    /// How highlighted scopes look; without one, as Blood's lexer colours them.
+    pub syntax_style: Option<opentui.SyntaxStyle> = Option<opentui.SyntaxStyle>.None
+    /// Hides what the highlighter's `conceal` marks, such as Markdown's markers.
+    pub conceal: bool = false
+    pub selection_bg: str = ""
+    pub selection_fg: str = ""
+    /// Which highlighter the code asks: see `opentui.CodeOptions.highlighter`.
+    pub highlighter: u32 = 0
 }
 
 /// One pane: a gutter with code beside it.
@@ -120,7 +128,7 @@ pub fn DiffView.new(mut ui: opentui.Ui, parent: opentui.NodeId, options: DiffOpt
     let node = ui.box(parent, .{ id: options.id.clone(), layout: options.layout })
     let view = DiffView { node, options: options.clone() }
     view.parse()
-    view.rebuild(mut ui)
+    view.rebuild(mut ui, options)
     view
 }
 
@@ -149,10 +157,21 @@ pub fn DiffView.parse_error(view: DiffView) -> Option<str> { view.error.clone() 
 
 /// Changes any option but `id` and `layout`, which `Ui.set_layout` changes.
 pub fn DiffView.change(mut view: DiffView, mut ui: opentui.Ui, edit: (mut DiffOptions) -> ()) {
-    let before: str = view.options.diff.clone()
+    let before = view.options.clone()
     edit(mut view.options)
-    if view.options.diff != before { view.parse() }
-    view.rebuild(mut ui)
+    if view.options.diff != before.diff { view.parse() }
+    view.rebuild(mut ui, before)
+}
+
+/// Gives code the options that changed.
+priv fn follow(mut ui: opentui.Ui, code: opentui.NodeId, o: DiffOptions, before: DiffOptions) {
+    if o.syntax_style is .Some(style) && !same_style(before.syntax_style, style) { ui.set_syntax_style(code, style) }
+    if before.conceal != o.conceal { ui.set_code_conceal(code, o.conceal) }
+    if before.highlighter != o.highlighter { ui.set_highlighter(code, o.highlighter) }
+}
+
+priv fn same_style(a: Option<opentui.SyntaxStyle>, b: opentui.SyntaxStyle) -> bool {
+    if a is .Some(a) { a.all() == b.all() } else { false }
 }
 
 priv fn DiffView.text_color(view: DiffView) -> str {
@@ -163,32 +182,39 @@ priv fn DiffView.new_pane(view: DiffView, mut ui: opentui.Ui) -> Pane {
     let side = ui.line_numbers(view.node, .{})
     let full = opentui.percent(100.0)
     let code = ui.code(side, .{
-        filetype: view.options.filetype.clone(), fg: view.text_color(), wrap_mode: view.options.wrap_mode,
-        layout: .{ width: full, height: full },
+        fg: view.text_color(), wrap_mode: view.options.wrap_mode, layout: .{ width: full, height: full },
+        syntax_style: view.options.syntax_style.clone(), conceal: view.options.conceal, highlighter: view.options.highlighter,
+        selection_bg: view.options.selection_bg.clone(), selection_fg: view.options.selection_fg.clone(),
     })
     Pane { side, code }
 }
 
 /// Gives a pane its lines and the current options.
-priv fn DiffView.fill(view: DiffView, mut ui: opentui.Ui, pane: Pane, move side: Side, width: f64) {
+priv fn DiffView.fill(view: DiffView, mut ui: opentui.Ui, pane: Pane, move side: Side, width: f64, before: DiffOptions) {
     let o = view.options.clone()
     let layout = ui.layout_of(pane.side)
     layout.width = opentui.percent(width)
     ui.set_layout(pane.side, layout)
     ui.set_visible(pane.side, true)
     ui.set_show_line_numbers(pane.side, o.show_line_numbers)
-    ui.set_gutter_colors(pane.side, .Some(o.line_number_fg), .Some(o.line_number_bg))
+    ui.set_gutter_colors(pane.side, .Some(o.line_number_fg.clone()), .Some(o.line_number_bg.clone()))
     ui.set_gutter_layout(pane.side, .{
         min_width: 0, padding_left: o.gutter.padding_left, padding_right: o.gutter.padding_right,
         min_digits: o.gutter.min_digits, min_after_width: if o.gutter.min_digits > 0 { 2 } else { 0 },
     })
+    follow(mut ui, pane.code, o, before)
+    if before.selection_bg != o.selection_bg || before.selection_fg != o.selection_fg { ui.set_code_selection_colors(pane.code, o.selection_bg, o.selection_fg) }
+    // Two panes that hide parts of their lines line up only once both are highlighted.
+    ui.set_draw_unstyled_text(pane.code, width == 100.0 || o.wrap_mode == opentui.WrapMode.None || !o.conceal)
     ui.set_text(pane.code, std.text.join(side.text, "\n"))
     ui.set_code(pane.code, .Some(o.filetype), .Some(o.wrap_mode), .Some(view.text_color()))
     let done = move side
+    // A sign there reserves room, for lining up with another gutter.
+    if ui.line_styles(pane.side).signs.lookup(-1) is .Some(sign) { done.styles.signs.insert(-1, sign) }
     ui.set_line_styles(pane.side, move done.styles)
 }
 
-priv fn DiffView.rebuild(mut view: DiffView, mut ui: opentui.Ui) {
+priv fn DiffView.rebuild(mut view: DiffView, mut ui: opentui.Ui, before: DiffOptions) {
     view.hunk_lines = []
     if view.left is .Some(p) {
         ui.unpair_code(p.code)
@@ -204,14 +230,14 @@ priv fn DiffView.rebuild(mut view: DiffView, mut ui: opentui.Ui) {
     layout.flex_direction = if split { .Row } else { .Column }
     ui.set_layout(view.node, layout)
     if view.error is .Some(why) {
-        view.show_error(mut ui, why)
+        view.show_error(mut ui, why, before)
         return
     }
     if view.hunks.len() == 0 { return }
     if view.left is .None { view.left = .Some(view.new_pane(mut ui)) }
     let .Some(left) = view.left else { return }
     if !split {
-        view.fill(mut ui, left, view.unified(), 100.0)
+        view.fill(mut ui, left, view.unified(), 100.0, before)
         return
     }
     if view.right is .None { view.right = .Some(view.new_pane(mut ui)) }
@@ -219,17 +245,18 @@ priv fn DiffView.rebuild(mut view: DiffView, mut ui: opentui.Ui) {
     let old = Side {}
     let new = Side {}
     view.split(mut old, mut new)
-    view.fill(mut ui, left, move old, 50.0)
-    view.fill(mut ui, right, move new, 50.0)
+    view.fill(mut ui, left, move old, 50.0, before)
+    view.fill(mut ui, right, move new, 50.0, before)
     ui.pair_code(left.code, right.code, view.options.sync_scroll)
 }
 
-priv fn DiffView.show_error(mut view: DiffView, mut ui: opentui.Ui, why: str) {
+priv fn DiffView.show_error(mut view: DiffView, mut ui: opentui.Ui, why: str, before: DiffOptions) {
     let text = "Error parsing diff: $why\n"
     let raw: str = view.options.diff.clone()
     if view.error_nodes is .Some((message, code)) {
         ui.set_text(message, text)
         ui.set_text(code, raw)
+        follow(mut ui, code, view.options, before)
         ui.set_code(code, .None, .Some(view.options.wrap_mode))
         ui.set_visible(message, true)
         ui.set_visible(code, true)
@@ -238,7 +265,8 @@ priv fn DiffView.show_error(mut view: DiffView, mut ui: opentui.Ui, why: str) {
     let full = opentui.percent(100.0)
     let message = ui.text(view.node, .{ content: text, fg: "#ef4444", layout: .{ width: full, flex_shrink: 0.0 } })
     let code = ui.code(view.node, .{
-        content: raw, filetype: "diff", wrap_mode: view.options.wrap_mode, layout: .{ width: full, flex_grow: 1.0, flex_shrink: 1.0 },
+        content: raw, filetype: "diff", wrap_mode: view.options.wrap_mode, syntax_style: view.options.syntax_style.clone(),
+        conceal: view.options.conceal, highlighter: view.options.highlighter, layout: .{ width: full, flex_grow: 1.0, flex_shrink: 1.0 },
     })
     view.error_nodes = .Some((message, code))
 }
@@ -324,19 +352,42 @@ pub fn DiffView.hunk_row_offsets(view: DiffView, ui: opentui.Ui) -> Vec<i64> {
     let out: Vec<i64> = []
     let row: u64 = 0
     for line in view.hunk_lines {
-        while row < sources.len() && sources[row].to_i64() != line { row += 1 }
+        while row < sources.len() && sources[row].to_i64() < line { row += 1 }
         out.push(if row < sources.len() { row.to_i64() } else { line })
     }
     out
 }
 
+/// Colours a line of both panes, counted from 0, until the diff or an option changes.
+pub fn DiffView.set_line_color(view: DiffView, mut ui: opentui.Ui, line: i64, color: opentui.LineColor) {
+    for p in view.panes() { ui.set_line_color(p.side, line, color) }
+}
+
+pub fn DiffView.clear_line_color(view: DiffView, mut ui: opentui.Ui, line: i64) {
+    for p in view.panes() { ui.clear_line_color(p.side, line) }
+}
+
+/// Replaces the colours of every line, the diff's own too, with these.
+pub fn DiffView.set_line_colors(view: DiffView, mut ui: opentui.Ui, colors: [(i64, opentui.LineColor)]) {
+    for p in view.panes() { ui.set_line_colors(p.side, colors) }
+}
+
+pub fn DiffView.clear_all_line_colors(view: DiffView, mut ui: opentui.Ui) {
+    for p in view.panes() { ui.clear_all_line_colors(p.side) }
+}
+
+priv fn DiffView.panes(view: DiffView) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    if view.left is .Some(p) { out.push(p) }
+    if view.right is .Some(p) { out.push(p) }
+    out
+}
+
 /// Colours lines `first` to `last` of both panes, counted from 0, until the diff changes.
 pub fn DiffView.highlight_lines(view: DiffView, mut ui: opentui.Ui, first: i64, last: i64, color: opentui.LineColor) {
-    if view.left is .Some(p) { ui.highlight_lines(p.side, first, last, color) }
-    if view.right is .Some(p) { ui.highlight_lines(p.side, first, last, color) }
+    for p in view.panes() { ui.highlight_lines(p.side, first, last, color) }
 }
 
 pub fn DiffView.clear_highlight_lines(view: DiffView, mut ui: opentui.Ui, first: i64, last: i64) {
-    if view.left is .Some(p) { ui.clear_highlight_lines(p.side, first, last) }
-    if view.right is .Some(p) { ui.clear_highlight_lines(p.side, first, last) }
+    for p in view.panes() { ui.clear_highlight_lines(p.side, first, last) }
 }
