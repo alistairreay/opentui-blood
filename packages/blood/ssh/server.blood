@@ -13,18 +13,24 @@ pub struct ServerOptions {
     pub idle_timeout_ms: u64 = 0
     /// Ends a session after this long whatever happens; 0 never does.
     pub max_timeout_ms: u64 = 0
-    /// How long a client may take from connecting to opening a shell.
+    /// How long a client may take from connecting to opening a shell, and may stay after its last one.
     pub login_timeout_ms: u64 = 60_000
     /// Refused attempts before the client is disconnected.
     pub max_auth_tries: u64 = 6
     /// Shells open at once.
     pub max_sessions: u64 = 100
-    /// Clients that have not opened a shell yet.
+    /// Shells open at once over one connection, as with OpenSSH's `ControlMaster`.
+    pub max_sessions_per_connection: u64 = 1
+    /// Connections without a shell.
     pub max_logins: u64 = 64
     /// Sends each session `Event.Tick` this often; 0 sends none.
     pub tick_ms: u64 = 0
     /// Whether to turn on mouse reports.
     pub mouse: bool = true
+    /// Says on standard error, at the start, when the server is open to the network without authentication.
+    pub warn_when_exposed: bool = true
+    /// Prints `Server.banner` at the start. The original does unless told not to.
+    pub startup_banner: bool = false
 }
 
 /// What happens on the server, for `watch`.
@@ -35,6 +41,8 @@ pub enum ServerEvent {
     Disconnect { session: Session, duration_ms: u64 }
     /// `start` turned a client away.
     Denied { session: Session, reason: str }
+    /// A client left, or the server stopped, while `start` was answering `Later`.
+    Abandoned { session: Session }
     /// A client used up its attempts to log in.
     LoginFailed { remote_address: str }
     /// A connection ended before its shell, with libssh's reason; the server goes on.
@@ -45,44 +53,74 @@ pub enum ServerEvent {
 
 /// Whether to go on serving: `watch` returns one.
 @derive(Copy, Eq, Show)
-pub enum Control { Serve, Stop }
+pub enum Control {
+    Serve
+    /// Ends every session, then `serve`.
+    Stop
+    /// Goes on, and ends the session with this `Session.id`.
+    End(u64)
+}
 
 /// A listening server. End it with `close`.
 pub struct Server {
     priv listener: std.os.Fd
     priv bind: SshBind
-    priv key: SshKey
     priv policy: Policy
     priv options: ServerOptions
     priv port: u16
-    priv fingerprint: str
-    priv algorithm: str
-    priv key_source: str
+    priv keys: Vec<HostKeyInfo>
 }
 
 priv const NS: u64 = 1_000_000
 priv const POLLIN: i16 = 1
 priv const POLLOUT: i16 = 4
+/// The longest time-out, as in the original: a day.
+priv const MAX_TIMEOUT_MS: u64 = 86_400_000
+/// How soon `check` or `start` is asked again after `Later`.
+priv const LATER_MS: u64 = 20
+
+priv fn check_options(o: ServerOptions) fails { ConfigError } {
+    if o.idle_timeout_ms > MAX_TIMEOUT_MS { fail ConfigError { message: "idle_timeout_ms is longer than a day" } }
+    if o.max_timeout_ms > MAX_TIMEOUT_MS { fail ConfigError { message: "max_timeout_ms is longer than a day" } }
+    if o.max_sessions == 0 || o.max_sessions_per_connection == 0 || o.max_logins == 0 { fail ConfigError { message: "the limits must be at least 1" } }
+}
+
+/// Reads a length of time as the original's options take it, `"500ms"`, `"30s"`, `"10m"`, `"1h"` or a plain
+/// number of milliseconds, for `ServerOptions`.
+pub fn duration_ms(text: str) -> u64 fails { ConfigError } {
+    let t = std.text.trim(text)
+    let n: u64 = 0
+    let digits: u64 = 0
+    while digits < t.len() && t.byte(digits) >= '0' && t.byte(digits) <= '9' {
+        n = std.num.min(n * 10 + (t.byte(digits) - '0').to_u64(), MAX_TIMEOUT_MS + 1)
+        digits += 1
+    }
+    let unit: u64 = match std.text.trim(t[digits..]) { "" | "ms" => 1, "s" => 1000, "m" => 60_000, "h" => 3_600_000, _ => 0 }
+    if digits == 0 || unit == 0 || n == 0 || n * unit > MAX_TIMEOUT_MS { fail ConfigError { message: "invalid length of time: $text" } }
+    n * unit
+}
 
 /// Checks the options, loads the keys and starts listening on `host:port`.
 pub fn Server.listen(move options: ServerOptions) -> Server needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } {
+    check_options(options)?
     let policy = resolve_auth(options.auth)?
     let host = if options.host == "localhost" { "127.0.0.1" } else { options.host.clone() }
     let address = try { std.sys.SocketAddr.parse_ip(host, options.port)? } catch {
         std.Malformed { .. } => fail ConfigError { message: "the host must be an IP address: ${options.host}" },
     }
-    let (key, source) = load_host_key(options.host_key)?
-    let fingerprint = fingerprint_of(key) ?? ""
-    let algorithm = key_algorithm(key)
+    let keys = load_host_keys(options.host_key)?
+    let told: Vec<HostKeyInfo> = []
+    for k in keys { told.push(HostKeyInfo { fingerprint: fingerprint_of(k.0) ?? "", algorithm: key_algorithm(k.0), source: k.1.clone() }) }
     let made: Option<SshBind> = LibSsh.bind_new()
     let .Some(bind) = made else {
-        LibSsh.key_free(key)
+        for k in keys { LibSsh.key_free(k.0) }
         fail ConfigError { message: "libssh could not start" }
     }
     // The system's libssh configuration must not change what these options say.
     let read_config = false
     let ready = LibSsh.bind_set_flag(bind, BIND_PROCESS_CONFIG, mut read_config) == SSH_OK
-        && LibSsh.bind_set_key(bind, BIND_IMPORT_KEY, key) == SSH_OK
+    // `bind` owns the keys it has taken.
+    for k in keys { if !ready || LibSsh.bind_set_key(bind, BIND_IMPORT_KEY, k.0) != SSH_OK { ready = false } }
     if !ready {
         LibSsh.bind_free(bind)
         fail ConfigError { message: "libssh refused the host key" }
@@ -101,27 +139,41 @@ pub fn Server.listen(move options: ServerOptions) -> Server needs { LibSsh, std.
         fail ConfigError { message: "could not make the listener non-blocking" }
     }
     let port = try { std.os.port_of(listener)? } catch { std.os.Errno { .. } => options.port }
-    Server { listener: move listener, bind, key, policy: move policy, options: move options, port, fingerprint, algorithm, key_source: source }
+    let s = Server { listener: move listener, bind, policy: move policy, options: move options, port, keys: move told }
+    if s.options.warn_when_exposed && s.exposure_warning() is .Some(text) { let _ = try std.os.eprint("$text\n") }
+    if s.options.startup_banner { let _ = try std.os.print(s.banner()) }
+    s
 }
 
 /// The port it listens on, for `ServerOptions.port` 0.
 pub fn Server.port(s: Server) -> u16 { s.port }
 
-/// The host key's `SHA256:...` fingerprint, for clients to check.
-pub fn Server.fingerprint(s: Server) -> str { s.fingerprint.clone() }
+/// The first host key's `SHA256:...` fingerprint, for clients to check.
+pub fn Server.fingerprint(s: Server) -> str { s.keys[0].fingerprint.clone() }
+
+/// Every host key, in the order of the options.
+pub fn Server.host_keys(s: Server) -> Vec<HostKeyInfo> { s.keys.clone() }
 
 priv fn is_loopback(host: str) -> bool { host == "localhost" || host == "::1" || host.starts_with("127.") }
 
-/// A start-up summary: address, host key, methods, and a warning when anyone on the network can
-/// connect without authentication.
+/// What to tell whoever starts a server that anyone on the network can use; `None` for any other server.
+pub fn Server.exposure_warning(s: Server) -> Option<str> {
+    if !s.policy.open || is_loopback(s.options.host) { return .None }
+    .Some("opentui_ssh: no authentication configured while listening on ${s.options.host}. Anyone who can reach this port, including through published container ports, tunnels or proxies, gets a session. Set `auth` to restrict access.")
+}
+
+/// A start-up summary: address, host keys, methods, who is let in, and a warning when that is anyone.
 pub fn Server.banner(s: Server) -> str {
-    let host = s.options.host.clone()
-    let shown = if host.contains(":") { "[$host]" } else { host.clone() }
-    let out = "opentui ssh   ssh://$shown:${s.port}\nhost key      ${s.fingerprint}  (${s.algorithm}, ${s.key_source})\nauth          ${s.policy.method_names()}\n"
-    if s.policy.keys.len() > 0 { out.push("authorized    ${s.policy.keys.len()} keys\n") }
-    if s.policy.open && !is_loopback(host) {
-        out.push("warning       no authentication: anyone who can reach this port gets a session\n")
+    let host = if s.options.host == "0.0.0.0" || s.options.host == "::" { "localhost" } else { s.options.host.clone() }
+    let shown = if host.contains(":") { "[$host]" } else { host }
+    let out = "opentui ssh   ssh://$shown:${s.port}\n"
+    for k in s.keys { out.push("host key      ${k.fingerprint}  (${k.algorithm}, ${k.source})\n") }
+    out.push("auth          ${s.policy.method_names()}\n")
+    if s.policy.keys.len() > 0 {
+        let more = if s.policy.keys.len() > s.policy.sample.len() { " ..." } else { "" }
+        out.push("authorized    ${s.policy.keys.len()} ${if s.policy.keys.len() == 1 { "key" } else { "keys" }}  ${std.text.join(s.policy.sample, " ")}$more\n")
     }
+    if s.exposure_warning() is .Some(_) { out.push("warning       no authentication: anyone who can reach this port gets a session\n") }
     out
 }
 
@@ -144,7 +196,7 @@ priv fn peer_of(fd: std.os.Fd) -> (str, u16) needs { std.os.Libc } {
 }
 
 /// Takes one waiting connection. `None` when there is none, or it could not be set up.
-priv fn Server.accept(s: Server, id: u64, now: u64, crowded: bool) -> Option<Login> needs { LibSsh, std.os.Libc } {
+priv fn Server.accept(s: Server, id: u64, now: u64, crowded: bool) -> Option<Connection> needs { LibSsh, std.os.Libc } {
     let got: Option<std.os.Fd> = try { .Some(std.os.accept(s.listener)?) } catch { std.os.Errno { .. } => .None }
     let .Some(fd) = move got else { return .None }
     if crowded {
@@ -167,121 +219,199 @@ priv fn Server.accept(s: Server, id: u64, now: u64, crowded: bool) -> Option<Log
         return .None
     }
     LibSsh.set_blocking(ssh, 0)
-    .Some(Login {
-        ssh, fd: raw, deadline: now + s.options.login_timeout_ms * NS,
-        session: Session { id, identity: Identity { method: .None, username: "" }, remote_address: address, remote_port: port },
+    .Some(Connection {
+        id, ssh, fd: raw, identity: Identity { method: .None, username: "" }, remote_address: address, remote_port: port,
+        deadline: now + s.options.login_timeout_ms * NS,
     })
-}
-
-priv fn hang_up(ssh: SshSession) needs { LibSsh } {
-    LibSsh.disconnect(ssh)
-    LibSsh.session_free(ssh)
 }
 
 /// The earlier of two deadlines, where 0 is none.
 priv fn earlier(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
 
-/// Serves until `watch` returns `Stop`, then closes every session. One loop on this thread runs
-/// every session, so a callback that blocks holds up all of them.
+/// What `serve` has open, and what `watch` has asked for.
+struct House<S> {
+    connections: Vec<Connection> = []
+    starting: Vec<Starting> = []
+    live: Vec<Shell<S>> = []
+    closing: Vec<Closing> = []
+    stopping: bool = false
+    /// Sessions to end.
+    ended: Vec<u64> = []
+}
+
+priv fn House.obey<S: std.Storable + ?Discard>(mut h: House<S>, control: Control) {
+    match control { .Serve => {}, .Stop => { h.stopping = true }, .End(id) => h.ended.push(id) }
+}
+
+priv fn House.shell_gone<S: std.Storable + ?Discard>(mut h: House<S>, conn: u64, until: u64) {
+    for c in mut h.connections { if c.id == conn { c.shell_gone(until) } }
+}
+
+/// Serves until `watch` returns `Stop`, then closes every session. One loop on this thread runs every
+/// session, so a callback that blocks holds up all of them; `check` and `start` can answer `Later` instead.
 ///
 /// - `check` decides password, keyboard-interactive and (with `ask`) public-key logins.
 /// - `start` builds a session's interface and returns its state, or turns the client away.
-/// - `on` is `opentui.run`'s handler, with the session's state. `Quit` ends that session only.
+/// - `on` is `opentui.run`'s handler, with the session and its state. `Quit` ends that session only.
 /// - `finish` takes the state back when the session closes, for whatever reason.
 /// - `watch` hears what happens on the server.
+///
+/// `serve_chain` adds middleware.
 pub fn Server.serve<S: std.Storable + ?Discard>(
     s: Server,
-    check: (AuthAttempt) -> bool,
-    start: (mut opentui.Ui, Session) -> Start<S>,
-    on: (mut S, mut opentui.Ui, opentui.Event) -> opentui.Action,
+    check: (AuthRequest) -> Answer,
+    start: (mut opentui.Ui, mut Session) -> Start<S>,
+    on: (mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action,
     finish: (move S, Session) -> (),
     watch: (ServerEvent) -> Control,
 ) needs { LibSsh, std.os.Libc } {
-    let logins: Vec<Login> = []
-    let live: Vec<Shell<S>> = []
-    let closing: Vec<Closing> = []
+    let nobody: u8 = 0
+    s.serve_with(mut nobody,
+        { _, request => check(request) },
+        { _, mut view, mut session => start(mut view, mut session) },
+        { _, mut app, mut view, mut session, ev => on(mut app, mut view, mut session, ev) },
+        { _, move app, session => finish(move app, session) },
+        { _, ev => watch(ev) },
+    )
+}
+
+/// `serve`, with something of the app's own, `host`, that every callback may change.
+pub fn Server.serve_with<H: std.Storable, S: std.Storable + ?Discard>(
+    s: Server,
+    mut host: H,
+    check: (mut H, AuthRequest) -> Answer,
+    start: (mut H, mut opentui.Ui, mut Session) -> Start<S>,
+    on: (mut H, mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action,
+    finish: (mut H, move S, Session) -> (),
+    watch: (mut H, ServerEvent) -> Control,
+) needs { LibSsh, std.os.Libc } {
+    let h: House<S> = House {}
     let next_id: u64 = 1
     let tick_ns = s.options.tick_ms * NS
     let idle_ns = s.options.idle_timeout_ms * NS
     let max_ns = s.options.max_timeout_ms * NS
-    let stopping = false
+    let linger_ns = s.options.login_timeout_ms * NS
     let stop_by: u64 = 0
     loop {
         // Wait for a descriptor or the nearest deadline.
         let fds: Vec<PollEntry> = []
         fds.push(PollEntry { fd: s.listener.borrow().raw_fd(), events: POLLIN, revents: 0 })
         let due: u64 = 0
-        for l in logins { fds.push(poll_entry(l.ssh, l.fd)) }
-        for c in live {
-            fds.push(poll_entry(c.ssh, c.fd))
-            due = earlier(due, c.due(tick_ns))
-        }
-        for c in closing { fds.push(poll_entry(c.ssh, c.fd)) }
         let before = std.perf.now_ns()
+        for c in h.connections {
+            fds.push(poll_entry(c.ssh, c.fd))
+            if c.pending is .Some(_) { due = before + LATER_MS * NS }
+        }
+        if h.starting.len() > 0 { due = before + LATER_MS * NS }
+        for c in h.live { due = earlier(due, c.due(tick_ns)) }
+        for c in h.closing { due = earlier(due, c.deadline) }
         let wait_ms: u64 = if due == 0 { 250 } else if due <= before { 0 } else { std.num.min((due - before) / NS + 1, 250) }
         let _ = try LibSsh.poll(mut fds, wait_ms.to_i64().to_i32())
         let now = std.perf.now_ns()
 
-        if (fds[0].revents & POLLIN) != 0 && !stopping {
+        if (fds[0].revents & POLLIN) != 0 && !h.stopping {
             for _ in 0..16 {
-                let crowded = logins.len() >= s.options.max_logins
-                let .Some(l) = s.accept(next_id, now, crowded) else { break }
+                let without: u64 = 0
+                for c in h.connections { if c.shells == 0 { without += 1 } }
+                let .Some(c) = s.accept(next_id, now, without >= s.options.max_logins) else { break }
                 next_id += 1
-                logins.push(move l)
+                h.connections.push(move c)
             }
         }
 
-        let waiting = std.mem.replace(mut logins, [])
-        for l in move waiting {
-            let progress = l.step(s.policy, s.options.max_auth_tries, live.len() < s.options.max_sessions, check)
-            if progress == Progress.Refused {
-                if watch(ServerEvent.LoginFailed { remote_address: l.session.remote_address.clone() }) == Control.Stop { stopping = true }
+        let asks = Asks {}
+        let taken = h.starting.len() + h.live.len() + h.closing.len()
+        let limits = Limits { tries: s.options.max_auth_tries, per_connection: s.options.max_sessions_per_connection, room: s.options.max_sessions.saturating_sub(taken) }
+        if h.stopping { limits.room = 0 }
+        for i in 0..h.connections.len() {
+            let shells = asks.shells.len()
+            let progress = h.connections[i].step(s.policy, mut limits, now, mut next_id, mut asks) { request => check(mut host, request) }
+            if progress == Progress.Waiting { continue }
+            h.connections[i].lost = progress == Progress.Lost
+            h.connections[i].deadline = 0
+            let address: str = h.connections[i].remote_address.clone()
+            if progress == Progress.Refused { h.obey(watch(mut host, ServerEvent.LoginFailed { remote_address: address })) }
+            // One that closes after its shells has done nothing wrong.
+            else if h.connections[i].channels == 0 { h.obey(watch(mut host, ServerEvent.Error { message: "$address: ${last_error(h.connections[i].ssh)}" })) }
+            // Shells it asked for just before never open.
+            while asks.shells.len() > shells {
+                let _ = try asks.shells.pop()
+                h.connections[i].shells -= 1
             }
-            if progress == Progress.Lost {
-                let message = "${l.session.remote_address}: ${last_error(l.ssh)}"
-                if watch(ServerEvent.Error { message }) == Control.Stop { stopping = true }
+        }
+        for o in move asks.shells { h.starting.push(Starting { conn: o.session.connection, ssh: h.ssh_of(o.session.connection), channel: o.channel, session: o.session.clone(), since: now }) }
+        for w in asks.windows {
+            for c in mut h.live { if same_channel(c.channel, w.channel) { resize(mut c.session, w) } }
+            for c in mut h.starting { if same_channel(c.channel, w.channel) { resize(mut c.session, w) } }
+        }
+
+        let starting = std.mem.replace(mut h.starting, [])
+        for c in move starting {
+            if is_closed(c.ssh) || LibSsh.channel_is_closed(c.channel) != 0 || LibSsh.channel_is_eof(c.channel) != 0 || h.stopping || max_ns > 0 && now >= c.since + max_ns {
+                h.obey(watch(mut host, ServerEvent.Abandoned { session: c.session.clone() }))
+                h.closing.push(Closing { conn: c.conn, ssh: c.ssh, channel: c.channel, out: std.bytes.Bytes.new(), deadline: now + CLOSE_GRACE_MS * NS })
+                continue
             }
-            if progress == Progress.Shell && l.channel is .Some(channel) {
-                if open_session(move l, channel, now, tick_ns, s.options.mouse, start, watch, mut live, mut closing) == Control.Stop { stopping = true }
-            } else if progress != Progress.Waiting || stopping || now >= l.deadline {
-                hang_up(l.ssh)
-            } else {
-                logins.push(move l)
-            }
+            open_session(move c, now, tick_ns, s.options.mouse, mut host, start, watch, mut h)
         }
 
         // One turn for each: those that go on join the end of the line.
-        for _ in 0..live.len() {
-            let .Some(c) = (try live.remove(0)).ok() else { break }
-            let turn = c.step(now, tick_ns, on)
+        for _ in 0..h.live.len() {
+            let .Some(c) = (try h.live.remove(0)).ok() else { break }
+            if h.ended.contains(c.session.id) { c.session.ending = true }
+            let turn = if c.session.ending { Turn.Ended } else { c.step(mut host, now, tick_ns, on) }
             if turn == Turn.Running {
                 let idle = idle_ns > 0 && now >= c.last_input + idle_ns
                 let spent = max_ns > 0 && now >= c.started + max_ns
-                if idle || spent || stopping { turn = .Ended }
+                if idle || spent || h.stopping || c.session.ending { turn = .Ended }
             }
-            if turn == Turn.Running {
-                live.push(move c)
-            } else if end_session(move c, turn, now, finish, watch, mut closing) == Control.Stop {
-                stopping = true
-            }
+            if turn == Turn.Running { h.live.push(move c) } else { h.obey(end_session(move c, turn, now, mut host, finish, watch, mut h.closing)) }
         }
 
-        let leaving = std.mem.replace(mut closing, [])
+        // Those asked to end in this turn and not yet seen wait for the next.
+        h.ended.retain { id => still_open(h.live, id) }
+
+        let leaving = std.mem.replace(mut h.closing, [])
         for c in move leaving {
-            if c.step(now) { closing.push(move c) } else { hang_up(c.ssh) }
+            if c.step(now) { h.closing.push(move c) } else { h.shell_gone(c.conn, now + (if h.stopping { CLOSE_GRACE_MS * NS } else { linger_ns })) }
         }
 
-        if stopping {
-            if stop_by == 0 { stop_by = now + 2 * CLOSE_GRACE_MS * NS }
-            if (logins.len() == 0 && live.len() == 0 && closing.len() == 0) || now >= stop_by { break }
-        } else if watch(ServerEvent.Idle) == Control.Stop {
-            stopping = true
+        let connections = std.mem.replace(mut h.connections, [])
+        for c in move connections {
+            if c.shells > 0 {
+                h.connections.push(move c)
+                continue
+            }
+            if h.stopping && c.channels == 0 { c.deadline = now }
+            if h.stopping { c.deadline = std.num.min(c.deadline, now + CLOSE_GRACE_MS * NS) }
+            if now >= c.deadline { c.hang_up() } else { h.connections.push(move c) }
         }
+
+        if h.stopping {
+            if stop_by == 0 { stop_by = now + 2 * CLOSE_GRACE_MS * NS }
+            if h.connections.len() == 0 || now >= stop_by { break }
+        } else { h.obey(watch(mut host, ServerEvent.Idle)) }
     }
-    for l in logins { hang_up(l.ssh) }
-    for c in closing { hang_up(c.ssh) }
     // `live` is empty here: a stopping turn ends every session.
-    for c in move live { let _ = end_session(move c, .Gone, std.perf.now_ns(), finish, watch, mut closing) }
+    let House { connections, live, closing, .. } = move h
+    for c in move live { let _ = end_session(move c, .Gone, std.perf.now_ns(), mut host, finish, watch, mut closing) }
+    for c in move connections { c.hang_up() }
+}
+
+priv fn still_open<S: std.Storable + ?Discard>(live: Vec<Shell<S>>, id: u64) -> bool {
+    for c in live { if c.session.id == id { return true } }
+    false
+}
+
+priv fn resize(mut s: Session, w: Resized) {
+    if w.cols > 0 { s.cols = w.cols }
+    if w.rows > 0 { s.rows = w.rows }
+}
+
+priv fn House.ssh_of<S: std.Storable + ?Discard>(h: House<S>, conn: u64) -> SshSession {
+    let at: u64 = 0
+    while h.connections[at].id != conn { at += 1 }
+    h.connections[at].ssh
 }
 
 priv fn poll_entry(ssh: SshSession, fd: i32) -> PollEntry needs { LibSsh } {
@@ -290,52 +420,66 @@ priv fn poll_entry(ssh: SshSession, fd: i32) -> PollEntry needs { LibSsh } {
 }
 
 /// Builds the app for a client whose shell was accepted.
-priv fn open_session<S: std.Storable + ?Discard>(
-    move l: Login, channel: SshChannel, now: u64, tick_ns: u64, mouse: bool,
-    start: (mut opentui.Ui, Session) -> Start<S>, watch: (ServerEvent) -> Control,
-    mut live: Vec<Shell<S>>, mut closing: Vec<Closing>,
-) -> Control needs { LibSsh } {
-    let Login { ssh, fd, session, .. } = move l
+priv fn open_session<S: std.Storable + ?Discard, H: std.Storable>(
+    move c: Starting, now: u64, tick_ns: u64, mouse: bool, mut host: H,
+    start: (mut H, mut opentui.Ui, mut Session) -> Start<S>, watch: (mut H, ServerEvent) -> Control, mut h: House<S>,
+) needs { LibSsh } {
+    let Starting { conn, ssh, channel, session, since } = move c
     let view = opentui.Ui.new(session.cols, session.rows)
     let out = std.bytes.Bytes.new()
-    match move start(mut view, session) {
+    let answer = start(mut host, mut view, mut session)
+    out.push_str(std.mem.replace(mut session.written, ""))
+    match move answer {
         .Run(app) => {
             let _ = view.take_events()
             write_enter(mut out, mouse, session.has_pty)
             if session.has_pty { view.note_probe() }
-            let next = watch(ServerEvent.Connect { session: session.clone() })
-            live.push(Shell {
-                ssh, fd, channel, screen: screen_for(session), session: move session, view: move view, app: move app, out: move out,
+            h.obey(watch(mut host, ServerEvent.Connect { session: session.clone() }))
+            h.live.push(Shell {
+                conn, ssh, channel, screen: screen_for(session), session: move session, view: move view, app: move app, out: move out,
                 raw: std.bytes.Bytes.new(), mouse, started: now, last_input: now, next_tick: now + tick_ns,
             })
-            next
         },
         .Deny(reason) => {
             out.push_str(reason)
-            if !reason.ends_with("\n") { out.push_str("\r\n") }
-            closing.push(Closing { ssh, fd, channel, out: move out, deadline: now + CLOSE_GRACE_MS * NS })
-            watch(ServerEvent.Denied { session: move session, reason: reason.clone() })
+            if reason.len() > 0 && !reason.ends_with("\n") { out.push_str("\r\n") }
+            h.closing.push(Closing { conn, ssh, channel, out: move out, deadline: now + CLOSE_GRACE_MS * NS })
+            h.obey(watch(mut host, ServerEvent.Denied { session: move session, reason: reason.clone() }))
+        },
+        .Later => {
+            if out.len() > 0 { let _ = flush(channel, mut out) }
+            if session.ending {
+                h.closing.push(Closing { conn, ssh, channel, out: move out, deadline: now + CLOSE_GRACE_MS * NS })
+                h.obey(watch(mut host, ServerEvent.Abandoned { session: move session }))
+            } else {
+                // What did not fit goes before what it writes next.
+                session.written = std.text.from_utf8_lossy(out.view_of())
+                h.starting.push(Starting { conn, ssh, channel, session: move session, since })
+            }
         },
     }
 }
 
-/// Gives the app its state back, and closes the channel or, for a client that is gone, frees it.
-priv fn end_session<S: std.Storable + ?Discard>(
-    move c: Shell<S>, turn: Turn, now: u64,
-    finish: (move S, Session) -> (), watch: (ServerEvent) -> Control, mut closing: Vec<Closing>,
+/// Gives the app its state back, and starts to close the channel.
+priv fn end_session<S: std.Storable + ?Discard, H: std.Storable>(
+    move c: Shell<S>, turn: Turn, now: u64, mut host: H,
+    finish: (mut H, move S, Session) -> (), watch: (mut H, ServerEvent) -> Control, mut closing: Vec<Closing>,
 ) -> Control needs { LibSsh } {
     let looks = c.view.reset_looks()
-    let Shell { ssh, fd, channel, session, app, out, mouse, kitty, started, .. } = move c
-    finish(move app, session)
-    let next = watch(ServerEvent.Disconnect { session: move session, duration_ms: (now - started) / NS })
+    let Shell { conn, ssh, channel, session, app, out, raw, mouse, kitty, started, .. } = move c
+    finish(mut host, move app, session)
+    let written: str = session.written.clone()
+    let next = watch(mut host, ServerEvent.Disconnect { session: move session, duration_ms: (now - started) / NS })
     if turn == Turn.Gone {
-        LibSsh.silent_disconnect(ssh)
-        LibSsh.session_free(ssh)
-        return next
+        // The client closed the channel, or the connection is dead: there is no one to write to.
+        out.clear()
+    } else {
+        out.push_bytes(raw.view_of())
+        out.push_str(written)
+        out.push_str(looks)
+        write_leave(mut out, mouse, kitty)
     }
-    out.push_str(looks)
-    write_leave(mut out, mouse, kitty)
-    closing.push(Closing { ssh, fd, channel, out: move out, deadline: now + CLOSE_GRACE_MS * NS })
+    closing.push(Closing { conn, ssh, channel, out: move out, deadline: now + CLOSE_GRACE_MS * NS })
     next
 }
 

@@ -1,0 +1,10 @@
+/// `test_plugin`: what the loader's tests build and load. Not an example; see `examples/loaded_plugin`.
+Package {
+    name: "test_plugin"
+    caps: [.Env]
+    ffi: Ffi { symbols: ["opentui_plugin_*"] }
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.plugins", caps: [.Env], allow_ffi: true },
+    ]
+}

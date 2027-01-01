@@ -1,0 +1,145 @@
+/// Middleware: what every session goes through before its app, and again on its way out (`.use()` in the
+/// original).
+///
+/// The original nests closures that wait for the session to end. Blood keeps no closures, so a middleware
+/// is two plain functions: `enter`, which runs in order before the app, and `leave`, which runs in reverse
+/// order after it, whichever way the session ended. Both may change `H`, which all sessions share, and
+/// `C`, the session's own context: a struct of the app's, whose fields the middlewares fill in and the
+/// app reads.
+namespace opentui_ssh
+
+/// What a middleware says of a session.
+pub enum Pass {
+    /// On to the next one, and after the last to the app.
+    Next
+    /// Turns the client away with a message on its main screen. Neither the later ones nor the app run.
+    Deny(str)
+    /// Ends the session without a word.
+    End
+    /// Not known yet: it is asked again some milliseconds later, and every other client goes on meanwhile.
+    Later
+}
+
+pub struct Middleware<H: Discard, C: Discard> {
+    pub enter: Option<fn(mut H, mut C, mut Session) -> Pass> = .None
+    /// Runs at the end of every session that `enter` let pass, and gets how long it lasted in milliseconds.
+    pub leave: Option<fn(mut H, mut C, Session, u64) -> ()> = .None
+    /// Set by `logging`.
+    log: Option<fn(mut H, move LogEvent) -> ()> = .None
+}
+
+/// The middlewares of a server, the outermost first.
+pub struct Chain<H: Discard, C: Discard> {
+    context: fn() -> C
+    links: Vec<Middleware<H, C>> = []
+}
+
+/// A chain whose sessions each start with what `context` returns.
+pub fn Chain.new<H, C>(context: fn() -> C) -> Chain<H, C> { Chain { context } }
+
+/// Adds one inside those added before.
+pub fn Chain.add<H, C>(mut chain: Chain<H, C>, move link: Middleware<H, C>) { chain.links.push(move link) }
+
+/// A session on its way through the chain.
+priv struct Visit<C: Discard> {
+    id: u64
+    context: C
+    /// How many links it has passed.
+    passed: u64 = 0
+    /// Whether the link it is at has logged it.
+    logged: bool = false
+    since: u64
+}
+
+priv struct Lobby<H: Discard, C: Discard> {
+    host: H
+    visits: Vec<Visit<C>> = []
+}
+
+priv fn Lobby.find<H: std.Storable, C: std.Storable>(l: Lobby<H, C>, id: u64) -> Option<u64> {
+    for i in 0..l.visits.len() { if l.visits[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes a session out again, the innermost link first.
+priv fn Lobby.leave<H: std.Storable, C: std.Storable>(mut l: Lobby<H, C>, links: Vec<Middleware<H, C>>, session: Session) {
+    let .Some(i) = l.find(session.id) else { return }
+    let ms = (std.perf.now_ns() - l.visits[i].since) / 1_000_000
+    // One that had logged the session but not let it pass still logs its end.
+    if l.visits[i].logged && links[l.visits[i].passed].log is .Some(log) { log(mut l.host, LogEvent.of(.Disconnect, session, ms)) }
+    for k in 0..l.visits[i].passed {
+        let at = l.visits[i].passed - 1 - k
+        if links[at].leave is .Some(leave) { leave(mut l.host, mut l.visits[i].context, session, ms) }
+        if links[at].log is .Some(log) { log(mut l.host, LogEvent.of(.Disconnect, session, ms)) }
+    }
+    l.visits.retain { v => v.id != session.id }
+}
+
+/// Runs a session through the links it has not passed, and returns what stopped it, or `Next`.
+priv fn Lobby.enter<H: std.Storable, C: std.Storable>(mut l: Lobby<H, C>, links: Vec<Middleware<H, C>>, i: u64, mut session: Session) -> Pass {
+    while l.visits[i].passed < links.len() {
+        let at = l.visits[i].passed
+        if links[at].log is .Some(log) && !l.visits[i].logged {
+            l.visits[i].logged = true
+            log(mut l.host, LogEvent.of(.Connect, session))
+        }
+        if links[at].enter is .Some(enter) {
+            match enter(mut l.host, mut l.visits[i].context, mut session) {
+                .Next => {},
+                .Deny(reason) => return .Deny(reason.clone()),
+                .End => return .End,
+                .Later => return .Later,
+            }
+        }
+        l.visits[i].logged = false
+        l.visits[i].passed += 1
+    }
+    .Next
+}
+
+/// Serves like `Server.serve_with`, with every session going through `chain` before `start`, and out again
+/// after `finish`. Every callback gets `host`, which is returned at the end, and those about a session get
+/// its context.
+pub fn Server.serve_chain<H: std.Storable, C: std.Storable, S: std.Storable + ?Discard>(
+    s: Server,
+    chain: Chain<H, C>,
+    move host: H,
+    check: (mut H, AuthRequest) -> Answer,
+    start: (mut H, mut C, mut opentui.Ui, mut Session) -> Start<S>,
+    on: (mut H, mut C, mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action,
+    finish: (mut H, mut C, move S, Session) -> (),
+    watch: (mut H, ServerEvent) -> Control,
+) -> H needs { LibSsh, std.os.Libc } {
+    let lobby: Lobby<H, C> = Lobby { host: move host }
+    s.serve_with(mut lobby,
+        { mut l, request => check(mut l.host, request) },
+        { mut l, mut view, mut session =>
+            if l.find(session.id) is .None { l.visits.push(Visit { id: session.id, context: (chain.context)(), since: std.perf.now_ns() }) }
+            let i = l.find(session.id) ?? 0
+            let pass = l.enter(chain.links, i, mut session)
+            let out: Start<S> = match pass {
+                .Next => start(mut l.host, mut l.visits[i].context, mut view, mut session),
+                .Deny(reason) => .Deny(reason.clone()),
+                .End => .Deny(""),
+                .Later => .Later,
+            }
+            if out is .Deny(_) { l.leave(chain.links, session) }
+            move out
+        },
+        { mut l, mut app, mut view, mut session, ev =>
+            let i = l.find(session.id) ?? 0
+            on(mut l.host, mut l.visits[i].context, mut app, mut view, mut session, ev)
+        },
+        { mut l, move app, session =>
+            let i = l.find(session.id) ?? 0
+            finish(mut l.host, mut l.visits[i].context, move app, session)
+            l.leave(chain.links, session)
+        },
+        { mut l, ev =>
+            if ev is .Abandoned { session } { l.leave(chain.links, session) }
+            watch(mut l.host, ev)
+        },
+    )
+    let Lobby { host, .. } = move lobby
+    host
+}

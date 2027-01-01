@@ -1,0 +1,125 @@
+/// Middleware, and logins that ask more than once. Everyone who answers the questions gets in; the
+/// middlewares log them, keep a name out, and say who has been here before.
+///
+///     blood run ssh_lobby.main
+///     ssh -p 2222 guest@127.0.0.1
+///
+/// Over one connection (`ssh -M -S /tmp/lobby ...`, then `ssh -S /tmp/lobby ...`) a client may open three shells.
+namespace ssh_lobby
+
+/// What all sessions share.
+struct Lobby {
+    log: Vec<str> = []
+    names: Vec<str> = []
+    inside: u64 = 0
+}
+
+/// What the middlewares find out about one session, for its app.
+struct Guest { visit: u64 = 0 }
+
+priv fn new_guest() -> Guest { Guest {} }
+
+priv fn keep_log(mut l: Lobby, move e: opentui_ssh.LogEvent) { l.log.push(e.line()) }
+
+priv fn keep_out(mut l: Lobby, mut g: Guest, mut s: opentui_ssh.Session) -> opentui_ssh.Pass {
+    if s.identity.username == "root" { .Deny("Not with that name.") } else { .Next }
+}
+
+priv fn come_in(mut l: Lobby, mut g: Guest, mut s: opentui_ssh.Session) -> opentui_ssh.Pass {
+    l.names.push(s.identity.username.clone())
+    for n in l.names { if n == s.identity.username { g.visit += 1 } }
+    l.inside += 1
+    .Next
+}
+
+priv fn go_out(mut l: Lobby, mut g: Guest, s: opentui_ssh.Session, ms: u64) { l.inside -= 1 }
+
+fn chain() -> opentui_ssh.Chain<Lobby, Guest> {
+    let c: opentui_ssh.Chain<Lobby, Guest> = opentui_ssh.Chain.new(new_guest)
+    c.add(opentui_ssh.logging(keep_log))
+    c.add(.{ enter: .Some(keep_out) })
+    c.add(.{ enter: .Some(come_in), leave: .Some(go_out) })
+    c
+}
+
+/// The second question depends on the first answer.
+fn question(request: opentui_ssh.AuthRequest) -> opentui_ssh.Answer {
+    let .KeyboardInteractive { answers, round, .. } = request.attempt else { return .Refuse }
+    if round == 0 { return .Ask([opentui_ssh.Prompt { text: "Tea or coffee? ", echo: true }]) }
+    if round == 1 { return if answers[0].len() > 0 { .Ask([opentui_ssh.Prompt { text: "Milk in your ${answers[0]}? ", echo: true }]) } else { .Refuse } }
+    opentui_ssh.Answer.of(answers[0].len() > 0)
+}
+
+struct App { card: opentui.NodeId, line: opentui.NodeId }
+
+fn build(mut ui: opentui.Ui, l: Lobby, g: Guest, s: opentui_ssh.Session) -> App {
+    let card = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: " Lobby ", layout: .{ flex_grow: 1.0, padding_x: 1 } })
+    let welcome = if g.visit > 1 { "Welcome back, ${s.identity.username}: visit ${g.visit}." } else { "Hello, ${s.identity.username}." }
+    let _ = ui.text(card, .{ content: welcome, fg: "#9ece6a" })
+    App { card, line: ui.text(card, .{ content: "${l.inside} here. Press q to leave.", fg: "#565f89" }) }
+}
+
+fn on(mut app: App, mut ui: opentui.Ui, l: Lobby, mut s: opentui_ssh.Session, ev: opentui.Event) -> opentui.Action {
+    if ev is .Tick(_) { ui.set_text(app.line, "${l.inside} here. Press q to leave.") }
+    if ev is .Key(key) && (key.name == "q" || key.name == "c" && key.ctrl) { s.end() }
+    .Continue
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    provide { std.os.Libc, opentui_ssh.Live } {
+        try {
+            let server = opentui_ssh.Server.listen(.{
+                host_key: .Path("host_key"),
+                auth: .Methods(.{ interactive: true }),
+                idle_timeout_ms: opentui_ssh.duration_ms("10m")?,
+                max_sessions_per_connection: 3,
+                tick_ms: 500,
+            })?
+            let _ = try std.sys.Stdio.write_out(server.banner())
+            let signals = try std.sys.Signals.open([.Int, .Term])
+            let _ = server.serve_chain(chain(), Lobby {},
+                { _, request => question(request) },
+                { mut l, mut g, mut ui, mut s => .Run(build(mut ui, l, g, s)) },
+                { mut l, mut g, mut app, mut ui, mut s, ev => on(mut app, mut ui, l, mut s, ev) },
+                { _, _, move app, _ => { let _ = app } },
+                { mut l, _ =>
+                    for line in l.log { let _ = try std.sys.Stdio.write_out("$line\n") }
+                    l.log.clear()
+                    if signals is .Ok(w) && (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) { return .Stop }
+                    .Serve
+                },
+            )
+            if move signals is .Ok(w) { let _ = try std.sys.Signals.close(move w) }
+            opentui_ssh.Server.close(move server)
+            0u8
+        } catch {
+            opentui_ssh.ConfigError { message } => {
+                let _ = try std.sys.Stdio.write_out("$message\n")
+                1
+            },
+        }
+    }
+}
+
+priv fn asked(round: u64, answers: Vec<str>) -> opentui_ssh.AuthRequest {
+    opentui_ssh.AuthRequest { id: 1, remote_address: "", attempt: .KeyboardInteractive { username: "ada", answers: answers.clone(), round } }
+}
+
+test "questions depend on answers, and a guest is known by visits" {
+    assert question(asked(0, [])) is .Ask(p) && p[0].text == "Tea or coffee? "
+    assert question(asked(1, ["tea"])) is .Ask(p) && p[0].text == "Milk in your tea? "
+    assert question(asked(2, ["no"])) is .Accept && question(asked(2, [""])) is .Refuse
+
+    let l = Lobby {}
+    let s = opentui_ssh.Session { id: 1, identity: opentui_ssh.Identity { method: .KeyboardInteractive, username: "ada" }, cols: 40, rows: 6 }
+    let first = Guest {}
+    let _ = come_in(mut l, mut first, mut s)
+    let g = Guest {}
+    assert come_in(mut l, mut g, mut s) is .Next && g.visit == 2 && l.inside == 2
+    let ui = opentui.Ui.new(40, 6)
+    let app = build(mut ui, l, g, s)
+    go_out(mut l, mut first, s, 0)
+    let _ = on(mut app, mut ui, l, mut s, opentui.Event.Tick(1))
+    let frame = ui.capture_char_frame()
+    assert frame.contains("Welcome back, ada: visit 2.") && frame.contains("1 here.")
+}

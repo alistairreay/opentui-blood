@@ -1,0 +1,12 @@
+/// `notes_plugin`: a plugin that `examples/plugin_host` loads while it runs. It has no `main`:
+///
+///     blood build notes_plugin --emit cdylib -o notes.so
+Package {
+    name: "notes_plugin"
+    caps: [.Env]
+    ffi: Ffi { symbols: ["opentui_plugin_*"] }
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.plugins", caps: [.Env], allow_ffi: true },
+    ]
+}

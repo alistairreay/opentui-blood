@@ -16,6 +16,7 @@ Workspace {
         "ssh",
         "view",
         "plugins",
+        "plugins/test_plugin",
         "clipboard",
         "console",
         "testing",

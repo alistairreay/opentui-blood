@@ -15,6 +15,10 @@ pub struct PluginErrorEvent {
     pub slot: str = ""
     pub phase: PluginErrorPhase
     pub message: str
+    /// Who noticed: `registry`, `core` (a slot), `loader`, or an app's own word.
+    pub source: str = "registry"
+    /// When, in milliseconds of this machine's monotonic clock. `report_error` fills it in.
+    pub at_ms: u64 = 0
 }
 
 /// What a plugin puts in one slot.
@@ -27,6 +31,9 @@ pub struct Contribution<C: Discard, D: Clone + Discard> {
     pub on_activate: Option<fn(mut C) -> Result<(), str>> = .None
     pub on_deactivate: Option<fn(mut C) -> Result<(), str>> = .None
     pub on_dispose: Option<fn(mut C) -> Result<(), str>> = .None
+    /// Set by `PluginLoader` for a plugin loaded at run time: the slot makes an empty box for it in place
+    /// of calling `render`, and the loader has the plugin fill it. This writes the slot's data as text for it.
+    hosted: Option<fn(move D) -> str> = .None
 }
 
 pub struct Plugin<C: Discard, D: Clone + Discard> {
@@ -40,10 +47,51 @@ pub struct Plugin<C: Discard, D: Clone + Discard> {
     pub slots: Vec<Contribution<C, D>> = []
 }
 
+/// What `SlotRegistry.configure` changes: only what is given.
+pub struct RegistryOptions<C: Discard> {
+    /// Hears every error, after the listeners of `SlotRegistry.on_plugin_error`.
+    pub on_plugin_error: Option<fn(mut C, move PluginErrorEvent) -> ()> = .None
+    /// Writes each error as a line for `SlotRegistry.take_debug_lines`.
+    pub debug_plugin_errors: Option<bool> = Option<bool>.None
+    pub max_plugin_errors: Option<u64> = Option<u64>.None
+}
+
+/// The box a slot keeps for a plugin that was loaded at run time, until the loader has closed it.
+struct HostedMount {
+    number: u32
+    plugin_id: str
+    serial: u64
+    slot: str
+    node: opentui.NodeId
+    data: str
+    /// Goes up with `data`.
+    data_revision: u64 = 1
+    active: bool = true
+    closed: bool = false
+    /// Why the plugin could not fill it.
+    failure: Option<str> = Option<str>.None
+}
+
+priv struct Listener<C: Discard> { id: u64, call: fn(mut C) -> () }
+priv struct ErrorListener<C: Discard> { id: u64, call: fn(mut C, move PluginErrorEvent) -> () }
+
 pub struct SlotRegistry<C: Discard, D: Clone + Discard> {
     pub context: C
     /// Goes up with every change of the plugins; `Slot.refresh` goes by it.
     pub revision: u64 = 1
+    listeners: Vec<Listener<C>> = []
+    error_listeners: Vec<ErrorListener<C>> = []
+    on_error: Option<fn(mut C, move PluginErrorEvent) -> ()> = .None
+    debug: bool = false
+    debug_lines: Vec<str> = []
+    last_listener: u64 = 0
+    batches: u64 = 0
+    /// Something changed in a batch that has not ended.
+    pending: bool = false
+    mounts: Vec<HostedMount> = []
+    last_mount: u32 = 0
+    /// Goes up with every change of `mounts`; the loader goes by it.
+    mounts_revision: u64 = 0
     plugins: Vec<Plugin<C, D>> = []
     /// Which registration each plugin is, beside `plugins`.
     serials: Vec<u64> = []
@@ -54,6 +102,64 @@ pub struct SlotRegistry<C: Discard, D: Clone + Discard> {
 
 pub fn SlotRegistry.new<C, D: Clone>(move context: C, max_plugin_errors: u64 = 100) -> SlotRegistry<C, D> {
     SlotRegistry { context: move context, max_errors: max_plugin_errors }
+}
+
+/// Changes the options that are given, and keeps the rest.
+pub fn SlotRegistry.configure<C, D: Clone>(mut r: SlotRegistry<C, D>, options: RegistryOptions<C>) {
+    if options.on_plugin_error is .Some(f) { r.on_error = .Some(f) }
+    if options.debug_plugin_errors is .Some(on) { r.debug = on }
+    if options.max_plugin_errors is .Some(n) {
+        r.max_errors = n
+        r.trim_errors()
+    }
+}
+
+/// Runs `listener` after every change of the plugins, once for a whole `batch`. It may change the context,
+/// where an app keeps, say, that its slots need a refresh. Returns a number for `unsubscribe`.
+pub fn SlotRegistry.subscribe<C, D: Clone>(mut r: SlotRegistry<C, D>, listener: fn(mut C) -> ()) -> u64 {
+    r.last_listener += 1
+    r.listeners.push(Listener { id: r.last_listener, call: listener })
+    r.last_listener
+}
+
+/// Runs `listener` for every error. Returns a number for `unsubscribe`.
+pub fn SlotRegistry.on_plugin_error<C, D: Clone>(mut r: SlotRegistry<C, D>, listener: fn(mut C, move PluginErrorEvent) -> ()) -> u64 {
+    r.last_listener += 1
+    r.error_listeners.push(ErrorListener { id: r.last_listener, call: listener })
+    r.last_listener
+}
+
+/// Takes back a listener of either kind. Returns whether there was one.
+pub fn SlotRegistry.unsubscribe<C, D: Clone>(mut r: SlotRegistry<C, D>, id: u64) -> bool {
+    let before = r.listeners.len() + r.error_listeners.len()
+    r.listeners.retain { l => l.id != id }
+    r.error_listeners.retain { l => l.id != id }
+    r.listeners.len() + r.error_listeners.len() < before
+}
+
+/// Makes several changes that count as one: the revision goes up, and the listeners run, once at the end.
+pub fn SlotRegistry.batch<C, D: Clone, R>(mut r: SlotRegistry<C, D>, run: (mut SlotRegistry<C, D>) -> R) -> R {
+    r.batches += 1
+    let out = run(mut r)
+    r.batches -= 1
+    if r.batches == 0 && r.pending {
+        r.pending = false
+        r.changed()
+    }
+    out
+}
+
+/// Counts a change and tells the listeners, or leaves that to the end of the batch.
+priv fn SlotRegistry.changed<C, D: Clone>(mut r: SlotRegistry<C, D>) {
+    if r.batches > 0 {
+        r.pending = true
+        return
+    }
+    r.revision += 1
+    for i in 0..r.listeners.len() {
+        let call = r.listeners[i].call
+        call(mut r.context)
+    }
 }
 
 /// Registers `plugin`. Returns false if one with its id is there, or if its `setup` failed, which
@@ -70,7 +176,7 @@ pub fn SlotRegistry.register<C, D: Clone>(mut r: SlotRegistry<C, D>, move plugin
     r.plugins.push(move plugin)
     r.last_serial += 1
     r.serials.push(r.last_serial)
-    r.revision += 1
+    r.changed()
     true
 }
 
@@ -105,7 +211,7 @@ pub fn SlotRegistry.unregister<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str) 
         if k == i { run_dispose(mut r, plugin) } else { r.plugins.push(move plugin) }
         k += 1
     }
-    r.revision += 1
+    r.changed()
     true
 }
 
@@ -114,7 +220,7 @@ pub fn SlotRegistry.update_order<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str
     let .Some(i) = r.at(id) else { return false }
     if r.plugins[i].order != order {
         r.plugins[i].order = order
-        r.revision += 1
+        r.changed()
     }
     true
 }
@@ -125,7 +231,7 @@ pub fn SlotRegistry.clear<C, D: Clone>(mut r: SlotRegistry<C, D>) {
     let before = take_all(mut r.plugins)
     r.serials.clear()
     for plugin in before { run_dispose(mut r, plugin) }
-    r.revision += 1
+    r.changed()
 }
 
 /// The ids of the plugins that fill `slot`, in order.
@@ -145,15 +251,58 @@ pub fn SlotRegistry.resolve<C, D: Clone>(r: SlotRegistry<C, D>, slot: str) -> Ve
     out
 }
 
+/// Every plugin's id, in order.
+pub fn SlotRegistry.ids<C, D: Clone>(r: SlotRegistry<C, D>) -> Vec<str> {
+    let found: Vec<(i32, str)> = []
+    for p in r.plugins { found.push((p.order, p.id.clone())) }
+    found.sort_by_key({ f => f.0 })
+    let out: Vec<str> = []
+    for f in found { out.push(f.1.clone()) }
+    out
+}
+
+/// A plugin's place among the others, if it is there.
+pub fn SlotRegistry.order_of<C, D: Clone>(r: SlotRegistry<C, D>, id: str) -> Option<i32> {
+    let .Some(i) = r.at(id) else { return .None }
+    .Some(r.plugins[i].order)
+}
+
 /// What went wrong, the oldest first; the registry keeps the last `max_plugin_errors`.
 pub fn SlotRegistry.plugin_errors<C, D: Clone>(r: SlotRegistry<C, D>) -> [PluginErrorEvent] from { r } { r.errors }
 
 pub fn SlotRegistry.clear_errors<C, D: Clone>(mut r: SlotRegistry<C, D>) { r.errors.clear() }
 
+/// Keeps an error and tells whoever listens for them.
 pub fn SlotRegistry.report_error<C, D: Clone>(mut r: SlotRegistry<C, D>, move event: PluginErrorEvent) {
-    r.errors.push(move event)
+    if event.at_ms == 0 { event.at_ms = std.perf.now_ns() / 1_000_000 }
+    r.errors.push(event.clone())
+    r.trim_errors()
+    if r.debug {
+        let slot = if event.slot.len() > 0 { " slot=\"${event.slot}\"" } else { "" }
+        r.debug_lines.push("[SlotRegistry][PluginError] plugin=\"${event.plugin_id}\" phase=\"${event.phase.name()}\" source=\"${event.source}\"$slot: ${event.message}")
+        while r.debug_lines.len() > MAX_DEBUG_LINES { let _ = try r.debug_lines.remove(0) }
+    }
+    for i in 0..r.error_listeners.len() {
+        let call = r.error_listeners[i].call
+        call(mut r.context, event.clone())
+    }
+    if r.on_error is .Some(call) { call(mut r.context, event.clone()) }
+}
+
+priv const MAX_DEBUG_LINES: u64 = 1000
+
+/// The phase as the original spells it.
+pub fn PluginErrorPhase.name(p: PluginErrorPhase) -> str {
+    match p { .Setup => "setup", .Render => "render", .Dispose => "dispose", .ErrorPlaceholder => "error_placeholder" }
+}
+
+priv fn SlotRegistry.trim_errors<C, D: Clone>(mut r: SlotRegistry<C, D>) {
     while r.errors.len() > r.max_errors { let _ = try r.errors.remove(0) }
 }
+
+/// The lines written with `debug_plugin_errors` since the last call. The original prints them to the
+/// console; here the app does, since a library cannot write to a terminal that an app draws on.
+pub fn SlotRegistry.take_debug_lines<C, D: Clone>(mut r: SlotRegistry<C, D>) -> Vec<str> { take_all(mut r.debug_lines) }
 
 /// The functions `id` has for `slot`, as copies.
 @derive(Copy)
@@ -161,6 +310,7 @@ struct Filling<C: Discard, D: Clone + Discard> {
     render: fn(mut opentui.Ui, move opentui.NodeId, mut C, move D) -> Result<opentui.NodeId, str>
     keep: bool
     serial: u64
+    hosted: Option<fn(move D) -> str>
     on_activate: Option<fn(mut C) -> Result<(), str>>
     on_deactivate: Option<fn(mut C) -> Result<(), str>>
     on_dispose: Option<fn(mut C) -> Result<(), str>>
@@ -170,7 +320,7 @@ fn SlotRegistry.filling<C, D: Clone>(r: SlotRegistry<C, D>, id: str, slot: str) 
     let .Some(i) = r.at(id) else { return .None }
     for c in r.plugins[i].slots {
         if c.slot == slot {
-            return .Some(Filling { render: c.render, keep: c.keep, serial: r.serials[i], on_activate: c.on_activate, on_deactivate: c.on_deactivate, on_dispose: c.on_dispose })
+            return .Some(Filling { render: c.render, keep: c.keep, serial: r.serials[i], hosted: c.hosted, on_activate: c.on_activate, on_deactivate: c.on_deactivate, on_dispose: c.on_dispose })
         }
     }
     .None
@@ -179,11 +329,65 @@ fn SlotRegistry.filling<C, D: Clone>(r: SlotRegistry<C, D>, id: str, slot: str) 
 fn SlotRegistry.run_hook<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str, slot: str, hook: Option<fn(mut C) -> Result<(), str>>, phase: PluginErrorPhase) {
     let .Some(run) = hook else { return }
     let why: Option<str> = match run(mut r.context) { .Ok(_) => .None, .Err(m) => .Some(m.clone()) }
-    if why is .Some(message) { r.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: slot.clone(), phase, message }) }
+    if why is .Some(message) { r.report_error(PluginErrorEvent { plugin_id: id.clone(), slot: slot.clone(), phase, message, source: "core" }) }
 }
 
 /// Whether the plugin `id` is still the one that was registered as `serial`.
 fn SlotRegistry.same<C, D: Clone>(r: SlotRegistry<C, D>, id: str, serial: u64) -> bool {
     let .Some(i) = r.at(id) else { return false }
     r.serials[i] == serial
+}
+
+// Boxes for plugins that were loaded at run time. The slot writes these and `PluginLoader` reads them.
+
+/// Notes a box for the loader to have filled, and returns its number.
+fn SlotRegistry.open_mount<C, D: Clone>(mut r: SlotRegistry<C, D>, id: str, serial: u64, slot: str, node: opentui.NodeId, data: str) -> u32 {
+    r.last_mount += 1
+    r.mounts_revision += 1
+    r.mounts.push(HostedMount { number: r.last_mount, plugin_id: id.clone(), serial, slot: slot.clone(), node, data: data.clone() })
+    r.last_mount
+}
+
+fn SlotRegistry.mount_at<C, D: Clone>(r: SlotRegistry<C, D>, number: u32) -> Option<u64> {
+    if number == 0 { return .None }
+    for i in 0..r.mounts.len() { if r.mounts[i].number == number { return .Some(i) } }
+    .None
+}
+
+fn SlotRegistry.set_mount_data<C, D: Clone>(mut r: SlotRegistry<C, D>, number: u32, data: str) {
+    let .Some(i) = r.mount_at(number) else { return }
+    r.mounts[i].data = data.clone()
+    r.mounts[i].data_revision += 1
+    r.mounts_revision += 1
+}
+
+fn SlotRegistry.show_mount<C, D: Clone>(mut r: SlotRegistry<C, D>, number: u32, active: bool) {
+    let .Some(i) = r.mount_at(number) else { return }
+    if r.mounts[i].active == active { return }
+    r.mounts[i].active = active
+    r.mounts_revision += 1
+}
+
+fn SlotRegistry.close_mount<C, D: Clone>(mut r: SlotRegistry<C, D>, number: u32) {
+    let .Some(i) = r.mount_at(number) else { return }
+    r.mounts[i].closed = true
+    r.mounts_revision += 1
+}
+
+fn SlotRegistry.mount_failure<C, D: Clone>(r: SlotRegistry<C, D>, number: u32) -> Option<str> {
+    let .Some(i) = r.mount_at(number) else { return .None }
+    r.mounts[i].failure.clone()
+}
+
+/// Has the slot put its placeholder, or nothing, in place of a box that the plugin could not fill.
+fn SlotRegistry.fail_mount<C, D: Clone>(mut r: SlotRegistry<C, D>, number: u32, message: str) {
+    let .Some(i) = r.mount_at(number) else { return }
+    r.mounts[i].failure = .Some(message.clone())
+    r.changed()
+}
+
+/// Which registration `id` is, 0 without one.
+fn SlotRegistry.serial_of<C, D: Clone>(r: SlotRegistry<C, D>, id: str) -> u64 {
+    let .Some(i) = r.at(id) else { return 0 }
+    r.serials[i]
 }

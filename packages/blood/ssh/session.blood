@@ -7,11 +7,23 @@ pub enum Start<S> {
     Run(S)
     /// Turn the client away with a message on its main screen, before the app's screen opens.
     Deny(str)
+    /// Not ready yet, such as while the client's account is looked up: `start` is called again some
+    /// milliseconds later, with a new `Ui`, and every other client goes on meanwhile.
+    Later
+}
+
+/// A shell whose `start` answered `Later`.
+struct Starting {
+    conn: u64
+    ssh: SshSession
+    channel: SshChannel
+    session: Session
+    since: u64
 }
 
 struct Shell<S> {
+    conn: u64
     ssh: SshSession
-    fd: i32
     channel: SshChannel
     session: Session
     view: opentui.Ui
@@ -32,14 +44,12 @@ struct Shell<S> {
     next_tick: u64
 }
 
-/// A session on its way out: what is queued is sent, the channel closes, and the client gets a
-/// moment to hang up first.
+/// A session on its way out: what is queued is sent, and the channel closes.
 struct Closing {
+    conn: u64
     ssh: SshSession
-    fd: i32
     channel: SshChannel
     out: std.bytes.Bytes
-    shut: bool = false
     deadline: u64
 }
 
@@ -96,48 +106,43 @@ fn flush(channel: SshChannel, mut out: std.bytes.Bytes) -> bool needs { LibSsh }
     true
 }
 
-/// Answers what the client asks during a session: only a new window size is accepted.
-priv fn Shell.hear<S: std.Storable + ?Discard>(mut c: Shell<S>) needs { LibSsh } {
-    loop {
-        let .Some(m) = LibSsh.message_get(c.ssh) else { break }
-        if LibSsh.message_type(m) == REQUEST_CHANNEL && LibSsh.message_subtype(m) == CHANNEL_WINDOW_CHANGE {
-            let (cols, rows) = window_size(m, c.session.cols, c.session.rows)
-            c.session.cols = cols
-            c.session.rows = rows
-            let _ = LibSsh.channel_request_ok(m)
-        } else {
-            let _ = LibSsh.reply_default(m)
-        }
-        LibSsh.message_free(m)
+/// The handler's own action, or `Quit` once the session was told to end.
+priv fn told(action: opentui.Action, session: Session) -> opentui.Action { if session.ending { .Quit } else { action } }
+
+priv fn drain_app<S: std.Storable + ?Discard, H: std.Storable>(
+    mut view: opentui.Ui, mut host: H, mut app: S, mut session: Session, on: (mut H, mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action,
+) -> opentui.Action {
+    view.drain { mut view, ev =>
+        let action = on(mut host, mut app, mut view, mut session, ev)
+        told(action, session)
     }
 }
 
-priv fn drain_app<S: std.Storable + ?Discard>(mut view: opentui.Ui, mut app: S, on: (mut S, mut opentui.Ui, opentui.Event) -> opentui.Action) -> opentui.Action {
-    view.drain { mut view, ev => on(mut app, mut view, ev) }
-}
-
-priv fn feed_app<S: std.Storable + ?Discard>(
-    mut view: opentui.Ui, mut screen: terminal.Screen, mut app: S, input: [u8],
-    on: (mut S, mut opentui.Ui, opentui.Event) -> opentui.Action,
+priv fn feed_app<S: std.Storable + ?Discard, H: std.Storable>(
+    mut view: opentui.Ui, mut screen: terminal.Screen, mut host: H, mut app: S, mut session: Session, input: [u8],
+    on: (mut H, mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action,
 ) -> opentui.Action {
-    view.feed(mut screen, input) { mut view, ev => on(mut app, mut view, ev) }
+    view.feed(mut screen, input) { mut view, ev =>
+        let action = on(mut host, mut app, mut view, mut session, ev)
+        told(action, session)
+    }
 }
 
 /// Keeps the app at the size of the SSH window, whatever the terminal says about itself.
-priv fn Shell.follow_size<S: std.Storable + ?Discard>(mut c: Shell<S>, on: (mut S, mut opentui.Ui, opentui.Event) -> opentui.Action) -> opentui.Action {
+priv fn Shell.follow_size<S: std.Storable + ?Discard, H: std.Storable>(mut c: Shell<S>, mut host: H, on: (mut H, mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action) -> opentui.Action {
     let cols = c.session.cols
     let rows = c.session.rows
     if c.screen.cols.to_u32() == cols && c.screen.rows.to_u32() == rows && c.view.width() == cols && c.view.height() == rows { return .Continue }
     c.screen.fit(cols.to_u16(), rows.to_u16())
     c.view.resize(cols, rows)
     c.dirty = true
-    drain_app(mut c.view, mut c.app, on)
+    drain_app(mut c.view, mut host, mut c.app, mut c.session, on)
 }
 
-/// One turn: requests, input, the clock, then a frame if the last one has been sent.
-fn Shell.step<S: std.Storable + ?Discard>(mut c: Shell<S>, now: u64, tick_ns: u64, on: (mut S, mut opentui.Ui, opentui.Event) -> opentui.Action) -> Turn needs { LibSsh } {
-    c.hear()
-    let quit = c.follow_size(on) == opentui.Action.Quit
+/// One turn: input, the clock, then a frame if the last one has been sent.
+fn Shell.step<S: std.Storable + ?Discard, H: std.Storable>(mut c: Shell<S>, mut host: H, now: u64, tick_ns: u64, on: (mut H, mut S, mut opentui.Ui, mut Session, opentui.Event) -> opentui.Action) -> Turn needs { LibSsh } {
+    if is_closed(c.ssh) { return .Gone }
+    let quit = c.follow_size(mut host, on) == opentui.Action.Quit
 
     let input: Vec<u8> = Vec.filled(4096, 0)
     let taken: u64 = 0
@@ -149,8 +154,8 @@ fn Shell.step<S: std.Storable + ?Discard>(mut c: Shell<S>, now: u64, tick_ns: u6
         c.last_input = now
         c.dirty = true
         c.screen.keys_from_start()
-        if feed_app(mut c.view, mut c.screen, mut c.app, input[0..count], on) == opentui.Action.Quit { quit = true }
-        if c.follow_size(on) == opentui.Action.Quit { quit = true }
+        if feed_app(mut c.view, mut c.screen, mut host, mut c.app, mut c.session, input[0..count], on) == opentui.Action.Quit { quit = true }
+        if c.follow_size(mut host, on) == opentui.Action.Quit { quit = true }
     }
     c.more = taken >= READ_TURN
     if quit { return .Ended }
@@ -162,13 +167,13 @@ fn Shell.step<S: std.Storable + ?Discard>(mut c: Shell<S>, now: u64, tick_ns: u6
     if due != 0 && now >= due {
         c.dirty = true
         c.screen.keys_from_start()
-        if feed_app(mut c.view, mut c.screen, mut c.app, input[0..0], on) == opentui.Action.Quit { return .Ended }
+        if feed_app(mut c.view, mut c.screen, mut host, mut c.app, mut c.session, input[0..0], on) == opentui.Action.Quit { return .Ended }
     }
     if tick_ns > 0 && now >= c.next_tick {
         c.next_tick = now + tick_ns
         c.dirty = true
-        if on(mut c.app, mut c.view, opentui.Event.Tick((now - c.started) / NS_PER_MS)) == opentui.Action.Quit { return .Ended }
-        if drain_app(mut c.view, mut c.app, on) == opentui.Action.Quit { return .Ended }
+        if told(on(mut host, mut c.app, mut c.view, mut c.session, opentui.Event.Tick((now - c.started) / NS_PER_MS)), c.session) == opentui.Action.Quit { return .Ended }
+        if drain_app(mut c.view, mut host, mut c.app, mut c.session, on) == opentui.Action.Quit { return .Ended }
     }
 
     // The terminal answered that it has the Kitty keyboard protocol.
@@ -180,6 +185,7 @@ fn Shell.step<S: std.Storable + ?Discard>(mut c: Shell<S>, now: u64, tick_ns: u6
 
     if !flush(c.channel, mut c.out) { return .Gone }
     c.raw.push_str(c.view.take_raw())
+    if c.session.written.len() > 0 { c.raw.push_str(std.mem.replace(mut c.session.written, "")) }
     if c.raw.len() > RAW_LIMIT { return .Gone }
     // While a frame is still on its way, later ones wait and merge into the next.
     if c.dirty && c.out.len() == 0 && (LibSsh.get_status(c.ssh) & STATUS_WRITE_PENDING) == 0 {
@@ -202,22 +208,25 @@ fn Shell.due<S: std.Storable + ?Discard>(c: Shell<S>, tick_ns: u64) -> u64 {
     c.screen.wait_deadline(if tick_ns > 0 { c.next_tick } else { 0 })
 }
 
-/// Moves a close along. Returns false once it is done.
+/// Gives the client's terminal back and closes the channel once the last of it is sent.
 fn Closing.step(mut c: Closing, now: u64) -> bool needs { LibSsh } {
-    if is_closed(c.ssh) || now >= c.deadline { return false }
-    // Reads and drops what still arrives, which also keeps libssh moving.
-    loop {
-        let .Some(m) = LibSsh.message_get(c.ssh) else { break }
-        let _ = LibSsh.reply_default(m)
-        LibSsh.message_free(m)
-    }
-    if c.shut { return true }
-    if !flush(c.channel, mut c.out) { return false }
-    if c.out.len() == 0 {
-        let _ = LibSsh.channel_exit_status(c.channel, 0)
-        let _ = LibSsh.channel_send_eof(c.channel)
+    if is_closed(c.ssh) { return false }
+    if LibSsh.channel_is_closed(c.channel) != 0 {
+        // The client closed it. It waits for the same from here before it lets go of the channel.
         let _ = LibSsh.channel_close(c.channel)
-        c.shut = true
+        return false
     }
-    true
+    // Drops what the client still types.
+    let unread: Vec<u8> = Vec.filled(4096, 0)
+    for _ in 0..16 { if LibSsh.channel_read(c.channel, mut unread, 4096, 0) <= 0 { break } }
+    let sent = !flush(c.channel, mut c.out) || c.out.len() == 0
+    if !sent && now < c.deadline { return true }
+    shut(c.channel)
+    false
+}
+
+fn shut(channel: SshChannel) needs { LibSsh } {
+    let _ = LibSsh.channel_exit_status(channel, 0)
+    let _ = LibSsh.channel_send_eof(channel)
+    let _ = LibSsh.channel_close(channel)
 }

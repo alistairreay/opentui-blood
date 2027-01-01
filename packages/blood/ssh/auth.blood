@@ -24,8 +24,11 @@ pub struct AuthMethods {
     pub public_key: PublicKeys = PublicKeys.Off
     /// Offers password login, decided by `serve`'s `check`.
     pub password: bool = false
-    /// Offers these questions in one round, decided by `serve`'s `check`.
+    /// Offers these questions as the first round, decided by `serve`'s `check`, which may ask more.
     pub keyboard_interactive: Vec<Prompt> = []
+    /// Offers keyboard-interactive login with every question from `check`: it gets round 0, without answers,
+    /// and returns `Answer.Ask`.
+    pub interactive: bool = false
 }
 
 pub enum Auth {
@@ -52,9 +55,34 @@ pub enum AuthAttempt {
     /// A key whose signature has been verified.
     PublicKey { username: str, fingerprint: str, key: PublicKey }
     Password { username: str, password: str }
-    /// The answers to `AuthMethods.keyboard_interactive`, in order.
-    KeyboardInteractive { username: str, answers: Vec<str> }
+    /// The answers to the questions of `round`, in order. Round 1 is the first that was asked, and round 0
+    /// comes only with `AuthMethods.interactive`: nothing has been asked yet.
+    KeyboardInteractive { username: str, answers: Vec<str>, round: u64 = 1 }
 }
+
+/// What `check` is asked.
+pub struct AuthRequest {
+    /// The same each time `check` is asked about this attempt, and no other attempt's.
+    pub id: u64
+    pub attempt: AuthAttempt
+    pub remote_address: str
+    /// How long `check` has been answering `Later`.
+    pub waited_ms: u64 = 0
+}
+
+/// What `check` says.
+pub enum Answer {
+    Refuse
+    Accept
+    /// Not known yet, such as while a database or another server is asked: `check` is asked again about the
+    /// same attempt some milliseconds later, and every other client goes on meanwhile.
+    Later
+    /// Another round of questions, for keyboard-interactive login only.
+    Ask(Vec<Prompt>)
+}
+
+/// `Accept` or `Refuse`.
+pub fn Answer.of(ok: bool) -> Answer { if ok { .Accept } else { .Refuse } }
 
 /// `Auth` checked and loaded once, at start.
 struct Policy {
@@ -62,15 +90,18 @@ struct Policy {
     any_key: bool = false
     ask_key: bool = false
     keys: Vec<PublicKey> = []
+    /// The fingerprints of the first few, for the banner.
+    sample: Vec<str> = []
     password: bool = false
     prompts: Vec<Prompt> = []
+    interactive: bool = false
 }
 
 fn resolve_auth(auth: Auth) -> Policy needs { LibSsh, std.sys.Fs } fails { ConfigError } {
     match auth {
         .Open => Policy { open: true },
         .Methods(m) => {
-            let p = Policy { open: false, password: m.password, prompts: m.keyboard_interactive.clone() }
+            let p = Policy { open: false, password: m.password, prompts: m.keyboard_interactive.clone(), interactive: m.interactive || m.keyboard_interactive.len() > 0 }
             match m.public_key {
                 .Off => {},
                 .Any => { p.any_key = true },
@@ -79,6 +110,9 @@ fn resolve_auth(auth: Auth) -> Policy needs { LibSsh, std.sys.Fs } fails { Confi
                     if file.len() > 0 { p.keys = read_authorized(file)? }
                     if keys.len() > 0 {
                         for k in move parse_authorized(keys)? { p.keys.push(k) }
+                    }
+                    for k in p.keys {
+                        if p.sample.len() < 3 && fingerprint_of_public(k) is .Some(f) { p.sample.push(f) }
                     }
                     if p.keys.len() == 0 && !ask { fail ConfigError { message: "PublicKeys.Only needs a file, keys or ask" } }
                 },
@@ -99,7 +133,7 @@ fn Policy.wire_methods(p: Policy) -> i32 {
     let out: i32 = 0
     if p.takes_keys() { out |= METHOD_PUBLIC_KEY }
     if p.password { out |= METHOD_PASSWORD }
-    if p.prompts.len() > 0 { out |= METHOD_INTERACTIVE }
+    if p.interactive { out |= METHOD_INTERACTIVE }
     out
 }
 
@@ -109,7 +143,7 @@ fn Policy.method_names(p: Policy) -> str {
     let out: Vec<str> = []
     if p.takes_keys() { out.push("publickey") }
     if p.password { out.push("password") }
-    if p.prompts.len() > 0 { out.push("keyboard-interactive") }
+    if p.interactive { out.push("keyboard-interactive") }
     std.text.join(out, ", ")
 }
 
@@ -118,9 +152,18 @@ enum Verdict {
     Refuse
     /// The key would do: sign with it.
     Probe
-    /// Put the questions, for this user name.
-    Ask(str)
+    /// Put the first questions, for this user name.
+    First(str)
     Accept(Identity)
+    /// Up to the app's `check`; if it accepts, the client is this.
+    Check { attempt: AuthAttempt, identity: Identity }
+}
+
+/// The questions a client was asked last.
+struct Asked {
+    username: str
+    count: u64
+    round: u64
 }
 
 fn Policy.admits(p: Policy, key: PublicKey) -> bool {
@@ -131,36 +174,42 @@ fn Policy.admits(p: Policy, key: PublicKey) -> bool {
     false
 }
 
-/// Decides one authentication request. `asked` is the user name the last keyboard-interactive
-/// questions were for: the answers arrive without one.
-fn Policy.decide(p: Policy, session: SshSession, m: SshMessage, asked: Option<str>, check: (AuthAttempt) -> bool) -> Verdict needs { LibSsh } {
+/// Judges one authentication request, as far as that can be done without the app. `asked` is what the last
+/// keyboard-interactive questions were: the answers arrive without a user name.
+fn Policy.decide(p: Policy, session: SshSession, m: SshMessage, asked: Option<Asked>) -> Verdict needs { LibSsh } {
     let method = LibSsh.message_subtype(m)
-    let answering = method == METHOD_INTERACTIVE && LibSsh.auth_is_answer(m) != 0
-    let named = if answering { asked.clone() } else { borrowed_text(LibSsh.auth_user(m)) }
-    let .Some(username) = named else { return .Refuse }
-    if p.open { return if method == METHOD_NONE { .Accept(Identity { method: .None, username }) } else { .Refuse } }
-    if method == METHOD_PASSWORD && p.password {
-        let .Some(password) = borrowed_text(LibSsh.auth_password(m)) else { return .Refuse }
-        if !check(AuthAttempt.Password { username: username.clone(), password }) { return .Refuse }
-        return .Accept(Identity { method: .Password, username })
-    }
-    if method == METHOD_INTERACTIVE && p.prompts.len() > 0 {
-        if !answering { return .Ask(username) }
-        let count = LibSsh.interactive_answer_count(session)
-        if count != p.prompts.len().to_i64().to_i32() { return .Refuse }
+    if method == METHOD_INTERACTIVE && LibSsh.auth_is_answer(m) != 0 {
+        let .Some(last) = asked else { return .Refuse }
+        if p.open || !p.interactive || LibSsh.interactive_answer_count(session).to_i64() != last.count.to_i64() { return .Refuse }
         let answers: Vec<str> = []
-        for i in 0..p.prompts.len() {
+        for i in 0..last.count {
             let .Some(a) = borrowed_text(LibSsh.interactive_answer(session, i.to_u32())) else { return .Refuse }
             answers.push(a)
         }
-        if !check(AuthAttempt.KeyboardInteractive { username: username.clone(), answers }) { return .Refuse }
-        return .Accept(Identity { method: .KeyboardInteractive, username })
+        let username: str = last.username.clone()
+        return .Check {
+            attempt: AuthAttempt.KeyboardInteractive { username: username.clone(), answers, round: last.round },
+            identity: Identity { method: .KeyboardInteractive, username },
+        }
     }
-    if method == METHOD_PUBLIC_KEY && p.takes_keys() { return p.decide_key(m, username, check) }
+    let .Some(username) = borrowed_text(LibSsh.auth_user(m)) else { return .Refuse }
+    if p.open { return if method == METHOD_NONE { .Accept(Identity { method: .None, username }) } else { .Refuse } }
+    if method == METHOD_PASSWORD && p.password {
+        let .Some(password) = borrowed_text(LibSsh.auth_password(m)) else { return .Refuse }
+        return .Check { attempt: AuthAttempt.Password { username: username.clone(), password }, identity: Identity { method: .Password, username } }
+    }
+    if method == METHOD_INTERACTIVE && p.interactive {
+        if p.prompts.len() > 0 { return .First(username) }
+        return .Check {
+            attempt: AuthAttempt.KeyboardInteractive { username: username.clone(), answers: [], round: 0 },
+            identity: Identity { method: .KeyboardInteractive, username },
+        }
+    }
+    if method == METHOD_PUBLIC_KEY && p.takes_keys() { return p.decide_key(m, username) }
     .Refuse
 }
 
-priv fn Policy.decide_key(p: Policy, m: SshMessage, username: str, check: (AuthAttempt) -> bool) -> Verdict needs { LibSsh } {
+priv fn Policy.decide_key(p: Policy, m: SshMessage, username: str) -> Verdict needs { LibSsh } {
     let .Some(raw) = LibSsh.auth_key(m) else { return .Refuse }
     let .Some(key) = public_half(raw) else { return .Refuse }
     // A certificate vouches for more than its key, and nothing here checks who signed it.
@@ -170,24 +219,23 @@ priv fn Policy.decide_key(p: Policy, m: SshMessage, username: str, check: (AuthA
     if state == KEY_PROBE { return if known || p.ask_key { .Probe } else { .Refuse } }
     if state != KEY_VERIFIED { return .Refuse }
     let .Some(fingerprint) = fingerprint_of(raw) else { return .Refuse }
-    if !known {
-        if !p.ask_key { return .Refuse }
-        if !check(AuthAttempt.PublicKey { username: username.clone(), fingerprint: fingerprint.clone(), key: key.clone() }) { return .Refuse }
-    }
-    .Accept(Identity { method: .PublicKey, username: username.clone(), fingerprint, public_key: .Some(key) })
+    let identity = Identity { method: .PublicKey, username: username.clone(), fingerprint: fingerprint.clone(), public_key: .Some(key.clone()) }
+    if known { return .Accept(identity) }
+    if !p.ask_key { return .Refuse }
+    .Check { attempt: AuthAttempt.PublicKey { username: username.clone(), fingerprint, key }, identity }
 }
 
-/// Puts the policy's questions to the client. Returns false when libssh could not.
-fn Policy.ask(p: Policy, m: SshMessage) -> bool needs { LibSsh } {
+/// Puts questions to the client. Returns false when libssh could not.
+fn ask(m: SshMessage, prompts: Vec<Prompt>) -> bool needs { LibSsh } {
     provide { std.mem.Arena } {
         let texts: Vec<u64> = []
         let echo: Vec<u8> = []
         try {
-            for q in p.prompts {
+            for q in prompts {
                 texts.push(std.ffi.CStr.from_str(q.text)?.as_ptr())
                 echo.push(if q.echo { 1 } else { 0 })
             }
-            LibSsh.auth_ask(m, c"", c"", p.prompts.len().to_u32(), texts, echo) == SSH_OK
+            LibSsh.auth_ask(m, c"", c"", prompts.len().to_u32(), texts, echo) == SSH_OK
         } catch { std.Malformed { .. } => false }
     }
 }

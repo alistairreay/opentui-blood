@@ -1,0 +1,158 @@
+/// A slot that fills one path of a `SlotTree` (`createTreeSlot` in the React and Solid bindings). It shows
+/// the `before` claims, then the `replace` claim or the `prepend` ones, the app's own children and the
+/// `append` ones, then the `after` claims.
+namespace opentui.plugins
+
+/// `C` is the app's context, `T` what a claim holds and `I` what the slot hands its claims.
+pub struct TreeSlotOptions<C: Discard, T: Clone + Discard, I: Clone + Discard> {
+    pub path: str
+    /// The path of the slot this one is in, if any, which `path` must extend.
+    pub within: str = ""
+    pub input: I
+    pub layout: opentui.Layout = opentui.Layout {}
+    /// How the app's own children are laid out, in `TreeSlot.content`.
+    pub content_layout: opentui.Layout = opentui.Layout {}
+    /// Adds one renderable for a claim to the node it is given and returns it, or says why it cannot.
+    pub render: fn(mut opentui.Ui, move opentui.NodeId, mut C, move T, move I) -> Result<opentui.NodeId, str>
+    /// Adds what stands in for a claim that failed, and returns it.
+    pub placeholder: Option<fn(mut opentui.Ui, move opentui.NodeId, mut C, move SlotTreeErrorEvent) -> Result<opentui.NodeId, str>> = .None
+}
+
+priv struct ShownClaim {
+    claim: u64
+    node: Option<opentui.NodeId>
+    input: u64
+}
+
+pub struct TreeSlot<C: Discard, T: Clone + Discard, I: Clone + Discard> {
+    pub node: opentui.NodeId
+    /// Where the app puts the slot's own children. It is hidden while a claim replaces them.
+    pub content: opentui.NodeId
+    pub path: str
+    mount: u64
+    seen: Option<u64> = Option<u64>.None
+    input: I
+    input_revision: u64 = 1
+    shown: Vec<ShownClaim> = []
+    render: fn(mut opentui.Ui, move opentui.NodeId, mut C, move T, move I) -> Result<opentui.NodeId, str>
+    placeholder: Option<fn(mut opentui.Ui, move opentui.NodeId, mut C, move SlotTreeErrorEvent) -> Result<opentui.NodeId, str>>
+}
+
+/// Mounts `options.path` in the tree under `parent`. It shows its claims from the first `refresh`: mount
+/// every slot of a screen first, so that no claim shows for a moment in the slot around its own.
+pub fn TreeSlot.new<C, T: Clone, I: Clone>(mut ui: opentui.Ui, parent: opentui.NodeId, mut tree: SlotTree<T>, options: TreeSlotOptions<C, T, I>) -> Result<TreeSlot<C, T, I>, str> {
+    let mount: u64 = 0
+    match tree.mount(options.path, options.within) {
+        .Ok(id) => { mount = id },
+        .Err(why) => return .Err(why.clone()),
+    }
+    let node = ui.group(parent, options.layout)
+    let content = ui.group(node, options.content_layout)
+    .Ok(TreeSlot { node, content, path: options.path.clone(), mount, input: options.input.clone(), render: options.render, placeholder: options.placeholder })
+}
+
+/// Hands the claims other input, which draws them all again.
+pub fn TreeSlot.set_input<C, T: Clone, I: Clone>(mut s: TreeSlot<C, T, I>, mut ui: opentui.Ui, mut tree: SlotTree<T>, mut context: C, move input: I) {
+    s.input = move input
+    s.input_revision += 1
+    s.seen = .None
+    s.refresh(mut ui, mut tree, mut context)
+}
+
+priv fn no_renderable(claim: u64) -> str { "Claim $claim must return a renderable that it added to the slot" }
+
+/// Draws one claim, or its placeholder when that fails, each failure being reported once.
+priv fn TreeSlot.draw<C, T: Clone, I: Clone>(mut s: TreeSlot<C, T, I>, mut ui: opentui.Ui, mut tree: SlotTree<T>, mut context: C, claim: u64) -> Option<opentui.NodeId> {
+    let .Some(value) = tree.value(claim) else { return .None }
+    let parent = s.node
+    let path: str = s.path.clone()
+    let before = ui.children_of(parent)
+    let why = ""
+    let render = s.render
+    let made: Option<opentui.NodeId> = match render(mut ui, s.node, mut context, value, s.input.clone()) {
+        .Ok(n) => .Some(n),
+        .Err(message) => {
+            why = message.clone()
+            .None
+        },
+    }
+    let node = settle(mut ui, parent, before, made)
+    if node is .Some(_) { return node }
+    if why.len() == 0 { why = no_renderable(claim) }
+    let failure = tree.report_error(claim, path, why)
+    let .Some(stand_in) = s.placeholder else { return .None }
+    why = ""
+    let other: Option<opentui.NodeId> = match stand_in(mut ui, s.node, mut context, failure) {
+        .Ok(n) => .Some(n),
+        .Err(message) => {
+            why = message.clone()
+            .None
+        },
+    }
+    let held = settle(mut ui, parent, before, other)
+    if held is .None {
+        if why.len() == 0 { why = no_renderable(claim) }
+        let _ = tree.report_error(claim, path, why, .Placeholder)
+    }
+    held
+}
+
+/// Brings the slot up to date with the tree. A claim keeps its renderable while it shows here, whatever
+/// comes, goes or moves around it. Cheap when nothing changed.
+pub fn TreeSlot.refresh<C, T: Clone, I: Clone>(mut s: TreeSlot<C, T, I>, mut ui: opentui.Ui, mut tree: SlotTree<T>, mut context: C) {
+    if s.seen is .Some(at) && at == tree.revision { return }
+    s.seen = .Some(tree.revision)
+    let path: str = s.path.clone()
+    let placed = tree.placed(path)
+    let ahead = placed.before.clone()
+    let behind: Vec<u64> = []
+    if placed.replace is .Some(c) {
+        ahead.push(c)
+    } else {
+        for c in placed.prepend { ahead.push(c) }
+        for c in placed.append { behind.push(c) }
+    }
+    for c in placed.after { behind.push(c) }
+
+    let old = take_all(mut s.shown)
+    let kept: Vec<ShownClaim> = []
+    for m in move old {
+        if (ahead.contains(m.claim) || behind.contains(m.claim)) && m.input == s.input_revision {
+            kept.push(move m)
+        } else if m.node is .Some(node) { ui.remove(node) }
+    }
+    ui.set_visible(s.content, placed.replace is .None)
+    let content = s.content
+    let at: u64 = 0
+    for part in 0u64..2 {
+        for claim in if part == 0 { ahead.clone() } else { behind.clone() } {
+            let entry: Option<ShownClaim> = .None
+            for k in 0..kept.len() {
+                if kept[k].claim == claim {
+                    if (try kept.remove(k)).ok() is .Some(m) { entry = .Some(move m) }
+                    break
+                }
+            }
+            let now: ShownClaim = match move entry {
+                .Some(m) => move m,
+                .None => ShownClaim { claim, node: s.draw(mut ui, mut tree, mut context, claim), input: s.input_revision },
+            }
+            if now.node is .Some(node) {
+                ui.move_to(node, at)
+                at += 1
+            }
+            s.shown.push(move now)
+        }
+        if part == 0 {
+            ui.move_to(content, at)
+            at += 1
+        }
+    }
+}
+
+/// Unmounts the path and takes the slot, with the app's children in it, off the tree of renderables.
+pub fn TreeSlot.destroy<C, T: Clone, I: Clone>(mut s: TreeSlot<C, T, I>, mut ui: opentui.Ui, mut tree: SlotTree<T>) {
+    tree.unmount(s.mount)
+    s.shown.clear()
+    ui.remove(s.node)
+}

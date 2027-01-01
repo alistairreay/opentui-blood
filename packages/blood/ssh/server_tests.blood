@@ -85,9 +85,9 @@ priv fn converse(server: Server, args: Vec<str>, lines: [Line], check: (AuthAtte
     let last = ""
     let finished: u64 = 0
     server.serve(
-        check,
-        { mut view, s => if deny.len() > 0 { Start<Page>.Deny(deny.clone()) } else { Start<Page>.Run(page(mut view, s)) } },
-        { mut p, mut view, ev => on_page(mut p, mut view, ev) },
+        { request => Answer.of(check(request.attempt)) },
+        { mut view, mut s => if deny.len() > 0 { Start<Page>.Deny(deny.clone()) } else { Start<Page>.Run(page(mut view, s)) } },
+        { mut p, mut view, _, ev => on_page(mut p, mut view, ev) },
         { move p, _ =>
             let _ = p
             finished += 1
@@ -339,9 +339,9 @@ test "a session can hold an embedded terminal" {
         let closed: u64 = 0
         let began = std.perf.now_ns()
         server.serve(
-            { a => no(a) },
+            { _ => .Refuse },
             { mut view, _ => open_pane(mut view) },
-            { mut p, mut view, ev =>
+            { mut p, mut view, _, ev =>
                 let action = p.term.handle(mut view, ev)
                 p.term.sync(mut view)
                 let alive = p.process.pump(mut p.term)

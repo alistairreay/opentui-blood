@@ -57,18 +57,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.St
             let signals = try std.sys.Signals.open([.Int, .Term])
             let entries: Vec<str> = []
             server.serve(
-                { _ => false },
+                { _ => .Refuse },
                 { mut ui, session => .Run(build(mut ui, session)) },
-                { mut app, mut ui, ev => on(mut app, mut ui, mut entries, ev) },
+                { mut app, mut ui, _, ev => on(mut app, mut ui, mut entries, ev) },
                 { move app, _ => { let _ = app } },
                 { ev =>
-                    match ev {
-                        .Connect(s) => { let _ = try std.sys.Stdio.write_out("connect ${s.id} ${s.remote_address}\n") },
-                        .Disconnect { session, duration_ms } => { let _ = try std.sys.Stdio.write_out("disconnect ${session.id} after ${duration_ms} ms\n") },
-                        .LoginFailed(address) => { let _ = try std.sys.Stdio.write_out("login failed from $address\n") },
-                        .Error(message) => { let _ = try std.sys.Stdio.write_out("$message\n") },
-                        _ => {},
-                    }
+                    if ev.line() is .Some(line) { let _ = try std.sys.Stdio.write_out("$line\n") }
                     if signals is .Ok(w) && (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) { return opentui_ssh.Control.Stop }
                     opentui_ssh.Control.Serve
                 },

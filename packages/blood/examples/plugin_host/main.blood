@@ -1,0 +1,94 @@
+/// An app that loads its plugins from shared libraries, and loads them again while it runs.
+///
+///     blood build notes_plugin --emit cdylib -o notes.so
+///     blood run plugin_host.main notes.so '#f7768e'
+///
+/// Ctrl-R loads the library again, for one built anew, Ctrl-L takes it out or puts it back, and Ctrl-C quits.
+namespace plugin_host
+
+struct Host { added: u64 = 0 }
+
+struct App {
+    registry: opentui.plugins.SlotRegistry<Host, str>
+    loader: opentui.plugins.PluginLoader
+    panel: opentui.plugins.Slot<Host, str>
+    status: opentui.plugins.Slot<Host, str>
+    message: opentui.NodeId
+    path: str
+    config: str
+    plugin: str = ""
+}
+
+priv fn nothing(mut ui: opentui.Ui, at: opentui.NodeId) { let _ = ui.text(at, .{ content: "No plugin fills this panel. Ctrl-L loads one.", fg: "#565f89" }) }
+
+priv fn failed(mut ui: opentui.Ui, at: opentui.NodeId, e: opentui.plugins.PluginErrorEvent) -> Result<opentui.NodeId, str> {
+    .Ok(ui.text(at, .{ content: "${e.plugin_id} failed: ${e.message}", fg: "#f7768e" }))
+}
+
+fn build(mut ui: opentui.Ui, path: str, config: str) -> App {
+    let root = ui.root()
+    let registry: opentui.plugins.SlotRegistry<Host, str> = opentui.plugins.SlotRegistry.new(Host {})
+    let user: str = "you"
+    let panel = opentui.plugins.Slot.new(mut ui, root, mut registry, opentui.plugins.SlotOptions {
+        name: "panel", data: user.clone(), mode: .Replace, layout: opentui.Layout { flex_grow: 1.0 }, fallback: .Some(nothing), failure_placeholder: .Some(failed),
+    })
+    let bar = ui.group(root, .{ flex_direction: .Row, column_gap: 2, flex_shrink: 0.0 })
+    let message = ui.text(bar, .{ content: "^R reload  ^L load or unload  ^C quit", fg: "#565f89" })
+    let status = opentui.plugins.Slot.new(mut ui, bar, mut registry, opentui.plugins.SlotOptions { name: "status", data: user, layout: opentui.Layout { flex_direction: .Row, column_gap: 1 } })
+    App { registry: move registry, loader: opentui.plugins.PluginLoader.new(), panel: move panel, status: move status, message, path: path.clone(), config: config.clone() }
+}
+
+priv fn App.refresh(mut app: App, mut ui: opentui.Ui) needs { opentui.plugins.PluginSys } {
+    app.loader.refresh(mut ui, mut app.registry, mut app.panel)
+    app.loader.refresh(mut ui, mut app.registry, mut app.status)
+    for m in app.loader.take_messages() {
+        if m.name == "added" { app.registry.context.added += 1 }
+        ui.set_text(app.message, "${m.plugin_id} ${m.name} \"${m.text}\"")
+    }
+}
+
+fn App.load(mut app: App, mut ui: opentui.Ui) needs { opentui.plugins.PluginSys, std.sys.Fs } {
+    match app.loader.load(ui, mut app.registry, app.path, opentui.plugins.as_text, opentui.plugins.LoadOptions { config: app.config.clone() }) {
+        .Ok(id) => {
+            app.plugin = id.clone()
+            ui.set_text(app.message, "$id ${app.loader.version(id) ?? ""} loaded")
+        },
+        .Err(why) => ui.set_text(app.message, why),
+    }
+    app.refresh(mut ui)
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { opentui.plugins.PluginSys, std.sys.Fs } {
+    let action = app.loader.handle(mut ui, mut app.registry, ev)
+    if action == opentui.Action.Continue && ev is .Key(key) && key.ctrl {
+        if key.name == "r" {
+            match app.loader.reload(ui, mut app.registry, app.plugin, opentui.plugins.as_text) {
+                .Ok(id) => ui.set_text(app.message, "$id loaded again"),
+                .Err(why) => ui.set_text(app.message, why),
+            }
+            action = .Handled
+        }
+        if key.name == "l" {
+            if app.loader.unload(mut app.registry, app.plugin) { ui.set_text(app.message, "${app.plugin} unloaded") } else { app.load(mut ui) }
+            action = .Handled
+        }
+    }
+    app.refresh(mut ui)
+    action
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        let _ = try std.sys.Stdio.write_out("usage: plugin_host LIBRARY [CONFIG]\n")
+        return 2
+    }
+    provide { std.Unsafe, opentui.Live, opentui.plugins.Live } {
+        let ui = opentui.Ui.new(80, 24)
+        let app = build(mut ui, args[0], if args.len() > 1 { args[1].clone() } else { "" })
+        app.load(mut ui)
+        let status = opentui.run(mut ui, .{}) { mut ui, ev => app.on(mut ui, ev) }
+        app.loader.close(mut app.registry)
+        if status == 0 { 0 } else { 1 }
+    }
+}

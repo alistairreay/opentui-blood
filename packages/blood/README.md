@@ -38,6 +38,8 @@ blood run review.main     # a text field with line numbers, and a diff that foll
 blood run selecting.main  # select and copy text, with a console overlay
 blood run footer.main     # a prompt at the bottom, with its answers in the terminal's scrollback
 blood run plugins_demo.main  # a status bar that plugins fill
+blood build notes_plugin --emit cdylib -o notes.so
+blood run plugin_host.main -- notes.so   # loads, reloads and unloads that plugin while it runs
 blood run todo.main       # a to-do list written as a view of its state
 blood run keys.main       # key sequences, a leader key, animation and a QR code
 blood run cube.main       # a 3D cube with post-processing effects
@@ -45,6 +47,7 @@ blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
+blood run ssh_lobby.main  # middleware, several questions at login, several shells over one connection
 blood test                # every package; needs a C compiler, libssh-dev and ffmpeg
 ```
 
@@ -93,7 +96,7 @@ Package {
   the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
 - `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
-- `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
+- [`ssh/`](ssh/README.md): a server that gives each SSH client its own `Ui`, like `@opentui/ssh`, with middleware.
 - The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
   (`Ui.theme_mode`), palette (`Ui.request_palette`), window focus, and `Ui.suspend` to lend the terminal to another program.
 - `RunOptions.screen_mode`: the alternate screen, the main one, or `.SplitFooter`: the app keeps some rows at the bottom, and
@@ -101,7 +104,8 @@ Package {
   terminal's scrollback.
 - Extmarks in inputs and textareas (`Ui.create_extmark`), a debug overlay (`Ui.toggle_debug_overlay`) and
   `Ui.time_to_first_draw`.
-- `plugins/`: slots that plugins fill, and the slot tree. Plugins are compiled in; Blood cannot load code at run time.
+- [`plugins/`](plugins/README.md): slots that plugins fill, the slot tree, and plugins loaded from shared libraries
+  while the app runs, written in Blood or C.
 - `render` and `frame` redo only what changed since the last call: nothing, a text's rows, the painting, or layout and
   painting. `Ui.touch` forces all of it. `retained/` checks this against full redraws over random changes.
   Truecolour full-screen frames go to the terminal through OpenTUI's own kind of writer (`opentui/output.blood`);
@@ -112,8 +116,7 @@ Package {
 
 ## Not ported
 
-- React and Solid themselves (`view/` is the Blood way to describe a view), and loading plugins at run time: Blood is
-  compiled ahead and cannot keep a capturing callback.
+- React and Solid themselves (`view/` is the Blood way to describe a view).
 - three.js itself, and so physics explosions, custom shaders, shadows, fog and PBR materials.
 - Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
