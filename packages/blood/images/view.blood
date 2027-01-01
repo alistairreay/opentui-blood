@@ -368,7 +368,7 @@ priv fn fade_picture(mut p: Picture, opacity: u32) {
 }
 
 /// Uploads a changed picture and moves its placements to the cells it shows in.
-priv fn sync_kitty(mut s: Slot, plan: Plan, move runs: Vec<opentui.Rect>, origin: opentui.Rect, mut out: str) {
+priv fn sync_kitty(mut ui: opentui.Ui, mut s: Slot, plan: Plan, move runs: Vec<opentui.Rect>, origin: opentui.Rect, mut out: str, mut started: bool) {
     let .Some(p) = s.picture else { return }
     // With four times the pixels its cells have, send a smaller copy and let the terminal scale.
     let shown = plan.pixel_width.to_u64() * plan.pixel_height.to_u64()
@@ -387,21 +387,24 @@ priv fn sync_kitty(mut s: Slot, plan: Plan, move runs: Vec<opentui.Rect>, origin
         drop_kitty(mut s, mut out)
         return
     }
+    let medium = if send { ui.image_medium() } else { opentui.ImageTransport.Raw }
+    // The terminal is about to say whether it can take this another way.
+    if medium == opentui.ImageTransport.Auto { return }
     let old_id = kitty_id(s.mark, s.second_id)
     if send {
         s.second_id = !s.second_id
         let id = kitty_id(s.mark, s.second_id)
-        if copy {
-            let small = p.scaled(plan.part, plan.pixel_width, plan.pixel_height, .Area) ?? p.clone()
-            fade_picture(mut small, plan.opacity)
-            kitty_transmit(mut out, small, id)
-        } else if plan.opacity < 255 {
-            let pale = p.clone()
-            fade_picture(mut pale, plan.opacity)
-            kitty_transmit(mut out, pale, id)
+        let picture = if copy {
+            p.scaled(plan.part, plan.pixel_width, plan.pixel_height, .Area) ?? p.clone()
         } else {
-            kitty_transmit(mut out, p, id)
+            p.clone()
         }
+        fade_picture(mut picture, plan.opacity)
+        emit(mut ui, mut out, mut started)
+        ui.upload_image(opentui.KittyUpload {
+            id, width: picture.width, height: picture.height, has_alpha: picture.has_alpha,
+            pixels: picture.pixels, png: picture.png,
+        }, medium)
     }
     let id = kitty_id(s.mark, s.second_id)
     let from = if copy { Region { left: 0, top: 0, width: plan.pixel_width, height: plan.pixel_height } } else { plan.part }
@@ -419,6 +422,16 @@ priv fn sync_kitty(mut s: Slot, plan: Plan, move runs: Vec<opentui.Rect>, origin
     }
     s.upload = .Some(upload)
     s.runs = runs
+}
+
+/// Queues what has been built, opening the one synchronized update that holds it all first.
+priv fn emit(mut ui: opentui.Ui, mut out: str, mut started: bool) {
+    if !started {
+        ui.write_raw("\u{1b}[?2026h\u{1b}7")
+        started = true
+    }
+    ui.write_raw(out)
+    out = ""
 }
 
 priv fn drop_kitty(mut s: Slot, mut out: str) {
@@ -529,13 +542,13 @@ priv fn prepare(mut s: Slot, mut ui: opentui.Ui, resized: bool) -> (Option<Plan>
 }
 
 /// Queues what the terminal needs to show a picture in the cells that `prepare` reserved.
-priv fn finish(mut s: Slot, ui: opentui.Ui, plan: Option<Plan>, mut out: str) {
+priv fn finish(mut s: Slot, mut ui: opentui.Ui, plan: Option<Plan>, mut out: str, mut started: bool) {
     if !(plan is .Some(q) && q.protocol == Protocol.Kitty) && s.upload.is_some() { drop_kitty(mut s, mut out) }
     if plan is .Some(pl) && pl.protocol != Protocol.Blocks {
         let runs = visible_runs(ui, s.node, s.mark)
         let origin = ui.rect_of(s.node)
         if pl.protocol == Protocol.Kitty {
-            sync_kitty(mut s, pl, runs, origin, mut out)
+            sync_kitty(mut ui, mut s, pl, runs, origin, mut out, mut started)
         } else {
             sync_sixel(ui, mut s, pl, runs, origin, mut out)
         }
@@ -556,6 +569,15 @@ pub fn Images.sync(mut images: Images, mut ui: opentui.Ui) {
             let _ = try images.slots.remove(i)
         }
     }
+    // What the terminal could not read goes again, in the escape codes.
+    while ui.take_failed_upload(KITTY_ID_BASE, KITTY_ID_BASE + 511) is .Some(id) {
+        for s in mut images.slots {
+            if s.upload.is_some() && kitty_id(s.mark, s.second_id) == id {
+                s.upload = .None
+                s.runs = []
+            }
+        }
+    }
     ui.render()
     let resized = images.width != ui.width() || images.height != ui.height()
     images.width = ui.width()
@@ -569,14 +591,14 @@ pub fn Images.sync(mut images: Images, mut ui: opentui.Ui) {
     }
     if painted { ui.render() }
     let k: u64 = 0
+    let started = false
     for s in mut images.slots {
-        finish(mut s, ui, plans[k], mut out)
+        finish(mut s, mut ui, plans[k], mut out, mut started)
         k += 1
     }
-    if out.len() > 0 {
+    if started || out.len() > 0 {
         // One synchronized update that leaves the cursor where the frame put it.
-        ui.write_raw("\u{1b}[?2026h\u{1b}7")
-        ui.write_raw(out)
+        emit(mut ui, mut out, mut started)
         ui.write_raw("\u{1b}8\u{1b}[?2026l")
     }
 }

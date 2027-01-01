@@ -1,0 +1,567 @@
+/// How Kitty pictures reach the terminal.
+///
+/// A picture is queued with `Ui.upload_image` and turned into bytes when the frame is written. For a
+/// terminal on this machine it can go through POSIX shared memory (`t=s`), which the original
+/// OpenTUI does not use, or a temporary file (`t=t`), so that only a short name crosses the pty.
+/// The terminal is asked first whether it can read one, deletes what it has read, and reports only
+/// failures.
+namespace opentui
+
+@derive(Copy, Eq, Show)
+pub enum ImageTransport {
+    /// Shared memory where the terminal can read it, else in the escape codes.
+    Auto
+    /// Base64 in the escape codes, which works over any link.
+    Raw
+    /// The same, compressed. Worth it over a slow link.
+    Zlib
+    /// A temporary file, for a terminal on this machine; else as `Raw`.
+    File
+    /// POSIX shared memory, for a terminal on this machine; else as `Raw`.
+    SharedMemory
+}
+
+/// What is known about one of the two local media.
+@derive(Copy, Eq, Show)
+pub enum MediumState {
+    Untested
+    /// The terminal has been asked and has not answered.
+    Testing
+    Ready
+    /// It could not read one, or did not answer.
+    Unavailable
+}
+
+/// For reporting and tests.
+@derive(Copy, Eq, Show)
+pub struct ImageTransportStatus {
+    pub requested: ImageTransport
+    /// How the last picture was written: `Raw`, `Zlib`, `File` or `SharedMemory`.
+    pub used: ImageTransport
+    pub shared_memory: MediumState
+    pub file: MediumState
+    /// Objects the terminal has not read yet.
+    pub pending: u64
+}
+
+/// A picture to send to the terminal under the Kitty image `id`.
+pub struct KittyUpload {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub has_alpha: bool = true
+    /// RGBA, row by row.
+    pub pixels: Vec<u8>
+    /// The same picture as a PNG file, if there is one: smaller to send in the escape codes.
+    pub png: Vec<u8> = []
+}
+
+/// What the terminal said about one Kitty image: `ok`, or that it failed.
+@derive(Copy, Eq, Show)
+pub struct GraphicsReply {
+    pub image_id: u32
+    pub ok: bool
+}
+
+/// The system calls behind `t=s` and `t=t`. `opentui.Live` provides them.
+pub extern service MediaSys {
+    @target(os = "linux")
+    fn shm_open_linux(name: std.ffi.CStr, oflag: i32, mode: u32) -> i32 = "shm_open"
+    // Darwin declares `shm_open(const char *, int, ...)`: the mode goes on the stack on arm64.
+    @target(os = "macos")
+    fn shm_open_macos(name: std.ffi.CStr, oflag: i32, ...mode: u32) -> i32 = "shm_open"
+    @target(os = "linux", os = "macos")
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+    @target(os = "linux", os = "macos")
+    fn ftruncate(fd: i32, bytes: i64) -> i32 = "ftruncate"
+    @target(os = "linux", os = "macos")
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    @target(os = "linux", os = "macos")
+    fn memcpy(dst: u64, src: [u8]) -> u64 = "memcpy"
+    @target(os = "linux", os = "macos")
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
+    @target(os = "linux", os = "macos")
+    fn mkstemp(@ptr mut template: [u8]) -> i32 = "mkstemp"
+    @target(os = "linux", os = "macos")
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+    @target(os = "linux", os = "macos")
+    fn close(fd: i32) -> i32 = "close"
+    @target(os = "linux", os = "macos")
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    @target(os = "linux", os = "macos")
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    @target(os = "linux", os = "macos")
+    fn usleep(microseconds: u32) -> i32 = "usleep"
+}
+
+priv const LEASES_MAX: u64 = 8
+priv const LEASED_BYTES_MAX: u64 = 268_435_456
+priv const LEASE_NS: u64 = 5_000_000_000
+/// How long a first picture waits for the answer before it goes in the escape codes.
+priv const PROBE_WAIT_MS: u64 = 300
+priv const SHM_PROBE_ID: u32 = 0x4f54_fff0
+priv const FILE_PROBE_ID: u32 = 0x4f54_fff1
+/// Payload bytes in each escape, before base64.
+priv const KITTY_CHUNK: u64 = 3072
+
+/// An object the terminal has been told about and may not have read yet.
+priv struct Lease {
+    id: u32
+    name: str
+    file: bool
+    bytes: u64
+    due: u64
+    /// The terminal has answered about it; the object goes at the next chance.
+    answered: bool = false
+}
+
+priv struct Queued {
+    /// Where in `Ui.raw` it goes.
+    at: u64
+    medium: ImageTransport
+    upload: KittyUpload
+}
+
+priv struct Media {
+    requested: ImageTransport = ImageTransport.Auto
+    used: ImageTransport = ImageTransport.Raw
+    shm: MediumState = MediumState.Untested
+    file: MediumState = MediumState.Untested
+    queued: Vec<Queued> = []
+    leases: Vec<Lease> = []
+    shm_asked: u64 = 0
+    file_asked: u64 = 0
+    /// A question to write with the next output.
+    ask_shm: bool = false
+    ask_file: bool = false
+    serial: u64 = 0
+    /// The terminal answered but left the object, so leftovers are not a failure.
+    keeps: bool = false
+    /// The output goes through `take_raw_local`.
+    host: bool = false
+    /// The terminal runs on this machine, as far as the environment says.
+    local: bool = false
+    temp_dir: str = "/tmp"
+    replies: Vec<GraphicsReply> = []
+    failed: Vec<u32> = []
+}
+
+priv fn push_named(mut out: str, keys: str, name: str) {
+    let bytes = std.bytes.of_str(name)
+    out.push("\u{1b}_G")
+    out.push(keys)
+    out.push(";")
+    std.enc.push_base64(mut out, bytes[0..bytes.len()], bytes.len(), std.enc.Base64.Standard)
+    out.push("\u{1b}\\")
+}
+
+priv fn push_chunks(mut out: str, payload: [u8], first_keys: str) {
+    let at: u64 = 0
+    while at < payload.len() {
+        let end = std.num.min(at + KITTY_CHUNK, payload.len())
+        out.push("\u{1b}_G")
+        if at == 0 { out.push(first_keys) }
+        out.push(if end < payload.len() { "m=1,q=2;" } else { "m=0,q=2;" })
+        std.enc.push_base64(mut out, payload[at..end], end - at, std.enc.Base64.Standard)
+        out.push("\u{1b}\\")
+        at = end
+    }
+}
+
+/// RGBA without the alpha, or as it is.
+priv fn packed_pixels(has_alpha: bool, pixels: [u8]) -> Vec<u8> {
+    let n = pixels.len() / 4
+    let size = if has_alpha { n * 4 } else { n * 3 }
+    let out: Vec<u8> = Vec.filled(size, 0)
+    let step: u64 = if has_alpha { 4 } else { 3 }
+    for i in 0..n {
+        out[i * step] = pixels[i * 4]
+        out[i * step + 1] = pixels[i * 4 + 1]
+        out[i * step + 2] = pixels[i * 4 + 2]
+        if has_alpha { out[i * step + 3] = pixels[i * 4 + 3] }
+    }
+    out
+}
+
+/// Writes a picture into the escape codes: the PNG file when there is one, else RGB or RGBA from
+/// `pixels`, which is RGBA.
+pub fn write_kitty_direct(mut out: str, id: u32, width: u32, height: u32, has_alpha: bool, pixels: [u8], png: [u8]) {
+    if png.len() > 0 {
+        push_chunks(mut out, png, "a=t,f=100,i=$id,")
+        return
+    }
+    let keys = "a=t,f=${if has_alpha { "32" } else { "24" }},s=$width,v=$height,i=$id,"
+    if has_alpha {
+        push_chunks(mut out, pixels, keys)
+        return
+    }
+    let rgb = packed_pixels(false, pixels)
+    push_chunks(mut out, rgb[0..rgb.len()], keys)
+}
+
+/// Writes a picture into the escape codes compressed. False, writing nothing, when that is no
+/// smaller than sending it as it is.
+pub fn write_kitty_zlib(mut out: str, id: u32, width: u32, height: u32, has_alpha: bool, pixels: [u8], png: [u8]) -> bool {
+    let plain = packed_pixels(has_alpha, pixels)
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(plain[0..plain.len()], 1, mut packed)
+    let direct = if png.len() > 0 { png.len() } else { plain.len() }
+    if packed.len() >= direct { return false }
+    let keys = "a=t,f=${if has_alpha { "32" } else { "24" }},s=$width,v=$height,i=$id,o=z,"
+    push_chunks(mut out, packed[0..packed.len()], keys)
+    true
+}
+
+/// `raw` with every queued picture put into the escape codes in its place.
+fn Ui.splice_uploads(mut ui: Ui, raw: str) -> str {
+    let queued = std.mem.replace(mut ui.media.queued, [])
+    let out = ""
+    let at: u64 = 0
+    for q in queued {
+        let upto = std.num.min(q.at, raw.len())
+        if upto > at {
+            out.push(raw[at..upto])
+            at = upto
+        }
+        ui.media.write_in_band(q.upload, q.medium, mut out)
+    }
+    out.push(raw[at..raw.len()])
+    out
+}
+
+priv fn Media.write_in_band(mut m: Media, upload: KittyUpload, medium: ImageTransport, mut out: str) {
+    let pixels = upload.pixels[0..upload.pixels.len()]
+    let png = upload.png[0..upload.png.len()]
+    if medium == ImageTransport.Zlib && write_kitty_zlib(mut out, upload.id, upload.width, upload.height, upload.has_alpha, pixels, png) {
+        m.used = .Zlib
+        return
+    }
+    write_kitty_direct(mut out, upload.id, upload.width, upload.height, upload.has_alpha, pixels, png)
+    m.used = .Raw
+}
+
+/// Chooses how Kitty pictures reach the terminal. `Auto` is the start.
+pub fn Ui.set_image_transport(mut ui: Ui, transport: ImageTransport) { ui.media.requested = transport }
+
+pub fn Ui.image_transport_status(ui: Ui) -> ImageTransportStatus {
+    ImageTransportStatus {
+        requested: ui.media.requested, used: ui.media.used, shared_memory: ui.media.shm, file: ui.media.file,
+        pending: ui.media.leases.len(),
+    }
+}
+
+/// Says that the terminal can see this machine's files and shared memory, and that the caller
+/// writes what `take_raw_local` returns. `run` does this itself, and says no over SSH.
+pub fn Ui.set_local_terminal(mut ui: Ui, local: bool) {
+    ui.media.local = local
+    ui.media.host = true
+}
+
+/// How the next picture will go: `SharedMemory`, `File`, `Zlib` or `Raw`, or `Auto` for "not yet,
+/// the terminal is about to say what it can read". Arranges to ask it when it has to.
+pub fn Ui.image_medium(mut ui: Ui) -> ImageTransport {
+    let requested = ui.media.requested
+    if requested == ImageTransport.Raw || requested == ImageTransport.Zlib { return requested }
+    // Inside a multiplexer the terminal that reads the escape is not the one that answers.
+    let blocked = match ui.caps {
+        .Some(c) => c.in_screen || !(c.mux is .None),
+        .None => true,
+    }
+    let file = requested == ImageTransport.File
+    if blocked || !ui.media.host || (requested == ImageTransport.Auto && !ui.media.local) { return .Raw }
+    if !(std.os.target() is .Linux | .MacOs) { return .Raw }
+    let state = if file { ui.media.file } else { ui.media.shm }
+    match state {
+        .Ready => if file { .File } else { .SharedMemory },
+        .Unavailable => .Raw,
+        .Testing => {
+            let asked = if file { ui.media.file_asked } else { ui.media.shm_asked }
+            if std.perf.now_ns() < asked + PROBE_WAIT_MS * 1_000_000 { .Auto } else { .Raw }
+        },
+        .Untested => {
+            if file {
+                ui.media.file = .Testing
+                ui.media.ask_file = true
+                ui.media.file_asked = std.perf.now_ns()
+            } else {
+                ui.media.shm = .Testing
+                ui.media.ask_shm = true
+                ui.media.shm_asked = std.perf.now_ns()
+            }
+            ui.wake_after(PROBE_WAIT_MS + 1)
+            .Auto
+        },
+    }
+}
+
+/// Queues a picture to be written where the raw output stands now, by `medium`, which is what
+/// `image_medium` said.
+pub fn Ui.upload_image(mut ui: Ui, move upload: KittyUpload, medium: ImageTransport) {
+    let at = ui.raw.len()
+    ui.media.queued.push(Queued { at, medium, upload })
+}
+
+/// The id of an upload the terminal could not read, from `low` to `high`; send it again.
+pub fn Ui.take_failed_upload(mut ui: Ui, low: u32, high: u32) -> Option<u32> {
+    for i in 0..ui.media.failed.len() {
+        let id = ui.media.failed[i]
+        if id >= low && id <= high {
+            let _ = try ui.media.failed.remove(i)
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// What the terminal has answered about pictures, oldest first, for an app that sends its own.
+pub fn Ui.take_graphics_reply(mut ui: Ui) -> Option<GraphicsReply> {
+    if ui.media.replies.len() == 0 { return .None }
+    let reply = ui.media.replies[0]
+    let _ = try ui.media.replies.remove(0)
+    .Some(reply)
+}
+
+/// Acts on a reply from the terminal about a picture. Removing objects waits for `settle_media`,
+/// which holds the system calls.
+fn Ui.hear_graphics(mut ui: Ui, frame: [u8]) {
+    let .Some(reply) = terminal.parse_kitty_apc_reply(frame) else { return }
+    let id = reply.image_id
+    // `run`'s own question about whether the terminal draws Kitty graphics at all.
+    if id == 31337 { return }
+    let ok = reply.status is .Ok
+    let probe = id == SHM_PROBE_ID || id == FILE_PROBE_ID
+    let failed = false
+    for lease in mut ui.media.leases {
+        if lease.id != id || lease.answered { continue }
+        lease.answered = true
+        if !probe && !ok {
+            if lease.file { ui.media.file = .Unavailable } else { ui.media.shm = .Unavailable }
+            failed = true
+        }
+    }
+    if probe {
+        let file = id == FILE_PROBE_ID
+        let state = if file { ui.media.file } else { ui.media.shm }
+        if state != MediumState.Testing { return }
+        let next: MediumState = if ok { .Ready } else { .Unavailable }
+        if file { ui.media.file = next } else { ui.media.shm = next }
+    } else {
+        if failed && ui.media.failed.len() < 32 { ui.media.failed.push(id) }
+        if ui.media.replies.len() >= 32 { let _ = try ui.media.replies.remove(0) }
+        ui.media.replies.push(GraphicsReply { image_id: id, ok })
+    }
+    ui.events.push(Event.Graphics)
+}
+
+/// Writes `data` to a new shared-memory object, readable by this user alone.
+priv fn create_shm(name: str, data: [u8]) -> bool needs { MediaSys } {
+    if !(std.os.target() is .Linux | .MacOs) || data.len() == 0 { return false }
+    provide { std.mem.Arena } {
+    let .Ok(path) = (try std.ffi.CStr.from_str(name)) else { return false }
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL
+    let fd = if std.os.target() is .Linux {
+        MediaSys.shm_open_linux(path, flags, 0x180)
+    } else {
+        MediaSys.shm_open_macos(path, flags, 0x180)
+    }
+    if fd < 0 { return false }
+    let bytes = data.len()
+    let done = false
+    if MediaSys.ftruncate(fd, bytes.to_i64()) == 0 {
+        // macOS refuses `write` on these descriptors, so map it.
+        let at = MediaSys.mmap(0, bytes, 3, 1, fd, 0)
+        if at != 0 && at != std.u64.MAX {
+            let _ = MediaSys.memcpy(at, data)
+            done = MediaSys.munmap(at, bytes) == 0
+        }
+    }
+    let _ = MediaSys.close(fd)
+    if !done { let _ = MediaSys.shm_unlink(path) }
+    done
+    }
+}
+
+/// Writes `data` to a new file in `dir` and returns its path. The name tells the terminal it may
+/// delete it.
+priv fn create_file(dir: str, data: [u8]) -> Option<str> needs { MediaSys } {
+    if !(std.os.target() is .Linux | .MacOs) || !dir.starts_with("/") || data.len() == 0 { return .None }
+    let template = std.bytes.of_str("$dir/tty-graphics-protocol-opentui-XXXXXX")
+    template.push(0)
+    let fd = MediaSys.mkstemp(mut template[0..template.len()])
+    if fd < 0 { return .None }
+    let at: u64 = 0
+    while at < data.len() {
+        let wrote = MediaSys.write(fd, data[at..data.len()])
+        if wrote <= 0 { break }
+        at += wrote.to_u64()
+    }
+    let _ = MediaSys.close(fd)
+    let path = std.text.from_utf8_lossy(template[0..template.len() - 1])
+    if at < data.len() {
+        drop_object(path, true)
+        return .None
+    }
+    .Some(path)
+}
+
+/// Whether the object is still there, that is, the terminal has not taken it.
+priv fn object_exists(name: str, file: bool) -> bool needs { MediaSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    provide { std.mem.Arena } {
+    let .Ok(path) = (try std.ffi.CStr.from_str(name)) else { return false }
+    if file { return MediaSys.access(path, 0) == 0 }
+    let fd = if std.os.target() is .Linux {
+        MediaSys.shm_open_linux(path, std.os.O_RDONLY, 0)
+    } else {
+        MediaSys.shm_open_macos(path, std.os.O_RDONLY, 0)
+    }
+    if fd < 0 { return false }
+    let _ = MediaSys.close(fd)
+    true
+    }
+}
+
+priv fn drop_object(name: str, file: bool) needs { MediaSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.mem.Arena } {
+    let .Ok(path) = (try std.ffi.CStr.from_str(name)) else { return }
+    let _ = if file { MediaSys.unlink(path) } else { MediaSys.shm_unlink(path) }
+    }
+}
+
+/// Creates an object holding `data` and remembers it. Returns its name.
+priv fn Ui.lease(mut ui: Ui, id: u32, file: bool, data: [u8]) -> Option<str> needs { MediaSys } {
+    let name = if file {
+        let .Some(path) = create_file(ui.media.temp_dir, data) else { return .None }
+        path
+    } else {
+        // Short enough for macOS, which allows 31 bytes.
+        ui.media.serial += 1
+        let stamp = (std.perf.now_ns() / 1000 + ui.media.serial) % 1_000_000_000
+        let name = "/otui-${std.os.current_pid()}-$stamp"
+        if !create_shm(name, data) { return .None }
+        name
+    }
+    ui.media.leases.push(Lease { id, name: name.clone(), file, bytes: data.len(), due: std.perf.now_ns() + LEASE_NS })
+    .Some(name)
+}
+
+priv fn Ui.leased_bytes(ui: Ui) -> u64 {
+    let n: u64 = 0
+    for l in ui.media.leases { n += l.bytes }
+    n
+}
+
+/// Writes one queued picture, through shared memory or a file when that works.
+priv fn Ui.write_upload(mut ui: Ui, upload: KittyUpload, medium: ImageTransport, mut out: str) needs { MediaSys } {
+    let file = medium == ImageTransport.File
+    if file || medium == ImageTransport.SharedMemory {
+        let bytes = upload.pixels.len()
+        let room = ui.media.leases.len() < LEASES_MAX && bytes <= LEASED_BYTES_MAX - std.num.min(ui.leased_bytes(), LEASED_BYTES_MAX)
+        if room && ui.lease(upload.id, file, upload.pixels[0..bytes]) is .Some(name) {
+            // `q=1`: errors only, so nothing arrives for a picture that worked.
+            let keys = "a=t,f=32,s=${upload.width},v=${upload.height},i=${upload.id},S=$bytes,q=1,t=${if file { "t" } else { "s" }}"
+            push_named(mut out, keys, name)
+            ui.media.used = medium
+            return
+        }
+    }
+    ui.media.write_in_band(upload, medium, mut out)
+}
+
+/// Asks the terminal to read a one pixel object.
+priv fn Ui.ask_medium(mut ui: Ui, file: bool, mut out: str) needs { MediaSys } {
+    let pixel: [u8; 3] = [0, 0, 0]
+    let id = if file { FILE_PROBE_ID } else { SHM_PROBE_ID }
+    let .Some(name) = ui.lease(id, file, pixel) else {
+        if file { ui.media.file = .Unavailable } else { ui.media.shm = .Unavailable }
+        ui.events.push(Event.Graphics)
+        return
+    }
+    push_named(mut out, "i=$id,s=1,v=1,a=q,f=24,S=3,t=${if file { "t" } else { "s" }}", name)
+}
+
+/// `take_raw` for a caller on the terminal's own machine: pictures queued for shared memory or a
+/// file are put there, and anything still to be asked is asked.
+pub fn Ui.take_raw_local(mut ui: Ui) -> str needs { MediaSys } {
+    ui.queue_looks()
+    let raw = std.mem.replace(mut ui.raw, "")
+    let out = ""
+    if ui.media.ask_shm {
+        ui.media.ask_shm = false
+        ui.ask_medium(false, mut out)
+    }
+    if ui.media.ask_file {
+        ui.media.ask_file = false
+        ui.ask_medium(true, mut out)
+    }
+    if ui.media.queued.len() == 0 {
+        out.push(raw)
+        return out
+    }
+    let queued = std.mem.replace(mut ui.media.queued, [])
+    let at: u64 = 0
+    for q in queued {
+        let upto = std.num.min(q.at, raw.len())
+        if upto > at {
+            out.push(raw[at..upto])
+            at = upto
+        }
+        ui.write_upload(q.upload, q.medium, mut out)
+    }
+    out.push(raw[at..raw.len()])
+    out
+}
+
+/// When the oldest object is given up on, or 0.
+fn Ui.media_due(ui: Ui) -> u64 {
+    if ui.media.leases.len() == 0 { 0 } else { ui.media.leases[0].due }
+}
+
+/// Forgets what the terminal has read and gives up on what it has not read in time.
+pub fn Ui.settle_media(mut ui: Ui) needs { MediaSys } {
+    if ui.media.leases.len() == 0 { return }
+    let now = std.perf.now_ns()
+    let i: u64 = 0
+    while i < ui.media.leases.len() {
+        let id = ui.media.leases[i].id
+        let file = ui.media.leases[i].file
+        let probe = id == SHM_PROBE_ID || id == FILE_PROBE_ID
+        if ui.media.leases[i].answered {
+            // A terminal that answered and left the object behind never removes them.
+            if probe && object_exists(ui.media.leases[i].name, file) { ui.media.keeps = true }
+            drop_object(ui.media.leases[i].name, file)
+            let _ = try ui.media.leases.remove(i)
+        } else if !probe && !object_exists(ui.media.leases[i].name, file) {
+            let _ = try ui.media.leases.remove(i)
+        } else if now >= ui.media.leases[i].due {
+            // Nobody took it: a terminal that never will, or a stalled one.
+            drop_object(ui.media.leases[i].name, file)
+            let _ = try ui.media.leases.remove(i)
+            if probe || !ui.media.keeps {
+                if file { ui.media.file = .Unavailable } else { ui.media.shm = .Unavailable }
+                if !probe && ui.media.failed.len() < 32 { ui.media.failed.push(id) }
+                ui.events.push(Event.Graphics)
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Removes every object left, after giving the terminal a moment to read what it was just sent.
+/// Call it after the last output is written.
+pub fn Ui.release_media(mut ui: Ui) needs { MediaSys } {
+    if !ui.media.keeps {
+        let until = std.perf.now_ns() + 200_000_000
+        while std.perf.now_ns() < until {
+            ui.settle_media()
+            let waiting = false
+            for l in ui.media.leases { if l.id != SHM_PROBE_ID && l.id != FILE_PROBE_ID { waiting = true } }
+            if !waiting { break }
+            let _ = MediaSys.usleep(2000)
+        }
+    }
+    for l in ui.media.leases { drop_object(l.name, l.file) }
+    ui.media.leases.clear()
+}

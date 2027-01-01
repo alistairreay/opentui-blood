@@ -1,0 +1,155 @@
+/// `bench_images.main -- raw|zlib|file|shm WIDTH HEIGHT FRAMES OUT`: run it inside Kitty or
+/// another terminal with Kitty graphics. Each frame sends a new picture and then asks the terminal
+/// a graphics question; the answer comes back once it has taken the picture in, and that round trip
+/// is the sample. `show` in place of a transport leaves a four colour picture up until a key.
+namespace bench_images
+
+priv const ASK: str = "\u{1b}_Gi=777,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\"
+
+struct Run {
+    images: opentui.images.Images
+    node: opentui.NodeId
+    first: opentui.images.Picture
+    second: opentui.images.Picture
+    want: u64
+    sent: u64 = 0
+    waiting: bool = false
+    since: u64 = 0
+    samples: Vec<u64> = []
+    done: bool = false
+}
+
+/// A gradient with some grain, much like a video frame.
+priv fn scene(width: u32, height: u32, seed: u32) -> opentui.images.Picture fails { opentui.images.PictureError } {
+    let pixels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 255)
+    let noise: u32 = 12345 + seed
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+            noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+            let grain = (noise >> 16) % 24
+            pixels[i] = (x * 220 / width + grain).to_u8()
+            pixels[i + 1] = (y * 220 / height + grain).to_u8()
+            pixels[i + 2] = ((seed * 97 + grain) % 256).to_u8()
+        }
+    }
+    opentui.images.Picture.from_rgba(pixels, width, height)?
+}
+
+priv fn quarters() -> opentui.images.Picture fails { opentui.images.PictureError } {
+    let pixels: Vec<u8> = []
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let c = if y < 32 {
+                if x < 32 { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] }
+            } else if x < 32 { [0u8, 0, 255, 255] } else { [255u8, 255, 255, 255] }
+            for v in c { pixels.push(v) }
+        }
+    }
+    opentui.images.Picture.from_rgba(pixels, 64, 64)?
+}
+
+priv fn settled(ui: opentui.Ui, name: str) -> bool {
+    let status = ui.image_transport_status()
+    let state = if name == "file" { status.file } else { status.shared_memory }
+    name == "raw" || name == "zlib" || state == opentui.MediumState.Ready || state == opentui.MediumState.Unavailable
+}
+
+priv fn step(mut run: Run, mut ui: opentui.Ui, name: str, ev: opentui.Event) {
+    if ev is .Graphics {
+        while ui.take_graphics_reply() is .Some(reply) {
+            if reply.image_id == 777 && run.waiting {
+                run.samples.push(std.perf.now_ns() - run.since)
+                run.waiting = false
+            }
+        }
+    }
+    if run.waiting || run.done || ui.caps is .None { return }
+    if run.sent >= run.want {
+        run.done = true
+        return
+    }
+    let start = std.perf.now_ns()
+    let picture = if run.sent % 2 == 0 { run.first.clone() } else { run.second.clone() }
+    // The copy above stands for the decoder and is not part of sending.
+    let copied = std.perf.now_ns() - start
+    run.images.set_picture(run.node, picture)
+    run.images.sync(mut ui)
+    // Until the terminal has said whether it can read local objects, the picture is held.
+    if !settled(ui, name) { return }
+    ui.write_raw(ASK)
+    run.since = start + copied
+    run.waiting = true
+    run.sent += 1
+}
+
+priv fn milliseconds(ns: u64) -> str {
+    let hundredths = ns / 10_000
+    "${hundredths / 100}.${hundredths % 100 / 10}${hundredths % 10}"
+}
+
+priv fn report(run: Run, ui: opentui.Ui, name: str, width: u32, height: u32) -> str {
+    let samples = run.samples.clone()
+    std.slice.sort(mut samples[0..samples.len()])
+    let n = samples.len()
+    let middle = if n > 0 { samples[n / 2] } else { 0 }
+    let slow = if n > 0 { samples[n * 9 / 10] } else { 0 }
+    let status = ui.image_transport_status()
+    "$name ${width}x$height frames=$n median_ms=${milliseconds(middle)} p90_ms=${milliseconds(slow)} used=${status.used} shm=${status.shared_memory} file=${status.file} cells=${ui.width()}x${ui.height()} px=${ui.pixel_width}x${ui.pixel_height}\n"
+}
+
+priv fn number(text: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u32() }
+    }
+    n
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.SystemEnv } { std.os.args() }
+    if args.len() < 5 { return 2 }
+    let name = args[0].clone()
+    let width = number(args[1])
+    let height = number(args[2])
+    let frames = number(args[3]).to_u64()
+    let out = args[4].clone()
+    let ui = opentui.Ui.new(80, 24)
+    let images = opentui.images.Images.new()
+    let node = images.image(mut ui, ui.root(), .{ fit: .Fill, protocol: .Kitty, layout: .{ flex_grow: 1.0 } })
+    if name == "file" { ui.set_image_transport(.File) }
+    if name == "shm" { ui.set_image_transport(.SharedMemory) }
+    if name == "raw" { ui.set_image_transport(.Raw) }
+    if name == "zlib" { ui.set_image_transport(.Zlib) }
+    let show = name == "show"
+    let ok = try {
+        let first = if show { quarters()? } else { scene(width, height, 1)? }
+        let second = if show { quarters()? } else { scene(width, height, 2)? }
+        let run = Run { images, node, first, second, want: frames }
+        if show { run.images.set_picture(run.node, run.first.clone()) }
+        let _ = provide { opentui.Live } {
+            opentui.run(mut ui, .{ tick_ms: 20 }) { mut ui, ev =>
+                if show {
+                    run.images.sync(mut ui)
+                    let status = ui.image_transport_status()
+                    let line = "used=${status.used} shm=${status.shared_memory} pending=${status.pending}\n"
+                    provide { std.sys.SystemFs } { let _ = try std.sys.Fs.write_atomic(out, std.bytes.of_str(line)) }
+                } else {
+                    step(mut run, mut ui, name, ev)
+                }
+                if run.done || ev is .Key(_) {
+                    if !show {
+                        let line = report(run, ui, name, width, height)
+                        provide { std.sys.SystemFs } { let _ = try std.sys.Fs.write_atomic(out, std.bytes.of_str(line)) }
+                    }
+                    run.images.close(mut ui)
+                    .Quit
+                } else {
+                    .Continue
+                }
+            }
+        }
+    }
+    if ok is .Ok { 0 } else { 1 }
+}

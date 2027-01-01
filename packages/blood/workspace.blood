@@ -21,6 +21,7 @@ Workspace {
         "parity",
         "bench",
         "bench3d",
+        "bench_images",
         "extras_parity",
         "parity3d",
         "terminal_parity",

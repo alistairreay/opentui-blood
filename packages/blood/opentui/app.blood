@@ -263,7 +263,7 @@ priv struct Loop {
 /// renders and dispatches input until `on` returns `Quit`, Ctrl-C, or the terminal closes. Restores
 /// the terminal before returning 0, or an errno.
 pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> i32
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys }
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys, MediaSys }
 {
     if options.key_releases { view.key_releases = true }
     let _ = view.take_events()
@@ -294,7 +294,7 @@ pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> 
 
 /// One stay on the terminal, from opening to closing it.
 priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Event) -> Action) -> Stay
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys }
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys, MediaSys }
 {
     let split = view.split.mode != ScreenMode.AlternateScreen
     let capture = if options.capture_stdout && view.split.takes_output() { Capture.open() } else { Option<Capture>.None }
@@ -320,6 +320,12 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
     screen.fit(cols, rows)
     view.resize(size_u32(screen.cols), size_u32(screen.rows))
     view.set_pixels(size)
+    // A Kitty graphics reply is longer than the decoder keeps by default.
+    screen.keys.options.max_string_bytes = 4096
+    let over_ssh = std.sys.Env.var_non_empty("SSH_CONNECTION") is .Some(_) || std.sys.Env.var_non_empty("SSH_CLIENT") is .Some(_)
+        || std.sys.Env.var_non_empty("SSH_TTY") is .Some(_)
+    view.set_local_terminal(!over_ssh)
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(dir) && dir.starts_with("/") { view.media.temp_dir = dir.clone() }
     view.term.sentinels = 1
     view.term.query = .None
     let _ = view.sync_caps(screen)
@@ -386,7 +392,7 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
             if !host.show(mut screen, bytes) { break }
         }
         view.sync_host(mut host, out_fd)
-        let extra = view.take_raw()
+        let extra = view.take_raw_local()
         if extra.len() > 0 {
             let out = std.bytes.Bytes.with_capacity(extra.len())
             out.push_str(extra)
@@ -397,7 +403,7 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
             frame: 0, callback: called - painted, overall: shown - began, render: (painted - began) + (encoded - called), output: shown - encoded,
             cells: screen.enc.stats.cells + screen.enc.stats.erase_cells + screen.enc.stats.rep_cells - cells,
         })
-        let wake = sooner(sooner(state.next_tick, view.wake), view.palette_due())
+        let wake = sooner(sooner(sooner(state.next_tick, view.wake), view.palette_due()), view.media_due())
         // A drag held at the edge of a text field scrolls it with no more input.
         if view.drag_scrolling() { wake = sooner(wake, std.perf.now_ns() + 33_000_000) }
         let deadline = screen.wait_deadline(wake)
@@ -442,6 +448,7 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
         }
         let now = std.perf.now_ns()
         view.expire_palette(now)
+        view.settle_media()
         if tick_ns > 0 && now >= state.next_tick {
             state.next_tick = now + tick_ns
             if on(mut view, Event.Tick((now - state.start) / 1_000_000)) == Action.Quit { quit = true }
@@ -456,7 +463,7 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
     if move watch is .Some(w) { terminal.WakeChannel.close(move w) }
     // What the last events queued, such as freeing the images on screen.
     let rest = std.bytes.Bytes.new()
-    let queued = view.take_raw()
+    let queued = view.take_raw_local()
     rest.push_str(queued)
     if split && host.is_tty() {
         view.flush_print()
@@ -467,6 +474,8 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
         rest.push_str(view.split.leave(options.clear_on_exit))
     }
     if rest.len() > 0 && host.is_tty() { let _ = host.write(rest.view_of()) }
+    // After the write, so the terminal has the chance to read what it was just told about.
+    view.release_media()
     let again = host.is_tty() && !quit
     state.status = terminal.Host.close(move host)
     if capture is .Some(c) { c.close() }
@@ -535,4 +544,4 @@ priv fn Ui.show_split(mut view: Ui, mut host: terminal.Host, mut screen: termina
 }
 
 /// Everything `run` needs from the host: `provide { opentui.Live } { opentui.run(..) }`.
-pub layer Live = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, CaptureSys }
+pub layer Live = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, CaptureSys, MediaSys }

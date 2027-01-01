@@ -1,0 +1,221 @@
+namespace opentui.images
+
+/// Where `want` starts in `s` at or after `from`.
+priv fn find_at(s: str, want: str, from: u64) -> Option<u64> {
+    if want.len() > s.len() { return .None }
+    for i in from..s.len() - want.len() + 1 {
+        let same = true
+        for j in 0..want.len() { if s.byte(i + j) != want.byte(j) { same = false
+                break } }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+/// The picture upload escapes of `out`: the keys and the decoded payload of the first that has `has`.
+priv struct Escape {
+    keys: str
+    payload: str
+}
+
+priv fn escape_with(out: str, has: str) -> Option<Escape> {
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(out)
+    while at < bytes.len() {
+        let .Some(start) = find_at(out, "\u{1b}_G", at) else { break }
+        let end = find_at(out, "\u{1b}\\", start) ?? bytes.len()
+        let semi = std.bytes.find_byte(bytes[0..bytes.len()], start + 3, end, ';')
+        let keys = std.text.from_utf8_lossy(bytes[start + 3..std.num.min(semi, end)])
+        if keys.contains(has) {
+            let payload: Vec<u8> = []
+            if semi < end && (try std.enc.base64_decode_vec(bytes[semi + 1..end], std.enc.Base64.Standard)) is .Ok(decoded) {
+                payload = decoded
+            }
+            return .Some(Escape { keys, payload: std.text.from_utf8_lossy(payload[0..payload.len()]) })
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// The value of `key=` in an escape's keys.
+priv fn key_of(keys: str, key: str) -> str {
+    let bytes = std.bytes.of_str(keys)
+    let .Some(start) = find_at(keys, key, 0) else { return "" }
+    let from = start + key.len()
+    let to = std.bytes.find_byte(bytes[0..bytes.len()], from, bytes.len(), ',')
+    std.text.from_utf8_lossy(bytes[from..to])
+}
+
+/// Where Linux keeps the shared-memory object `name`.
+priv fn path_of(e: Escape) -> str {
+    if key_of(e.keys, "t=") == "s" { "/dev/shm${e.payload}" } else { e.payload.clone() }
+}
+
+priv fn read_object(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded(path, 1_000_000)) else { return [] }
+    let out: Vec<u8> = []
+    for b in bytes.view_of() { out.push(b) }
+    out
+}
+
+/// A terminal that answers for image `id`, through the same door `run` uses.
+priv fn answer(mut view: opentui.Ui, mut screen: terminal.Screen, id: str, status: str) -> u64 needs { terminal.HostSys, std.os.Libc } {
+    let reply = std.bytes.of_str("\u{1b}_Gi=$id;$status\u{1b}\\")
+    let heard: u64 = 0
+    screen.keys_from_start()
+    let _ = view.feed(mut screen, reply[0..reply.len()]) { mut ui, ev =>
+        if ev is .Graphics { heard += 1 }
+        .Continue
+    }
+    heard
+}
+
+priv fn kitty_screen() -> terminal.Screen {
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-256color", "truecolor", .None, .None), ui.tokens.Theme.Dark, 20, 10)
+    screen.caps.kitty_graphics = true
+    screen.keys.options.max_string_bytes = 4096
+    screen
+}
+
+/// A local terminal with one 8 by 8 picture on it.
+priv fn scene(mut view: opentui.Ui, mut pictures: Images) -> opentui.NodeId fails { PictureError } {
+    view.set_local_terminal(true)
+    let node = pictures.image(mut view, view.root(), .{ layout: .{ width: opentui.cells(20), height: opentui.cells(10) }, fit: .Fill })
+    pictures.set_picture(node, quarters(8, 8)?)
+    node
+}
+
+test "shared memory is asked for, then carries the pixels" {
+    if !(std.os.target() is .Linux) { return }
+    provide { opentui.MediaSys, terminal.HostSys, std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let view = terminal_ui(.Kitty)
+        let screen = kitty_screen()
+        let pictures = Images.new()
+        let node = scene(mut view, mut pictures)?
+        pictures.sync(mut view)
+        let asking = view.take_raw_local()
+        // The picture waits for the answer.
+        assert !asking.contains("a=t")
+        let .Some(probe) = escape_with(asking, "a=q") else { std.test.assert_msg(false, "no question")
+            return
+        }
+        assert key_of(probe.keys, "t=") == "s" && probe.payload.starts_with("/otui-") && probe.payload.len() <= 31
+        assert read_object(path_of(probe)).len() == 3
+        assert answer(mut view, mut screen, key_of(probe.keys, "i="), "OK") == 1
+        assert view.image_transport_status().shared_memory == opentui.MediumState.Ready
+        pictures.sync(mut view)
+        let out = view.take_raw_local()
+        let .Some(sent) = escape_with(out, "a=t") else { std.test.assert_msg(false, "no upload")
+            return
+        }
+        assert sent.keys.starts_with("a=t,f=32,s=8,v=8,") && key_of(sent.keys, "t=") == "s" && key_of(sent.keys, "S=") == "256"
+        // Only the name crosses the terminal.
+        assert out.len() < 400
+        let pixels = read_object(path_of(sent))
+        let want = quarters(8, 8)?
+        assert pixels.len() == want.pixels.len()
+        for i in 0..pixels.len() { assert pixels[i] == want.pixels[i] }
+        // The object is there until the terminal takes it.
+        view.settle_media()
+        assert view.image_transport_status().pending == 1
+        assert view.image_transport_status().used == opentui.ImageTransport.SharedMemory
+        view.release_media()
+        assert view.image_transport_status().pending == 0
+        assert read_object(path_of(sent)).len() == 0
+        pictures.close(mut view)
+    }
+}
+
+test "a terminal that cannot read shared memory gets the pixels in the escape codes" {
+    if !(std.os.target() is .Linux) { return }
+    provide { opentui.MediaSys, terminal.HostSys, std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let view = terminal_ui(.Kitty)
+        let screen = kitty_screen()
+        let pictures = Images.new()
+        let _ = scene(mut view, mut pictures)?
+        pictures.sync(mut view)
+        let .Some(probe) = escape_with(view.take_raw_local(), "a=q") else { std.test.assert_msg(false, "no question")
+            return
+        }
+        let _ = answer(mut view, mut screen, key_of(probe.keys, "i="), "ENOENT:no such object")
+        view.settle_media()
+        assert read_object(path_of(probe)).len() == 0
+        assert view.image_transport_status().shared_memory == opentui.MediumState.Unavailable
+        pictures.sync(mut view)
+        let out = view.take_raw_local()
+        assert out.contains("a=t,f=24,s=8,v=8,i=")
+        assert view.image_transport_status().used == opentui.ImageTransport.Raw
+    }
+}
+
+test "a failed upload is sent again in the escape codes" {
+    if !(std.os.target() is .Linux) { return }
+    provide { opentui.MediaSys, terminal.HostSys, std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let view = terminal_ui(.Kitty)
+        let screen = kitty_screen()
+        let pictures = Images.new()
+        let _ = scene(mut view, mut pictures)?
+        pictures.sync(mut view)
+        let .Some(probe) = escape_with(view.take_raw_local(), "a=q") else { std.test.assert_msg(false, "no question")
+            return
+        }
+        let _ = answer(mut view, mut screen, key_of(probe.keys, "i="), "OK")
+        pictures.sync(mut view)
+        let .Some(sent) = escape_with(view.take_raw_local(), "a=t") else { std.test.assert_msg(false, "no upload")
+            return
+        }
+        assert answer(mut view, mut screen, key_of(sent.keys, "i="), "EBADF:cannot open") == 1
+        view.settle_media()
+        assert read_object(path_of(sent)).len() == 0
+        pictures.sync(mut view)
+        let again = view.take_raw_local()
+        assert again.contains("a=t,f=24,s=8,v=8,i=") && again.contains("a=p,")
+        assert view.image_transport_status().shared_memory == opentui.MediumState.Unavailable
+    }
+}
+
+test "a temporary file works the same way, and zlib needs neither" {
+    if !(std.os.target() is .Linux) { return }
+    provide { opentui.MediaSys, terminal.HostSys, std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let view = terminal_ui(.Kitty)
+        let screen = kitty_screen()
+        let pictures = Images.new()
+        let node = scene(mut view, mut pictures)?
+        view.set_image_transport(.File)
+        pictures.sync(mut view)
+        let .Some(probe) = escape_with(view.take_raw_local(), "a=q") else { std.test.assert_msg(false, "no question")
+            return
+        }
+        assert key_of(probe.keys, "t=") == "t" && probe.payload.contains("tty-graphics-protocol")
+        assert read_object(probe.payload).len() == 3
+        let _ = answer(mut view, mut screen, key_of(probe.keys, "i="), "OK")
+        pictures.sync(mut view)
+        let .Some(sent) = escape_with(view.take_raw_local(), "a=t") else { std.test.assert_msg(false, "no upload")
+            return
+        }
+        assert key_of(sent.keys, "t=") == "t" && read_object(sent.payload).len() == 256
+        view.release_media()
+        assert read_object(sent.payload).len() == 0
+
+        view.set_image_transport(.Zlib)
+        pictures.set_picture(node, quarters(64, 64)?)
+        pictures.sync(mut view)
+        let out = view.take_raw_local()
+        assert out.contains(",o=z,m=0,q=2;")
+        assert view.image_transport_status().used == opentui.ImageTransport.Zlib
+        assert out.len() < 2000
+    }
+}
+
+test "a terminal that is not on this machine is never asked" {
+    provide { opentui.MediaSys } {
+        let view = terminal_ui(.Kitty)
+        let pictures = Images.new()
+        let _ = scene(mut view, mut pictures)?
+        view.set_local_terminal(false)
+        pictures.sync(mut view)
+        let out = view.take_raw_local()
+        assert !out.contains("a=q") && out.contains("a=t,f=24,s=8,v=8,i=")
+    }
+}

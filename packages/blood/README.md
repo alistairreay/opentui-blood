@@ -79,7 +79,8 @@ Package {
 - `clipboard/`: this machine's clipboard too. `console/`: the log overlay.
 - `view/`: describe the screen from your state and only what changed is applied, as with the React bindings.
 - `keymap/`, `animation/`, `qrcode/`: the keymap package, timelines and easing, and QR codes.
-- `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine.
+- `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine. On
+  the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
 - `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
@@ -108,7 +109,7 @@ Package {
 - Audio stream reconnect and record-to-file, loading pictures from a URL, and animated GIFs (the first frame shows).
 - Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
 - Raw input handlers and `subscribeOsc`, scroll acceleration, `detectLinks`, setting the terminal's own background colour,
-  the Kitty image transport settings, and images in scrollback.
+  and images in scrollback.
 
 Each package's README lists its own smaller gaps.
 

@@ -85,6 +85,8 @@ pub enum Event {
     Resumed
     /// Sent before the first frame, and when the terminal's replies change `Ui.caps`.
     Capabilities
+    /// The terminal answered about a Kitty image; `Ui.take_graphics_reply` has what it said.
+    Graphics
     /// Sent every `RunOptions.tick_ms`, for animation; `elapsed_ms` counts from the start of `run`.
     Tick { elapsed_ms: u64 }
     /// Sent with `RunOptions.frame_events` when `Ui.buffer` holds a painted frame that is about to be
@@ -120,6 +122,7 @@ pub struct Ui {
     cursor: Option<(i32, i32)> = Option<(i32, i32)>.None
     dragging: Option<NodeId> = Option<NodeId>.None
     raw: str = ""
+    media: Media = Media {}
     selecting: Selecting = Selecting {}
     /// The time in milliseconds that multiple clicks and scrolling go by; `None` asks the system.
     pub clock: Option<u64> = Option<u64>.None

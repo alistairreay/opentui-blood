@@ -1,0 +1,11 @@
+/// Times Kitty picture transports against a real terminal (`blood run bench_images.main`).
+Package {
+    name: "bench_images"
+    caps: [.Env, .Fs]
+    entry: "bench_images.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+    ]
+}

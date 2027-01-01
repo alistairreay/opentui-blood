@@ -9,6 +9,12 @@ Package {
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "syntax", source: .Blood },
     ]
-    // Only to catch standard output above a footer; `pkg/terminal` talks to the tty through the OS.
-    ffi: Ffi { symbols: ["pipe", "dup", "dup2", "close", "read", "fcntl"] }
+    // To catch standard output above a footer (`capture.blood`), and to hand a local terminal its
+    // pictures through shared memory or a file (`media.blood`). `pkg/terminal` talks to the tty.
+    ffi: Ffi {
+        symbols: [
+            "pipe", "dup", "dup2", "close", "read", "fcntl",
+            "shm_open", "shm_unlink", "ftruncate", "mmap", "memcpy", "munmap", "mkstemp", "write", "access", "unlink", "usleep",
+        ]
+    }
 }

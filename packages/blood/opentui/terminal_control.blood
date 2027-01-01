@@ -370,7 +370,9 @@ fn Ui.hear_terminal(mut ui: Ui, ev: terminal.Event, input: [u8]) {
         .Foreground { rgb: color } => ui.hear_color(10, 0, from_packed(color)),
         .Palette { slot, rgb: color } => ui.hear_color(4, slot.to_u64(), from_packed(color)),
         .Unknown { span } => {
-            if ui.term.colors is .Some(_) {
+            let frame = input[span.off.to_u64()..(span.off + span.len).to_u64()]
+            if std.bytes.starts_with(frame, b"\x1b_G") { ui.hear_graphics(frame) }
+            else if ui.term.colors is .Some(_) {
                 let reply = std.text.from_utf8_lossy(input[span.off.to_u64()..(span.off + span.len).to_u64()])
                 if parse_osc_color(reply) is .Some((code, color)) { ui.hear_color(code, 0, color) }
             }

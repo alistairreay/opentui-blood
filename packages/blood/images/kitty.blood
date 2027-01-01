@@ -2,9 +2,6 @@
 /// `packages/native/src/terminal-image.zig`.
 namespace opentui.images
 
-/// Payload bytes in each escape, before base64.
-priv const KITTY_CHUNK: u64 = 3072
-
 priv fn push_num(mut out: str, v: u64) { std.text.push_u64(mut out, v) }
 
 priv fn push_key(mut out: str, key: str, v: u64) {
@@ -12,45 +9,10 @@ priv fn push_key(mut out: str, key: str, v: u64) {
     push_num(mut out, v)
 }
 
-priv fn push_chunks(mut out: str, payload: [u8], first_keys: str) {
-    let at: u64 = 0
-    while at < payload.len() {
-        let end = std.num.min(at + KITTY_CHUNK, payload.len())
-        out.push("\u{1b}_G")
-        if at == 0 { out.push(first_keys) }
-        out.push(if end < payload.len() { "m=1,q=2;" } else { "m=0,q=2;" })
-        std.enc.push_base64(mut out, payload[at..end], end - at, std.enc.Base64.Standard)
-        out.push("\u{1b}\\")
-        at = end
-    }
-}
-
-/// Sends a picture under `id`: its PNG file when it has one, else raw RGB or RGBA.
+/// Sends a picture under `id` in the escape codes: its PNG file when it has one, else raw RGB or
+/// RGBA. `Images` uses `Ui.upload_image` instead, which can go through shared memory.
 pub fn kitty_transmit(mut out: str, p: Picture, id: u32) {
-    let keys = ""
-    if p.png.len() > 0 {
-        push_key(mut keys, "a=t,f=100,i=", id.to_u64())
-        keys.push(",")
-        push_chunks(mut out, p.png, keys)
-        return
-    }
-    keys.push(if p.has_alpha { "a=t,f=32" } else { "a=t,f=24" })
-    push_key(mut keys, ",s=", p.width.to_u64())
-    push_key(mut keys, ",v=", p.height.to_u64())
-    push_key(mut keys, ",i=", id.to_u64())
-    keys.push(",")
-    if p.has_alpha {
-        push_chunks(mut out, p.pixels, keys)
-        return
-    }
-    let n = p.pixels.len() / 4
-    let rgb: Vec<u8> = Vec.filled(n * 3, 0)
-    for i in 0..n {
-        rgb[i * 3] = p.pixels[i * 4]
-        rgb[i * 3 + 1] = p.pixels[i * 4 + 1]
-        rgb[i * 3 + 2] = p.pixels[i * 4 + 2]
-    }
-    push_chunks(mut out, rgb, keys)
+    opentui.write_kitty_direct(mut out, id, p.width, p.height, p.has_alpha, p.pixels, p.png)
 }
 
 /// Shows `part` of image `id` over a rectangle of cells, above cell backgrounds and under text.

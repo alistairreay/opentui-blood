@@ -66,7 +66,9 @@ pub fn Ui.write_raw(mut ui: Ui, sequence: str) { ui.raw.push(sequence) }
 /// Takes the queued bytes, for a caller that writes frames itself.
 pub fn Ui.take_raw(mut ui: Ui) -> str {
     ui.queue_looks()
-    std.mem.replace(mut ui.raw, "")
+    let raw = std.mem.replace(mut ui.raw, "")
+    if ui.media.queued.len() == 0 { return raw }
+    ui.splice_uploads(raw)
 }
 
 /// Makes a canvas the size layout gave it, keeping what still fits.
