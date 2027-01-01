@@ -129,6 +129,9 @@ pub extern service LibSsh {
     priv fn poll(mut fds: [PollEntry], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
 }
 
+/// Whether both are the same channel of the same connection.
+fn same_channel(a: SshChannel, b: SshChannel) -> bool { a.raw == b.raw }
+
 /// A borrowed libssh string as text; `None` for a null pointer or bytes that are not UTF-8.
 fn borrowed_text(c: Option<std.ffi.CStr>) -> Option<str> {
     let .Some(s) = c else { return .None }

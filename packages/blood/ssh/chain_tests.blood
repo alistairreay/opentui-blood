@@ -1,0 +1,395 @@
+/// Middleware, several clients at once, several shells over one connection, logins that take their time,
+/// several host keys, and logs. Like `server_tests.blood`, these use the system's `ssh`.
+namespace opentui_ssh
+
+/// A client in a terminal of its own, going through its lines.
+priv struct Actor {
+    view: opentui.Ui
+    term: embedded_terminal.EmbeddedTerminal
+    lines: Vec<Line>
+    at: u64 = 0
+    seen: str = ""
+    last: str = ""
+    alive: bool = true
+}
+
+priv fn Actor.new(move lines: Vec<Line>) -> Actor {
+    let view = opentui.Ui.new(80, 12)
+    let term = embedded_terminal.EmbeddedTerminal.new(mut view, view.root(), embedded_terminal.EmbeddedTerminalOptions { cols: 80, rows: 12 })
+    Actor { view: move view, term: move term, lines: move lines }
+}
+
+/// Starts its `ssh`; `None` if that could not be done, which ends the test without what it waits for.
+priv fn Actor.start(a: Actor, args: Vec<str>) -> Option<embedded_terminal.TerminalProcess> needs { std.os.Libc, embedded_terminal.Live } {
+    let spawned = try embedded_terminal.TerminalProcess.spawn(a.term, embedded_terminal.ProcessOptions { program: "ssh", args: args.clone() })
+    match move spawned {
+        .Ok(p) => .Some(move p),
+        .Err(_) => .None,
+    }
+}
+
+priv fn done_with(move process: Option<embedded_terminal.TerminalProcess>) needs { std.os.Libc, embedded_terminal.Live } {
+    match move process {
+        .Some(p) => { let _ = embedded_terminal.TerminalProcess.close(move p) },
+        .None => {},
+    }
+}
+
+/// Shows what came, and types the next line once what it waits for shows.
+priv fn Actor.act(mut a: Actor, mut process: Option<embedded_terminal.TerminalProcess>) needs { std.os.Libc, embedded_terminal.Live } {
+    if !a.alive { return }
+    a.alive = false
+    let taken = std.mem.replace(mut process, .None)
+    let back: Option<embedded_terminal.TerminalProcess> = match move taken {
+        .Some(p) => {
+            let running = move p
+            a.alive = running.pump(mut a.term)
+            .Some(move running)
+        },
+        .None => .None,
+    }
+    done_with(move std.mem.replace(mut process, move back))
+    a.term.sync(mut a.view)
+    let now = a.term.screen().text
+    if now != a.last {
+        a.last = now.clone()
+        a.seen.push("$now\n--\n")
+    }
+    if a.at >= a.lines.len() || !now.contains(a.lines[a.at].expect) { return }
+    if a.lines[a.at].send == "<resize>" {
+        a.view.resize(60, 10)
+        a.view.set_layout(a.term.node, opentui.Layout { width: .Cells(60.0), height: .Cells(10.0) })
+        a.view.render()
+        a.at += 1
+        return
+    }
+    for c in a.lines[a.at].send.chars() {
+        let one = ""
+        opentui.push_scalar(mut one, c)
+        let _ = a.term.press(opentui.KeyEvent.named(if one == "\n" { "return" } else { one }))
+    }
+    a.at += 1
+}
+
+priv struct Hall {
+    log: Vec<str> = []
+    /// Answers `Later` until this is 0.
+    wait: u64 = 0
+    asked: u64 = 0
+    opened: u64 = 0
+}
+
+priv struct Visitor { role: str = "", visits: u64 = 0 }
+
+priv fn new_visitor() -> Visitor { Visitor {} }
+
+priv fn outer_enter(mut h: Hall, mut v: Visitor, mut s: Session) -> Pass {
+    h.log.push("outer in ${s.identity.username}")
+    .Next
+}
+priv fn outer_leave(mut h: Hall, mut v: Visitor, s: Session, ms: u64) { h.log.push("outer out role=${v.role}") }
+
+priv fn gate(mut h: Hall, mut v: Visitor, mut s: Session) -> Pass {
+    v.visits += 1
+    if s.identity.username == "banned" { return .Deny("no entry") }
+    if s.identity.username == "silent" { return .End }
+    if h.wait > 0 {
+        h.wait -= 1
+        return .Later
+    }
+    s.write("welcome mat\r\n")
+    .Next
+}
+priv fn gate_leave(mut h: Hall, mut v: Visitor, s: Session, ms: u64) { h.log.push("gate out after ${v.visits}") }
+
+priv fn enrich(mut h: Hall, mut v: Visitor, mut s: Session) -> Pass {
+    v.role = "admin of ${s.cols}"
+    .Next
+}
+
+priv fn note_log(mut h: Hall, move e: LogEvent) { h.log.push("log ${e.kind} ${e.identity.username}") }
+
+priv fn a_chain() -> Chain<Hall, Visitor> {
+    let chain: Chain<Hall, Visitor> = Chain.new(new_visitor)
+    chain.add(logging(note_log))
+    chain.add(Middleware { enter: .Some(outer_enter), leave: .Some(outer_leave) })
+    chain.add(Middleware { enter: .Some(gate), leave: .Some(gate_leave) })
+    chain.add(Middleware { enter: .Some(enrich) })
+    chain
+}
+
+/// `client_args` for another user name.
+priv fn args_as(port: u16, user: str) -> Vec<str> {
+    let args = client_args("", port, "")
+    for a in mut args { if a == "ali" { a = user.clone() } }
+    args
+}
+
+/// Runs one client against a server with `a_chain`, whose app shows its context and ends on `e`.
+priv fn through_chain(user: str, move hall: Hall, move lines: Vec<Line>) -> (Hall, str) needs { LibSsh, std.os.Libc, std.sys.Fs, embedded_terminal.Live } fails { ConfigError } {
+    let server = listen(options(.Open))?
+    let actor = Actor.new(move lines)
+    let process = actor.start(args_as(server.port(), user))
+    let began = std.perf.now_ns()
+    let after = server.serve_chain(a_chain(), move hall,
+        { _, _ => .Refuse },
+        { mut h, mut v, mut view, mut s =>
+            h.opened += 1
+            .Run(view.text(view.root(), opentui.TextOptions { content: "role ${v.role}" }))
+        },
+        { mut h, mut v, mut node, mut view, mut s, ev =>
+            if ev is .Key(key) {
+                v.role = "${v.role} ${key.name}"
+                view.set_text(node, v.role)
+                if key.name == "b" { s.write("\x07\x1b]2;from-write\x07") }
+                if key.name == "e" { s.end() }
+            }
+            .Continue
+        },
+        { mut h, mut v, move node, s =>
+            let _ = node
+            h.log.push("finish ${v.role}")
+        },
+        { mut h, ev =>
+            if ev is .Idle || ev is .Connect(_) || ev is .Disconnect { .. } { actor.act(mut process) }
+            if ev is .Denied { reason, .. } { h.log.push("denied $reason") }
+            if actor.alive && std.perf.now_ns() - began < 15_000_000_000 { Control.Serve } else { Control.Stop }
+        },
+    )
+    server.close()
+    done_with(move process)
+    (after, actor.seen)
+}
+
+test "a session goes through the chain and back, with a context of its own" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let (h, seen) = through_chain("ada", Hall { wait: 3 }, [Line { expect: "role admin of 80", send: "b" }, Line { expect: "admin of 80 b", send: "e" }])?
+        assert h.log == ["log LogKind.Connect ada", "outer in ada", "finish admin of 80 b e", "gate out after 4", "outer out role=admin of 80 b e", "log LogKind.Disconnect ada"]
+        // What a middleware wrote is on the main screen, under the app's.
+        assert seen.contains("welcome mat") && h.opened == 1 && h.wait == 0
+    }
+}
+
+test "a middleware turns a client away, and only those before it hear of its end" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let (h, seen) = through_chain("banned", Hall {}, [])?
+        assert h.log == ["log LogKind.Connect banned", "outer in banned", "outer out role=", "log LogKind.Disconnect banned", "denied no entry"]
+        assert seen.contains("no entry") && !seen.contains("welcome") && h.opened == 0
+        let (silent, nothing) = through_chain("silent", Hall {}, [])?
+        assert silent.log.len() == 5 && silent.log[4] == "denied " && !nothing.contains("no entry")
+    }
+}
+
+test "a client that leaves while a middleware waits is let out of the chain" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Open))?
+        let actor = Actor.new([])
+        let process = actor.start(args_as(server.port(), "ada"))
+        let began = std.perf.now_ns()
+        let killed = false
+        let gone = false
+        let h = server.serve_chain(a_chain(), Hall { wait: 1_000_000 },
+            { _, _ => .Refuse },
+            { mut h, _, _, _ => h.opened += 1; .Run(0u8) },
+            { _, _, _, _, _, _ => .Continue },
+            { _, _, move x, _ => { let _ = x } },
+            { mut h, ev =>
+                actor.act(mut process)
+                if h.log.len() >= 2 && !killed {
+                    killed = true
+                    // Closing it ends the client.
+                    done_with(move std.mem.replace(mut process, .None))
+                }
+                if ev is .Abandoned { .. } { gone = true }
+                if gone || std.perf.now_ns() - began > 15_000_000_000 { Control.Stop } else { Control.Serve }
+            },
+        )
+        server.close()
+        done_with(move process)
+        assert gone && h.opened == 0 && h.log == ["log LogKind.Connect ada", "outer in ada", "outer out role=", "log LogKind.Disconnect ada"]
+    }
+}
+
+/// Runs two clients against a server, `second` starting once `first` shows `cue`. `check` gets the events so
+/// far. Returns the events, and what each client saw.
+priv fn together(server: Server, first: Vec<str>, move lines: Vec<Line>, cue: str, second: Vec<str>, move more: Vec<Line>, check: (mut Hall, AuthRequest) -> Answer, end_on: str = "") -> (Vec<str>, str, str)
+    needs { LibSsh, std.os.Libc, embedded_terminal.Live }
+{
+    let a = Actor.new(move lines)
+    let b = Actor.new(move more)
+    let pa = a.start(first)
+    let pb: Option<embedded_terminal.TerminalProcess> = .None
+    let began = std.perf.now_ns()
+    let hall = Hall {}
+    let started = false
+    server.serve_with(mut hall, check,
+        { _, mut view, mut s => .Run(page(mut view, s)) },
+        { mut h, mut p, mut view, _, ev => on_page(mut p, mut view, ev) },
+        { _, move p, _ => { let _ = p } },
+        { mut h, ev =>
+            let out: Control = .Serve
+            if ev is .Connect(s) {
+                h.log.push("connect ${s.identity.username}")
+                if s.identity.username == end_on { out = .End(s.id) }
+            }
+            if ev is .Disconnect { session, .. } { h.log.push("disconnect ${session.identity.username}") }
+            if ev is .LoginFailed(_) { h.log.push("login failed") }
+            a.act(mut pa)
+            if !started && a.seen.contains(cue) {
+                started = true
+                let old = std.mem.replace(mut pb, b.start(second))
+                done_with(move old)
+            }
+            if started { b.act(mut pb) }
+            let done = !a.alive && !b.alive
+            if done || std.perf.now_ns() - began > 15_000_000_000 { Control.Stop } else { out }
+        },
+    )
+    done_with(move pa)
+    done_with(move pb)
+    // Both clients left by themselves, and not because time ran out.
+    assert !a.alive && !b.alive
+    (hall.log.clone(), a.seen.clone(), b.seen.clone())
+}
+
+/// Takes its time over the password "slow" until someone else has come and gone.
+priv fn patient_check(mut h: Hall, r: AuthRequest) -> Answer {
+    h.asked += 1
+    if r.attempt is .Password { password, .. } {
+        if password == "fast" { return .Accept }
+        if password == "slow" { return if h.log.contains("disconnect bob") && r.waited_ms > 0 { .Accept } else { .Later } }
+    }
+    .Refuse
+}
+
+test "a login that is being checked holds up no one" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Methods(AuthMethods { password: true })))?
+        let (log, a, b) = together(server,
+            args_as(server.port(), "ann"), [Line { expect: "password:", send: "slow\n" }, Line { expect: "ready", send: "q" }], "password:",
+            args_as(server.port(), "bob"), [Line { expect: "password:", send: "fast\n" }, Line { expect: "ready", send: "q" }],
+            patient_check)
+        server.close()
+        assert log == ["connect bob", "disconnect bob", "connect ann", "disconnect ann"]
+        assert a.contains("hello ann") && b.contains("hello bob")
+    }
+}
+
+/// Asks for a colour, then for a number if the colour is right.
+priv fn quiz(mut h: Hall, r: AuthRequest) -> Answer {
+    let .KeyboardInteractive { answers, round, .. } = r.attempt else { return .Refuse }
+    // Each round may wait as well.
+    if r.waited_ms == 0 { return .Later }
+    if round == 0 { return .Ask([Prompt { text: "Colour? ", echo: true }]) }
+    if round == 1 && answers == ["blue"] { return .Ask([Prompt { text: "Number? ", echo: true }, Prompt { text: "Again? " }]) }
+    Answer.of(round == 2 && answers == ["7", "seven"])
+}
+
+test "check can ask round after round, and watch can end a session" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let server = listen(options(.Methods(AuthMethods { interactive: true })))?
+        let (log, a, b) = together(server,
+            args_as(server.port(), "ann"), [Line { expect: "Colour?", send: "blue\n" }, Line { expect: "Number?", send: "7\n" }, Line { expect: "Again?", send: "seven\n" }, Line { expect: "ready", send: "q" }], "Colour?",
+            args_as(server.port(), "bob"), [Line { expect: "Colour?", send: "blue\n" }, Line { expect: "Number?", send: "7\n" }, Line { expect: "Again?", send: "seven\n" }],
+            quiz, "bob")
+        server.close()
+        assert a.contains("hello ann") && !a.contains("seven")
+        // `Control.End` closes bob's, who never pressed `q`.
+        assert log.len() == 4 && log.contains("disconnect bob") && log.contains("disconnect ann")
+    }
+}
+
+priv fn anyone(mut _h: Hall, _r: AuthRequest) -> Answer { .Refuse }
+
+/// `args` for a client that shares its connection, or uses a shared one.
+priv fn shared(port: u16, dir: str, master: bool) -> Vec<str> {
+    let args = client_args("", port, "")
+    let out: Vec<str> = if master { ["-M", "-S", "$dir/socket"] } else { ["-S", "$dir/socket"] }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+test "a connection has as many shells as it may, each with its own window" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        for allowed in [1u64, 2] {
+            let dir = "/tmp/opentui-mux-${std.perf.now_ns()}"
+            std.sys.Fs.create_dir(dir)?
+            let o = options(.Open)
+            o.max_sessions_per_connection = allowed
+            let server = listen(move o)?
+            let (log, a, b) = together(server,
+                shared(server.port(), dir, true), [Line { expect: "ready", send: "x" }, Line { expect: "key x", send: "q" }], "ready",
+                shared(server.port(), dir, false), [Line { expect: "ready", send: "y" }, Line { expect: "key y", send: "<resize>" }, Line { expect: "size 60x10", send: "q" }],
+                anyone)
+            server.close()
+            assert a.contains("key x") && !a.contains("key y")
+            if allowed == 2 {
+                assert b.contains("key y") && !b.contains("key x") && b.contains("size 60x10") && !a.contains("60x10") && log.len() == 4
+            } else {
+                // The first is not disturbed by the refusal.
+                assert !b.contains("ready") && log == ["connect ali", "disconnect ali"]
+            }
+            run_tool("rm", ["-r", dir])
+        }
+    }
+}
+
+test "a server offers a host key of each type, and tells them all" {
+    provide { std.sys.Host, std.os.Libc, Live, embedded_terminal.Live } {
+        let dir = make_keys()
+        run_tool("ssh-keygen", ["-q", "-t", "rsa", "-b", "2048", "-m", "PEM", "-N", "", "-f", "$dir/rsa"])
+        let pem = read("$dir/rsa")
+        assert pem.starts_with("-----BEGIN RSA PRIVATE KEY")
+        let o = options(.Open)
+        o.host_key = .Several([.Path("$dir/new/deep/host"), .Pem(pem)])
+        let server = listen(move o)?
+        let keys = server.host_keys()
+        assert keys.len() == 2 && keys[0].algorithm == "ssh-ed25519" && keys[0].source.starts_with("generated") && keys[1].algorithm == "ssh-rsa" && keys[1].source == "provided"
+        assert server.fingerprint() == keys[0].fingerprint && server.banner().contains(keys[0].fingerprint) && server.banner().contains(keys[1].fingerprint)
+        for kind in ["rsa-sha2-256", "ssh-ed25519"] {
+            let args = client_args("", server.port(), "")
+            let out: Vec<str> = ["-o", "HostKeyAlgorithms=$kind"]
+            for a in args { out.push(a.clone()) }
+            let r = converse(server, out, [Line { expect: "ready", send: "q" }], { a => no(a) })
+            assert r.code == .Some(0)
+        }
+        server.close()
+        assert std.sys.Fs.stat("$dir/new")?.mode & 0x1ff == 0x1c0
+        assert refusal(ServerOptions { port: 0, auth: .Open, host_key: .Several([.Path("$dir/good"), .Path("$dir/other")]) }).contains("two host keys of the type ssh-ed25519")
+        assert refusal(ServerOptions { port: 0, auth: .Open, host_key: .Several([]) }).contains("at least one")
+        remove_keys(dir)
+    }
+}
+
+test "the banner samples the allow list, and an open server on the network is warned about" {
+    provide { std.sys.Host, std.os.Libc, Live } {
+        let dir = make_keys()
+        let server = listen(options(.Methods(AuthMethods { public_key: .Only { keys: [read("$dir/good.pub"), read("$dir/other.pub")] } })))?
+        let text = server.banner()
+        assert text.contains("auth          publickey") && text.contains("authorized    2 keys  SHA256:") && !text.contains("warning") && server.exposure_warning() is .None
+        server.close()
+        remove_keys(dir)
+        let o = options(.Open)
+        o.host = "0.0.0.0"
+        o.warn_when_exposed = false
+        let wide = listen(move o)?
+        assert wide.exposure_warning() is .Some(w) && w.contains("no authentication configured while listening on 0.0.0.0")
+        assert wide.banner().contains("ssh://localhost:") && wide.banner().contains("warning ")
+        wide.close()
+    }
+}
+
+test "limits, lengths of time and log lines" {
+    provide { std.sys.Host, std.os.Libc, Live } {
+        assert refusal(ServerOptions { port: 0, auth: .Open, max_sessions_per_connection: 0 }).contains("at least 1")
+        assert refusal(ServerOptions { port: 0, auth: .Open, idle_timeout_ms: 86_400_001 }).contains("longer than a day")
+    }
+    assert duration_ms("500ms")? == 500 && duration_ms("30s")? == 30_000 && duration_ms(" 10 m ")? == 600_000 && duration_ms("24h")? == 86_400_000 && duration_ms("7")? == 7
+    for bad in ["", "0", "1d", "-1s", "25h", "m", "1.5s", "99999999999999999999999h"] { assert (try duration_ms(bad)) is .Err(_) }
+
+    let s = Session { id: 1, identity: Identity { method: .PublicKey, username: "ada\x1b[31m\n", fingerprint: "SHA256:x" }, remote_address: "1.2.3.4", remote_port: 5, cols: 90, rows: 30 }
+    assert ServerEvent.Connect { session: s.clone() }.line() == .Some("connect    ada\\u001b[31m\\u000a@1.2.3.4:5  publickey SHA256:x  xterm-256color 90×30")
+    assert ServerEvent.Disconnect { session: s.clone(), duration_ms: 950 }.line() == .Some("disconnect ada\\u001b[31m\\u000a@1.2.3.4:5  950ms")
+    assert LogEvent.of(.Disconnect, s, 61_240).line().ends_with("  61.2s")
+    assert ServerEvent.Idle.line() is .None && escape_controls("é\u{9b}\x7f") == "é\\u009b\\u007f"
+}

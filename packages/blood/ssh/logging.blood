@@ -1,0 +1,73 @@
+/// Who came and went, as lines for a log (`logging.ts`).
+namespace opentui_ssh
+
+@derive(Copy, Eq, Show)
+pub enum LogKind { Connect, Disconnect }
+
+/// A session that started or ended. It never tells of errors: those go to `watch`.
+pub struct LogEvent {
+    pub kind: LogKind
+    pub identity: Identity
+    pub remote_address: str
+    pub remote_port: u16
+    pub term: str
+    pub cols: u32
+    pub rows: u32
+    /// How long it lasted, for `Disconnect`.
+    pub duration_ms: u64 = 0
+}
+
+fn LogEvent.of(kind: LogKind, s: Session, duration_ms: u64 = 0) -> LogEvent {
+    LogEvent { kind, identity: s.identity.clone(), remote_address: s.remote_address.clone(), remote_port: s.remote_port, term: s.term.clone(), cols: s.cols, rows: s.rows, duration_ms }
+}
+
+/// Text from a client without control characters, which could otherwise forge lines of a log or drive the
+/// terminal that shows it: they become `\u001b` and the like.
+pub fn escape_controls(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 0x20 || c >= 0x7f && c < 0xa0 {
+            let hex = "0123456789abcdef"
+            let high = (c >> 4).to_u64()
+            let low = (c & 15).to_u64()
+            out.push("\\u00${hex[high..high + 1]}${hex[low..low + 1]}")
+        } else { opentui.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn time_taken(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+/// The event as one line: `connect    ada@1.2.3.4:54321  publickey SHA256:...  xterm-256color 80×24`.
+pub fn LogEvent.line(e: LogEvent) -> str {
+    let who = "${escape_controls(e.identity.username)}@${e.remote_address}:${e.remote_port}"
+    if e.kind == LogKind.Disconnect { return "disconnect $who  ${time_taken(e.duration_ms)}" }
+    let method = match e.identity.method {
+        .None => "none",
+        .Password => "password",
+        .KeyboardInteractive => "keyboard-interactive",
+        .PublicKey => "publickey ${e.identity.fingerprint}",
+    }
+    "connect    $who  $method  ${escape_controls(e.term)} ${e.cols}×${e.rows}"
+}
+
+/// A line for what `watch` hears, or `None` for what is not worth one. An app without middleware can log
+/// with this alone.
+pub fn ServerEvent.line(ev: ServerEvent) -> Option<str> {
+    match ev {
+        .Connect(s) => .Some(LogEvent.of(.Connect, s).line()),
+        .Disconnect { session, duration_ms } => .Some(LogEvent.of(.Disconnect, session, duration_ms).line()),
+        .Denied { session, reason } => .Some("denied     ${escape_controls(session.identity.username)}@${session.remote_address}:${session.remote_port}  ${escape_controls(reason)}"),
+        .LoginFailed(address) => .Some("refused    $address  too many failed logins"),
+        .Error(message) => .Some("error      ${escape_controls(message)}"),
+        .Abandoned { .. } | .Idle => .None,
+    }
+}
+
+/// A middleware that hands `sink` an event when a session starts and when it ends. Put it first, and it
+/// also hears of sessions that later ones turn away.
+pub fn logging<H, C>(sink: fn(mut H, move LogEvent) -> ()) -> Middleware<H, C> { Middleware { log: .Some(sink) } }

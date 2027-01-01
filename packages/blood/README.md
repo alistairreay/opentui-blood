@@ -47,6 +47,7 @@ blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
 blood run ssh_hello.main  # a guest book served over SSH (needs libssh, see ssh/README.md)
+blood run ssh_lobby.main  # middleware, several questions at login, several shells over one connection
 blood test                # every package; needs a C compiler, libssh-dev and ffmpeg
 ```
 
@@ -85,7 +86,7 @@ Package {
   the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
 - `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
-- `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
+- [`ssh/`](ssh/README.md): a server that gives each SSH client its own `Ui`, like `@opentui/ssh`, with middleware.
 - The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
   (`Ui.theme_mode`), palette (`Ui.request_palette`), window focus, and `Ui.suspend` to lend the terminal to another program.
 - `RunOptions.screen_mode`: the alternate screen, the main one, or `.SplitFooter`: the app keeps some rows at the bottom, and

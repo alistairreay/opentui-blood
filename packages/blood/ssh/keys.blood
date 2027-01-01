@@ -13,6 +13,19 @@ pub enum HostKey {
     Path(str)
     /// A private key in PEM or OpenSSH form.
     Pem(str)
+    /// One key of each type, such as an ed25519 and an RSA one for old clients. A server can offer no more
+    /// than one of a type.
+    Several(Vec<HostKey>)
+}
+
+/// A host key as `Server.host_keys` tells it.
+pub struct HostKeyInfo {
+    /// `SHA256:...`, for clients to check.
+    pub fingerprint: str
+    /// Such as `ssh-ed25519`.
+    pub algorithm: str
+    /// `ephemeral`, `provided`, `loaded PATH` or `generated PATH`.
+    pub source: str
 }
 
 /// A public key as an `authorized_keys` line has it.
@@ -105,10 +118,66 @@ priv fn save_key(path: str, key: SshKey) -> bool needs { LibSsh, std.os.Libc } f
     }
 }
 
+/// Makes the folder of a key that will be made, for its owner only.
+priv fn make_parents(path: str) needs { std.os.Libc } {
+    let missing: Vec<str> = []
+    let at: str = path.clone()
+    loop {
+        let up: str = std.path.parent(at) ?? ""
+        if up.len() == 0 || up == at || up == "/" || up == "." { break }
+        missing.push(up.clone())
+        at = up
+    }
+    missing.reverse()
+    // One that is there is left as it is; one that cannot be made shows when the key is saved.
+    for dir in missing { let _ = try std.os.mkdir(dir, 0x1c0) }
+}
+
+/// The keys to serve with and where each came from, one of a type.
+fn load_host_keys(from: HostKey) -> Vec<(SshKey, str)> needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } {
+    let wanted: Vec<HostKey> = match from { .Several(list) => list.clone(), one => [one.clone()] }
+    if wanted.len() == 0 { fail key_failed("HostKey.Several needs at least one key") }
+    let out: Vec<(SshKey, str)> = []
+    let types: Vec<str> = []
+    for w in wanted {
+        let got = try {
+            if w is .Several(_) { fail key_failed("HostKey.Several cannot hold another") }
+            let pair = load_host_key(w)?
+            let kind = key_algorithm(pair.0)
+            if types.contains(kind) {
+                LibSsh.key_free(pair.0)
+                fail key_failed("there are two host keys of the type $kind, and a server can offer only one")
+            }
+            types.push(kind)
+            pair
+        } catch { e => {
+            for k in out { LibSsh.key_free(k.0) }
+            fail e
+        } }
+        out.push(got)
+    }
+    out
+}
+
+/// The fingerprint of a key in an allow list, for the banner.
+fn fingerprint_of_public(key: PublicKey) -> Option<str> needs { LibSsh } {
+    let raw: u64 = 0
+    provide { std.mem.Arena } {
+        let code: i32 = try {
+            LibSsh.key_import_public(std.ffi.CStr.from_str(key.base64)?, LibSsh.key_type_from_name(std.ffi.CStr.from_str(key.algorithm)?), mut raw)
+        } catch { std.Malformed { .. } => -1 }
+        if code != SSH_OK { raw = 0 }
+    }
+    if raw == 0 { return .None }
+    let out = fingerprint_of(SshKey { raw })
+    LibSsh.key_free(SshKey { raw })
+    out
+}
+
 /// The key to serve with and where it came from, for the banner.
-fn load_host_key(from: HostKey) -> (SshKey, str) needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } {
+priv fn load_host_key(from: HostKey) -> (SshKey, str) needs { LibSsh, std.os.Libc, std.sys.Fs } fails { ConfigError } {
     match from {
-        .Ephemeral => (generate_key()?, "ephemeral"),
+        .Ephemeral | .Several(_) => (generate_key()?, "ephemeral"),
         .Pem(text) => (parse_private(text, "provided")?, "provided"),
         .Path(path) => {
             if path.len() == 0 { fail key_failed("the host key path is empty") }
@@ -120,6 +189,7 @@ fn load_host_key(from: HostKey) -> (SshKey, str) needs { LibSsh, std.os.Libc, st
                 std.Malformed { .. } => fail key_failed("the host key at $path is not text"),
             }
             if text is .Some(pem) { return (parse_private(pem, path)?, "loaded $path") }
+            make_parents(path)
             let key = generate_key()?
             let saved = try { save_key(path, key)? } catch { e => {
                 LibSsh.key_free(key)
