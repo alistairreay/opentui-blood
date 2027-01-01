@@ -15,7 +15,9 @@ function keyEvent(spec: string) {
   const has = (m: string) => parts.includes(m)
   const [ctrl, shift, meta] = [has("ctrl"), has("shift"), has("meta")]
   const superKey = has("super")
-  const typed = name === "space" ? " " : name.length === 1 ? (shift ? name.toUpperCase() : name) : ""
+  const keypad: Record<string, string> = { decimal: ".", divide: "/", multiply: "*", minus: "-", plus: "+", equal: "=", separator: "," }
+  const pad = /^kp[0-9]$/.test(name) ? name[2]! : name.startsWith("kp") ? keypad[name.slice(2)] : undefined
+  const typed = pad ? pad : name === "space" ? " " : name.length === 1 ? (shift ? name.toUpperCase() : name) : ""
   const sequence = ctrl || meta || superKey || !typed ? "\x1b" : typed
   return new KeyEvent({ name, ctrl, shift, meta, option: false, sequence, raw: sequence, super: superKey, number: false, eventType: "press", source: "raw" } as any)
 }

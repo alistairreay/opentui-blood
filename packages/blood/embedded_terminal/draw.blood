@@ -11,10 +11,17 @@ priv struct Pens {
     blank: opentui.Rgba
 }
 
-priv fn resolve(term: vt.Terminal, c: vt.Color, fallback: opentui.Rgba) -> opentui.Rgba {
+priv fn EmbeddedTerminal.resolve(t: EmbeddedTerminal, c: vt.Color, fallback: opentui.Rgba) -> opentui.Rgba {
     match c {
         .Default => fallback,
-        .Indexed(i) => to_rgba(term.palette_color(.Palette(i))),
+        .Indexed(i) => {
+            let k = i.to_u64()
+            if k < t.extended.len() && t.extended[k] is .Some(set) {
+                let own = t.term.palette.overrides
+                if k >= own.len() || own[k] is .None { return to_rgba(set) }
+            }
+            to_rgba(t.term.palette_color(.Palette(i)))
+        },
         .Rgb { r, g, b } => opentui.rgb(r, g, b),
     }
 }
@@ -58,8 +65,8 @@ priv fn EmbeddedTerminal.draw_row(t: EmbeddedTerminal, mut b: opentui.Buffer, y:
         let width = cell.width()
         if width is .WideTail { continue }
         let style = t.term.style_at(y, x)
-        let fg = resolve(t.term, style.fg(), pens.fg)
-        let bg = resolve(t.term, style.bg(), pens.blank)
+        let fg = t.resolve(style.fg(), pens.fg)
+        let bg = t.resolve(style.bg(), pens.blank)
         let solid = if bg.a == 0 { pens.bg } else { bg }
         let span: u64 = if width is .Wide { 2 } else { 1 }
         let chosen = x < to && x + span > from
@@ -90,10 +97,13 @@ priv fn EmbeddedTerminal.draw_row(t: EmbeddedTerminal, mut b: opentui.Buffer, y:
     }
 }
 
-/// The DECSCUSR code for the program's cursor; its default shape leaves the user's own.
-priv fn shape_code(c: vt.Cursor) -> u8 {
-    let steady: u8 = match c.shape { .Block => 2, .Underline => 4, .Bar => 6 }
-    if c.blink { steady - 1 } else if steady == 2 { 0 } else { steady }
+/// The program's cursor; its default shape leaves the user's own.
+priv fn style_of(c: vt.Cursor) -> (opentui.CursorStyle, bool) {
+    match c.shape {
+        .Block => if c.blink { (.Block, true) } else { (.Default, false) },
+        .Underline => (.Underline, c.blink),
+        .Bar => (.Line, c.blink),
+    }
 }
 
 /// Brings the emulator and the frame buffer up to date: takes the size layout gave the node, tells
@@ -117,6 +127,7 @@ pub fn EmbeddedTerminal.sync(mut t: EmbeddedTerminal, mut view: opentui.Ui) {
         t.last_motion = .None
     }
     t.follow_focus(mut view)
+    t.follow_selection(mut view)
     t.compose(mut view)
 }
 
@@ -126,9 +137,10 @@ priv fn EmbeddedTerminal.follow_focus(mut t: EmbeddedTerminal, mut view: opentui
     t.focused = focused
     let report = t.term.encode_focus(focused)
     t.send(move report, .Input)
-    if !focused && t.cursor_style != 0 {
-        t.cursor_style = 0
-        view.write_raw("\x1b[0 q")
+    if !focused && t.styled {
+        t.styled = false
+        view.set_cursor_style(.Default)
+        view.set_cursor_color("")
     }
 }
 
@@ -161,10 +173,25 @@ priv fn EmbeddedTerminal.compose(mut t: EmbeddedTerminal, mut view: opentui.Ui) 
     if t.cursor_shown() && t.cursor_cell() is .Some((x, y)) { cell = .Some((x.to_i32(), y.to_i32())) }
     view.set_canvas_cursor(t.node, cell)
     if t.focused {
-        let shape = shape_code(t.term.cursor())
-        if shape != t.cursor_style {
-            t.cursor_style = shape
-            view.write_raw("\x1b[$shape q")
+        // `Ui` sends these only when they change, and takes them back when the app ends.
+        let (style, blinking) = style_of(t.term.cursor())
+        let color = if t.term.palette.cursor_override is .Some(c) { hex(c) } else { "" }
+        if t.styled || style != .Default || color.len() > 0 {
+            t.styled = true
+            view.set_cursor_style(style, blinking)
+            view.set_cursor_color(color)
         }
     }
+    if t.auto_scroll != 0 { view.wake_after(16) }
+}
+
+priv fn hex(c: vt.Rgb) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for v in [c.r, c.g, c.b] {
+        let (high, low) = ((v / 16).to_u64(), (v % 16).to_u64())
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
 }

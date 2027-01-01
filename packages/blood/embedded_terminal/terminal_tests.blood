@@ -172,7 +172,9 @@ test "dragging selects text, and past the edge scrolls into history" {
     assert view.buffer.get(1, 0).bg == opentui.WHITE && view.buffer.get(0, 0).bg == opentui.BLACK
     assert view.buffer.get(2, 0).bg == opentui.WHITE && view.buffer.get(3, 0).bg == opentui.BLACK
     point(mut t, mut view, .Release, 1, 1)
-    assert t.has_selection()
+    assert t.has_selection() && view.selected_text() == "ne\ntw"
+    // Later, so that it is no double click.
+    view.clock = .Some(view.now_ms() + 1000)
     point(mut t, mut view, .Press, 0, 0)
     assert !t.has_selection()
     point(mut t, mut view, .Release, 0, 0)
@@ -267,4 +269,100 @@ test "mouse modifiers, key repeats and releases reach a program that asked for t
     a.repeated = true
     let _ = t.handle(mut view, .Key(a))
     assert sent(mut t) == "^[97;1:2u"
+}
+
+test "a double click takes a word, a third one the row, and a drag goes on by words" {
+    let view = opentui.Ui.new(20, 2)
+    let t = pane(mut view, 20, 2)
+    t.write_str("ls ./src/main.c (new)")
+    let _ = frame(mut t, mut view)
+    view.clock = .Some(1000)
+    for k in [opentui.MouseKind.Press, .Release, .Press] { point(mut t, mut view, k, 6, 0) }
+    assert t.selected_text() == "./src/main.c"
+    point(mut t, mut view, .Drag, 1, 0)
+    assert t.selected_text() == "ls ./src/main.c"
+    point(mut t, mut view, .Drag, 17, 0)
+    assert t.selected_text() == "./src/main.c (new"
+    point(mut t, mut view, .Release, 17, 0)
+    view.clock = .Some(1100)
+    for _ in 0..2 { for k in [opentui.MouseKind.Press, .Release] { point(mut t, mut view, k, 1, 0) } }
+    assert t.selected_text() == "ls"
+    for k in [opentui.MouseKind.Press, .Release] { point(mut t, mut view, k, 1, 0) }
+    assert t.selected_text().starts_with("ls ./src/main.c (new")
+}
+
+test "a selection runs from a text into the terminal, and ends with the Ui's" {
+    let view = opentui.Ui.new(8, 4)
+    let _ = view.text(view.root(), opentui.TextOptions { content: "above" })
+    let t = EmbeddedTerminal.new(mut view, view.root(), EmbeddedTerminalOptions { cols: 8, rows: 3 })
+    t.write_str("one\r\ntwo")
+    let _ = frame(mut t, mut view)
+    point(mut t, mut view, .Press, 2, 0)
+    point(mut t, mut view, .Drag, 1, 2)
+    assert t.selected_text() == "one\ntw"
+    assert view.selected_text() == "ove\none\ntw"
+    point(mut t, mut view, .Release, 1, 2)
+    // It did not begin here, so leaving the pane scrolls nothing.
+    assert t.auto_scroll == 0
+    view.clear_selection()
+    t.sync(mut view)
+    assert !t.has_selection()
+    t.selectable = false
+    t.sync(mut view)
+    view.clock = .Some(view.now_ms() + 1000)
+    point(mut t, mut view, .Press, 0, 1)
+    point(mut t, mut view, .Drag, 2, 1)
+    assert !t.has_selection() && view.selected_text() == ""
+}
+
+test "the cursor takes the program's colour and shape, and gives them back" {
+    let view = opentui.Ui.new(8, 1)
+    let t = pane(mut view, 8, 1)
+    view.focus(t.node)
+    t.write_str("\x1b[3 q\x1b]12;#ff8000\x07")
+    let _ = frame(mut t, mut view)
+    assert view.take_raw() == "\x1b[3 q\x1b]12;#ff8000\x07"
+    let _ = frame(mut t, mut view)
+    assert view.take_raw() == ""
+    t.write_str("\x1b]112\x07")
+    let _ = frame(mut t, mut view)
+    assert view.take_raw() == "\x1b]112\x07"
+    view.blur()
+    let _ = frame(mut t, mut view)
+    assert view.take_raw() == "\x1b[0 q"
+}
+
+test "the palette reaches past the ANSI colours, and the program's own come first" {
+    let view = opentui.Ui.new(4, 1)
+    let t = pane(mut view, 4, 1)
+    let palette: Vec<str> = []
+    while palette.len() < 200 { palette.push("") }
+    palette.push("#010203")
+    t.set_default_colors(TerminalColors { palette })
+    t.write_str("\x1b[38;5;200ma\x1b[38;5;21mb")
+    let _ = frame(mut t, mut view)
+    assert view.buffer.get(0, 0).fg == opentui.rgb(1, 2, 3)
+    assert view.buffer.get(1, 0).fg == opentui.rgb(0, 0, 255)
+    t.write_str("\x1b]4;200;#aabbcc\x07")
+    t.invalidate()
+    let _ = frame(mut t, mut view)
+    assert view.buffer.get(0, 0).fg == opentui.rgb(0xaa, 0xbb, 0xcc)
+    t.write_str("\x1b]104;200\x07")
+    t.invalidate()
+    let _ = frame(mut t, mut view)
+    assert view.buffer.get(0, 0).fg == opentui.rgb(1, 2, 3)
+}
+
+test "keypad, function and modifier keys" {
+    let view = opentui.Ui.new(10, 2)
+    let t = pane(mut view, 10, 2)
+    for k in ["kp5", "kpplus", "kpenter", "kpleft", "clear", "f13", "f25", "shift+f24"] { let _ = t.press(opentui.KeyEvent.named(k)) }
+    assert sent(mut t) == "5+\r^[D^[E^[25~^[46~^[45;2~"
+    for k in ["f26", "capslock", "leftshift", "mediaplay", "menu"] { assert !t.press(opentui.KeyEvent.named(k)) }
+    t.write_str("\x1b[>1u")
+    for k in ["kp5", "ctrl+kp5", "kpleft", "pause", "leftshift"] { let _ = t.press(opentui.KeyEvent.named(k)) }
+    assert sent(mut t) == "5^[57404;5u^[57417u^[57362u"
+    t.write_str("\x1b[>31u")
+    let _ = t.press(opentui.KeyEvent.named("shift+leftshift"))
+    assert sent(mut t) == "^[57441;2u"
 }

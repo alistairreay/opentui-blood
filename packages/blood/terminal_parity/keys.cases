@@ -1,0 +1,351 @@
+key		kp0
+key		kp1
+key		kp2
+key		kp3
+key		kp4
+key		kp5
+key		kp6
+key		kp7
+key		kp8
+key		kp9
+key		kpdecimal
+key		kpdivide
+key		kpmultiply
+key		kpminus
+key		kpplus
+key		kpenter
+key		kpequal
+key		kpseparator
+key		kpleft
+key		kpright
+key		kpup
+key		kpdown
+key		kppageup
+key		kppagedown
+key		kphome
+key		kpend
+key		kpinsert
+key		kpdelete
+key		clear
+key		capslock
+key		scrolllock
+key		numlock
+key		printscreen
+key		pause
+key		leftshift
+key		leftctrl
+key		leftalt
+key		leftsuper
+key		rightshift
+key		rightctrl
+key		rightalt
+key		rightsuper
+key		menu
+key		mute
+key		volumeup
+key		mediaplay
+key		lefthyper
+key		iso_level3_shift
+key		linefeed
+key		insert
+key		home
+key		up
+key		f1
+key		f3
+key		f5
+key		f12
+key		f13
+key		f14
+key		f15
+key		f16
+key		f17
+key		f18
+key		f19
+key		f20
+key		f21
+key		f22
+key		f23
+key		f24
+key		f25
+key		f26
+key		f27
+key		ctrl+kp0
+key		ctrl+kpleft
+key		ctrl+kpminus
+key		shift+kp1
+key		ctrl+f13
+key		shift+f5
+key		ctrl+clear
+key		shift+leftshift
+key		meta+kpup
+key		ctrl+linefeed
+key		meta+linefeed
+key		super+kphome
+key		ctrl+pause
+key	\e[>1u	kp0
+key	\e[>1u	kp1
+key	\e[>1u	kp2
+key	\e[>1u	kp3
+key	\e[>1u	kp4
+key	\e[>1u	kp5
+key	\e[>1u	kp6
+key	\e[>1u	kp7
+key	\e[>1u	kp8
+key	\e[>1u	kp9
+key	\e[>1u	kpdecimal
+key	\e[>1u	kpdivide
+key	\e[>1u	kpmultiply
+key	\e[>1u	kpminus
+key	\e[>1u	kpplus
+key	\e[>1u	kpenter
+key	\e[>1u	kpequal
+key	\e[>1u	kpseparator
+key	\e[>1u	kpleft
+key	\e[>1u	kpright
+key	\e[>1u	kpup
+key	\e[>1u	kpdown
+key	\e[>1u	kppageup
+key	\e[>1u	kppagedown
+key	\e[>1u	kphome
+key	\e[>1u	kpend
+key	\e[>1u	kpinsert
+key	\e[>1u	kpdelete
+key	\e[>1u	clear
+key	\e[>1u	capslock
+key	\e[>1u	scrolllock
+key	\e[>1u	numlock
+key	\e[>1u	printscreen
+key	\e[>1u	pause
+key	\e[>1u	leftshift
+key	\e[>1u	leftctrl
+key	\e[>1u	leftalt
+key	\e[>1u	leftsuper
+key	\e[>1u	rightshift
+key	\e[>1u	rightctrl
+key	\e[>1u	rightalt
+key	\e[>1u	rightsuper
+key	\e[>1u	menu
+key	\e[>1u	mute
+key	\e[>1u	volumeup
+key	\e[>1u	mediaplay
+key	\e[>1u	lefthyper
+key	\e[>1u	iso_level3_shift
+key	\e[>1u	linefeed
+key	\e[>1u	insert
+key	\e[>1u	home
+key	\e[>1u	up
+key	\e[>1u	f1
+key	\e[>1u	f3
+key	\e[>1u	f5
+key	\e[>1u	f12
+key	\e[>1u	f13
+key	\e[>1u	f14
+key	\e[>1u	f15
+key	\e[>1u	f16
+key	\e[>1u	f17
+key	\e[>1u	f18
+key	\e[>1u	f19
+key	\e[>1u	f20
+key	\e[>1u	f21
+key	\e[>1u	f22
+key	\e[>1u	f23
+key	\e[>1u	f24
+key	\e[>1u	f25
+key	\e[>1u	f26
+key	\e[>1u	f27
+key	\e[>1u	ctrl+kp0
+key	\e[>1u	ctrl+kpleft
+key	\e[>1u	ctrl+kpminus
+key	\e[>1u	shift+kp1
+key	\e[>1u	ctrl+f13
+key	\e[>1u	shift+f5
+key	\e[>1u	ctrl+clear
+key	\e[>1u	shift+leftshift
+key	\e[>1u	meta+kpup
+key	\e[>1u	ctrl+linefeed
+key	\e[>1u	meta+linefeed
+key	\e[>1u	super+kphome
+key	\e[>1u	ctrl+pause
+key	\e[>31u	kp0
+key	\e[>31u	kp1
+key	\e[>31u	kp2
+key	\e[>31u	kp3
+key	\e[>31u	kp4
+key	\e[>31u	kp5
+key	\e[>31u	kp6
+key	\e[>31u	kp7
+key	\e[>31u	kp8
+key	\e[>31u	kp9
+key	\e[>31u	kpdecimal
+key	\e[>31u	kpdivide
+key	\e[>31u	kpmultiply
+key	\e[>31u	kpminus
+key	\e[>31u	kpplus
+key	\e[>31u	kpenter
+key	\e[>31u	kpequal
+key	\e[>31u	kpseparator
+key	\e[>31u	kpleft
+key	\e[>31u	kpright
+key	\e[>31u	kpup
+key	\e[>31u	kpdown
+key	\e[>31u	kppageup
+key	\e[>31u	kppagedown
+key	\e[>31u	kphome
+key	\e[>31u	kpend
+key	\e[>31u	kpinsert
+key	\e[>31u	kpdelete
+key	\e[>31u	clear
+key	\e[>31u	capslock
+key	\e[>31u	scrolllock
+key	\e[>31u	numlock
+key	\e[>31u	printscreen
+key	\e[>31u	pause
+key	\e[>31u	leftshift
+key	\e[>31u	leftctrl
+key	\e[>31u	leftalt
+key	\e[>31u	leftsuper
+key	\e[>31u	rightshift
+key	\e[>31u	rightctrl
+key	\e[>31u	rightalt
+key	\e[>31u	rightsuper
+key	\e[>31u	menu
+key	\e[>31u	mute
+key	\e[>31u	volumeup
+key	\e[>31u	mediaplay
+key	\e[>31u	lefthyper
+key	\e[>31u	iso_level3_shift
+key	\e[>31u	linefeed
+key	\e[>31u	insert
+key	\e[>31u	home
+key	\e[>31u	up
+key	\e[>31u	f1
+key	\e[>31u	f3
+key	\e[>31u	f5
+key	\e[>31u	f12
+key	\e[>31u	f13
+key	\e[>31u	f14
+key	\e[>31u	f15
+key	\e[>31u	f16
+key	\e[>31u	f17
+key	\e[>31u	f18
+key	\e[>31u	f19
+key	\e[>31u	f20
+key	\e[>31u	f21
+key	\e[>31u	f22
+key	\e[>31u	f23
+key	\e[>31u	f24
+key	\e[>31u	f25
+key	\e[>31u	f26
+key	\e[>31u	f27
+key	\e[>31u	ctrl+kp0
+key	\e[>31u	ctrl+kpleft
+key	\e[>31u	ctrl+kpminus
+key	\e[>31u	shift+kp1
+key	\e[>31u	ctrl+f13
+key	\e[>31u	shift+f5
+key	\e[>31u	ctrl+clear
+key	\e[>31u	shift+leftshift
+key	\e[>31u	meta+kpup
+key	\e[>31u	ctrl+linefeed
+key	\e[>31u	meta+linefeed
+key	\e[>31u	super+kphome
+key	\e[>31u	ctrl+pause
+key	\e[?1h	kp0
+key	\e[?1h	kp1
+key	\e[?1h	kp2
+key	\e[?1h	kp3
+key	\e[?1h	kp4
+key	\e[?1h	kp5
+key	\e[?1h	kp6
+key	\e[?1h	kp7
+key	\e[?1h	kp8
+key	\e[?1h	kp9
+key	\e[?1h	kpdecimal
+key	\e[?1h	kpdivide
+key	\e[?1h	kpmultiply
+key	\e[?1h	kpminus
+key	\e[?1h	kpplus
+key	\e[?1h	kpenter
+key	\e[?1h	kpequal
+key	\e[?1h	kpseparator
+key	\e[?1h	kpleft
+key	\e[?1h	kpright
+key	\e[?1h	kpup
+key	\e[?1h	kpdown
+key	\e[?1h	kppageup
+key	\e[?1h	kppagedown
+key	\e[?1h	kphome
+key	\e[?1h	kpend
+key	\e[?1h	kpinsert
+key	\e[?1h	kpdelete
+key	\e[?1h	clear
+key	\e[?1h	capslock
+key	\e[?1h	scrolllock
+key	\e[?1h	numlock
+key	\e[?1h	printscreen
+key	\e[?1h	pause
+key	\e[?1h	leftshift
+key	\e[?1h	leftctrl
+key	\e[?1h	leftalt
+key	\e[?1h	leftsuper
+key	\e[?1h	rightshift
+key	\e[?1h	rightctrl
+key	\e[?1h	rightalt
+key	\e[?1h	rightsuper
+key	\e[?1h	menu
+key	\e[?1h	mute
+key	\e[?1h	volumeup
+key	\e[?1h	mediaplay
+key	\e[?1h	lefthyper
+key	\e[?1h	iso_level3_shift
+key	\e[?1h	linefeed
+key	\e[?1h	insert
+key	\e[?1h	home
+key	\e[?1h	up
+key	\e[?1h	f1
+key	\e[?1h	f3
+key	\e[?1h	f5
+key	\e[?1h	f12
+key	\e[?1h	f13
+key	\e[?1h	f14
+key	\e[?1h	f15
+key	\e[?1h	f16
+key	\e[?1h	f17
+key	\e[?1h	f18
+key	\e[?1h	f19
+key	\e[?1h	f20
+key	\e[?1h	f21
+key	\e[?1h	f22
+key	\e[?1h	f23
+key	\e[?1h	f24
+key	\e[?1h	f25
+key	\e[?1h	f26
+key	\e[?1h	f27
+key	\e[?1h	ctrl+kp0
+key	\e[?1h	ctrl+kpleft
+key	\e[?1h	ctrl+kpminus
+key	\e[?1h	shift+kp1
+key	\e[?1h	ctrl+f13
+key	\e[?1h	shift+f5
+key	\e[?1h	ctrl+clear
+key	\e[?1h	shift+leftshift
+key	\e[?1h	meta+kpup
+key	\e[?1h	ctrl+linefeed
+key	\e[?1h	meta+linefeed
+key	\e[?1h	super+kphome
+key	\e[?1h	ctrl+pause
+key	\e=	kp5
+key	\e=	kpenter
+key	\e=	ctrl+kp5
+key	\e=	kpleft
+key	\e=	clear
+key	\e=	shift+f24
+key	\e=	kpplus
+key		shift+kpenter
+key		ctrl+kpenter
+key		meta+kp1
+key		meta+kpplus
+key		super+kp1
+key	\e=	clear
+key	\e=\e[?1h	clear
+key	\e=	ctrl+clear

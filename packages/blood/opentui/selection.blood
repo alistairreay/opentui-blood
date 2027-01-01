@@ -58,6 +58,9 @@ priv struct Selecting {
     scroll_speed: f64 = 0.0
     scroll_time: u64 = 0
     scroll_part: f64 = 0.0
+    /// Goes up with each new selection, and what it took from canvases (`canvas_selection.blood`).
+    serial: u64 = 0
+    canvases: Vec<(NodeId, str)> = []
 }
 
 /// The longest time between the clicks of a double click.
@@ -331,6 +334,8 @@ priv fn font_pick(s: FontState, rect: Rect, anchor: (i32, i32), focus: (i32, i32
 priv fn Ui.pick(mut ui: Ui, i: u64, s: Selection, fresh: bool) -> Option<Pick> {
     let id = id_of(ui, i)
     let rect = ui.nodes[i].rect
+    // A canvas does its own selecting.
+    if ui.nodes[i].widget is .Canvas(_) { return .Some(Pick { node: id, anchor: 0, focus: 0, start: 0, end: 0 }) }
     let left = ui.text_left(i)
     let top = ui.text_area(i).y
     let anchor = (s.anchor.0 - left, s.anchor.1 - top)
@@ -505,6 +510,7 @@ pub fn Ui.start_selection(mut ui: Ui, id: NodeId, x: i32, y: i32, behavior: Sele
     let .Some(i) = ui.slot(id) else { return }
     if !ui.nodes[i].selectable { return }
     ui.drop_selection()
+    ui.selecting.serial += 1
     let r = ui.nodes[i].rect
     let parent = ui.nodes[i].parent
     let home = if parent == NO_NODE { ui.root() } else { id_of(ui, parent.to_u64()) }
@@ -587,6 +593,7 @@ pub fn Ui.selection_container(ui: Ui) -> Option<NodeId> {
 }
 
 priv fn Ui.drop_selection(mut ui: Ui) {
+    if ui.selecting.canvases.len() > 0 { ui.selecting.canvases.clear() }
     ui.selecting.scroll_speed = 0.0
     let .Some(s) = std.mem.replace(mut ui.selecting.current, .None) else { return }
     for p in s.picks { ui.unmark_editor(p.node) }
@@ -663,6 +670,7 @@ priv fn text_between(runs: [Run], start: i32, end: i32) -> str {
 pub fn Ui.selected_text_of(ui: Ui, id: NodeId) -> str {
     let .Some(i) = ui.slot(id) else { return "" }
     if ui.nodes[i].widget is .Editor(s) { return s.editor.selected_text() }
+    if ui.nodes[i].widget is .Canvas(_) { return ui.canvas_text(id) }
     let .Some((start, end)) = ui.selection_of(id) else { return "" }
     match ui.nodes[i].widget {
         .Text(s) => text_between(s.runs, start, end),

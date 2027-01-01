@@ -18,16 +18,90 @@ priv fn named_key(name: str) -> Option<vt.Key> {
         "pageup" => .Some(.PageUp),
         "pagedown" => .Some(.PageDown),
         "space" => .Some(.Char(' ')),
-        "f1" => .Some(.F(1)), "f2" => .Some(.F(2)), "f3" => .Some(.F(3)), "f4" => .Some(.F(4)),
-        "f5" => .Some(.F(5)), "f6" => .Some(.F(6)), "f7" => .Some(.F(7)), "f8" => .Some(.F(8)),
-        "f9" => .Some(.F(9)), "f10" => .Some(.F(10)), "f11" => .Some(.F(11)), "f12" => .Some(.F(12)),
+        _ => {
+            if keypad_key(name) is .Some(k) { return .Some(.Keypad(k)) }
+            // F26 and up have no place in Ghostty, so they send nothing.
+            if !name.starts_with("f") || name.len() < 2 { return .None }
+            let n: u64 = std.text.parse_u64(name[1..name.len()]) catch { _ => 0 }
+            if n >= 1 && n <= 25 { .Some(.F(n.to_u8())) } else { .None }
+        },
+    }
+}
+
+priv fn keypad_key(name: str) -> Option<vt.KeypadKey> {
+    match name {
+        "clear" => .Some(.Begin),
+        "kp0" => .Some(.Digit0), "kp1" => .Some(.Digit1), "kp2" => .Some(.Digit2), "kp3" => .Some(.Digit3),
+        "kp4" => .Some(.Digit4), "kp5" => .Some(.Digit5), "kp6" => .Some(.Digit6), "kp7" => .Some(.Digit7),
+        "kp8" => .Some(.Digit8), "kp9" => .Some(.Digit9),
+        "kpdecimal" => .Some(.Decimal), "kpdivide" => .Some(.Divide), "kpmultiply" => .Some(.Multiply),
+        "kpminus" => .Some(.Subtract), "kpplus" => .Some(.Add), "kpenter" => .Some(.Enter),
+        "kpequal" => .Some(.Equal), "kpseparator" => .Some(.Separator),
+        "kpleft" => .Some(.Left), "kpright" => .Some(.Right), "kpup" => .Some(.Up), "kpdown" => .Some(.Down),
+        "kppageup" => .Some(.PageUp), "kppagedown" => .Some(.PageDown), "kphome" => .Some(.Home), "kpend" => .Some(.End),
+        "kpinsert" => .Some(.Insert), "kpdelete" => .Some(.Delete),
         _ => .None,
     }
+}
+
+/// The keypad's arrows and the like are the ones beside it, but for the Kitty keyboard.
+priv fn moved_off_keypad(name: str) -> str {
+    match name {
+        "kpenter" => "return",
+        "kpleft" | "kpright" | "kpup" | "kpdown" | "kppageup" | "kppagedown" | "kphome" | "kpend" | "kpinsert" | "kpdelete" => name[2..name.len()].clone(),
+        _ => name.clone(),
+    }
+}
+
+/// What a keypad key types, for terminals that name the key alone.
+priv fn keypad_text(name: str) -> str {
+    if name.len() == 3 && name.starts_with("kp") { return name[2..3].clone() }
+    match name {
+        "kpdecimal" => ".", "kpdivide" => "/", "kpmultiply" => "*", "kpminus" => "-", "kpplus" => "+",
+        "kpequal" => "=", "kpseparator" => ",", _ => "",
+    }
+}
+
+/// Keys that only the Kitty keyboard reports: their number there, and whether they are locks and modifiers, which go to
+/// programs that asked for every key alone.
+priv fn kitty_only(name: str) -> Option<(u32, bool)> {
+    match name {
+        "capslock" => .Some((57358, true)), "scrolllock" => .Some((57359, false)), "numlock" => .Some((57360, true)),
+        "printscreen" => .Some((57361, false)), "pause" => .Some((57362, false)),
+        "leftshift" => .Some((57441, true)), "leftctrl" => .Some((57442, true)),
+        "leftalt" => .Some((57443, true)), "leftsuper" => .Some((57444, true)),
+        "rightshift" => .Some((57447, true)), "rightctrl" => .Some((57448, true)),
+        "rightalt" => .Some((57449, true)), "rightsuper" => .Some((57450, true)),
+        _ => .None,
+    }
+}
+
+/// Keys with names of several letters that no program hears of.
+priv fn is_silent(name: str) -> bool {
+    match name {
+        "menu" | "mute" | "volumedown" | "volumeup" | "lefthyper" | "righthyper" | "leftmeta" | "rightmeta" | "iso_level3_shift" | "iso_level5_shift" => true,
+        _ => name.starts_with("media") || (name.len() == 3 && (name.starts_with("f2") || name.starts_with("f3")) && named_key(name) is .None),
+    }
+}
+
+priv fn EmbeddedTerminal.encode_kitty_only(t: EmbeddedTerminal, key: opentui.KeyEvent, released: bool, code: u32, is_modifier: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let flags = t.term.kitty_flags()
+    if flags.is_empty() || (is_modifier && !flags.report_all()) { return out }
+    let mods: u64 = 1 + (if key.shift { 1u64 } else { 0 }) + (if key.meta { 2u64 } else { 0 }) + (if key.ctrl { 4u64 } else { 0 }) + (if key.super_key { 8u64 } else { 0 })
+    let kind: u64 = if !flags.event_types() { 1 } else if released { 3 } else if key.repeated { 2 } else { 1 }
+    out.push_str(if kind > 1 { "\x1b[$code;$mods:${kind}u" } else if mods > 1 { "\x1b[$code;${mods}u" } else { "\x1b[${code}u" })
+    out
 }
 
 /// Ghostty's legacy forms for modified keys whose plain bytes would lose the modifier, such as
 /// Shift+Enter and Ctrl+I: `CSI 27 ; mods ; code ~`, or `CSI code ; mods u`.
 priv fn legacy_modified(key: opentui.KeyEvent, code: vt.Key) -> Option<str> {
+    if code is .F(n) && n > 20 {
+        let m: u64 = 1 + (if key.shift { 1u64 } else { 0 }) + (if key.meta { 2u64 } else { 0 }) + (if key.ctrl { 4u64 } else { 0 }) + (if key.super_key { 8u64 } else { 0 })
+        let number = n.to_u64() + 21
+        return .Some(if m > 1 { "\x1b[$number;$m~" } else { "\x1b[$number~" })
+    }
     if key.super_key { return .None }
     let mods: u64 = 1 + (if key.shift { 1u64 } else { 0 }) + (if key.meta { 2u64 } else { 0 }) + (if key.ctrl { 4u64 } else { 0 })
     let either = key.ctrl || key.shift
@@ -53,9 +127,27 @@ priv fn legacy_modified(key: opentui.KeyEvent, code: vt.Key) -> Option<str> {
 /// program that asked for the Kitty keyboard's event types.
 pub fn EmbeddedTerminal.encode_key(t: EmbeddedTerminal, key: opentui.KeyEvent, released: bool = false) -> std.bytes.Bytes {
     if released && !t.term.kitty_flags().event_types() { return std.bytes.Bytes.new() }
-    if key.name.len() == 0 { return std.bytes.Bytes.new() }
+    if key.name.len() == 0 || is_silent(key.name) { return std.bytes.Bytes.new() }
+    // Ctrl+J, named after the byte it sends.
+    if key.name == "linefeed" { return t.encode_key(opentui.KeyEvent { name: "j", ctrl: true, shift: key.shift, meta: key.meta, super_key: key.super_key, repeated: key.repeated }, released) }
+    if kitty_only(key.name) is .Some((code, is_modifier)) { return t.encode_kitty_only(key, released, code, is_modifier) }
+    let plain = key.text.len() == 0 && !key.ctrl && !key.meta && !key.super_key
+    let typed = keypad_text(key.name)
+    let flags = t.term.kitty_flags()
+    // The keypad types characters until a program asks for every key as a report of its own. Ghostty keeps it so even in
+    // application mode, unless the program also resets mode 1035, which no known program does.
+    if key.name == "kpenter" && flags.is_empty() && !key.meta {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(13)
+        return out
+    }
+    if typed.len() > 0 && !flags.report_all() && (flags.is_empty() || !(key.ctrl || key.meta || key.super_key || key.shift)) {
+        let out = std.bytes.Bytes.new()
+        out.push_str(typed)
+        return out
+    }
     let shifted: Option<u32> = .None
-    let code = named_key(key.name) ?? {
+    let code = (if flags.is_empty() { named_key(moved_off_keypad(key.name)) } else { named_key(key.name) }) ?? {
         let first = std.text.decode_char(key.name, 0)
         // Several scalars under one key press, as an input method sends: pass the text on.
         if first.len != key.name.len() {
@@ -78,7 +170,7 @@ pub fn EmbeddedTerminal.encode_key(t: EmbeddedTerminal, key: opentui.KeyEvent, r
         key: code,
         mods: vt.KeyMods { shift: key.shift, alt: key.meta, ctrl: key.ctrl, super_key: key.super_key },
         action: if released { .Release } else if key.repeated { .Repeat } else { .Press },
-        text: key.text.clone(),
+        text: if plain { typed } else { key.text.clone() },
         shifted_key: shifted,
         base_layout_key: key.base_code,
     }, .Both)
@@ -123,11 +215,12 @@ pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev
             if node == t.node { t.paste(text) }
         },
         .Mouse { node, kind, button, x, y, modifiers } => {
+            t.follow_selection(mut view)
             let mods = vt.KeyMods { shift: modifiers.shift, alt: modifiers.alt, ctrl: modifiers.ctrl }
             t.mouse(view, node, kind, button, x, y, mods)
         },
         .Resize { .. } => view.render(),
-        .Tick(now) => t.scroll_under_drag(now),
+        .Tick(now) => t.scroll_under_drag(mut view, now),
         _ => {},
     }
     .Continue
@@ -135,7 +228,7 @@ pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev
 
 priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: opentui.NodeId, kind: opentui.MouseKind, button: u8, x: i32, y: i32, mods: vt.KeyMods) {
     let over = node == t.node
-    if !over && t.held is .None && t.anchor is .None { return }
+    if !over && t.held is .None { return }
     let rect = view.rect_of(t.node)
     if rect.w <= 0 || rect.h <= 0 { return }
     let col = std.num.clamp(x - rect.x, 0, rect.w - 1).to_u64()
@@ -144,14 +237,6 @@ priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: 
     // Pixel reports need pixels, and OpenTUI has cells.
     let tracked = !(modes.mouse_tracking is .None) && !(modes.mouse_encoding is .SgrPixel)
 
-    if t.anchor is .Some(_) {
-        if kind == opentui.MouseKind.Drag { t.drag_selection(rect, x, y) }
-        if kind == opentui.MouseKind.Release || (over && kind == opentui.MouseKind.Press) {
-            t.anchor = .None
-            t.auto_scroll = 0
-        }
-        if kind != opentui.MouseKind.Press { return }
-    }
     let wheel: Option<vt.MouseButton> = match kind {
         .ScrollUp => .Some(.WheelUp),
         .ScrollDown => .Some(.WheelDown),
@@ -174,16 +259,11 @@ priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: 
     }
     if !tracked {
         t.held = .None
-        if over && kind == opentui.MouseKind.Press && button == 0 {
-            t.clear_selection()
-            if t.selectable { t.anchor = .Some(vt.AbsPoint.new(t.abs_row(row), col)) }
-        }
         return
     }
     let action: vt.MouseAction = match kind { .Press => .Press, .Release => .Release, .Leave => return, _ => .Move }
     let pressed = held_button(if kind == opentui.MouseKind.Press { button } else { t.held ?? button })
     if action is .Press {
-        t.clear_selection()
         t.held = .Some(button)
     }
     if action is .Release { t.held = .None }
@@ -197,46 +277,3 @@ priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: 
     t.send(move bytes, .Input)
 }
 
-priv fn EmbeddedTerminal.drag_selection(mut t: EmbeddedTerminal, rect: opentui.Rect, x: i32, y: i32) {
-    let .Some(first) = t.anchor else { return }
-    let above = y < rect.y
-    let below = y >= rect.y + rect.h
-    let col = if above { 0 } else if below { rect.w - 1 } else { std.num.clamp(x - rect.x, 0, rect.w - 1) }
-    let row = std.num.clamp(y - rect.y, 0, rect.h - 1)
-    let focus = vt.AbsPoint.new(t.abs_row(row.to_u64()), col.to_u64())
-    let direction: i32 = if above { -1 } else if below { 1 } else { 0 }
-    if direction != t.auto_scroll {
-        t.auto_scroll = direction
-        t.auto_scroll_from = 0
-    }
-    t.auto_scroll_x = col
-    if !t.selected && focus == first { return }
-    t.select_to(focus)
-}
-
-/// Extends the selection to `focus`. The emulator moves the anchor as history is evicted, so
-/// once a selection exists its own anchor is the one to keep.
-priv fn EmbeddedTerminal.select_to(mut t: EmbeddedTerminal, focus: vt.AbsPoint) {
-    let from = t.anchor ?? focus
-    if t.selected && t.term.selection() is .Some(sel) { from = sel.anchor }
-    t.term.set_selection(vt.Selection { anchor: from, focus, kind: .Char })
-    t.selected = true
-    t.force_redraw = true
-}
-
-/// While a drag is held past an edge, scrolls the history that way and selects what comes in.
-priv fn EmbeddedTerminal.scroll_under_drag(mut t: EmbeddedTerminal, now_ms: u64) {
-    if t.auto_scroll == 0 || t.anchor is .None { return }
-    if t.auto_scroll_from == 0 || now_ms < t.auto_scroll_from {
-        t.auto_scroll_from = now_ms
-        return
-    }
-    let rows = (now_ms - t.auto_scroll_from) * AUTO_SCROLL_SPEED / 1000
-    if rows == 0 { return }
-    t.auto_scroll_from += rows * 1000 / AUTO_SCROLL_SPEED
-    let before = t.term.viewport_offset()
-    t.scroll_by(rows.to_i64() * t.auto_scroll.to_i64())
-    if t.term.viewport_offset() == before { return }
-    let edge = if t.auto_scroll < 0 { 0u64 } else { t.term.rows() - 1 }
-    t.select_to(vt.AbsPoint.new(t.abs_row(edge), t.auto_scroll_x.to_u64()))
-}

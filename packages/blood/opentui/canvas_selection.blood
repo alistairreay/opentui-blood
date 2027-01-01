@@ -1,0 +1,48 @@
+/// Selecting over a frame buffer that shows text of its own, such as an embedded terminal. `Ui` says where the selection
+/// runs; the canvas highlights it and hands back the text.
+namespace opentui
+
+/// Where the selection runs, in cells from the canvas's corner. Either end may lie outside it.
+@derive(Copy, Eq, Show)
+pub struct CanvasSelection {
+    pub anchor: (i32, i32)
+    pub focus: (i32, i32)
+    pub behavior: SelectionBehavior
+    /// Whether the mouse button is still down.
+    pub dragging: bool
+    /// Whether it began on this canvas.
+    pub starts_here: bool
+    /// Another number for each new selection.
+    pub serial: u64
+}
+
+/// The selection over a canvas made selectable with `Ui.set_selectable`, or `None` when it does not reach it.
+pub fn Ui.canvas_selection(ui: Ui, id: NodeId) -> Option<CanvasSelection> {
+    let .Some(s) = ui.selecting.current else { return .None }
+    let .Some(i) = ui.slot(id) else { return .None }
+    let reached = false
+    for p in s.picks { if p.node == id { reached = true } }
+    if !reached { return .None }
+    let r = ui.nodes[i].rect
+    .Some(CanvasSelection {
+        anchor: (s.anchor.0 - r.x, s.anchor.1 - r.y), focus: (s.focus.0 - r.x, s.focus.1 - r.y),
+        behavior: s.behavior, dragging: s.dragging, starts_here: s.origin == id, serial: ui.selecting.serial,
+    })
+}
+
+/// What the selection takes from a canvas, for `Ui.selected_text` and `Event.Selection`. It lasts as long as the selection.
+pub fn Ui.set_canvas_text(mut ui: Ui, id: NodeId, text: str) {
+    if ui.selecting.current is .None { return }
+    for i in 0..ui.selecting.canvases.len() {
+        if ui.selecting.canvases[i].0 == id {
+            ui.selecting.canvases[i].1 = text.clone()
+            return
+        }
+    }
+    ui.selecting.canvases.push((id, text.clone()))
+}
+
+fn Ui.canvas_text(ui: Ui, id: NodeId) -> str {
+    for c in ui.selecting.canvases { if c.0 == id { return c.1.clone() } }
+    ""
+}
