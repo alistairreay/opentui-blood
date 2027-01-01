@@ -1,16 +1,230 @@
-/// blackhole: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/blackhole.rs`)
+/// blackhole: some characters form a ring that spins in a field of stars and swallows them all,
+/// collapses, and throws everything out again as coloured text. (`effects/blackhole.rs`)
 namespace saver.effects
 
-pub const Blackhole.PORTED: bool = false
+const BLACKHOLE_STARS: [u32; 7] = ['*', '\'', '`', '¤', '•', '°', '·']
 
-@derive(Copy)
-pub struct Blackhole {
-    placeholder: Placeholder = .{}
+const BLACKHOLE_UNSTABLE: [u32; 7] = ['◦', '◎', '◉', '●', '◉', '◎', '◦']
+
+const BLACKHOLE_COLOURS: [u32; 6] = [0x1ffcc0d, 0x1ff7326, 0x1ff194d, 0x1bf2669, 0x1702a8c, 0x1049dbf]
+
+/// Paths: to the ring, around it, and into the centre.
+const BLACKHOLE_FORM: u32 = 1000
+
+const BLACKHOLE_ROTATE: u32 = 1001
+
+const BLACKHOLE_FALL: u32 = 1002
+
+/// Paths and scenes of the explosion: out to a place near home, then home while cooling.
+const BLACKHOLE_BURST: u32 = 1003
+
+const BLACKHOLE_HOME: u32 = 1004
+
+/// The collapse, and with it the explosion still to come, takes more ticks than this.
+const BLACKHOLE_PREPARE_TICKS: u64 = 60
+
+pub const Blackhole.PORTED: bool = true
+
+@derive(Copy, Eq)
+enum BlackholePhase {
+    Forming
+    Consuming
+    Collapsing
+    Exploding
+    Complete
 }
 
-pub fn Blackhole.new() -> Blackhole { Blackhole {} }
+pub struct Blackhole {
+    /// The characters of the ring, and how many have set out for it.
+    ring: Vec<u64>
+    formed: u64 = 0
+    radius: i64 = 0
+    /// The stars still to be swallowed.
+    stars: Vec<u64>
+    /// Every character, and how many are ready for the explosion.
+    all: Vec<u64>
+    prepared: u64 = 0
+    /// The final colours in the order of `all`.
+    finals: Vec<u32>
+    formation_delay: i64 = 0
+    delay: i64 = 0
+    phase: BlackholePhase = .Forming
+}
 
-pub fn Blackhole.build(mut x: Blackhole, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Blackhole.new() -> Blackhole { Blackhole { ring: [], stars: [], all: [], finals: [] } }
 
-pub fn Blackhole.next_frame(mut x: Blackhole, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Picks the ring's characters and gives them their places and their orbit.
+priv fn Blackhole.make_ring(mut b: Blackhole, mut ctx: saver.engine.Ctx) {
+    let available = ctx.input.clone()
+    while b.ring.len().to_i64() < b.radius * 3 && !available.is_empty() {
+        let index = ctx.rng.randrange(0, available.len().to_i64()).to_u64()
+        b.ring.push(available[index])
+        let _ = available.try_remove(index)
+    }
+    let places = saver.engine.coords_on_circle(ctx.canvas.center, b.radius, b.ring.len().to_i64(), true)
+    for i in 0..b.ring.len() {
+        let id = b.ring[i]
+        ctx.chars[id].new_path(id: BLACKHOLE_FORM, speed: 0.7, ease: .Some(.InOutSine))
+        ctx.chars[id].path_to(BLACKHOLE_FORM, places[i])
+        ctx.chars[id].new_scene(id: BLACKHOLE_FORM)
+        ctx.chars[id].add_frame(BLACKHOLE_FORM, '*', 1, 0x1ffffff)
+        ctx.chars[id].on(.PathActivated, BLACKHOLE_FORM, .SetLayer(1))
+        ctx.chars[id].new_path(id: BLACKHOLE_ROTATE, speed: 0.45, looping: true)
+        for j in 0..places.len() { ctx.chars[id].path_to(BLACKHOLE_ROTATE, places[(i + j) % places.len()]) }
+    }
+}
+
+pub fn Blackhole.build(mut b: Blackhole, mut ctx: saver.engine.Ctx) {
+    b.radius = saver.engine.max_of(saver.engine.min_of(saver.engine.round_half_even(ctx.canvas.right.to_f64() * 0.3),
+        saver.engine.round_half_even(ctx.canvas.top.to_f64() * 0.20)), 3)
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [9]), .Diagonal)
+    b.all = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in b.all { b.finals.push(finals.at(ctx.chars[id].home)) }
+
+    let starlight = saver.engine.gradient([0x14a4a4d, 0x1ffffff], [6])
+    let dimming: Vec<Vec<u32>> = []
+    for colour in starlight { dimming.push(saver.engine.gradient([colour, 0x1000000], [10])) }
+    b.make_ring(mut ctx)
+    let in_ring = Vec.filled(ctx.chars.len(), false)
+    for id in b.ring { in_ring[id] = true }
+    for id in b.all {
+        ctx.set_visible(id, true)
+        let symbol = ctx.rng.choice(BLACKHOLE_STARS)
+        let light = ctx.rng.choice_index(starlight.len())
+        ctx.chars[id].set_appearance(symbol, starlight[light])
+        if in_ring[id] { continue }
+        ctx.chars[id].coord = ctx.canvas.random_coord(mut ctx.rng)
+        let speed = ctx.rng.uniform(0.17, 0.30)
+        ctx.chars[id].new_path(id: BLACKHOLE_FALL, speed: speed, ease: .Some(.InExpo), layer: .Some(2))
+        ctx.chars[id].path_to(BLACKHOLE_FALL, ctx.canvas.center)
+        ctx.chars[id].new_scene(id: BLACKHOLE_FALL, sync: .Distance)
+        for colour in dimming[light] { ctx.chars[id].add_frame(BLACKHOLE_FALL, symbol, 1, colour) }
+        ctx.chars[id].add_frame(BLACKHOLE_FALL, ' ', 1)
+        b.stars.push(id)
+    }
+    // The shuffle counts only for its draws: the stars all set out in the same tick, and in the
+    // order of their ids that is twice as fast.
+    ctx.rng.shuffle(mut b.stars)
+    b.stars.sort_unstable()
+    b.formation_delay = saver.engine.max_of(100 / b.ring.len().to_i64(), 6)
+    b.delay = b.formation_delay
+}
+
+/// The ring widens a little, then falls into the centre, where its first character flickers.
+priv fn Blackhole.collapse(b: Blackhole, mut ctx: saver.engine.Ctx) {
+    let places = saver.engine.coords_on_circle(ctx.canvas.center, b.radius + 3, b.ring.len().to_i64(), true)
+    for i in 0..b.ring.len() {
+        let id = b.ring[i]
+        let expand = ctx.chars[id].new_path(speed: 0.2, ease: .Some(.InExpo))
+        ctx.chars[id].path_to(expand, places[i])
+        let collapse = ctx.chars[id].new_path(speed: 0.3, ease: .Some(.InExpo))
+        ctx.chars[id].path_to(collapse, ctx.canvas.center)
+        ctx.chars[id].on(.PathComplete, expand, .ActivatePath(collapse))
+        if i == 0 {
+            let flicker = ctx.chars[id].new_scene()
+            for _ in 0..3 {
+                for symbol in BLACKHOLE_UNSTABLE {
+                    let colour = ctx.rng.choice(BLACKHOLE_COLOURS)
+                    ctx.chars[id].add_frame(flicker, symbol, 3, colour)
+                }
+            }
+            ctx.chars[id].on(.PathComplete, collapse, .ActivateScene(flicker))
+            ctx.chars[id].on(.PathComplete, collapse, .SetLayer(3))
+        }
+        ctx.activate_path(id, expand)
+        ctx.active.insert(id)
+    }
+}
+
+/// Gives up to `count` more characters their part in the explosion. The original does all of them
+/// in the tick of the explosion. Nothing else draws between the collapse and the explosion, and
+/// nothing here shows until then, so spreading the work out changes only how long the tick takes.
+priv fn Blackhole.prepare_explosion(mut b: Blackhole, mut ctx: saver.engine.Ctx, count: u64) {
+    for _ in 0..count {
+        if b.prepared == b.all.len() { return }
+        let id = b.all[b.prepared]
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        let nearby = saver.engine.coords_on_circle(home, 3, 5, true)[ctx.rng.randrange(0, 5).to_u64()]
+        let burst_speed = ctx.rng.randint(3, 4).to_f64() / 10.0
+        let home_speed = ctx.rng.randint(4, 6).to_f64() / 100.0
+        let colour = ctx.rng.choice(BLACKHOLE_COLOURS)
+        if ctx.chars[id].has_path(BLACKHOLE_FALL) {
+            // A swallowed star has no more use for its fall; without it the explosion is faster.
+            ctx.chars[id].clear_paths()
+            ctx.chars[id].clear_scenes()
+        }
+        ctx.chars[id].new_path(id: BLACKHOLE_BURST, speed: burst_speed, ease: .Some(.OutExpo))
+        ctx.chars[id].path_to(BLACKHOLE_BURST, nearby)
+        ctx.chars[id].new_path(id: BLACKHOLE_HOME, speed: home_speed, ease: .Some(.InCubic))
+        ctx.chars[id].path_to(BLACKHOLE_HOME, home)
+        ctx.chars[id].new_scene(id: BLACKHOLE_BURST)
+        ctx.chars[id].add_frame(BLACKHOLE_BURST, symbol, 1, colour)
+        ctx.chars[id].new_scene(id: BLACKHOLE_HOME)
+        ctx.chars[id].apply_gradient(BLACKHOLE_HOME, [symbol], 20, saver.engine.gradient([colour, b.finals[b.prepared]], [10]))
+        ctx.chars[id].on(.PathComplete, BLACKHOLE_BURST, .ActivatePath(BLACKHOLE_HOME))
+        ctx.chars[id].on(.PathComplete, BLACKHOLE_BURST, .ActivateScene(BLACKHOLE_HOME))
+        b.prepared += 1
+    }
+}
+
+pub fn Blackhole.next_frame(mut b: Blackhole, mut ctx: saver.engine.Ctx) -> bool {
+    match b.phase {
+        .Forming => {
+            if b.formed < b.ring.len() {
+                if b.delay == 0 {
+                    let id = b.ring[b.formed]
+                    b.formed += 1
+                    ctx.activate_path(id, BLACKHOLE_FORM)
+                    ctx.activate_scene(id, BLACKHOLE_FORM)
+                    ctx.active.insert(id)
+                    b.delay = b.formation_delay
+                } else {
+                    b.delay -= 1
+                }
+            } else if ctx.active.is_empty() {
+                for id in b.ring {
+                    ctx.activate_path(id, BLACKHOLE_ROTATE)
+                    ctx.active.insert(id)
+                }
+                b.phase = .Consuming
+            }
+        },
+        .Consuming => {
+            if !b.stars.is_empty() {
+                for id in b.stars {
+                    ctx.activate_path(id, BLACKHOLE_FALL)
+                    ctx.activate_scene(id, BLACKHOLE_FALL)
+                    ctx.active.insert(id)
+                }
+                b.stars.clear()
+            } else {
+                // Until only the ring is active.
+                let ring_active: u64 = 0
+                for id in b.ring { if ctx.active.contains(id) { ring_active += 1 } }
+                if ring_active == ctx.active.len() { b.phase = .Collapsing }
+            }
+        },
+        .Collapsing => {
+            b.collapse(mut ctx)
+            b.phase = .Exploding
+        },
+        .Exploding => {
+            b.prepare_explosion(mut ctx, b.all.len() / BLACKHOLE_PREPARE_TICKS + 1)
+            let resting = b.ring.all { id => ctx.chars[id].active_path == saver.engine.AUTO && ctx.chars[id].active_scene == saver.engine.AUTO }
+            if resting {
+                b.prepare_explosion(mut ctx, b.all.len())
+                for id in b.all {
+                    ctx.activate_scene(id, BLACKHOLE_BURST)
+                    ctx.activate_path(id, BLACKHOLE_BURST)
+                    ctx.active.insert(id)
+                }
+                b.phase = .Complete
+            }
+        },
+        .Complete => if ctx.active.is_empty() { return false },
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

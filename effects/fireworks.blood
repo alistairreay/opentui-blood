@@ -1,16 +1,111 @@
-/// fireworks: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/fireworks.rs`)
+/// fireworks: shells of characters climb from the bottom edge, burst, and fall into place, the
+/// lower rows of the text first. (`effects/fireworks.rs`)
 namespace saver.effects
 
-pub const Fireworks.PORTED: bool = false
+const FIREWORKS_COLOURS: [u32; 5] = [0x188F7E2, 0x144D492, 0x1F5EB67, 0x1FFA15C, 0x1FA233E]
 
-@derive(Copy)
+/// The share of all characters in each shell.
+const FIREWORKS_VOLUME: f64 = 0.05
+
+const FIREWORKS_LAUNCH_DELAY: f64 = 45.0
+
+const FIREWORKS_APEX: u32 = 1000
+
+const FIREWORKS_BURST: u32 = 1001
+
+const FIREWORKS_FALL: u32 = 1002
+
+pub const Fireworks.PORTED: bool = true
+
 pub struct Fireworks {
-    placeholder: Placeholder = .{}
+    /// Shells still to launch; the last one is next. The first is empty, as in the original, and
+    /// only adds a pause at the end.
+    shells: Vec<Vec<u64>>
+    delay: i64 = 0
 }
 
-pub fn Fireworks.new() -> Fireworks { Fireworks {} }
+pub fn Fireworks.new() -> Fireworks { Fireworks { shells: [] } }
 
-pub fn Fireworks.build(mut x: Fireworks, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// Splits the characters into shells and lays out every flight: up, out, and down.
+priv fn fireworks_paths(mut ctx: saver.engine.Ctx) -> Vec<Vec<u64>> {
+    let volume = saver.engine.max_of(1, saver.engine.round_half_even(FIREWORKS_VOLUME * ctx.input.len().to_f64())).to_u64()
+    let reach = saver.engine.min_of(15, saver.engine.max_of(1, saver.engine.round_half_even(ctx.canvas.right.to_f64() * 0.2)))
+    let shells: Vec<Vec<u64>> = []
+    let shell: Vec<u64> = []
+    let apex = at(0, 0)
+    let targets: Vec<saver.engine.Coord> = []
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        if shell.len() == volume || shell.is_empty() {
+            shells.push(std.mem.take(mut shell))
+            let column = ctx.rng.randrange(0, ctx.canvas.right)
+            apex = at(column, ctx.rng.randrange(home.row, ctx.canvas.top + 1))
+            targets = saver.engine.coords_in_circle(apex, reach)
+        }
+        ctx.chars[id].coord = at(apex.column, ctx.canvas.bottom)
+        ctx.chars[id].new_path(id: FIREWORKS_APEX, speed: 0.35, ease: .Some(.OutExpo), layer: .Some(2))
+        ctx.chars[id].path_to(FIREWORKS_APEX, apex)
 
-pub fn Fireworks.next_frame(mut x: Fireworks, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+        let speed = ctx.rng.uniform(0.2, 0.4)
+        ctx.chars[id].new_path(id: FIREWORKS_BURST, speed: speed, ease: .Some(.OutCirc), layer: .Some(2))
+        let target = ctx.rng.choice(targets)
+        ctx.chars[id].path_to(FIREWORKS_BURST, target)
+        let control = saver.engine.extrapolate_along_ray(apex, target, (reach / 2).to_f64())
+        let bloom = at(control.column, saver.engine.max_of(1, control.row - 7))
+        ctx.chars[id].path_curve_to(FIREWORKS_BURST, bloom, control)
+
+        ctx.chars[id].new_path(id: FIREWORKS_FALL, speed: 0.6, ease: .Some(.InOutQuart), layer: .Some(2))
+        ctx.chars[id].path_curve_to(FIREWORKS_FALL, home, at(bloom.column, 1))
+
+        ctx.chars[id].on(.PathComplete, FIREWORKS_APEX, .ActivatePath(FIREWORKS_BURST))
+        ctx.chars[id].on(.PathComplete, FIREWORKS_BURST, .ActivatePath(FIREWORKS_FALL))
+        ctx.chars[id].on(.PathComplete, FIREWORKS_FALL, .SetLayer(0))
+        ctx.activate_path(id, FIREWORKS_APEX)
+        shell.push(id)
+    }
+    shells.push(shell)
+    shells
+}
+
+/// Gives a character its looks: a flashing `o`, its symbol flaring in the shell's colour, and the
+/// fade to its final colour.
+priv fn fireworks_scenes(mut ctx: saver.engine.Ctx, id: u64, flare: [u32], final_colour: u32) {
+    let symbol = ctx.chars[id].symbol
+    let launch = ctx.chars[id].new_scene(looping: true)
+    ctx.chars[id].add_frame(launch, 'o', 2, flare[0])
+    ctx.chars[id].add_frame(launch, 'o', 1, 0x1FFFFFF)
+    let bloom = ctx.chars[id].new_scene(sync: .Step)
+    for colour in flare { ctx.chars[id].add_frame(bloom, symbol, 2, colour) }
+    let fall = ctx.chars[id].new_scene()
+    ctx.chars[id].apply_gradient(fall, [symbol], 10, saver.engine.gradient([flare[0], final_colour], [15]))
+    ctx.activate_scene(id, launch)
+    ctx.chars[id].on(.PathComplete, FIREWORKS_APEX, .ActivateScene(bloom))
+    ctx.chars[id].on(.PathActivated, FIREWORKS_FALL, .ActivateScene(fall))
+}
+
+pub fn Fireworks.build(mut f: Fireworks, mut ctx: saver.engine.Ctx) {
+    f.shells = fireworks_paths(mut ctx)
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Horizontal)
+    for shell in f.shells {
+        let colour = ctx.rng.choice(FIREWORKS_COLOURS)
+        let flare = saver.engine.gradient([colour, 0x1FFFFFF, colour], [5])
+        for id in shell { fireworks_scenes(mut ctx, id, flare, finals.at(ctx.chars[id].home)) }
+    }
+}
+
+pub fn Fireworks.next_frame(mut f: Fireworks, mut ctx: saver.engine.Ctx) -> bool {
+    if f.shells.is_empty() && ctx.active.is_empty() { return false }
+    if f.delay <= 0 {
+        if (try f.shells.pop()) is .Ok(shell) {
+            for id in shell {
+                ctx.set_visible(id, true)
+                ctx.active.insert(id)
+            }
+            f.delay = (FIREWORKS_LAUNCH_DELAY * ctx.rng.uniform(0.5, 1.5)).to_i64()
+        }
+    }
+    f.delay -= 1
+    ctx.update()
+    ctx.frame()
+    true
+}

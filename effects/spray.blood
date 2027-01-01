@@ -1,16 +1,54 @@
-/// spray: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/spray.rs`)
+/// spray: the characters shoot in random order from a nozzle at the middle of the right edge to
+/// their places. (`effects/spray.rs`)
 namespace saver.effects
 
-pub const Spray.PORTED: bool = false
+/// The largest share of all characters that leaves the nozzle in one tick.
+const SPRAY_VOLUME: f64 = 0.005
 
-@derive(Copy)
+pub const Spray.PORTED: bool = true
+
 pub struct Spray {
-    placeholder: Placeholder = .{}
+    /// Characters still in the nozzle; the last one is next.
+    pending: Vec<u64>
+    volume: i64 = 1
 }
 
-pub fn Spray.new() -> Spray { Spray {} }
+pub fn Spray.new() -> Spray { Spray { pending: [] } }
 
-pub fn Spray.build(mut x: Spray, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Spray.build(mut s: Spray, mut ctx: saver.engine.Ctx) {
+    let spectrum = saver.engine.gradient(PURPLE_TO_WHITE, [12])
+    let finals = over_text(ctx, spectrum, .Vertical)
+    let nozzle = at(ctx.canvas.right - 1, ctx.canvas.top / 2)
+    s.pending = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in s.pending {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].coord = nozzle
+        let speed = ctx.rng.uniform(0.6, 1.4)
+        let path = ctx.chars[id].new_path(speed: speed, ease: .Some(.OutExpo))
+        ctx.chars[id].path_to(path, home)
+        ctx.chars[id].on(.PathActivated, path, .SetLayer(1))
+        ctx.chars[id].on(.PathComplete, path, .SetLayer(0))
+        let scene = ctx.chars[id].new_scene()
+        let start = ctx.rng.choice(spectrum)
+        ctx.chars[id].apply_gradient(scene, [symbol], 20, saver.engine.gradient([start, finals.at(home)], [7]))
+        ctx.activate_scene(id, scene)
+        ctx.activate_path(id, path)
+    }
+    ctx.rng.shuffle(mut s.pending)
+    s.volume = saver.engine.max_of((s.pending.len().to_f64() * SPRAY_VOLUME).to_i64(), 1)
+}
 
-pub fn Spray.next_frame(mut x: Spray, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Spray.next_frame(mut s: Spray, mut ctx: saver.engine.Ctx) -> bool {
+    if s.pending.is_empty() && ctx.active.is_empty() { return false }
+    if !s.pending.is_empty() {
+        for _ in 0..ctx.rng.randint(1, s.volume) {
+            let .Ok(id) = (try s.pending.pop()) else { break }
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

@@ -77,3 +77,13 @@ priv fn check_bezier(lines: [str], mut at: u64, start: Coord, controls: [Coord],
     check_line(lines, mut at, "bezier_len ${controls.len()}cp", show_bits(bezier_length(start, controls, end)))
     if controls.len() == 1 { assert curve_length(start, controls[0], end) == bezier_length(start, controls, end) }
 }
+
+test "line lengths round like the C library's hypot, not like a plain root" {
+    // The bits are glibc 2.39's; the exactly rounded roots end in 3, d and e.
+    assert line_length(at_cell(0, 0), at_cell(17, 27), false).to_bits() == 0x403fe7f6f939a554
+    assert line_length(at_cell(27, 0), at_cell(0, 17), false).to_bits() == 0x403fe7f6f939a554
+    assert line_length(at_cell(0, 47), at_cell(28, 0), false).to_bits() == 0x404b5aaa259099ac
+    assert line_length(at_cell(0, 0), at_cell(11, 261), false).to_bits() == 0x407053b508e1c06d
+    assert line_length(at_cell(5, 5), at_cell(8, 7), true) == 5.0
+    assert line_length(at_cell(5, 5), at_cell(5, 5), true) == 0.0
+}
