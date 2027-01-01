@@ -1,0 +1,218 @@
+/// Shadow maps: what each light sees, kept as depths, and asking them what is lit.
+namespace three
+
+/// Depths as seen from a light: one square picture, or six around a point light.
+struct ShadowMap {
+    settings: Shadow
+    /// World to the picture, for suns and spots.
+    view: math.Mat4
+    /// Where a point light is.
+    at: math.Vec3
+    faces: u32
+    size: u32
+    depth: Vec<f32>
+}
+
+/// The way each face of a point light's shadow looks, and what is right and up in it.
+priv const FACES: [(math.Vec3, math.Vec3, math.Vec3); 6] = [
+    (math.Vec3.X, math.Vec3.NEG_Z, math.Vec3.Y), (math.Vec3.NEG_X, math.Vec3.Z, math.Vec3.Y),
+    (math.Vec3.Y, math.Vec3.X, math.Vec3.NEG_Z), (math.Vec3.NEG_Y, math.Vec3.X, math.Vec3.Z),
+    (math.Vec3.Z, math.Vec3.X, math.Vec3.Y), (math.Vec3.NEG_Z, math.Vec3.NEG_X, math.Vec3.Y),
+]
+
+fn shadow_camera(shadow: Shadow, position: math.Vec3, target: math.Vec3, spot: Option<f32>, reach: f32) -> math.Mat4 {
+    let c = match spot {
+        .Some(angle) => Camera.perspective(angle * 360.0 / std.f32.PI, 1.0, shadow.near, if reach > 0.0 { reach } else { shadow.far }),
+        .None => Camera.orthographic(shadow.left, shadow.right, shadow.top, shadow.bottom, shadow.near, shadow.far),
+    }
+    c.position = position
+    c.look_at(target)
+    c.view_projection()
+}
+
+/// Empties a map, keeping its memory.
+fn ShadowMap.reset(mut s: ShadowMap, settings: Shadow, faces: u32) {
+    s.settings = settings
+    s.faces = faces
+    s.size = std.num.clamp(settings.map_size, 1, 8192)
+    let n = s.size.to_u64() * s.size.to_u64() * faces.to_u64()
+    if s.depth.len() == n {
+        for i in 0..n { s.depth[i] = 1.0 }
+    } else {
+        s.depth = Vec.filled(n, 1.0)
+    }
+}
+
+fn blank_shadow() -> ShadowMap {
+    ShadowMap { settings: Shadow {}, view: math.Mat4.IDENTITY, at: math.Vec3.ZERO, faces: 1, size: 0, depth: [] }
+}
+
+/// `depth` from 0 at the near plane to 1 at the far one, even for a point light.
+@inline
+fn ShadowMap.span(s: ShadowMap, forward: f32) -> f32 { (forward - s.settings.near) / (s.settings.far - s.settings.near) }
+
+/// Adds a triangle. Its corners are in the world.
+fn ShadowMap.add(mut s: ShadowMap, side: Side, flipped: bool, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    if s.faces == 1 {
+        s.cut(0, side, flipped, s.view.mul_vec4(a.extend(1.0)), s.view.mul_vec4(b.extend(1.0)), s.view.mul_vec4(c.extend(1.0)))
+        return
+    }
+    let n = s.settings.near
+    let f = s.settings.far
+    for k in 0..6u64 {
+        let (forward, right, up) = FACES[k]
+        let corners = [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+        let p = [a, b, c]
+        for i in 0..3u64 {
+            let d = p[i].sub(s.at)
+            let w = d.dot(forward)
+            corners[i] = math.Vec4.new(d.dot(right), d.dot(up), f * (w - n) / (f - n), w)
+        }
+        s.cut(k, side, flipped, corners[0], corners[1], corners[2])
+    }
+}
+
+fn bare(clip: math.Vec4) -> Corner {
+    Corner { clip, world: math.Vec3.ZERO, normal: math.Vec3.ZERO, uv: math.Vec2.ZERO, tint: math.Vec3.ZERO }
+}
+
+/// Cuts a triangle at the edges of view and draws what is left.
+fn ShadowMap.cut(mut s: ShadowMap, face: u64, side: Side, flipped: bool, a: math.Vec4, b: math.Vec4, c: math.Vec4) {
+    if outside(a, b, c) { return }
+    if fits(a) && fits(b) && fits(c) {
+        s.fill(face, side, flipped, bare(a), bare(b), bare(c))
+        return
+    }
+    let poly = cut_polygon([bare(a), bare(b), bare(c)])
+    if poly.len() < 3 { return }
+    for i in 1..poly.len() - 1 { s.fill(face, side, flipped, poly[0], poly[i], poly[i + 1]) }
+}
+
+@overflow(wrap)
+fn ShadowMap.fill(mut s: ShadowMap, face: u64, side: Side, flipped: bool, a: Corner, b0: Corner, c0: Corner) {
+    let .Some(p) = patch(s.size, s.size, side, flipped, a, b0, c0) else { return }
+    let size = s.size.to_i64()
+    let za = a.clip.z * p.ia
+    let zb = p.b.clip.z * p.ib - za
+    let zc = p.c.clip.z * p.ic - za
+    let bias_a = edge_bias(p.cx - p.bx, p.cy - p.by)
+    let bias_b = edge_bias(p.ax - p.cx, p.ay - p.cy)
+    let bias_c = edge_bias(p.bx - p.ax, p.by - p.ay)
+    let px = p.x0 * 256 + 128
+    let start = face * size.to_u64() * size.to_u64()
+    for y in p.y0..=p.y1 {
+        let py = y * 256 + 128
+        let ea = (p.cx - p.bx) * (py - p.by) - (p.cy - p.by) * (px - p.bx)
+        let eb = (p.ax - p.cx) * (py - p.cy) - (p.ay - p.cy) * (px - p.cx)
+        let ec = (p.bx - p.ax) * (py - p.ay) - (p.by - p.ay) * (px - p.ax)
+        let row = start + (y * size).to_u64()
+        for x in p.x0..=p.x1 {
+            if ((ea + bias_a) | (eb + bias_b) | (ec + bias_c)) >= 0 {
+                let lb = eb.to_f32() * p.inv_area
+                let lc = ec.to_f32() * p.inv_area
+                let z = za + lb * zb + lc * zc
+                if s.faces > 1 {
+                    // Even steps of distance, so that `bias` means the same near and far.
+                    z = s.span(1.0 / ((1.0 - lb - lc) * p.ia + lb * p.ib + lc * p.ic))
+                }
+                let at = row + x.to_u64()
+                if z < s.depth[at] { s.depth[at] = z }
+            }
+            ea -= (p.cy - p.by) * 256
+            eb -= (p.ay - p.cy) * 256
+            ec -= (p.by - p.ay) * 256
+        }
+    }
+}
+
+/// Whether the texel at `(x, y)` has nothing nearer than `z`.
+@inline
+fn ShadowMap.open(s: ShadowMap, face: u64, x: i32, y: i32, z: f32) -> f32 {
+    let last = s.size.to_i32() - 1
+    let tx = std.num.clamp(x, 0, last).to_u64()
+    let ty = std.num.clamp(y, 0, last).to_u64()
+    let n = s.size.to_u64()
+    if z <= s.depth[(face * n + ty) * n + tx] { 1.0 } else { 0.0 }
+}
+
+/// A comparison of each of the four texels around `(u, v)`, blended, as graphics hardware does it.
+@inline
+fn ShadowMap.compare(s: ShadowMap, face: u64, u: f32, v: f32, z: f32) -> f32 {
+    let size = s.size.to_f32()
+    let x = u * size - 0.5
+    let y = v * size - 0.5
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32_sat()
+    let iy = fy.to_i32_sat()
+    let low = std.f32.lerp(s.open(face, ix, iy, z), s.open(face, ix + 1, iy, z), x - fx)
+    let high = std.f32.lerp(s.open(face, ix, iy + 1, z), s.open(face, ix + 1, iy + 1, z), x - fx)
+    std.f32.lerp(low, high, y - fy)
+}
+
+/// How much of the light reaches `world`, 0 to 1.
+fn ShadowMap.lit(s: ShadowMap, filter: ShadowFilter, world: math.Vec3, normal: math.Vec3) -> f32 {
+    let p = world.add(normal.scale(s.settings.normal_bias))
+    let face: u64 = 0
+    let u: f32 = 0.0
+    let v: f32 = 0.0
+    let z: f32 = 0.0
+    if s.faces == 1 {
+        let c = s.view.mul_vec4(p.extend(1.0))
+        if c.w <= 0.0 { return 1.0 }
+        u = c.x / c.w * 0.5 + 0.5
+        v = 0.5 - c.y / c.w * 0.5
+        z = c.z / c.w + s.settings.bias
+    } else {
+        let d = p.sub(s.at)
+        let size = d.abs()
+        face = if size.x >= size.y && size.x >= size.z { if d.x > 0.0 { 0 } else { 1 } } else if size.y >= size.z { if d.y > 0.0 { 2 } else { 3 } } else if d.z > 0.0 { 4 } else { 5 }
+        let (forward, right, up) = FACES[face]
+        let w = d.dot(forward)
+        if w <= s.settings.near { return 1.0 }
+        u = d.dot(right) / w * 0.5 + 0.5
+        v = 0.5 - d.dot(up) / w * 0.5
+        z = s.span(w) + s.settings.bias
+    }
+    if !(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 && z <= 1.0) { return 1.0 }
+    let open = match filter {
+        .Basic => s.open(face, std.f32.floor(u * s.size.to_f32()).to_i32_sat(), std.f32.floor(v * s.size.to_f32()).to_i32_sat(), z),
+        .Pcf => s.soften(face, u, v, z),
+        .PcfSoft => s.soften_more(face, u, v, z),
+    }
+    1.0 + (open - 1.0) * s.settings.intensity
+}
+
+/// `PCFShadowFilter`: 17 comparisons in a cross and two squares.
+fn ShadowMap.soften(s: ShadowMap, face: u64, u: f32, v: f32, z: f32) -> f32 {
+    let r = s.settings.radius / s.size.to_f32()
+    let h = r * 0.5
+    let sum = s.compare(face, u, v, z)
+    for d in [r, h] {
+        for y in [-d, 0.0, d] {
+            for x in [-d, 0.0, d] {
+                if x != 0.0 || y != 0.0 { sum += s.compare(face, u + x, v + y, z) }
+            }
+        }
+    }
+    sum / 17.0
+}
+
+/// `PCFSoftShadowFilter`: nine comparisons, the outer ones weighted by where in its texel the point is.
+fn ShadowMap.soften_more(s: ShadowMap, face: u64, u0: f32, v0: f32, z: f32) -> f32 {
+    let d = 1.0 / s.size.to_f32()
+    let fx = std.f32.fract(u0 * s.size.to_f32() + 0.5)
+    let fy = std.f32.fract(v0 * s.size.to_f32() + 0.5)
+    let u = u0 - fx * d
+    let v = v0 - fy * d
+    let sum: f32 = 0.0
+    for row in 0..4u32 {
+        let y = v + (row.to_f32() - 1.0) * d
+        let wy = if row == 0 { 1.0 - fy } else if row == 3 { fy } else { 1.0f32 }
+        for col in 0..4u32 {
+            let wx = if col == 0 { 1.0 - fx } else if col == 3 { fx } else { 1.0f32 }
+            sum += s.compare(face, u + (col.to_f32() - 1.0) * d, y, z) * wx * wy
+        }
+    }
+    sum / 9.0
+}

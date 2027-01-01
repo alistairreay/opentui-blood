@@ -1,0 +1,423 @@
+/// Bodies that fall, turn, pile up, slide and bounce. `World.step` moves time on.
+namespace physics2d
+
+/// A handle to a body. A destroyed body's handle stops matching anything.
+@derive(Copy, Eq, Show)
+pub struct BodyId {
+    index: u32
+    generation: u32
+}
+
+/// The two numbers that make up a handle, for keeping it in a type of your own.
+pub fn BodyId.parts(id: BodyId) -> (u32, u32) { (id.index, id.generation) }
+pub fn BodyId.from_parts(index: u32, generation: u32) -> BodyId { BodyId { index, generation } }
+
+/// `Static` never moves, `Kinematic` moves only as its velocity says, `Dynamic` is pushed about.
+@derive(Copy, Eq, Show)
+pub enum BodyKind { Static, Kinematic, Dynamic }
+
+@derive(Copy, Eq)
+pub struct BodyOptions {
+    pub kind: BodyKind = BodyKind.Dynamic
+    pub position: math.Vec2 = math.Vec2.ZERO
+    /// Radians.
+    pub angle: f32 = 0.0
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    pub spin: f32 = 0.0
+    /// How fast each dies away by itself, per second: the speed is divided by `1 + damping * dt`.
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+    pub gravity_scale: f32 = 1.0
+    pub fixed_rotation: bool = false
+    /// Whether it may stop being worked out once it has lain still for half a second.
+    pub can_sleep: bool = true
+}
+
+/// What a body is made of. `friction` is 0 for ice; `restitution` 1 bounces back as high.
+@derive(Copy, Eq)
+pub struct Surface {
+    pub density: f32 = 1.0
+    pub friction: f32 = 0.2
+    pub restitution: f32 = 0.0
+}
+
+/// The most corners a shape may have.
+pub const MAX_CORNERS: u64 = 8
+
+/// A convex shape: its corners, counter-clockwise, and the way out of the side after each. `radius`
+/// rounds it; a circle is one corner.
+@derive(Copy)
+struct Hull {
+    count: u64
+    points: [math.Vec2; 8]
+    normals: [math.Vec2; 8]
+    radius: f32
+    middle: math.Vec2
+}
+
+@derive(Copy)
+struct Collider {
+    body: u32
+    hull: Hull
+    surface: Surface
+    alive: bool
+}
+
+struct Body {
+    alive: bool
+    generation: u32
+    kind: BodyKind
+    /// The middle of its mass, in the world.
+    at: math.Vec2
+    angle: f32
+    turn: math.Vec2
+    /// The middle of its mass, from its own origin.
+    middle: math.Vec2
+    velocity: math.Vec2
+    spin: f32
+    force: math.Vec2
+    torque: f32
+    mass: f32
+    inverse_mass: f32
+    inverse_inertia: f32
+    options: BodyOptions
+    colliders: Vec<u32>
+    still: f32
+    asleep: bool
+    /// Its smallest half width, to keep it from passing through things.
+    thin: f32
+}
+
+/// One touching point of two shapes.
+@derive(Copy)
+struct Touch {
+    /// From each body's middle, in the body's own axes.
+    on_a: math.Vec2
+    on_b: math.Vec2
+    feature: u32
+    gap: f32
+    push: f32
+    rub: f32
+    push_mass: f32
+    rub_mass: f32
+    /// How fast the two came together.
+    approach: f32
+    /// The most it pushed in this step.
+    most: f32
+}
+
+/// Two shapes that touch or are about to.
+@derive(Copy)
+struct Contact {
+    a: u32
+    b: u32
+    body_a: u32
+    body_b: u32
+    /// From `a` to `b`.
+    normal: math.Vec2
+    count: u64
+    touches: [Touch; 2]
+    friction: f32
+    restitution: f32
+}
+
+/// Two bodies that touch.
+@derive(Copy, Eq, Show)
+pub struct Pair {
+    pub a: BodyId
+    pub b: BodyId
+}
+
+pub struct World {
+    pub gravity: math.Vec2
+    bodies: Vec<Body>
+    colliders: Vec<Collider>
+    contacts: Vec<Contact>
+    /// Memory for finding pairs.
+    spans: Vec<Span>
+}
+
+/// How far two shapes may sink into each other, so that they stay in touch.
+priv const SLOP: f32 = 0.005
+/// Shapes this near are watched before they touch.
+priv const MARGIN: f32 = 0.02
+/// Slower than this, nothing bounces.
+priv const BOUNCE_SPEED: f32 = 1.0
+priv const STILL_SPEED: f32 = 0.01
+priv const STILL_SPIN: f32 = 0.035
+priv const STILL_TIME: f32 = 0.5
+
+pub fn World.new(gravity: math.Vec2 = math.Vec2 { x: 0.0, y: -9.81 }) -> World {
+    World { gravity, bodies: [], colliders: [], contacts: [], spans: [] }
+}
+
+@inline
+fn cross(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+/// The velocity that a spin gives a point at `r`.
+@inline
+fn spun(w: f32, r: math.Vec2) -> math.Vec2 { math.Vec2.new(-w * r.y, w * r.x) }
+
+/// Turns `v` by an angle given as its cosine and sine.
+@inline
+fn rotate(turn: math.Vec2, v: math.Vec2) -> math.Vec2 { math.Vec2.new(turn.x * v.x - turn.y * v.y, turn.y * v.x + turn.x * v.y) }
+
+@inline
+fn unrotate(turn: math.Vec2, v: math.Vec2) -> math.Vec2 { math.Vec2.new(turn.x * v.x + turn.y * v.y, turn.x * v.y - turn.y * v.x) }
+
+@inline
+fn turn_of(angle: f32) -> math.Vec2 {
+    let (s, c) = std.f32.sin_cos(angle)
+    math.Vec2.new(c, s)
+}
+
+fn World.slot(w: World, id: BodyId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < w.bodies.len() && w.bodies[i].alive && w.bodies[i].generation == id.generation { .Some(i) } else { .None }
+}
+
+/// Adds a body. It has no shape, and a mass of one, until it is given one.
+pub fn World.create_body(mut w: World, options: BodyOptions = BodyOptions {}) -> BodyId {
+    let moving = options.kind == BodyKind.Dynamic
+    let b = Body {
+        alive: true, generation: 0, kind: options.kind, at: options.position, angle: options.angle, turn: turn_of(options.angle), middle: math.Vec2.ZERO,
+        velocity: if options.kind == BodyKind.Static { math.Vec2.ZERO } else { options.velocity },
+        spin: if options.kind == BodyKind.Static { 0.0 } else { options.spin },
+        force: math.Vec2.ZERO, torque: 0.0, mass: if moving { 1.0 } else { 0.0 }, inverse_mass: if moving { 1.0 } else { 0.0 }, inverse_inertia: 0.0,
+        options, colliders: [], still: 0.0, asleep: false, thin: std.f32.INFINITY,
+    }
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].alive {
+            b.generation = w.bodies[i].generation + 1
+            let id = BodyId { index: i.to_u32(), generation: b.generation }
+            w.bodies[i] = move b
+            return id
+        }
+    }
+    w.bodies.push(move b)
+    BodyId { index: (w.bodies.len() - 1).to_u32(), generation: 0 }
+}
+
+/// Gives a body a box of this full size around `center`, turned by `angle`.
+pub fn World.add_box(mut w: World, id: BodyId, width: f32, height: f32, surface: Surface = Surface {}, center: math.Vec2 = math.Vec2.ZERO, angle: f32 = 0.0) -> bool {
+    let x = width.abs() * 0.5
+    let y = height.abs() * 0.5
+    let t = turn_of(angle)
+    let p = [math.Vec2.new(-x, -y), math.Vec2.new(x, -y), math.Vec2.new(x, y), math.Vec2.new(-x, y)]
+    for i in 0..4u64 { p[i] = rotate(t, p[i]).add(center) }
+    w.add_polygon(id, p, surface)
+}
+
+pub fn World.add_circle(mut w: World, id: BodyId, radius: f32, surface: Surface = Surface {}, center: math.Vec2 = math.Vec2.ZERO) -> bool {
+    if !(radius > 0.0) { return false }
+    let h = Hull { count: 1, points: [center; 8], normals: [math.Vec2.ZERO; 8], radius, middle: center }
+    w.add_hull(id, h, surface)
+}
+
+/// Gives a body a convex shape of 3 to 8 corners, in either order. Returns false, and adds nothing, if they do not
+/// make one or the body is gone.
+pub fn World.add_polygon(mut w: World, id: BodyId, points: [math.Vec2], surface: Surface = Surface {}) -> bool {
+    let n = points.len()
+    if n < 3 || n > MAX_CORNERS { return false }
+    let h = Hull { count: n, points: [math.Vec2.ZERO; 8], normals: [math.Vec2.ZERO; 8], radius: 0.0, middle: math.Vec2.ZERO }
+    let area: f32 = 0.0
+    for i in 0..n { area += cross(points[i].sub(points[0]), points[(i + 1) % n].sub(points[0])) }
+    if !(area.abs() > 1e-9) { return false }
+    for i in 0..n { h.points[i] = if area > 0.0 { points[i] } else { points[n - 1 - i] } }
+    let sum = math.Vec2.ZERO
+    for i in 0..n {
+        let e = h.points[(i + 1) % n].sub(h.points[i])
+        let f = h.points[(i + 2) % n].sub(h.points[(i + 1) % n])
+        if e.length_sq() < 1e-12 || cross(e, f) < 0.0 { return false }
+        h.normals[i] = math.Vec2.new(e.y, -e.x).normalize_or_zero()
+        sum = sum.add(h.points[i])
+    }
+    h.middle = sum.scale(1.0 / n.to_f32())
+    w.add_hull(id, h, surface)
+}
+
+fn World.add_hull(mut w: World, id: BodyId, hull: Hull, surface: Surface) -> bool {
+    let .Some(i) = w.slot(id) else { return false }
+    let c = Collider { body: i.to_u32(), hull, surface, alive: true }
+    let at = w.colliders.len()
+    for k in 0..w.colliders.len() { if !w.colliders[k].alive { at = k; break } }
+    if at == w.colliders.len() { w.colliders.push(c) } else { w.colliders[at] = c }
+    w.bodies[i].colliders.push(at.to_u32())
+    w.weigh(i)
+    w.bodies[i].asleep = false
+    w.bodies[i].still = 0.0
+    true
+}
+
+/// A hull's area, the middle of it, and how hard it is to turn about the body's origin, all for a density of one.
+fn Hull.measure(h: Hull) -> (f32, math.Vec2, f32) {
+    if h.count == 1 {
+        let area = std.f32.PI * h.radius * h.radius
+        return (area, h.points[0], area * (0.5 * h.radius * h.radius + h.points[0].length_sq()))
+    }
+    let area: f32 = 0.0
+    let middle = math.Vec2.ZERO
+    let inertia: f32 = 0.0
+    let o = h.middle
+    for i in 0..h.count {
+        let a = h.points[i].sub(o)
+        let b = h.points[(i + 1) % h.count].sub(o)
+        let d = cross(a, b)
+        area += d * 0.5
+        middle = middle.add(a.add(b).scale(d / 6.0))
+        inertia += d / 12.0 * (a.dot(a) + a.dot(b) + b.dot(b))
+    }
+    let from = middle.scale(1.0 / area)
+    let center = o.add(from)
+    (area, center, inertia - area * from.length_sq() + area * center.length_sq())
+}
+
+/// Works out a body's mass and where its middle is from its shapes.
+fn World.weigh(mut w: World, i: u64) {
+    let mass: f32 = 0.0
+    let sum = math.Vec2.ZERO
+    let inertia: f32 = 0.0
+    let thin = std.f32.INFINITY
+    for k in w.bodies[i].colliders {
+        let c = w.colliders[k.to_u64()]
+        let (area, middle, about) = c.hull.measure()
+        mass += area * c.surface.density
+        sum = sum.add(middle.scale(area * c.surface.density))
+        inertia += about * c.surface.density
+        if c.hull.count == 1 { thin = std.f32.min(thin, c.hull.radius) } else {
+            for s in 0..c.hull.count { thin = std.f32.min(thin, c.hull.points[s].sub(middle).dot(c.hull.normals[s])) }
+        }
+    }
+    let origin = w.bodies[i].at.sub(rotate(w.bodies[i].turn, w.bodies[i].middle))
+    w.bodies[i].thin = thin
+    if w.bodies[i].kind != BodyKind.Dynamic { return }
+    if mass <= 0.0 { mass = 1.0 }
+    let middle = sum.scale(1.0 / mass)
+    w.bodies[i].mass = mass
+    w.bodies[i].inverse_mass = 1.0 / mass
+    let own = inertia - mass * middle.length_sq()
+    w.bodies[i].inverse_inertia = if own > 0.0 && !w.bodies[i].options.fixed_rotation { 1.0 / own } else { 0.0 }
+    w.bodies[i].middle = middle
+    w.bodies[i].at = origin.add(rotate(w.bodies[i].turn, middle))
+}
+
+pub fn World.exists(w: World, id: BodyId) -> bool { w.slot(id).is_some() }
+
+/// How many bodies there are.
+pub fn World.body_count(w: World) -> u64 {
+    let n: u64 = 0
+    for b in w.bodies { if b.alive { n += 1 } }
+    n
+}
+
+/// Removes a body and its shapes, and wakes what lay on it.
+pub fn World.destroy_body(mut w: World, id: BodyId) {
+    let .Some(i) = w.slot(id) else { return }
+    for k in 0..w.contacts.len() {
+        let c = w.contacts[k]
+        if c.body_a == i.to_u32() { w.rouse(c.body_b.to_u64()) }
+        if c.body_b == i.to_u32() { w.rouse(c.body_a.to_u64()) }
+    }
+    w.contacts.retain { c => c.body_a != i.to_u32() && c.body_b != i.to_u32() }
+    for k in 0..w.bodies[i].colliders.len() { w.colliders[w.bodies[i].colliders[k].to_u64()].alive = false }
+    w.bodies[i].colliders.clear()
+    w.bodies[i].alive = false
+}
+
+fn World.rouse(mut w: World, i: u64) {
+    w.bodies[i].asleep = false
+    w.bodies[i].still = 0.0
+}
+
+/// Changes a moving body's velocity at once by `impulse / mass`, as a kick through its middle does.
+pub fn World.apply_impulse(mut w: World, id: BodyId, impulse: math.Vec2) {
+    let .Some(i) = w.slot(id) else { return }
+    w.rouse(i)
+    w.bodies[i].velocity = w.bodies[i].velocity.add(impulse.scale(w.bodies[i].inverse_mass))
+}
+
+/// A kick at a point of the world, which also turns the body.
+pub fn World.apply_impulse_at(mut w: World, id: BodyId, impulse: math.Vec2, point: math.Vec2) {
+    let .Some(i) = w.slot(id) else { return }
+    w.apply_impulse(id, impulse)
+    w.bodies[i].spin += w.bodies[i].inverse_inertia * cross(point.sub(w.bodies[i].at), impulse)
+}
+
+pub fn World.apply_torque_impulse(mut w: World, id: BodyId, impulse: f32) {
+    let .Some(i) = w.slot(id) else { return }
+    w.rouse(i)
+    w.bodies[i].spin += w.bodies[i].inverse_inertia * impulse
+}
+
+/// Pushes through the middle for the next step only.
+pub fn World.apply_force(mut w: World, id: BodyId, force: math.Vec2) {
+    let .Some(i) = w.slot(id) else { return }
+    w.rouse(i)
+    w.bodies[i].force = w.bodies[i].force.add(force)
+}
+
+pub fn World.apply_torque(mut w: World, id: BodyId, torque: f32) {
+    let .Some(i) = w.slot(id) else { return }
+    w.rouse(i)
+    w.bodies[i].torque += torque
+}
+
+/// Where a body's origin is, or the world's for a body that is gone.
+pub fn World.position(w: World, id: BodyId) -> math.Vec2 {
+    let .Some(i) = w.slot(id) else { return math.Vec2.ZERO }
+    w.bodies[i].at.sub(rotate(w.bodies[i].turn, w.bodies[i].middle))
+}
+
+pub fn World.angle(w: World, id: BodyId) -> f32 { if w.slot(id) is .Some(i) { w.bodies[i].angle } else { 0.0 } }
+pub fn World.velocity(w: World, id: BodyId) -> math.Vec2 { if w.slot(id) is .Some(i) { w.bodies[i].velocity } else { math.Vec2.ZERO } }
+pub fn World.spin(w: World, id: BodyId) -> f32 { if w.slot(id) is .Some(i) { w.bodies[i].spin } else { 0.0 } }
+pub fn World.mass(w: World, id: BodyId) -> f32 { if w.slot(id) is .Some(i) { w.bodies[i].mass } else { 0.0 } }
+pub fn World.is_asleep(w: World, id: BodyId) -> bool { if w.slot(id) is .Some(i) { w.bodies[i].asleep } else { false } }
+
+pub fn World.set_velocity(mut w: World, id: BodyId, velocity: math.Vec2, spin: f32) {
+    let .Some(i) = w.slot(id) else { return }
+    if w.bodies[i].kind == BodyKind.Static { return }
+    w.rouse(i)
+    w.bodies[i].velocity = velocity
+    w.bodies[i].spin = spin
+}
+
+/// Puts a body somewhere else at once.
+pub fn World.set_transform(mut w: World, id: BodyId, position: math.Vec2, angle: f32) {
+    let .Some(i) = w.slot(id) else { return }
+    w.rouse(i)
+    w.bodies[i].angle = angle
+    w.bodies[i].turn = turn_of(angle)
+    w.bodies[i].at = position.add(rotate(w.bodies[i].turn, w.bodies[i].middle))
+}
+
+/// The bodies that touched in the last step.
+pub fn World.touching(w: World) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for c in w.contacts {
+        let near = false
+        for k in 0..c.count { if c.touches[k].gap <= SLOP { near = true } }
+        if near {
+            out.push(Pair {
+                a: BodyId { index: c.body_a, generation: w.bodies[c.body_a.to_u64()].generation },
+                b: BodyId { index: c.body_b, generation: w.bodies[c.body_b.to_u64()].generation },
+            })
+        }
+    }
+    out
+}
+
+/// The body whose shape covers a point, if any.
+pub fn World.body_at(w: World, point: math.Vec2) -> Option<BodyId> {
+    for c in w.colliders {
+        if !c.alive { continue }
+        let b = w.bodies.get_view(c.body.to_u64()) ?? continue
+        let p = unrotate(b.turn, point.sub(b.at)).add(b.middle)
+        let hit = true
+        if c.hull.count == 1 { hit = p.distance(c.hull.points[0]) <= c.hull.radius } else {
+            for s in 0..c.hull.count { if p.sub(c.hull.points[s]).dot(c.hull.normals[s]) > 0.0 { hit = false } }
+        }
+        if hit { return .Some(BodyId { index: c.body, generation: b.generation }) }
+    }
+    .None
+}

@@ -4,8 +4,15 @@ namespace three
 @derive(Copy, Eq, Show)
 pub enum Filter { Nearest, Linear }
 
+/// What shows beyond the edges: the edge itself, the picture again, or the picture flipped every
+/// other time.
 @derive(Copy, Eq, Show)
-pub enum Wrap { Clamp, Repeat }
+pub enum Wrap { Clamp, Repeat, Mirror }
+
+/// How smaller copies are used where a texture is far away: not at all, the nearest one, or a mix
+/// of two.
+@derive(Copy, Eq, Show)
+pub enum MipFilter { None, Nearest, Linear }
 
 @derive(Copy, Eq, Show)
 pub enum GradientDirection { Horizontal, Vertical, Radial }
@@ -17,6 +24,66 @@ pub struct Texture {
     pub texels: Vec<opentui.Rgba>
     pub filter: Filter = Filter.Nearest
     pub wrap: Wrap = Wrap.Clamp
+    /// Up and down, if different from `wrap` (three.js's `wrapT`).
+    pub wrap_t: Option<Wrap> = .None
+    /// `uv * repeat + offset`, turned by `rotation` radians about `center`.
+    pub repeat: math.Vec2 = math.Vec2.ONE
+    pub offset: math.Vec2 = math.Vec2.ZERO
+    pub rotation: f32 = 0.0
+    pub center: math.Vec2 = math.Vec2.ZERO
+    /// Works once `generate_mipmaps` has run.
+    pub mip_filter: MipFilter = MipFilter.None
+    /// Like `filter`, for where the texture is shrunk.
+    pub min_filter: Option<Filter> = .None
+    mips: Vec<Mip> = []
+}
+
+/// A smaller copy.
+struct Mip {
+    width: u32
+    height: u32
+    texels: Vec<opentui.Rgba>
+}
+
+fn halve(texels: [opentui.Rgba], width: u32, height: u32) -> Mip {
+    let w = std.num.max(width / 2, 1)
+    let h = std.num.max(height / 2, 1)
+    let out: Vec<opentui.Rgba> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let mixed = Sampler { width, height, filter: Filter.Linear, s: Wrap.Clamp, t: Wrap.Clamp }
+    for y in 0..h {
+        for x in 0..w {
+            out.push(from_unit(mixed.read(texels, (x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32())))
+        }
+    }
+    Mip { width: w, height: h, texels: move out }
+}
+
+/// Makes the smaller copies, each half the size of the last, and uses them from now on. Run it again
+/// after changing `texels`.
+pub fn Texture.generate_mipmaps(mut t: Texture, filter: MipFilter = MipFilter.Linear) {
+    t.mips.clear()
+    t.mip_filter = filter
+    if filter == MipFilter.None || t.width * t.height <= 1 { return }
+    t.mips.push(halve(t.texels, t.width, t.height))
+    while true {
+        let n = t.mips.len() - 1
+        if t.mips[n].width == 1 && t.mips[n].height == 1 { return }
+        let next = halve(t.mips[n].texels, t.mips[n].width, t.mips[n].height)
+        t.mips.push(move next)
+    }
+}
+
+/// Converts the colours from sRGB to the linear values that lighting works in: what
+/// `texture.colorSpace = SRGBColorSpace` does in three.js. OpenTUI's own loader leaves them as they are.
+pub fn Texture.to_linear(mut t: Texture) {
+    let table: Vec<u8> = []
+    for i in 0..256u32 { table.push(pack(to_linear(i.to_u8()))) }
+    for i in 0..t.texels.len() {
+        let c = t.texels[i]
+        t.texels[i] = opentui.rgba(table[c.r.to_u64()], table[c.g.to_u64()], table[c.b.to_u64()], c.a)
+    }
+    let filter = t.mip_filter
+    if t.mips.len() > 0 { t.generate_mipmaps(filter) }
 }
 
 /// A decoded image as a texture. An empty image becomes one transparent texel.
@@ -119,6 +186,10 @@ fn texel_index(at: i32, size: u32, wrap: Wrap) -> u64 {
     match wrap {
         .Clamp => if at < 0 { 0 } else { (n - 1).to_u64() },
         .Repeat => (((at % n) + n) % n).to_u64(),
+        .Mirror => {
+            let m = ((at % (2 * n)) + 2 * n) % (2 * n)
+            (if m < n { m } else { 2 * n - 1 - m }).to_u64()
+        },
     }
 }
 
@@ -128,25 +199,82 @@ fn unpack(c: opentui.Rgba) -> math.Vec4 {
     math.Vec4 { x: c.r.to_f32() * k, y: c.g.to_f32() * k, z: c.b.to_f32() * k, w: c.a.to_f32() * k }
 }
 
-/// The colour at `(u, v)`, each 0 to 1 across the texture.
-pub fn Texture.sample(t: Texture, u: f32, v: f32) -> math.Vec4 {
-    let w = t.width.to_u64()
-    let x = u * t.width.to_f32()
-    let y = v * t.height.to_f32()
-    if t.filter == Filter.Nearest {
-        let tx = texel_index(std.f32.floor(x).to_i32_sat(), t.width, t.wrap)
-        let ty = texel_index(std.f32.floor(y).to_i32_sat(), t.height, t.wrap)
-        return unpack(t.texels[ty * w + tx])
+/// How to read a grid of texels.
+@derive(Copy)
+struct Sampler {
+    width: u32
+    height: u32
+    filter: Filter
+    s: Wrap
+    t: Wrap
+}
+
+@inline
+fn Sampler.read(r: Sampler, texels: [opentui.Rgba], u: f32, v: f32) -> math.Vec4 {
+    let w = r.width.to_u64()
+    let x = u * r.width.to_f32()
+    let y = v * r.height.to_f32()
+    if r.filter == Filter.Nearest {
+        let tx = texel_index(std.f32.floor(x).to_i32_sat(), r.width, r.s)
+        let ty = texel_index(std.f32.floor(y).to_i32_sat(), r.height, r.t)
+        return unpack(texels[ty * w + tx])
     }
     let fx = std.f32.floor(x - 0.5)
     let fy = std.f32.floor(y - 0.5)
     let ix = std.num.clamp(fx.to_i32_sat(), -1_000_000_000, 1_000_000_000)
     let iy = std.num.clamp(fy.to_i32_sat(), -1_000_000_000, 1_000_000_000)
-    let x0 = texel_index(ix, t.width, t.wrap)
-    let x1 = texel_index(ix + 1, t.width, t.wrap)
-    let y0 = texel_index(iy, t.height, t.wrap) * w
-    let y1 = texel_index(iy + 1, t.height, t.wrap) * w
-    let low = unpack(t.texels[y0 + x0]).lerp(unpack(t.texels[y0 + x1]), x - 0.5 - fx)
-    let high = unpack(t.texels[y1 + x0]).lerp(unpack(t.texels[y1 + x1]), x - 0.5 - fx)
+    let x0 = texel_index(ix, r.width, r.s)
+    let x1 = texel_index(ix + 1, r.width, r.s)
+    let y0 = texel_index(iy, r.height, r.t) * w
+    let y1 = texel_index(iy + 1, r.height, r.t) * w
+    let low = unpack(texels[y0 + x0]).lerp(unpack(texels[y0 + x1]), x - 0.5 - fx)
+    let high = unpack(texels[y1 + x0]).lerp(unpack(texels[y1 + x1]), x - 0.5 - fx)
     low.lerp(high, y - 0.5 - fy)
+}
+
+/// The colour at `(u, v)`, each 0 to 1 across the texture. `repeat`, `offset` and `rotation` are not
+/// applied; see `place`.
+pub fn Texture.sample(t: Texture, u: f32, v: f32) -> math.Vec4 {
+    Sampler { width: t.width, height: t.height, filter: t.filter, s: t.wrap, t: t.wrap_t ?? t.wrap }.read(t.texels, u, v)
+}
+
+/// Where `uv` falls after the texture's own `repeat`, `offset` and `rotation`.
+pub fn Texture.place(t: Texture, uv: math.Vec2) -> math.Vec2 {
+    t.turn(uv.sub(t.center)).add(t.center).add(t.offset)
+}
+
+/// A step in `uv` after `repeat` and `rotation`.
+fn Texture.turn(t: Texture, d: math.Vec2) -> math.Vec2 {
+    if t.rotation == 0.0 { return d.mul(t.repeat) }
+    let (s, c) = std.f32.sin_cos(t.rotation)
+    math.Vec2.new(t.repeat.x * (c * d.x + s * d.y), t.repeat.y * (c * d.y - s * d.x))
+}
+
+/// Whether reading it needs to know how much it is shrunk.
+@inline
+fn Texture.shrinks(t: Texture) -> bool { t.mips.len() > 0 || t.min_filter.is_some() }
+
+/// The colour at `uv`, which moves by `dx` and `dy` from one pixel to the next. All three are as
+/// `place` and `turn` give them.
+fn Texture.sample_wide(t: Texture, uv: math.Vec2, dx: math.Vec2, dy: math.Vec2) -> math.Vec4 {
+    if !t.shrinks() { return t.sample(uv.x, uv.y) }
+    let size = math.Vec2.new(t.width.to_f32(), t.height.to_f32())
+    let reach = std.f32.max(dx.mul(size).length_sq(), dy.mul(size).length_sq())
+    if !(reach > 1.0) { return t.sample(uv.x, uv.y) }
+    let r = Sampler { width: t.width, height: t.height, filter: t.min_filter ?? t.filter, s: t.wrap, t: t.wrap_t ?? t.wrap }
+    if t.mips.len() == 0 || t.mip_filter == MipFilter.None { return r.read(t.texels, uv.x, uv.y) }
+    let level = std.f32.min(0.5 * std.f32.log2(reach), t.mips.len().to_f32())
+    if t.mip_filter == MipFilter.Nearest { return t.sample_level(r, std.f32.floor(level + 0.5).to_u64(), uv) }
+    let low = std.f32.floor(level)
+    let near = t.sample_level(r, low.to_u64(), uv)
+    if level == low { near } else { near.lerp(t.sample_level(r, low.to_u64() + 1, uv), level - low) }
+}
+
+fn Texture.sample_level(t: Texture, r: Sampler, level: u64, uv: math.Vec2) -> math.Vec4 {
+    if level == 0 { return r.read(t.texels, uv.x, uv.y) }
+    let m = t.mips.get_view(level - 1) ?? return math.Vec4.ZERO
+    let own = r
+    own.width = m.width
+    own.height = m.height
+    own.read(m.texels, uv.x, uv.y)
 }

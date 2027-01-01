@@ -8,6 +8,7 @@ Package {
         Dep { name: "three", caps: [.Env], allow_ffi: true },
         Dep { name: "post", caps: [.Env], allow_ffi: true },
         Dep { name: "math", source: .Blood },
+        Dep { name: "physics2d" },
     ]
     ffi: Ffi {}
 }

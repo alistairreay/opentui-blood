@@ -1,0 +1,774 @@
+/// glTF 2.0 files, `.gltf` and `.glb`: what three.js's `GLTFLoader` reads, except morph targets and compressed
+/// meshes and textures.
+namespace three
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocBuffer { uri: str = "", byte_length: u64 = 0 }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocView { buffer: u64 = 0, byte_offset: u64 = 0, byte_length: u64 = 0, byte_stride: u64 = 0 }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocSparsePart { buffer_view: u64 = 0, byte_offset: u64 = 0, component_type: u32 = 5126 }
+
+@derive(std.Json)
+struct DocSparse { count: u64 = 0, indices: DocSparsePart, values: DocSparsePart }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocAccessor {
+    buffer_view: Option<u64> = .None
+    byte_offset: u64 = 0
+    component_type: u32 = 5126
+    normalized: bool = false
+    count: u64 = 0
+    r#type: str = "SCALAR"
+    sparse: Option<DocSparse> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocImage { uri: str = "", buffer_view: Option<u64> = .None }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocSampler { mag_filter: u32 = 9729, min_filter: u32 = 9987, wrap_s: u32 = 10497, wrap_t: u32 = 10497 }
+
+@derive(std.Json)
+struct DocTexture { sampler: Option<u64> = .None, source: Option<u64> = .None }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocTransform { offset: Vec<f32> = [], rotation: f32 = 0.0, scale: Vec<f32> = [] }
+
+@derive(std.Json)
+struct DocMapMore { @std.Json(rename: "KHR_texture_transform") transform: Option<DocTransform> = .None }
+
+/// A material's use of a texture. `scale` is a normal map's and `strength` an occlusion map's.
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocMap { index: u64 = 0, tex_coord: u32 = 0, scale: f32 = 1.0, strength: f32 = 1.0, extensions: Option<DocMapMore> = .None }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocSurface {
+    base_color_factor: Vec<f32> = []
+    base_color_texture: Option<DocMap> = .None
+    metallic_factor: f32 = 1.0
+    roughness_factor: f32 = 1.0
+    metallic_roughness_texture: Option<DocMap> = .None
+}
+
+@derive(std.Json)
+struct DocUnlit {}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocStrength { emissive_strength: f32 = 1.0 }
+
+@derive(std.Json)
+struct DocMaterialMore {
+    @std.Json(rename: "KHR_materials_unlit") unlit: Option<DocUnlit> = .None
+    @std.Json(rename: "KHR_materials_emissive_strength") strength: Option<DocStrength> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocMaterial {
+    pbr_metallic_roughness: Option<DocSurface> = .None
+    normal_texture: Option<DocMap> = .None
+    occlusion_texture: Option<DocMap> = .None
+    emissive_texture: Option<DocMap> = .None
+    emissive_factor: Vec<f32> = []
+    alpha_mode: str = "OPAQUE"
+    alpha_cutoff: f32 = 0.5
+    double_sided: bool = false
+    extensions: Option<DocMaterialMore> = .None
+}
+
+@derive(std.Json)
+struct DocPrimitive { attributes: Map<str, u64>, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u32 = 4 }
+
+@derive(std.Json)
+struct DocMesh { primitives: Vec<DocPrimitive> = [] }
+
+@derive(std.Json)
+struct DocLens { yfov: f32 = 0.8, znear: f32 = 0.1, zfar: f32 = 2000.0, xmag: f32 = 1.0, ymag: f32 = 1.0, @std.Json(rename: "aspectRatio") aspect: f32 = 1.0 }
+
+@derive(std.Json)
+struct DocCamera { r#type: str = "perspective", perspective: Option<DocLens> = .None, orthographic: Option<DocLens> = .None }
+
+@derive(std.Json)
+struct DocLightRef { light: u64 = 0 }
+
+@derive(std.Json)
+struct DocNodeMore { @std.Json(rename: "KHR_lights_punctual") light: Option<DocLightRef> = .None }
+
+@derive(std.Json)
+struct DocNode {
+    name: str = ""
+    children: Vec<u64> = []
+    mesh: Option<u64> = .None
+    skin: Option<u64> = .None
+    camera: Option<u64> = .None
+    matrix: Vec<f32> = []
+    translation: Vec<f32> = []
+    rotation: Vec<f32> = []
+    scale: Vec<f32> = []
+    extensions: Option<DocNodeMore> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocSkin { inverse_bind_matrices: Option<u64> = .None, joints: Vec<u64> = [] }
+
+@derive(std.Json)
+struct DocScene { nodes: Vec<u64> = [] }
+
+@derive(std.Json)
+struct DocTarget { node: Option<u64> = .None, path: str = "" }
+
+@derive(std.Json)
+struct DocChannel { sampler: u64 = 0, target: DocTarget }
+
+@derive(std.Json)
+struct DocTrack { input: u64 = 0, output: u64 = 0, interpolation: str = "LINEAR" }
+
+@derive(std.Json)
+struct DocAnimation { name: str = "", channels: Vec<DocChannel> = [], samplers: Vec<DocTrack> = [] }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct DocCone { inner_cone_angle: f32 = 0.0, outer_cone_angle: f32 = 0.7853982 }
+
+@derive(std.Json)
+struct DocLight { r#type: str = "point", color: Vec<f32> = [], intensity: f32 = 1.0, range: f32 = 0.0, spot: Option<DocCone> = .None }
+
+@derive(std.Json)
+struct DocLights { lights: Vec<DocLight> = [] }
+
+@derive(std.Json)
+struct DocMore { @std.Json(rename: "KHR_lights_punctual") lights: Option<DocLights> = .None }
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct Doc {
+    scene: u64 = 0
+    scenes: Vec<DocScene> = []
+    nodes: Vec<DocNode> = []
+    meshes: Vec<DocMesh> = []
+    materials: Vec<DocMaterial> = []
+    textures: Vec<DocTexture> = []
+    images: Vec<DocImage> = []
+    samplers: Vec<DocSampler> = []
+    accessors: Vec<DocAccessor> = []
+    buffer_views: Vec<DocView> = []
+    buffers: Vec<DocBuffer> = []
+    cameras: Vec<DocCamera> = []
+    skins: Vec<DocSkin> = []
+    animations: Vec<DocAnimation> = []
+    extensions: Option<DocMore> = .None
+    extensions_required: Vec<str> = []
+}
+
+/// Why a glTF file was refused.
+pub struct GltfError { pub message: str }
+
+fn bad(message: str) -> GltfError { GltfError { message: message.clone() } }
+
+/// How one property of one node changes over time.
+struct Track {
+    node: u64
+    path: str
+    /// 0 holds each value, 1 blends, 2 follows curves.
+    kind: u32
+    times: Vec<f32>
+    values: Vec<math.Vec4>
+}
+
+pub struct GltfAnimation {
+    pub name: str
+    /// Seconds.
+    pub duration: f32
+    tracks: Vec<Track>
+}
+
+/// A mesh that bones move: its points at rest and which bones pull each.
+struct Skinned {
+    object: ObjectId
+    geometry: GeometryId
+    joints: Vec<ObjectId>
+    bind: Vec<math.Mat4>
+    rest: Vec<Vertex>
+    bones: Vec<[u32; 4]>
+    weights: Vec<math.Vec4>
+}
+
+/// What a file added to a scene.
+pub struct GltfModel {
+    /// A group that holds everything; move, turn and scale this one.
+    pub root: ObjectId
+    /// The objects for the file's nodes, in its order; `None` for those outside its main scene. A node's name is its
+    /// `Object.name`.
+    pub nodes: Vec<Option<ObjectId>>
+    pub animations: Vec<GltfAnimation>
+    /// The file's cameras, where they were when it was loaded.
+    pub cameras: Vec<Camera>
+    skins: Vec<Skinned>
+}
+
+/// The JSON of a `.glb` or `.gltf` file, and the data that came with it.
+fn gltf_parts(bytes: [u8]) -> (Doc, Vec<u8>) fails { GltfError } {
+    let text = bytes
+    let data: Vec<u8> = []
+    if bytes.len() >= 20 && std.bytes.load_u32_le(bytes, 0) == 0x46546C67 {
+        if std.bytes.load_u32_le(bytes, 4) != 2 { fail bad("only version 2 files can be read") }
+        let at: u64 = 12
+        let found = false
+        while at + 8 <= bytes.len() {
+            let size = std.bytes.load_u32_le(bytes, at).to_u64()
+            let kind = std.bytes.load_u32_le(bytes, at + 4)
+            at += 8
+            if size > bytes.len() - at { fail bad("the file is cut short") }
+            if kind == 0x4E4F534A && !found {
+                text = bytes[at..at + size]
+                found = true
+            } else if kind == 0x004E4942 && data.len() == 0 { data.push_bytes(bytes[at..at + size]) }
+            at += size
+        }
+        if !found { fail bad("there is no JSON in the file") }
+    }
+    let doc = std.json.decode_bytes<Doc>(text) catch { e => fail GltfError { message: "the JSON is wrong: ${e}" } }
+    (move doc, move data)
+}
+
+fn is_data(uri: str) -> bool { uri.starts_with("data:") }
+
+/// The other files that a glTF file needs, as it names them: see `add_gltf`.
+pub fn gltf_files(bytes: [u8]) -> Vec<str> fails { GltfError } {
+    let (doc, _) = gltf_parts(bytes)?
+    let out: Vec<str> = []
+    for b in doc.buffers { if b.uri.len() > 0 && !is_data(b.uri) { out.push(b.uri.clone()) } }
+    for i in doc.images { if i.uri.len() > 0 && !is_data(i.uri) { out.push(i.uri.clone()) } }
+    out
+}
+
+fn resolve(uri: str, files: Map<str, Vec<u8>>) -> Vec<u8> fails { GltfError } {
+    if is_data(uri) {
+        let comma = uri.find(",") catch { _ => fail bad("a data address has no data") }
+        if !uri[0..comma].ends_with(";base64") { fail bad("a data address is not base64") }
+        let body: [u8] = uri[comma + 1..uri.len()]
+        return std.enc.base64_decode_vec(body, .Standard) catch { _ => fail bad("a data address is not base64") }
+    }
+    files.lookup_str(uri) ?? fail GltfError { message: "the file `$uri` is missing" }
+}
+
+/// The open file while it is read.
+struct Loader {
+    doc: Doc
+    buffers: Vec<Vec<u8>>
+    files: Map<str, Vec<u8>>
+    /// Textures made so far, by how they are used.
+    made: Map<str, TextureId>
+}
+
+fn part_size(kind: u32) -> u64 fails { GltfError } {
+    match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => fail bad("a number type is unknown") }
+}
+
+/// A whole number whose upper half stands for negatives.
+fn signed(v: u32, all: i32) -> f32 { (if v.to_i32() >= all / 2 { v.to_i32() - all } else { v.to_i32() }).to_f32() }
+
+fn part_at(b: [u8], at: u64, kind: u32, normalized: bool) -> f32 {
+    let raw = match kind {
+        5120 => signed(b[at].to_u32(), 256),
+        5121 => b[at].to_f32(),
+        5122 => signed(std.bytes.load_u16_le(b, at).to_u32(), 65536),
+        5123 => std.bytes.load_u16_le(b, at).to_f32(),
+        5125 => std.bytes.load_u32_le(b, at).to_f32(),
+        _ => std.f32.from_bits(std.bytes.load_u32_le(b, at)),
+    }
+    if !normalized { return raw }
+    match kind {
+        5120 => std.f32.max(raw / 127.0, -1.0), 5121 => raw / 255.0, 5122 => std.f32.max(raw / 32767.0, -1.0), 5123 => raw / 65535.0, _ => raw,
+    }
+}
+
+/// A view's bytes from `offset` on, checked to hold `need` more.
+fn Loader.span(l: Loader, view: u64, offset: u64, need: u64) -> (u64, u64) fails { GltfError } {
+    let v = l.doc.buffer_views.get_view(view) ?? fail bad("a buffer view is missing")
+    let b = l.buffers.get_view(v.buffer) ?? fail bad("a buffer is missing")
+    let end = v.byte_offset.saturating_add(v.byte_length)
+    let at = v.byte_offset.saturating_add(offset)
+    if end > b.len() || at.saturating_add(need) > end { fail bad("the data is cut short") }
+    (v.buffer, at)
+}
+
+/// How many numbers each element of an accessor has.
+fn lanes_of(kind: str) -> u64 {
+    match kind { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" | "MAT2" => 4, "MAT3" => 9, _ => 16 }
+}
+
+/// All of an accessor's numbers, one element after the other.
+fn Loader.numbers(l: Loader, index: u64) -> (Vec<f32>, u64) fails { GltfError } {
+    let a = l.doc.accessors.get_view(index) ?? fail bad("an accessor is missing")
+    let lanes = lanes_of(a.r#type)
+    let size = part_size(a.component_type)?
+    if a.count > 100_000_000 { fail bad("an accessor is too long") }
+    let out: Vec<f32> = []
+    if a.buffer_view is .Some(view) {
+        let own = l.doc.buffer_views.get_view(view) ?? fail bad("a buffer view is missing")
+        let step = if own.byte_stride == 0 { lanes * size } else { own.byte_stride }
+        if a.count > 0 {
+            if step > 100_000 { fail bad("the data is cut short") }
+            let (buffer, at) = l.span(view, a.byte_offset, step * (a.count - 1) + lanes * size)?
+            out.reserve(a.count * lanes)
+            let b: [u8] = l.buffers[buffer]
+            for i in 0..a.count { for k in 0..lanes { out.push(part_at(b, at + i * step + k * size, a.component_type, a.normalized)) } }
+        }
+    } else {
+        out = Vec.filled(a.count * lanes, 0.0f32)
+    }
+    if a.sparse is .Some(s) {
+        let wide = part_size(s.indices.component_type)?
+        if s.count > a.count { fail bad("the data is cut short") }
+        let (places, from) = l.span(s.indices.buffer_view, s.indices.byte_offset, s.count * wide)?
+        let (values, start) = l.span(s.values.buffer_view, s.values.byte_offset, s.count * lanes * size)?
+        for i in 0..s.count {
+            let at = whole_at(l.buffers[places], from + i * wide, s.indices.component_type).to_u64()
+            if at >= a.count { fail bad("the data is cut short") }
+            for k in 0..lanes { out[at * lanes + k] = part_at(l.buffers[values], start + (i * lanes + k) * size, a.component_type, a.normalized) }
+        }
+    }
+    (move out, lanes)
+}
+
+fn whole_at(b: [u8], at: u64, kind: u32) -> u32 {
+    match kind { 5121 => b[at].to_u32(), 5123 => std.bytes.load_u16_le(b, at).to_u32(), _ => std.bytes.load_u32_le(b, at) }
+}
+
+/// An accessor of whole numbers, exactly.
+fn Loader.whole(l: Loader, index: u64) -> Vec<u32> fails { GltfError } {
+    let a = l.doc.accessors.get_view(index) ?? fail bad("an accessor is missing")
+    if a.sparse.is_some() || a.buffer_view is .None || !(a.component_type is 5121 | 5123 | 5125) {
+        let (loose, _) = l.numbers(index)?
+        return [v.to_u32() for v in loose]
+    }
+    let size = part_size(a.component_type)?
+    let view = a.buffer_view ?? 0
+    let own = l.doc.buffer_views.get_view(view) ?? fail bad("a buffer view is missing")
+    let lanes = lanes_of(a.r#type)
+    let step = if own.byte_stride == 0 { lanes * size } else { own.byte_stride }
+    let out: Vec<u32> = []
+    if a.count == 0 { return out }
+    if a.count > 100_000_000 || step > 100_000 { fail bad("the data is cut short") }
+    let (buffer, at) = l.span(view, a.byte_offset, step * (a.count - 1) + lanes * size)?
+    for i in 0..a.count { for k in 0..lanes { out.push(whole_at(l.buffers[buffer], at + i * step + k * size, a.component_type)) } }
+    out
+}
+
+fn wrap_of(code: u32) -> Wrap { match code { 33071 => Wrap.Clamp, 33648 => Wrap.Mirror, _ => Wrap.Repeat } }
+
+/// The texture for one use of a picture. Colours are converted from sRGB.
+fn Loader.texture(mut l: Loader, mut scene: Scene, map: Option<DocMap>, colors: bool) -> Option<TextureId> fails { GltfError } {
+    let .Some(use) = map else { return .None }
+    let key = "${use.index} $colors"
+    let offset = math.Vec2.ZERO
+    let scale = math.Vec2.ONE
+    let turn: f32 = 0.0
+    if use.extensions is .Some(more) && more.transform is .Some(t) {
+        offset = vec2_of(t.offset, 0.0)
+        scale = vec2_of(t.scale, 1.0)
+        turn = t.rotation
+        key.push(" ${offset.x} ${offset.y} ${scale.x} ${scale.y} $turn")
+    }
+    if l.made.lookup_str(key) is .Some(id) { return .Some(id) }
+    let entry = l.doc.textures.get_view(use.index) ?? fail bad("a texture is missing")
+    let source = entry.source ?? fail bad("a texture has no picture that can be read")
+    let sampler = l.doc.samplers.get(entry.sampler ?? 0xffffffff) ?? DocSampler {}
+    let picture = l.doc.images.get_view(source) ?? fail bad("a picture is missing")
+    let bytes: Vec<u8> = []
+    if picture.buffer_view is .Some(view) {
+        let size = (l.doc.buffer_views.get_view(view) ?? fail bad("a buffer view is missing")).byte_length
+        let (buffer, at) = l.span(view, 0, size)?
+        bytes.push_bytes(l.buffers[buffer][at..at + size])
+    } else {
+        bytes = resolve(picture.uri, l.files)?
+    }
+    let t = Texture.decode(bytes) catch { e => fail GltfError { message: "a picture cannot be read: $e" } }
+    if colors { t.to_linear() }
+    t.filter = if sampler.mag_filter == 9728 { Filter.Nearest } else { Filter.Linear }
+    t.min_filter = .Some(if sampler.min_filter is 9728 | 9984 | 9986 { Filter.Nearest } else { Filter.Linear })
+    t.wrap = wrap_of(sampler.wrap_s)
+    t.wrap_t = .Some(wrap_of(sampler.wrap_t))
+    if sampler.min_filter >= 9984 { t.generate_mipmaps(if sampler.min_filter is 9984 | 9985 { MipFilter.Nearest } else { MipFilter.Linear }) }
+    // glTF counts V from the top, and textures here from the bottom, which turns the other way round.
+    let (s, c) = std.f32.sin_cos(turn)
+    t.repeat = scale
+    t.rotation = -turn
+    t.offset = math.Vec2.new(offset.x + scale.x * s, 1.0 - scale.y * c - offset.y)
+    let id = scene.add_texture(move t)
+    l.made.insert(move key, id)
+    .Some(id)
+}
+
+fn vec2_of(v: Vec<f32>, other: f32) -> math.Vec2 { math.Vec2.new(v.get(0) ?? other, v.get(1) ?? other) }
+fn vec3_of(v: Vec<f32>, other: f32) -> math.Vec3 { math.Vec3.new(v.get(0) ?? other, v.get(1) ?? other, v.get(2) ?? other) }
+
+fn Loader.material(mut l: Loader, mut scene: Scene, index: Option<u64>) -> Material fails { GltfError } {
+    let .Some(i) = index else { return Material { shading: Shading.Standard } }
+    let d = (l.doc.materials.get_view(i) ?? fail bad("a material is missing")).clone()
+    let m = Material { shading: Shading.Standard, metalness: 1.0 }
+    if d.pbr_metallic_roughness is .Some(s) {
+        m.color = vec3_of(s.base_color_factor, 1.0)
+        m.opacity = s.base_color_factor.get(3) ?? 1.0
+        m.map = l.texture(mut scene, s.base_color_texture, true)?
+        m.metalness = s.metallic_factor
+        m.roughness = s.roughness_factor
+        m.metalness_map = l.texture(mut scene, s.metallic_roughness_texture, false)?
+        m.roughness_map = m.metalness_map
+    }
+    if d.normal_texture is .Some(n) { m.normal_scale = math.Vec2.splat(n.scale) }
+    if d.occlusion_texture is .Some(o) { m.ao_intensity = o.strength }
+    m.normal_map = l.texture(mut scene, d.normal_texture, false)?
+    m.ao_map = l.texture(mut scene, d.occlusion_texture, false)?
+    m.emissive = vec3_of(d.emissive_factor, 0.0)
+    m.emissive_map = l.texture(mut scene, d.emissive_texture, true)?
+    m.side = if d.double_sided { Side.Double } else { Side.Front }
+    if d.alpha_mode == "BLEND" {
+        m.transparent = true
+        m.depth_write = false
+    } else if d.alpha_mode == "MASK" { m.alpha_test = d.alpha_cutoff }
+    if d.extensions is .Some(more) {
+        if more.unlit.is_some() {
+            m.shading = Shading.Basic
+            m.normal_map = .None
+            m.ao_map = .None
+        }
+        if more.strength is .Some(s) { m.emissive_intensity = s.emissive_strength }
+    }
+    m
+}
+
+/// Which set of texture coordinates a material uses; only one can be kept.
+fn Loader.uv_name(l: Loader, index: Option<u64>) -> str {
+    let d = l.doc.materials.get_view(index ?? 0xffffffff) ?? return "TEXCOORD_0"
+    if d.pbr_metallic_roughness is .Some(s) && s.base_color_texture is .Some(t) { return "TEXCOORD_${t.tex_coord}" }
+    "TEXCOORD_0"
+}
+
+/// Adds one primitive under a node's object.
+fn Loader.primitive(mut l: Loader, mut scene: Scene, mut skins: Vec<Skinned>, p: DocPrimitive, parent: ObjectId, skin: Option<u64>) fails { GltfError } {
+    let .Some(place) = p.attributes.lookup("POSITION") else { return }
+    let (positions, wide) = l.numbers(place)?
+    if wide != 3 { fail bad("positions need three numbers") }
+    let count = positions.len() / 3
+    let g = Geometry { vertices: Vec.with_capacity(count), indices: [] }
+    for i in 0..count { g.vertices.push(Vertex { position: math.Vec3.new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]) }) }
+    let m = l.material(mut scene, p.material)?
+    if p.attributes.lookup("NORMAL") is .Some(at) {
+        let (v, lanes) = l.numbers(at)?
+        if lanes == 3 { for i in 0..std.num.min(count, v.len() / 3) { g.vertices[i].normal = math.Vec3.new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]) } }
+    } else {
+        m.flat_shading = true
+    }
+    if p.attributes.lookup(l.uv_name(p.material)) is .Some(at) {
+        let (v, lanes) = l.numbers(at)?
+        if lanes == 2 { for i in 0..std.num.min(count, v.len() / 2) { g.vertices[i].uv = math.Vec2.new(v[i * 2], 1.0 - v[i * 2 + 1]) } }
+    }
+    if p.attributes.lookup("COLOR_0") is .Some(at) {
+        let (v, lanes) = l.numbers(at)?
+        if lanes >= 3 && v.len() / lanes == count {
+            for i in 0..count { g.colors.push(math.Vec3.new(v[i * lanes], v[i * lanes + 1], v[i * lanes + 2])) }
+            m.vertex_colors = true
+        }
+    }
+    let order: Vec<u32> = match p.indices { .Some(at) => l.whole(at)?, .None => [i.to_u32() for i in 0..count] }
+    for i in order { if i.to_u64() >= count { fail bad("a triangle names a missing point") } }
+    let object = match p.mode {
+        0 => {
+            m.shading = Shading.Basic
+            m.size_attenuation = false
+            g.vertices = [g.vertices[i.to_u64()] for i in order]
+            if g.colors.len() > 0 { g.colors = [g.colors[i.to_u64()] for i in order] }
+            let shape = scene.add_geometry(move g)
+            scene.add_points(shape, m, .Some(parent))
+        },
+        1 | 2 | 3 => {
+            g.indices = move order
+            let shape = scene.add_geometry(move g)
+            scene.add_lines(shape, m, if p.mode == 1 { LineMode.Segments } else if p.mode == 2 { LineMode.Loop } else { LineMode.Strip }, .Some(parent))
+        },
+        _ => {
+            g.indices = if p.mode == 4 { order.truncate(order.len() / 3 * 3); move order } else { unroll(order, p.mode == 6) }
+            let shape = scene.add_geometry(move g)
+            let id = scene.add_mesh(shape, m, .Some(parent))
+            if skin is .Some(at) { l.bind(scene, mut skins, p, id, shape, at)? }
+            id
+        },
+    }
+    let _ = object
+}
+
+/// A strip or a fan as separate triangles.
+fn unroll(order: Vec<u32>, fan: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 2..order.len() {
+        let three = if fan { [order[0], order[i - 1], order[i]] } else if i % 2 == 0 { [order[i - 2], order[i - 1], order[i]] } else { [order[i - 1], order[i - 2], order[i]] }
+        for k in three { out.push(k) }
+    }
+    out
+}
+
+/// Notes which bones move a mesh's points. The bones themselves are filled in once all nodes exist.
+fn Loader.bind(l: Loader, scene: Scene, mut skins: Vec<Skinned>, p: DocPrimitive, object: ObjectId, geometry: GeometryId, skin: u64) fails { GltfError } {
+    let s = l.doc.skins.get_view(skin) ?? fail bad("a skin is missing")
+    let (.Some(at), .Some(how)) = (p.attributes.lookup("JOINTS_0"), p.attributes.lookup("WEIGHTS_0")) else { return }
+    let bones = l.whole(at)?
+    let (weights, _) = l.numbers(how)?
+    let rest = scene.geometries[geometry.index.to_u64()].vertices.clone()
+    if bones.len() != rest.len() * 4 || weights.len() != rest.len() * 4 { fail bad("a skin does not fit its mesh") }
+    for b in bones { if b.to_u64() >= s.joints.len() { fail bad("a skin names a missing bone") } }
+    let bind: Vec<math.Mat4> = []
+    if s.inverse_bind_matrices is .Some(m) {
+        let (v, _) = l.numbers(m)?
+        for i in 0..v.len() / 16 { bind.push(mat4_of(v, i * 16)) }
+    }
+    while bind.len() < s.joints.len() { bind.push(math.Mat4.IDENTITY) }
+    skins.push(Skinned {
+        object, geometry, joints: [], bind: move bind, bones: [[bones[i * 4], bones[i * 4 + 1], bones[i * 4 + 2], bones[i * 4 + 3]] for i in 0..rest.len()],
+        weights: [math.Vec4.new(weights[i * 4], weights[i * 4 + 1], weights[i * 4 + 2], weights[i * 4 + 3]) for i in 0..rest.len()], rest: move rest,
+    })
+}
+
+fn mat4_of(v: Vec<f32>, at: u64) -> math.Mat4 {
+    let c = [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+    for i in 0..4u64 { c[i] = math.Vec4.new(v[at + i * 4], v[at + i * 4 + 1], v[at + i * 4 + 2], v[at + i * 4 + 3]) }
+    math.Mat4.from_cols(c[0], c[1], c[2], c[3])
+}
+
+/// A node's own place. A matrix is taken apart into a move, a turn and a scale, which loses any slant.
+fn DocNode.place(n: DocNode) -> (math.Vec3, math.Quat, math.Vec3) {
+    if n.matrix.len() == 16 {
+        let m = mat4_of(n.matrix, 0)
+        let x = m.x_axis.truncate()
+        let y = m.y_axis.truncate()
+        let z = m.z_axis.truncate()
+        let scale = math.Vec3.new(x.length() * (if x.cross(y).dot(z) < 0.0 { -1.0 } else { 1.0 }), y.length(), z.length())
+        let q = if scale.x == 0.0 || scale.y == 0.0 || scale.z == 0.0 { math.Quat.IDENTITY } else { quat_from_axes(x.scale(1.0 / scale.x), y.scale(1.0 / scale.y), z.scale(1.0 / scale.z)) }
+        return (m.w_axis.truncate(), q, scale)
+    }
+    let r = n.rotation
+    let q = if r.len() == 4 { math.Quat.from_xyzw(r[0], r[1], r[2], r[3]).normalize_or_identity() } else { math.Quat.IDENTITY }
+    (vec3_of(n.translation, 0.0), q, vec3_of(n.scale, 1.0))
+}
+
+fn Loader.node(mut l: Loader, mut scene: Scene, mut model: GltfModel, index: u64, parent: ObjectId, depth: u32) fails { GltfError } {
+    let n = (l.doc.nodes.get_view(index) ?? fail bad("a node is missing")).clone()
+    if depth > 256 || model.nodes[index].is_some() { fail bad("the nodes do not form a tree") }
+    let (position, rotation, scale) = n.place()
+    let id = scene.add(Object { kind: Kind.Group, position, rotation, scale, name: n.name.clone() }, .Some(parent))
+    model.nodes[index] = .Some(id)
+    if n.mesh is .Some(at) {
+        let mesh = (l.doc.meshes.get_view(at) ?? fail bad("a mesh is missing")).clone()
+        for p in mesh.primitives { l.primitive(mut scene, mut model.skins, p, id, n.skin)? }
+    }
+    if n.extensions is .Some(more) && more.light is .Some(which) { l.light(mut scene, which.light, id) }
+    for c in n.children { l.node(mut scene, mut model, c, id, depth + 1)? }
+}
+
+fn Loader.light(l: Loader, mut scene: Scene, index: u64, node: ObjectId) {
+    let .Some(more) = l.doc.extensions else { return }
+    let .Some(all) = more.lights else { return }
+    let d = all.lights.get_view(index) ?? return
+    let color = vec3_of(d.color, 1.0)
+    let world = scene.world_transform(node) ?? math.Transform.IDENTITY
+    // Lights here aim at a place in the world: the one in front of the node as it stands now.
+    let target = world.transform_point3(math.Vec3.NEG_Z)
+    let kind = match d.r#type {
+        "directional" => Kind.DirectionalLight { color, intensity: d.intensity, target },
+        "spot" => {
+            let cone = d.spot ?? DocCone {}
+            let angle = std.f32.max(cone.outer_cone_angle, 0.0001)
+            Kind.SpotLight { color, intensity: d.intensity, distance: d.range, decay: 2.0, angle, penumbra: 1.0 - cone.inner_cone_angle / angle, target }
+        },
+        _ => Kind.PointLight { color, intensity: d.intensity, distance: d.range, decay: 2.0 },
+    }
+    let _ = scene.add(Object { kind }, .Some(node))
+}
+
+fn Loader.cameras(l: Loader, scene: Scene, model: GltfModel) -> Vec<Camera> {
+    let out: Vec<Camera> = []
+    for i in 0..l.doc.nodes.len() {
+        let .Some(at) = l.doc.nodes[i].camera else { continue }
+        let .Some(id) = model.nodes[i] else { continue }
+        let d = l.doc.cameras.get_view(at) ?? continue
+        let world = scene.world_transform(id) ?? continue
+        let c = if d.perspective is .Some(p) { Camera.perspective(p.yfov * 180.0 / std.f32.PI, p.aspect, p.znear, p.zfar) }
+            else if d.orthographic is .Some(o) { Camera.orthographic(-o.xmag, o.xmag, o.ymag, -o.ymag, o.znear, o.zfar) } else { continue }
+        c.position = world.translation
+        c.rotation = quat_from_axes(world.x_axis.normalize_or_zero(), world.y_axis.normalize_or_zero(), world.z_axis.normalize_or_zero())
+        out.push(c)
+    }
+    out
+}
+
+fn Loader.animation(l: Loader, d: DocAnimation) -> GltfAnimation fails { GltfError } {
+    let out = GltfAnimation { name: d.name.clone(), duration: 0.0, tracks: [] }
+    for c in d.channels {
+        let .Some(node) = c.target.node else { continue }
+        if c.target.path == "weights" { continue }
+        let s = d.samplers.get_view(c.sampler) ?? fail bad("an animation is missing its numbers")
+        let (times, _) = l.numbers(s.input)?
+        let (v, lanes) = l.numbers(s.output)?
+        let kind: u32 = match s.interpolation { "STEP" => 0, "CUBICSPLINE" => 2, _ => 1 }
+        if v.len() != times.len() * lanes * (if kind == 2 { 3 } else { 1 }) || lanes < 3 || lanes > 4 || node >= l.doc.nodes.len() { fail bad("an animation's numbers do not fit") }
+        if times.len() == 0 { continue }
+        out.duration = std.f32.max(out.duration, times[times.len() - 1])
+        let values: Vec<math.Vec4> = [math.Vec4.new(v[i * lanes], v[i * lanes + 1], v[i * lanes + 2], if lanes == 4 { v[i * lanes + 3] } else { 0.0 }) for i in 0..v.len() / lanes]
+        out.tracks.push(Track { node, path: c.target.path.clone(), kind, times: move times, values: move values })
+    }
+    out
+}
+
+/// Adds a glTF or GLB file to the scene. `files` holds the other files it needs, by the names `gltf_files` gives;
+/// most `.glb` files need none. Materials become `Standard` ones, which need light to be seen.
+pub fn add_gltf(mut scene: Scene, bytes: [u8], files: Map<str, Vec<u8>> = Map.new(), parent: Option<ObjectId> = .None) -> GltfModel fails { GltfError } {
+    let (doc, data) = gltf_parts(bytes)?
+    for name in doc.extensions_required {
+        if !(name is "KHR_materials_unlit" | "KHR_materials_emissive_strength" | "KHR_texture_transform" | "KHR_lights_punctual" | "KHR_mesh_quantization") {
+            fail GltfError { message: "the file needs `$name`, which cannot be read" }
+        }
+    }
+    let buffers: Vec<Vec<u8>> = []
+    for i in 0..doc.buffers.len() {
+        if doc.buffers[i].uri.len() > 0 { buffers.push(resolve(doc.buffers[i].uri, files)?) } else if i == 0 { buffers.push(std.mem.take(mut data)) } else { buffers.push([]) }
+    }
+    let roots = if doc.scenes.len() > 0 { (doc.scenes.get_view(doc.scene) ?? fail bad("the scene is missing")).nodes.clone() } else {
+        // Without scenes, every node that is no one's child.
+        let free: Vec<u64> = [i for i in 0..doc.nodes.len()]
+        for n in doc.nodes { for c in n.children { free.retain { f => f != c } } }
+        move free
+    }
+    let count = doc.nodes.len()
+    let l = Loader { doc: move doc, buffers: move buffers, files: files.clone(), made: Map.new() }
+    let root = scene.add_group(parent)
+    let nodes: Vec<Option<ObjectId>> = Vec.filled(count, Option<ObjectId>.None)
+    let model = GltfModel { root, nodes: move nodes, animations: [], cameras: [], skins: [] }
+    try {
+        for i in roots { l.node(mut scene, mut model, i, root, 0)? }
+        for a in l.doc.animations { model.animations.push(l.animation(a)?) }
+    } catch {
+        e => {
+            scene.remove(root)
+            fail e
+        },
+    }
+    l.join_bones(scene, mut model)
+    model.cameras = l.cameras(scene, model)
+    model.pose(mut scene)
+    model
+}
+
+/// Finds the objects that are a skin's bones.
+fn Loader.join_bones(l: Loader, scene: Scene, mut model: GltfModel) {
+    for i in 0..l.doc.nodes.len() {
+        let .Some(skin) = l.doc.nodes[i].skin else { continue }
+        let .Some(node) = model.nodes[i] else { continue }
+        let s = l.doc.skins.get_view(skin) ?? continue
+        for k in 0..model.skins.len() {
+            let .Some(at) = scene.slot(model.skins[k].object) else { continue }
+            if scene.objects[at].parent != Option.Some(node.index) { continue }
+            model.skins[k].joints = [if j < model.nodes.len() { model.nodes[j] ?? model.root } else { model.root } for j in s.joints]
+        }
+    }
+}
+
+/// Reads a glTF file and the files beside it that it needs.
+pub fn load_gltf(mut scene: Scene, path: str, parent: Option<ObjectId> = .None) -> GltfModel needs { std.sys.Fs } fails { LoadError } {
+    let bytes = read_file(path)?
+    let names = gltf_files(bytes) catch { e => fail LoadError.Content { path: path.clone(), reason: e.message.clone() } }
+    let folder = std.path.parent(path) catch { _ => "" }
+    let files: Map<str, Vec<u8>> = Map.new()
+    for name in names {
+        let text = ""
+        std.enc.push_percent_decode_lossy(mut text, name)
+        let data = read_file(std.path.join(folder, text))?
+        files.insert(name.clone(), move data)
+    }
+    add_gltf(mut scene, bytes, files, parent) catch { e => fail LoadError.Content { path: path.clone(), reason: e.message.clone() } }
+}
+
+/// A track's value at `seconds`, held before its first key and after its last.
+fn Track.at(t: Track, seconds: f32) -> math.Vec4 {
+    let n = t.times.len()
+    let step: u64 = if t.kind == 2 { 3 } else { 1 }
+    let middle: u64 = if t.kind == 2 { 1 } else { 0 }
+    if seconds <= t.times[0] { return t.values[middle] }
+    if seconds >= t.times[n - 1] { return t.values[(n - 1) * step + middle] }
+    let k: u64 = 0
+    while k + 2 < n && t.times[k + 1] <= seconds { k += 1 }
+    let a = t.values[k * step + middle]
+    let b = t.values[(k + 1) * step + middle]
+    let gap = t.times[k + 1] - t.times[k]
+    let s = if gap > 0.0 { (seconds - t.times[k]) / gap } else { 1.0 }
+    if t.kind == 0 { return if s >= 1.0 { b } else { a } }
+    if t.kind == 1 {
+        if t.path != "rotation" { return a.lerp(b, s) }
+        let q = math.Quat.from_xyzw(a.x, a.y, a.z, a.w).slerp(math.Quat.from_xyzw(b.x, b.y, b.z, b.w), s)
+        return math.Vec4.new(q.x, q.y, q.z, q.w)
+    }
+    let s2 = s * s
+    let s3 = s2 * s
+    a.scale(2.0 * s3 - 3.0 * s2 + 1.0).add(t.values[k * 3 + 2].scale(gap * (s3 - 2.0 * s2 + s)))
+        .add(b.scale(3.0 * s2 - 2.0 * s3)).add(t.values[(k + 1) * 3].scale(gap * (s3 - s2)))
+}
+
+/// Puts the model as animation `index` has it at `seconds`. For one that goes round, pass the time modulo its `duration`.
+pub fn GltfModel.animate(m: GltfModel, mut scene: Scene, index: u64, seconds: f32) {
+    let a = m.animations.get_view(index) ?? return
+    for t in a.tracks {
+        let .Some(id) = m.nodes[t.node] else { continue }
+        let .Some(i) = scene.slot(id) else { continue }
+        let v = t.at(seconds)
+        match t.path {
+            "translation" => { scene.objects[i].position = v.truncate() },
+            "scale" => { scene.objects[i].scale = v.truncate() },
+            "rotation" => { scene.objects[i].rotation = math.Quat.from_xyzw(v.x, v.y, v.z, v.w).normalize_or_identity() },
+            _ => {},
+        }
+    }
+    m.pose(mut scene)
+}
+
+/// Moves the points of meshes with bones to where the bones are. `animate` does it; call it after moving a bone yourself.
+pub fn GltfModel.pose(m: GltfModel, mut scene: Scene) {
+    for s in m.skins {
+        if s.joints.len() == 0 { continue }
+        let own = (scene.world_transform(s.object) ?? continue).to_mat4().try_inverse() ?? continue
+        let pulls: Vec<math.Mat4> = []
+        for k in 0..s.joints.len() {
+            let bone = (scene.world_transform(s.joints[k]) ?? math.Transform.IDENTITY).to_mat4()
+            pulls.push(own.mul(bone).mul(s.bind[k]))
+        }
+        let g = s.geometry.index.to_u64()
+        for i in 0..s.rest.len() {
+            let w = s.weights[i]
+            let total = w.x + w.y + w.z + w.w
+            if total <= 0.0 { continue }
+            let p = math.Vec3.ZERO
+            let n = math.Vec3.ZERO
+            for (k, weight) in [(0u64, w.x), (1u64, w.y), (2u64, w.z), (3u64, w.w)] {
+                if weight == 0.0 { continue }
+                let pull = pulls[s.bones[i][k].to_u64()]
+                p = p.add(pull.transform_point3(s.rest[i].position).scale(weight / total))
+                n = n.add(pull.transform_vector3(s.rest[i].normal).scale(weight / total))
+            }
+            scene.geometries[g].vertices[i].position = p
+            scene.geometries[g].vertices[i].normal = n.normalize_or_zero()
+        }
+    }
+}

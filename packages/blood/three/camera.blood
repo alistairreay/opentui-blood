@@ -93,3 +93,37 @@ pub fn cell_aspect(width: u32, height: u32) -> f32 {
     if width == 0 || height == 0 { return 1.0 }
     width.to_f32() / (height.to_f32() * 2.0)
 }
+
+/// How many pixels one unit covers each way at clip depth `w`, on a picture of this size.
+fn Camera.pixels_per_unit(c: Camera, width: u32, height: u32, w: f32) -> (f32, f32) {
+    let (x, y) = match c.projection {
+        .Perspective { fov, aspect } => {
+            let f = c.zoom / std.f32.tan(fov * std.f32.PI / 360.0) / std.f32.max(w, 0.000001)
+            (f / aspect, f)
+        },
+        .Orthographic { left, right, top, bottom } => (2.0 * c.zoom / (right - left), 2.0 * c.zoom / (top - bottom)),
+    }
+    (x.abs() * width.to_f32() * 0.5, y.abs() * height.to_f32() * 0.5)
+}
+
+/// Moves along the camera's own axes: right, up and backward (`translateX` and so on).
+pub fn Camera.translate(mut c: Camera, by: math.Vec3) { c.position = c.position.add(c.rotation.mul_vec3(by)) }
+
+/// Turns about the camera's own axis, in radians (`rotateY` for `math.Vec3.Y`).
+pub fn Camera.rotate(mut c: Camera, axis: math.Vec3, angle: f32) {
+    c.rotation = c.rotation.mul(math.Quat.from_axis_angle(axis, angle)).normalize_or_identity()
+}
+
+/// How wide a cell is for its height: as the terminal reports it, or else half.
+fn cell_shape(ui: opentui.Ui) -> f32 {
+    if ui.pixel_width == 0 || ui.pixel_height == 0 || ui.buffer.width == 0 || ui.buffer.height == 0 { return 0.5 }
+    (ui.pixel_width.to_f32() / ui.buffer.width.to_f32()) / (ui.pixel_height.to_f32() / ui.buffer.height.to_f32())
+}
+
+/// The environment variable `CELL_ASPECT_RATIO`. Despite its name it is, as in the original, the aspect ratio of the
+/// whole picture, not of a cell: see `View.aspect`.
+pub fn aspect_from_env() -> Option<f32> needs { std.sys.Env } {
+    let text = std.sys.Env.var_non_empty("CELL_ASPECT_RATIO") ?? return .None
+    let v = std.num.parse_f64(text) catch { _ => return .None }
+    if v > 0.0 { .Some(v.to_f32()) } else { .None }
+}

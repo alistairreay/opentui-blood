@@ -1,0 +1,284 @@
+/// Moving time on: gravity, then pushes between touching shapes until they agree, then places.
+///
+/// The pushes are worked out one touch at a time, over and over, starting from the last step's, as
+/// Box2D and its JavaScript port Planck do it.
+namespace physics2d
+
+/// Moves the world on by `dt` seconds; about 1/60 works best. More `velocity_iterations` make tall
+/// stacks firmer, more `position_iterations` pull overlapping shapes apart sooner.
+pub fn World.step(mut w: World, dt: f32, velocity_iterations: u32 = 8, position_iterations: u32 = 3) {
+    if !(dt > 0.0) { return }
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].alive || w.bodies[i].kind != BodyKind.Dynamic || w.bodies[i].asleep { continue }
+        w.bodies[i].speed_up(w.gravity, dt)
+    }
+    w.find_contacts(dt)
+    w.wake_touched()
+    w.ready()
+    for _i in 0..velocity_iterations { for k in 0..w.contacts.len() { w.press(k, dt) } }
+    w.bounce()
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].alive || w.bodies[i].kind == BodyKind.Static || w.bodies[i].asleep { continue }
+        // Half a turn a step at most.
+        let turn = std.f32.clamp(w.bodies[i].spin * dt, -1.5707964, 1.5707964)
+        w.bodies[i].at = w.bodies[i].at.add(w.bodies[i].velocity.scale(dt))
+        w.bodies[i].angle += turn
+        w.bodies[i].turn = turn_of(w.bodies[i].angle)
+        w.bodies[i].force = math.Vec2.ZERO
+        w.bodies[i].torque = 0.0
+    }
+    for _i in 0..position_iterations {
+        let deepest: f32 = 0.0
+        for k in 0..w.contacts.len() { deepest = std.f32.min(deepest, w.part(k)) }
+        if deepest >= -3.0 * SLOP { break }
+    }
+    w.rest(dt)
+}
+
+fn Body.speed_up(mut b: Body, gravity: math.Vec2, dt: f32) {
+    let pull = gravity.scale(b.options.gravity_scale).add(b.force.scale(b.inverse_mass))
+    b.velocity = b.velocity.add(pull.scale(dt)).scale(1.0 / (1.0 + dt * b.options.linear_damping))
+    b.spin = (b.spin + dt * b.torque * b.inverse_inertia) / (1.0 + dt * b.options.angular_damping)
+}
+
+/// A body that is awake wakes the ones it touches.
+fn World.wake_touched(mut w: World) {
+    let again = true
+    while again {
+        again = false
+        for k in 0..w.contacts.len() {
+            let a = w.contacts[k].body_a.to_u64()
+            let b = w.contacts[k].body_b.to_u64()
+            if w.bodies[a].kind == BodyKind.Static || w.bodies[b].kind == BodyKind.Static { continue }
+            if w.bodies[a].asleep != w.bodies[b].asleep {
+                w.rouse(a)
+                w.rouse(b)
+                again = true
+            }
+        }
+    }
+}
+
+/// Whether nothing about a contact can change.
+fn World.idle(w: World, c: Contact) -> bool {
+    let a = w.bodies.get_view(c.body_a.to_u64()) ?? return true
+    let b = w.bodies.get_view(c.body_b.to_u64()) ?? return true
+    (a.asleep || a.inverse_mass == 0.0) && (b.asleep || b.inverse_mass == 0.0)
+}
+
+/// How fast body `b` moves past body `a` at two points given from their middles.
+@inline
+fn World.passing(w: World, a: u64, b: u64, ra: math.Vec2, rb: math.Vec2) -> math.Vec2 {
+    w.bodies[b].velocity.add(spun(w.bodies[b].spin, rb)).sub(w.bodies[a].velocity).sub(spun(w.bodies[a].spin, ra))
+}
+
+/// Pushes the two bodies apart by `p`.
+@inline
+fn World.shove(mut w: World, a: u64, b: u64, ra: math.Vec2, rb: math.Vec2, p: math.Vec2) {
+    w.bodies[a].velocity = w.bodies[a].velocity.sub(p.scale(w.bodies[a].inverse_mass))
+    w.bodies[a].spin -= w.bodies[a].inverse_inertia * cross(ra, p)
+    w.bodies[b].velocity = w.bodies[b].velocity.add(p.scale(w.bodies[b].inverse_mass))
+    w.bodies[b].spin += w.bodies[b].inverse_inertia * cross(rb, p)
+}
+
+/// How easily the two bodies move apart at a touch along `way`.
+fn World.give(w: World, a: u64, b: u64, ra: math.Vec2, rb: math.Vec2, way: math.Vec2) -> f32 {
+    let ca = cross(ra, way)
+    let cb = cross(rb, way)
+    let sum = w.bodies[a].inverse_mass + w.bodies[b].inverse_mass + w.bodies[a].inverse_inertia * ca * ca + w.bodies[b].inverse_inertia * cb * cb
+    if sum > 0.0 { 1.0 / sum } else { 0.0 }
+}
+
+/// Works out the masses at each touch, and begins with the last step's pushes.
+fn World.ready(mut w: World) {
+    for k in 0..w.contacts.len() {
+        let c = w.contacts[k]
+        if w.idle(c) { continue }
+        let a = c.body_a.to_u64()
+        let b = c.body_b.to_u64()
+        let side = math.Vec2.new(-c.normal.y, c.normal.x)
+        for i in 0..c.count {
+            let t = c.touches[i]
+            let ra = rotate(w.bodies[a].turn, t.on_a)
+            let rb = rotate(w.bodies[b].turn, t.on_b)
+            t.push_mass = w.give(a, b, ra, rb, c.normal)
+            t.rub_mass = w.give(a, b, ra, rb, side)
+            t.approach = w.passing(a, b, ra, rb).dot(c.normal)
+            t.most = 0.0
+            c.touches[i] = t
+        }
+        w.contacts[k] = c
+    }
+    // Only now, or the first pushes would pass for speed that should bounce.
+    for k in 0..w.contacts.len() {
+        let c = w.contacts[k]
+        if w.idle(c) { continue }
+        let a = c.body_a.to_u64()
+        let b = c.body_b.to_u64()
+        let side = math.Vec2.new(-c.normal.y, c.normal.x)
+        for i in 0..c.count {
+            let t = c.touches[i]
+            let ra = rotate(w.bodies[a].turn, t.on_a)
+            let rb = rotate(w.bodies[b].turn, t.on_b)
+            w.shove(a, b, ra, rb, c.normal.scale(t.push).add(side.scale(t.rub)))
+        }
+    }
+}
+
+/// Goes over one contact: friction first, then the push, which only ever pushes.
+fn World.press(mut w: World, k: u64, dt: f32) {
+    let c = w.contacts[k]
+    if w.idle(c) { return }
+    let a = c.body_a.to_u64()
+    let b = c.body_b.to_u64()
+    let side = math.Vec2.new(-c.normal.y, c.normal.x)
+    let ra = [math.Vec2.ZERO, math.Vec2.ZERO]
+    let rb = [math.Vec2.ZERO, math.Vec2.ZERO]
+    for i in 0..c.count {
+        ra[i] = rotate(w.bodies[a].turn, c.touches[i].on_a)
+        rb[i] = rotate(w.bodies[b].turn, c.touches[i].on_b)
+        let t = c.touches[i]
+        let limit = c.friction * t.push
+        let rub = std.f32.clamp(t.rub - t.rub_mass * w.passing(a, b, ra[i], rb[i]).dot(side), -limit, limit)
+        w.shove(a, b, ra[i], rb[i], side.scale(rub - t.rub))
+        c.touches[i].rub = rub
+    }
+    // How fast each would still sink in without any push; across a gap, they may close it.
+    let speed = [0.0f32, 0.0f32]
+    for i in 0..c.count { speed[i] = w.passing(a, b, ra[i], rb[i]).dot(c.normal) + std.f32.max(c.touches[i].gap, 0.0) / dt }
+    let push = [0.0f32, 0.0f32]
+    for i in 0..c.count { push[i] = std.f32.max(c.touches[i].push - c.touches[i].push_mass * speed[i], 0.0) }
+    if c.count == 2 {
+        if w.press_both(a, b, c, ra, rb, speed) is .Some(both) { push = both }
+    }
+    for i in 0..c.count {
+        w.shove(a, b, ra[i], rb[i], c.normal.scale(push[i] - c.touches[i].push))
+        c.touches[i].push = push[i]
+        c.touches[i].most = std.f32.max(c.touches[i].most, push[i])
+    }
+    w.contacts[k] = c
+}
+
+/// The two pushes that stop both touches of a flat contact at once, which one after the other only
+/// come near: that leaves a stack swaying. `.None` if the two are as good as one.
+fn World.press_both(w: World, a: u64, b: u64, c: Contact, ra: [math.Vec2; 2], rb: [math.Vec2; 2], speed: [f32; 2]) -> Option<[f32; 2]> {
+    let a0 = cross(ra[0], c.normal)
+    let a1 = cross(ra[1], c.normal)
+    let b0 = cross(rb[0], c.normal)
+    let b1 = cross(rb[1], c.normal)
+    let m = w.bodies[a].inverse_mass + w.bodies[b].inverse_mass
+    let ia = w.bodies[a].inverse_inertia
+    let ib = w.bodies[b].inverse_inertia
+    let k00 = m + ia * a0 * a0 + ib * b0 * b0
+    let k11 = m + ia * a1 * a1 + ib * b1 * b1
+    let k01 = m + ia * a0 * a1 + ib * b0 * b1
+    let det = k00 * k11 - k01 * k01
+    if !(k00 * k00 < 1000.0 * det) { return .None }
+    let old0 = c.touches[0].push
+    let old1 = c.touches[1].push
+    // The speeds if nothing pushed at all.
+    let v0 = speed[0] - k00 * old0 - k01 * old1
+    let v1 = speed[1] - k01 * old0 - k11 * old1
+    let x0 = (k01 * v1 - k11 * v0) / det
+    let x1 = (k01 * v0 - k00 * v1) / det
+    if x0 >= 0.0 && x1 >= 0.0 { return .Some([x0, x1]) }
+    // Otherwise one of them pushes alone, or neither.
+    let only0 = -v0 / k00
+    if only0 >= 0.0 && k01 * only0 + v1 >= 0.0 { return .Some([only0, 0.0]) }
+    let only1 = -v1 / k11
+    if only1 >= 0.0 && k01 * only1 + v0 >= 0.0 { return .Some([0.0, only1]) }
+    if v0 >= 0.0 && v1 >= 0.0 { return .Some([0.0, 0.0]) }
+    .None
+}
+
+/// Sends apart what came together fast enough to bounce.
+fn World.bounce(mut w: World) {
+    for k in 0..w.contacts.len() {
+        let c = w.contacts[k]
+        if c.restitution == 0.0 || w.idle(c) { continue }
+        let a = c.body_a.to_u64()
+        let b = c.body_b.to_u64()
+        for i in 0..c.count {
+            let t = c.touches[i]
+            if t.approach > -BOUNCE_SPEED || t.most == 0.0 { continue }
+            let ra = rotate(w.bodies[a].turn, t.on_a)
+            let rb = rotate(w.bodies[b].turn, t.on_b)
+            let speed = w.passing(a, b, ra, rb).dot(c.normal) + c.restitution * t.approach
+            let push = std.f32.max(t.push - t.push_mass * speed, 0.0)
+            w.shove(a, b, ra, rb, c.normal.scale(push - t.push))
+            t.push = push
+            c.touches[i] = t
+        }
+        w.contacts[k] = c
+    }
+}
+
+/// Moves two overlapping shapes apart a little. Returns how far apart they were, below zero if they overlapped.
+fn World.part(mut w: World, k: u64) -> f32 {
+    let c = w.contacts[k]
+    if w.idle(c) { return 0.0 }
+    let a = c.body_a.to_u64()
+    let b = c.body_b.to_u64()
+    let least: f32 = 0.0
+    for i in 0..c.count {
+        let t = c.touches[i]
+        let ra = rotate(w.bodies[a].turn, t.on_a)
+        let rb = rotate(w.bodies[b].turn, t.on_b)
+        // The points were `gap` apart along the normal, and are now this much.
+        let gap = w.bodies[b].at.add(rb).sub(w.bodies[a].at).sub(ra).dot(c.normal)
+        least = std.f32.min(least, gap)
+        let back = std.f32.clamp(0.2 * (gap + SLOP), -0.2, 0.0)
+        if back == 0.0 { continue }
+        let p = c.normal.scale(-back * w.give(a, b, ra, rb, c.normal))
+        w.bodies[a].at = w.bodies[a].at.sub(p.scale(w.bodies[a].inverse_mass))
+        w.bodies[a].angle -= w.bodies[a].inverse_inertia * cross(ra, p)
+        w.bodies[a].turn = turn_of(w.bodies[a].angle)
+        w.bodies[b].at = w.bodies[b].at.add(p.scale(w.bodies[b].inverse_mass))
+        w.bodies[b].angle += w.bodies[b].inverse_inertia * cross(rb, p)
+        w.bodies[b].turn = turn_of(w.bodies[b].angle)
+    }
+    least
+}
+
+/// Lets whole heaps sleep once everything in them has been still for a while.
+fn World.rest(mut w: World, dt: f32) {
+    let heap: Vec<u32> = [i.to_u32() for i in 0..w.bodies.len()]
+    for c in w.contacts {
+        if w.bodies[c.body_a.to_u64()].kind == BodyKind.Dynamic && w.bodies[c.body_b.to_u64()].kind == BodyKind.Dynamic {
+            let x = root(mut heap, c.body_a)
+            let y = root(mut heap, c.body_b)
+            heap[x.to_u64()] = y
+        } else {
+            // Something lying on what moves by itself has to move with it.
+            for (one, other) in [(c.body_a, c.body_b), (c.body_b, c.body_a)] {
+                let carrier = w.bodies.get_view(one.to_u64()) ?? continue
+                if carrier.kind == BodyKind.Kinematic && (carrier.velocity != math.Vec2.ZERO || carrier.spin != 0.0) { w.bodies[other.to_u64()].still = 0.0 }
+            }
+        }
+    }
+    let calm: Vec<f32> = Vec.filled(w.bodies.len(), std.f32.INFINITY)
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].alive || w.bodies[i].kind != BodyKind.Dynamic { continue }
+        let quiet = w.bodies[i].options.can_sleep && w.bodies[i].velocity.length_sq() <= STILL_SPEED * STILL_SPEED && w.bodies[i].spin.abs() <= STILL_SPIN
+        w.bodies[i].still = if quiet { w.bodies[i].still + dt } else { 0.0 }
+        let r = root(mut heap, i.to_u32()).to_u64()
+        calm[r] = std.f32.min(calm[r], w.bodies[i].still)
+    }
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].alive || w.bodies[i].kind != BodyKind.Dynamic || w.bodies[i].asleep { continue }
+        if calm[root(mut heap, i.to_u32()).to_u64()] >= STILL_TIME {
+            w.bodies[i].asleep = true
+            w.bodies[i].velocity = math.Vec2.ZERO
+            w.bodies[i].spin = 0.0
+        }
+    }
+}
+
+fn root(mut heap: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while heap[at.to_u64()] != at {
+        heap[at.to_u64()] = heap[heap[at.to_u64()].to_u64()]
+        at = heap[at.to_u64()]
+    }
+    at
+}

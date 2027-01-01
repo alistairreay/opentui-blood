@@ -1,0 +1,179 @@
+namespace physics2d
+
+const STEP: f32 = 1.0 / 60.0
+
+fn run(mut w: World, seconds: f32) { for _i in 0..(seconds * 60.0 + 0.5).to_u32() { w.step(STEP) } }
+
+fn floor_world(surface: Surface = Surface { friction: 0.7 }) -> World {
+    let w = World.new()
+    let g = w.create_body(.{ kind: .Static, position: math.Vec2.new(0.0, -0.5) })
+    let _ = w.add_box(g, 100.0, 1.0, surface)
+    w
+}
+
+fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+test "a body falls and slows as the formulas say" {
+    let w = World.new(math.Vec2.new(0.0, -10.0))
+    let free = w.create_body(.{ velocity: math.Vec2.new(3.0, 0.0) })
+    let damped = w.create_body(.{ velocity: math.Vec2.new(3.0, 0.0), spin: 2.0, linear_damping: 0.8, angular_damping: 0.5, gravity_scale: 0.0 })
+    run(mut w, 1.0)
+    // Each step moves by the speed at its end: n(n + 1) / 2 steps of g * dt * dt.
+    assert near(w.position(free).y, -10.0 * 60.0 * 61.0 / 2.0 / 3600.0, 0.001)
+    assert near(w.position(free).x, 3.0, 0.001)
+    assert near(w.velocity(damped).x, 3.0 * std.f32.pow(1.0 + 0.8 / 60.0, -60.0), 0.001)
+    assert near(w.spin(damped), 2.0 * std.f32.pow(1.0 + 0.5 / 60.0, -60.0), 0.001)
+}
+
+test "mass and inertia come from the shape" {
+    let w = World.new(math.Vec2.ZERO)
+    let b = w.create_body()
+    assert w.add_box(b, 2.0, 1.0, .{ density: 3.0 })
+    assert near(w.mass(b), 6.0, 0.0001)
+    w.apply_torque_impulse(b, 1.0)
+    // m (w² + h²) / 12 = 2.5
+    assert near(w.spin(b), 0.4, 0.0001)
+    w.apply_impulse(b, math.Vec2.new(6.0, 12.0))
+    assert w.velocity(b).distance(math.Vec2.new(1.0, 2.0)) < 0.0001
+    let c = w.create_body()
+    assert w.add_circle(c, 2.0)
+    assert near(w.mass(c), 4.0 * std.f32.PI, 0.001)
+    // Two boxes side by side weigh and balance as one wide box.
+    let d = w.create_body()
+    assert w.add_box(d, 1.0, 1.0, .{ density: 3.0 }, math.Vec2.new(1.0, 0.0))
+    assert w.add_box(d, 1.0, 1.0, .{ density: 3.0 }, math.Vec2.new(2.0, 0.0))
+    w.apply_torque_impulse(d, 1.0)
+    assert near(w.spin(d), 0.4, 0.0001)
+    assert w.position(d).length() < 0.0001
+}
+
+test "shapes that are not convex are refused" {
+    let w = World.new()
+    let b = w.create_body()
+    let dent = [math.Vec2.ZERO, math.Vec2.new(2.0, 0.0), math.Vec2.new(2.0, 2.0), math.Vec2.new(1.0, 0.5)]
+    assert !w.add_polygon(b, dent[0..2])
+    assert w.add_polygon(b, [math.Vec2.ZERO, math.Vec2.Y, math.Vec2.X])
+    let bad = [math.Vec2.ZERO, math.Vec2.new(2.0, 0.0), math.Vec2.new(0.5, 0.5), math.Vec2.new(0.0, 2.0)]
+    assert !w.add_polygon(b, bad)
+}
+
+test "a stack of boxes stands, sleeps and wakes" {
+    let w = floor_world()
+    let boxes: Vec<BodyId> = []
+    for i in 0..8u32 {
+        let b = w.create_body(.{ position: math.Vec2.new(0.0, 0.5 + i.to_f32() * 1.001) })
+        let _ = w.add_box(b, 1.0, 1.0, .{ friction: 0.7, restitution: 0.3 })
+        boxes.push(b)
+    }
+    run(mut w, 5.0)
+    for i in 0..boxes.len() {
+        assert near(w.position(boxes[i]).y, 0.5 + i.to_f32(), 0.05)
+        assert near(w.position(boxes[i]).x, 0.0, 0.02)
+        assert near(w.angle(boxes[i]), 0.0, 0.01)
+        assert w.is_asleep(boxes[i])
+    }
+    w.destroy_body(boxes[0])
+    run(mut w, 2.0)
+    assert near(w.position(boxes[7]).y, 6.5, 0.1)
+}
+
+test "friction stops a sliding box where it should" {
+    let w = floor_world(.{ friction: 0.5 })
+    let b = w.create_body(.{ position: math.Vec2.new(0.0, 0.25), velocity: math.Vec2.new(5.0, 0.0) })
+    let _ = w.add_box(b, 2.0, 0.5, .{ friction: 0.5 })
+    run(mut w, 3.0)
+    // v² / (2 µ g)
+    assert near(w.position(b).x, 25.0 / (2.0 * 0.5 * 9.81), 0.1)
+    let ice = floor_world(.{ friction: 0.0 })
+    let c = ice.create_body(.{ position: math.Vec2.new(0.0, 0.25), velocity: math.Vec2.new(5.0, 0.0) })
+    let _ = ice.add_box(c, 2.0, 0.5, .{ friction: 0.5 })
+    run(mut ice, 3.0)
+    assert near(ice.position(c).x, 15.0, 0.05)
+}
+
+test "a ball bounces to the share of its height that restitution allows" {
+    for e in [0.0f32, 0.5f32, 0.8f32] {
+        let w = floor_world()
+        let b = w.create_body(.{ position: math.Vec2.new(0.0, 4.5) })
+        let _ = w.add_circle(b, 0.5, .{ restitution: e })
+        let landed = false
+        let top: f32 = 0.0
+        for _i in 0..180u32 {
+            w.step(STEP)
+            if w.velocity(b).y > 0.1 { landed = true }
+            if landed { top = std.f32.max(top, w.position(b).y - 0.5) }
+            if landed && w.velocity(b).y < 0.0 { break }
+        }
+        assert near(top, 4.0 * e * e, 0.2)
+    }
+}
+
+test "momentum is kept when two bodies meet" {
+    let w = World.new(math.Vec2.ZERO)
+    let a = w.create_body(.{ position: math.Vec2.new(-2.0, 0.0), velocity: math.Vec2.new(4.0, 0.0) })
+    let b = w.create_body(.{ position: math.Vec2.new(2.0, 0.1), velocity: math.Vec2.new(-1.0, 0.0) })
+    let _ = w.add_box(a, 1.0, 1.0, .{ restitution: 1.0 })
+    let _ = w.add_box(b, 1.0, 1.0, .{ density: 2.0, restitution: 1.0 })
+    run(mut w, 2.0)
+    let total = w.velocity(a).scale(w.mass(a)).add(w.velocity(b).scale(w.mass(b)))
+    assert total.distance(math.Vec2.new(2.0, 0.0)) < 0.001
+    assert w.velocity(a).x < 0.0
+    assert w.position(a).x < w.position(b).x
+}
+
+test "nothing quick and small passes through a thin floor" {
+    let w = World.new()
+    let g = w.create_body(.{ kind: .Static })
+    let _ = w.add_box(g, 100.0, 0.1)
+    let bits: Vec<BodyId> = []
+    for i in 0..20u32 {
+        let b = w.create_body(.{ position: math.Vec2.new(i.to_f32() * 2.0 - 20.0, 3.0 + i.to_f32() * 0.37), velocity: math.Vec2.new(0.0, -200.0), angle: i.to_f32() })
+        let _ = w.add_box(b, 0.2, 0.2)
+        bits.push(b)
+    }
+    run(mut w, 1.0)
+    for b in bits { assert w.position(b).y > 0.0 }
+}
+
+test "a heap of crates settles without sinking or flying off" {
+    let w = floor_world()
+    let crates: Vec<BodyId> = []
+    for i in 0..60u32 {
+        let b = w.create_body(.{ position: math.Vec2.new((i % 6).to_f32() * 1.3 - 3.0 + (i % 5).to_f32() * 0.1, 1.0 + (i / 6).to_f32() * 1.5), angle: (i % 7).to_f32() * 0.1 })
+        let _ = if i % 3 == 0 { w.add_circle(b, 0.5, .{ friction: 0.7, restitution: 0.3 }) } else { w.add_box(b, 1.0, 1.0, .{ friction: 0.7, restitution: 0.3 }) }
+        crates.push(b)
+    }
+    run(mut w, 10.0)
+    for b in crates {
+        assert w.position(b).y > 0.4
+        assert w.position(b).y < 12.0
+        // On a flat floor nothing stops a ball from rolling.
+        if w.mass(b) == 1.0 { assert w.velocity(b).length() < 0.5 }
+    }
+}
+
+test "handles to removed bodies do nothing" {
+    let w = World.new()
+    let a = w.create_body()
+    let _ = w.add_box(a, 1.0, 1.0)
+    w.destroy_body(a)
+    let b = w.create_body()
+    assert !w.exists(a)
+    assert !w.add_box(a, 1.0, 1.0)
+    w.apply_impulse(a, math.Vec2.X)
+    assert w.velocity(b) == math.Vec2.ZERO
+    assert w.body_count() == 1
+}
+
+test "kinematic bodies move as told and carry what lies on them" {
+    let w = World.new()
+    let lift = w.create_body(.{ kind: .Kinematic, velocity: math.Vec2.new(1.0, 0.0) })
+    let _ = w.add_box(lift, 10.0, 1.0, .{ friction: 1.0 })
+    let b = w.create_body(.{ position: math.Vec2.new(0.0, 1.0) })
+    let _ = w.add_box(b, 1.0, 1.0, .{ friction: 1.0 })
+    run(mut w, 2.0)
+    assert near(w.position(lift).x, 2.0, 0.001)
+    assert near(w.position(b).x, 2.0, 0.1)
+    assert w.body_at(math.Vec2.new(2.0, 1.0)) == .Some(b)
+    assert w.touching().len() == 1
+}

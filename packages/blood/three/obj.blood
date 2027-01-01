@@ -1,0 +1,327 @@
+/// Wavefront OBJ files with their materials, and STL files.
+namespace three
+
+/// An OBJ file: its shape, with a group for each run of faces of one material.
+pub struct ObjFile {
+    pub geometry: Geometry
+    /// The names of the materials it uses; the groups' numbers are places in this list.
+    pub materials: Vec<str>
+    /// The MTL files that define them.
+    pub libraries: Vec<str>
+}
+
+/// What follows a line's first word.
+fn rest_of(line: str, first: str) -> str {
+    let t = line.trim()
+    t[first.len()..t.len()].trim().clone()
+}
+
+/// Reads the whole file as one shape. `at` in the error is the line number.
+pub fn ObjFile.parse(text: str) -> ObjFile fails { std.Malformed } {
+    let positions: Vec<math.Vec3> = []
+    let normals: Vec<math.Vec3> = []
+    let uvs: Vec<math.Vec2> = []
+    let g = Geometry { vertices: [], indices: [] }
+    // Colours after a point's place, which some programs write.
+    let tints: Vec<math.Vec3> = []
+    let tinted = false
+    let materials: Vec<str> = []
+    let libraries: Vec<str> = []
+    let current: u32 = 0
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        let words: Vec<str> = []
+        for w in line.replace("\t", " ").replace("\r", "").split(" ") {
+            if w.len() > 0 { words.push(w.clone()) }
+        }
+        if words.len() == 0 { continue }
+        let kind = words[0].clone()
+        if kind == "v" || kind == "vn" {
+            let p = math.Vec3.new(obj_number(words, 1, number)?, obj_number(words, 2, number)?, obj_number(words, 3, number)?)
+            if kind == "v" {
+                positions.push(p)
+                if words.len() >= 7 {
+                    tinted = true
+                    tints.push(math.Vec3.new(linear(obj_number(words, 4, number)?), linear(obj_number(words, 5, number)?), linear(obj_number(words, 6, number)?)))
+                } else {
+                    tints.push(math.Vec3.ONE)
+                }
+            } else { normals.push(p) }
+        } else if kind == "vt" {
+            uvs.push(math.Vec2.new(obj_number(words, 1, number)?, if words.len() > 2 { obj_number(words, 2, number)? } else { 0.0 }))
+        } else if kind == "mtllib" {
+            libraries.push(rest_of(line, kind))
+        } else if kind == "usemtl" {
+            let name = rest_of(line, kind)
+            current = materials.len().to_u32()
+            for i in 0..materials.len() { if materials[i] == name { current = i.to_u32() } }
+            if current.to_u64() == materials.len() { materials.push(move name) }
+        } else if kind == "f" {
+            if words.len() < 4 { fail std.Malformed { at: number } }
+            // Faces before any `usemtl` have a material without a name.
+            if materials.len() == 0 { materials.push("") }
+            let base = g.vertices.len().to_u32()
+            let bare = false
+            for i in 1..words.len() {
+                let parts = words[i].split("/")
+                let at = obj_index(parts[0], positions.len(), number)?
+                let v = Vertex { position: positions[at] }
+                g.colors.push(tints[at])
+                if parts.len() > 1 && parts[1].len() > 0 { v.uv = uvs[obj_index(parts[1], uvs.len(), number)?] }
+                if parts.len() > 2 && parts[2].len() > 0 {
+                    v.normal = normals[obj_index(parts[2], normals.len(), number)?].normalize_or_zero()
+                } else {
+                    bare = true
+                }
+                g.vertices.push(v)
+            }
+            let count = (words.len() - 1).to_u32()
+            for i in 1..count - 1 {
+                for k in [base, base + i, base + i + 1] { g.indices.push(k) }
+            }
+            let added = (count - 2) * 3
+            let last = g.groups.len()
+            if last > 0 && g.groups[last - 1].material == current {
+                g.groups[last - 1].count += added
+            } else {
+                g.groups.push(GeometryGroup { start: g.indices.len().to_u32() - added, count: added, material: current })
+            }
+            if bare {
+                let at = base.to_u64()
+                let a = g.vertices[at].position
+                let n = g.vertices[at + 1].position.sub(a).cross(g.vertices[at + 2].position.sub(a)).normalize_or_zero()
+                for i in at..g.vertices.len() { g.vertices[i].normal = n }
+            }
+        }
+    }
+    if !tinted { g.colors.clear() }
+    ObjFile { geometry: move g, materials: move materials, libraries: move libraries }
+}
+
+/// A material of an MTL file. Pictures are named as the file names them.
+pub struct MtlMaterial {
+    pub name: str
+    pub material: Material = Material {}
+    pub map: Option<MtlMap> = .None
+    pub specular_map: Option<MtlMap> = .None
+    pub emissive_map: Option<MtlMap> = .None
+    pub normal_map: Option<MtlMap> = .None
+    pub bump_map: Option<MtlMap> = .None
+    pub alpha_map: Option<MtlMap> = .None
+}
+
+pub struct MtlMap {
+    pub path: str
+    pub repeat: math.Vec2 = math.Vec2.ONE
+    pub offset: math.Vec2 = math.Vec2.ZERO
+    /// How strongly a height map bends the surface (`-bm`).
+    pub bump_scale: f32 = 1.0
+}
+
+fn mtl_color(words: Vec<str>, line: u64) -> math.Vec3 fails { std.Malformed } {
+    let r = obj_number(words, 1, line)?
+    // One number stands for all three.
+    if words.len() < 4 { return math.Vec3.splat(linear(r)) }
+    math.Vec3.new(linear(r), linear(obj_number(words, 2, line)?), linear(obj_number(words, 3, line)?))
+}
+
+fn mtl_map(words: Vec<str>, line: u64) -> MtlMap fails { std.Malformed } {
+    let m = MtlMap { path: "" }
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "-s" || w == "-o" || w == "-t" {
+            // One to three numbers.
+            let v = [if w == "-s" { 1.0 } else { 0.0f32 }, if w == "-s" { 1.0 } else { 0.0f32 }]
+            let k: u64 = 0
+            while k < 3 && i + 1 + k < words.len() {
+                let n = std.num.parse_f64(words[i + 1 + k]) catch { _ => break }
+                if k < 2 { v[k] = n.to_f32() }
+                k += 1
+            }
+            if w == "-s" { m.repeat = math.Vec2.new(v[0], v[1]) } else if w == "-o" { m.offset = math.Vec2.new(v[0], v[1]) }
+            i += 1 + k
+        } else if w == "-bm" {
+            m.bump_scale = obj_number(words, i + 1, line)?
+            i += 2
+        } else if w == "-mm" {
+            i += 3
+        } else if w == "-clamp" || w == "-blendu" || w == "-blendv" || w == "-cc" || w == "-texres" || w == "-imfchan" || w == "-type" || w == "-boost" {
+            i += 2
+        } else {
+            // The rest is a name, which may have spaces.
+            let name = ""
+            for k in i..words.len() {
+                if k > i { name.push(" ") }
+                name.push(words[k])
+            }
+            m.path = name.replace("\\", "/")
+            break
+        }
+    }
+    m
+}
+
+/// Reads an MTL file's materials as `MTLLoader` does: `Phong`, with colours converted from sRGB.
+pub fn parse_mtl(text: str) -> Vec<MtlMaterial> fails { std.Malformed } {
+    let out: Vec<MtlMaterial> = []
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        let words: Vec<str> = []
+        for w in line.replace("\t", " ").replace("\r", "").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+        if words.len() == 0 { continue }
+        let key = words[0].lower()
+        if key == "newmtl" {
+            out.push(MtlMaterial { name: rest_of(line, words[0]), material: Material { specular: math.Vec3.splat(0.005605392) } })
+            continue
+        }
+        if out.len() == 0 || words.len() < 2 { continue }
+        let at = out.len() - 1
+        match key {
+            "kd" => { out[at].material.color = mtl_color(words, number)? },
+            "ks" => { out[at].material.specular = mtl_color(words, number)? },
+            "ke" => { out[at].material.emissive = mtl_color(words, number)? },
+            "ns" => { out[at].material.shininess = obj_number(words, 1, number)? },
+            "d" | "tr" => {
+                let v = obj_number(words, 1, number)?
+                let opacity = if key == "d" { v } else { 1.0 - v }
+                if opacity < 1.0 {
+                    out[at].material.opacity = opacity
+                    out[at].material.transparent = true
+                }
+            },
+            "map_kd" => { out[at].map = .Some(mtl_map(words, number)?) },
+            "map_ks" => { out[at].specular_map = .Some(mtl_map(words, number)?) },
+            "map_ke" => { out[at].emissive_map = .Some(mtl_map(words, number)?) },
+            "norm" => { out[at].normal_map = .Some(mtl_map(words, number)?) },
+            "map_bump" | "bump" => { out[at].bump_map = .Some(mtl_map(words, number)?) },
+            "map_d" => {
+                out[at].alpha_map = .Some(mtl_map(words, number)?)
+                out[at].material.transparent = true
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Loads a picture that a file names, `folder` being where that file is.
+fn load_map(mut scene: Scene, folder: str, map: Option<MtlMap>, colors: bool) -> Option<TextureId> needs { std.sys.Fs } fails { LoadError } {
+    let .Some(m) = map else { return .None }
+    let t = Texture.from_file(std.path.join(folder, m.path))?
+    t.filter = Filter.Linear
+    t.wrap = Wrap.Repeat
+    t.repeat = m.repeat
+    t.offset = m.offset
+    if colors { t.to_linear() }
+    t.generate_mipmaps()
+    .Some(scene.add_texture(move t))
+}
+
+fn read_words(path: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    let bytes = read_file(path)?
+    std.bytes.validate_utf8(bytes) catch { _ => fail LoadError.Content { path: path.clone(), reason: "it is not text" } }
+    bytes.to_str() catch { _ => fail LoadError.Content { path: path.clone(), reason: "it is not text" } }
+}
+
+/// Adds an OBJ file to the scene with the materials and pictures it names, which are looked for beside it. A material
+/// that no MTL file defines is plain white.
+pub fn load_obj(mut scene: Scene, path: str, parent: Option<ObjectId> = .None) -> ObjectId needs { std.sys.Fs } fails { LoadError } {
+    let text = read_words(path)?
+    let file = ObjFile.parse(text) catch { e => fail LoadError.Content { path: path.clone(), reason: "line ${e.at}" } }
+    let ObjFile { geometry, materials, libraries } = move file
+    let folder = std.path.parent(path) catch { _ => "" }
+    let known: Vec<MtlMaterial> = []
+    for name in libraries {
+        let from = std.path.join(folder, name)
+        let words = read_words(from)?
+        let more = parse_mtl(words) catch { e => fail LoadError.Content { path: from.clone(), reason: "line ${e.at}" } }
+        for m in move more { known.push(move m) }
+    }
+    let colored = geometry.colors.len() > 0
+    let made: Vec<Material> = []
+    for name in materials {
+        let m = Material {}
+        for k in known {
+            if k.name != name { continue }
+            m = k.material
+            m.map = load_map(mut scene, folder, k.map, true)?
+            m.emissive_map = load_map(mut scene, folder, k.emissive_map, true)?
+            m.specular_map = load_map(mut scene, folder, k.specular_map, false)?
+            m.normal_map = load_map(mut scene, folder, k.normal_map, false)?
+            m.bump_map = load_map(mut scene, folder, k.bump_map, false)?
+            m.alpha_map = load_map(mut scene, folder, k.alpha_map, false)?
+            if k.bump_map is .Some(b) { m.bump_scale = b.bump_scale }
+            break
+        }
+        m.vertex_colors = colored
+        made.push(m)
+    }
+    if made.len() == 0 { made.push(Material { vertex_colors: colored }) }
+    let shape = scene.add_geometry(move geometry)
+    scene.add(Object { kind: Kind.Mesh { geometry: shape }, material: made[0], materials: move made }, parent)
+}
+
+fn stl_float(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, at)) }
+
+/// Reads an STL file, text or binary, as `STLLoader` does: flat triangles with the normals the file gives, or their own
+/// where it gives none. `at` in the error is the line, or the byte of a binary file.
+pub fn Geometry.from_stl(bytes: [u8]) -> Geometry fails { std.Malformed } {
+    // Binary files may also begin with "solid"; their length gives them away.
+    if bytes.len() >= 84 && 84 + std.bytes.load_u32_le(bytes, 80).to_u64() * 50 == bytes.len() { return stl_binary(bytes)? }
+    let g = Geometry { vertices: [], indices: [] }
+    let normal = math.Vec3.ZERO
+    let corners: Vec<math.Vec3> = []
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    let text = copy.into_str_lossy()
+    let number: u64 = 0
+    let begun = false
+    for line in text.lines() {
+        number += 1
+        let words: Vec<str> = []
+        for w in line.replace("\t", " ").replace("\r", "").split(" ") { if w.len() > 0 { words.push(w.lower()) } }
+        if words.len() == 0 { continue }
+        if words[0] == "solid" { begun = true } else if words[0] == "facet" {
+            normal = math.Vec3.new(obj_number(words, 2, number)?, obj_number(words, 3, number)?, obj_number(words, 4, number)?)
+            corners.clear()
+        } else if words[0] == "vertex" {
+            corners.push(math.Vec3.new(obj_number(words, 1, number)?, obj_number(words, 2, number)?, obj_number(words, 3, number)?))
+        } else if words[0] == "endfacet" {
+            if corners.len() != 3 { fail std.Malformed { at: number } }
+            g.add_facet(normal, corners)
+        }
+    }
+    if !begun { fail std.Malformed { at: 0 } }
+    g
+}
+
+fn Geometry.add_facet(mut g: Geometry, normal: math.Vec3, corners: Vec<math.Vec3>) {
+    let n = if normal.length_sq() > 0.0 { normal.normalize_or_zero() } else { corners[1].sub(corners[0]).cross(corners[2].sub(corners[0])).normalize_or_zero() }
+    for p in corners {
+        g.indices.push(g.vertices.len().to_u32())
+        g.vertices.push(Vertex { position: p, normal: n })
+    }
+}
+
+fn stl_binary(bytes: [u8]) -> Geometry fails { std.Malformed } {
+    let g = Geometry { vertices: [], indices: [] }
+    let count = std.bytes.load_u32_le(bytes, 80).to_u64()
+    for i in 0..count {
+        let at = 84 + i * 50
+        let p: Vec<math.Vec3> = []
+        for k in 0..4u64 { p.push(math.Vec3.new(stl_float(bytes, at + k * 12), stl_float(bytes, at + k * 12 + 4), stl_float(bytes, at + k * 12 + 8))) }
+        for v in p { if !v.is_finite() { fail std.Malformed { at } } }
+        g.add_facet(p[0], [p[1], p[2], p[3]])
+    }
+    g
+}
+
+/// Adds the shape of an STL file to the scene.
+pub fn load_stl(mut scene: Scene, path: str) -> GeometryId needs { std.sys.Fs } fails { LoadError } {
+    let bytes = read_file(path)?
+    let g = Geometry.from_stl(bytes) catch { e => fail LoadError.Content { path: path.clone(), reason: "it goes wrong at ${e.at}" } }
+    scene.add_geometry(move g)
+}

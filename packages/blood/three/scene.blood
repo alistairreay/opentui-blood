@@ -27,9 +27,22 @@ pub struct ObjectId {
     generation: u32
 }
 
-/// `Basic` ignores lights, `Lambert` is matte, `Phong` adds highlights.
+/// A set of functions that replace parts of a material; see `Shader`.
 @derive(Copy, Eq, Show)
-pub enum Shading { Basic, Lambert, Phong }
+pub struct ShaderId { index: u32 }
+
+/// `Basic` ignores lights, `Lambert` is matte, `Phong` adds highlights, `Standard` is physically
+/// based (`roughness`, `metalness`), `Toon` has two or more flat steps and `Normal` shows which way
+/// the surface faces.
+@derive(Copy, Eq, Show)
+pub enum Shading { Basic, Lambert, Phong, Standard, Toon, Normal }
+
+/// How a pixel mixes with what is behind it. Only `Normal` needs `Material.transparent`.
+@derive(Copy, Eq, Show)
+pub enum Blending { Normal, Additive, Subtractive, Multiply }
+
+/// In every light group.
+pub const ALL_LIGHTS: u32 = 0xffffffff
 
 @derive(Copy, Eq, Show)
 pub enum Side { Front, Back, Double }
@@ -53,9 +66,49 @@ pub struct Material {
     pub side: Side = Side.Front
     pub depth_test: bool = true
     pub depth_write: bool = true
-    /// The part of the texture shown: `uv * uv_repeat + uv_offset`. three.js keeps these on the texture.
+    /// The part of every texture shown: `uv * uv_repeat + uv_offset`, before each texture's own
+    /// `repeat`, `offset` and `rotation`.
     pub uv_repeat: math.Vec2 = math.Vec2.ONE
     pub uv_offset: math.Vec2 = math.Vec2.ZERO
+    pub emissive_intensity: f32 = 1.0
+    pub emissive_map: Option<TextureId> = .None
+    /// Its red scales the highlight, for `Phong`.
+    pub specular_map: Option<TextureId> = .None
+    /// Bends the surface: red, green and blue are the direction it faces, 0.5 being none.
+    pub normal_map: Option<TextureId> = .None
+    pub normal_scale: math.Vec2 = math.Vec2.ONE
+    /// Bends the surface by height, its red. `normal_map` wins if both are set.
+    pub bump_map: Option<TextureId> = .None
+    pub bump_scale: f32 = 1.0
+    /// Its red dims ambient and hemisphere light.
+    pub ao_map: Option<TextureId> = .None
+    pub ao_intensity: f32 = 1.0
+    /// For `Standard`. The maps' green and blue multiply them, as in glTF.
+    pub roughness: f32 = 1.0
+    pub metalness: f32 = 0.0
+    pub roughness_map: Option<TextureId> = .None
+    pub metalness_map: Option<TextureId> = .None
+    /// Its green multiplies the opacity.
+    pub alpha_map: Option<TextureId> = .None
+    /// The steps of `Toon`, dark to light from left to right.
+    pub gradient_map: Option<TextureId> = .None
+    /// Multiplies in `Geometry.colors`.
+    pub vertex_colors: bool = false
+    pub blending: Blending = Blending.Normal
+    /// Whether `Scene.fog` hides it.
+    pub fog: bool = true
+    /// Only lights whose `Object.light_group` shares a bit with this shine on it.
+    pub light_groups: u32 = ALL_LIGHTS
+    pub shader: Option<ShaderId> = .None
+    /// Which faces cast shadows. Unless set, those facing away from `side`, as in three.js's WebGL
+    /// renderer, so that lit faces do not shade themselves.
+    pub shadow_side: Option<Side> = .None
+    /// For points: how large, in world units, or in pixels without `size_attenuation`.
+    pub size: f32 = 1.0
+    pub size_attenuation: bool = true
+    /// For lines: the lengths of dashes and gaps in world units; a `dash_size` of 0 is solid.
+    pub dash_size: f32 = 0.0
+    pub gap_size: f32 = 1.0
 }
 
 /// A rectangle in its object's space, one of many drawn together, such as a particle.
@@ -68,6 +121,50 @@ pub struct Quad {
     pub uv_offset: math.Vec2 = math.Vec2.ZERO
     pub uv_repeat: math.Vec2 = math.Vec2.ONE
     pub opacity: f32 = 1.0
+}
+
+/// One copy of an `Instanced` mesh's shape.
+@derive(Copy, Eq)
+pub struct Instance {
+    pub transform: math.Transform = math.Transform.IDENTITY
+    /// Multiplies the material's.
+    pub color: math.Vec3 = math.Vec3.ONE
+}
+
+/// Which points a line joins: each two, each to the next, or also the last to the first.
+@derive(Copy, Eq, Show)
+pub enum LineMode { Segments, Strip, Loop }
+
+/// `LightShadow`: the picture taken from a light to see what it reaches.
+@derive(Copy, Eq)
+pub struct Shadow {
+    /// Pixels each way.
+    pub map_size: u32 = 512
+    /// Against stripes on lit surfaces: a change in depth, and a step along the surface's normal.
+    pub bias: f32 = 0.0
+    pub normal_bias: f32 = 0.0
+    /// How soft the edge is.
+    pub radius: f32 = 1.0
+    pub intensity: f32 = 1.0
+    /// Nothing nearer or farther than these casts a shadow.
+    pub near: f32 = 0.5
+    pub far: f32 = 500.0
+    /// For directional lights, how far to each side of their line the shadow reaches.
+    pub left: f32 = -5.0
+    pub right: f32 = 5.0
+    pub top: f32 = 5.0
+    pub bottom: f32 = -5.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShadowFilter { Basic, Pcf, PcfSoft }
+
+/// Hides what is far away in one colour.
+@derive(Copy, Eq)
+pub enum Fog {
+    /// From none at `near` to all at `far`.
+    Linear { color: math.Vec3, near: f32, far: f32 }
+    Exp2 { color: math.Vec3, density: f32 }
 }
 
 @derive(Copy, Eq)
@@ -84,6 +181,15 @@ pub enum Kind {
     DirectionalLight { color: math.Vec3, intensity: f32, target: math.Vec3 }
     /// Light from a point, gone by `distance` unless that is 0, falling with distance to the power `decay`.
     PointLight { color: math.Vec3, intensity: f32, distance: f32, decay: f32 }
+    /// A cone of light toward `target`. `angle` is from its middle to its edge, at most half of pi, and
+    /// `penumbra` the share of it, 0 to 1, that fades.
+    SpotLight { color: math.Vec3, intensity: f32, distance: f32, decay: f32, angle: f32, penumbra: f32, target: math.Vec3 }
+    /// `sky` from the object's position, seen from the origin, and `ground` from the other side.
+    HemisphereLight { sky: math.Vec3, ground: math.Vec3, intensity: f32 }
+    /// The shape once for each of `Object.instances`.
+    Instanced { geometry: GeometryId }
+    Lines { geometry: GeometryId, mode: LineMode }
+    Points { geometry: GeometryId }
 }
 
 /// Anything in a scene. Change its fields through `Scene.object_mut` or the `set_` functions.
@@ -97,6 +203,17 @@ pub struct Object {
     /// Lower draws first; what is transparent always draws after what is not.
     pub render_order: i32 = 0
     pub quads: Vec<Quad> = []
+    pub instances: Vec<Instance> = []
+    /// One for each of `Geometry.groups`; `material` is for shapes without groups.
+    pub materials: Vec<Material> = []
+    /// For meshes, whether they stand in the light; for lights, whether they make shadows at all.
+    pub cast_shadow: bool = false
+    pub receive_shadow: bool = false
+    pub shadow: Shadow = Shadow {}
+    /// For lights: see `Material.light_groups`.
+    pub light_group: u32 = 1
+    /// For finding it with `Scene.find`.
+    pub name: str = ""
     parent: Option<u32> = .None
     generation: u32 = 0
     alive: bool = true
@@ -106,9 +223,14 @@ pub struct Scene {
     objects: Vec<Object>
     geometries: Vec<Geometry>
     textures: Vec<Texture>
+    shaders: Vec<Shader>
+    pub fog: Option<Fog>
+    pub shadow_filter: ShadowFilter
 }
 
-pub fn Scene.new() -> Scene { Scene { objects: [], geometries: [], textures: [] } }
+pub fn Scene.new() -> Scene {
+    Scene { objects: [], geometries: [], textures: [], shaders: [], fog: .None, shadow_filter: ShadowFilter.Pcf }
+}
 
 /// Textures and geometries are shared by any number of objects and live as long as the scene.
 pub fn Scene.add_texture(mut s: Scene, move texture: Texture) -> TextureId {
@@ -119,6 +241,26 @@ pub fn Scene.add_texture(mut s: Scene, move texture: Texture) -> TextureId {
 pub fn Scene.add_geometry(mut s: Scene, move geometry: Geometry) -> GeometryId {
     s.geometries.push(move geometry)
     GeometryId { index: (s.geometries.len() - 1).to_u32() }
+}
+
+/// Lets `change` edit a shared texture or geometry.
+pub fn Scene.edit_texture(mut s: Scene, id: TextureId, change: (mut Texture) -> ()) {
+    if id.index.to_u64() < s.textures.len() { change(mut s.textures[id.index.to_u64()]) }
+}
+
+pub fn Scene.edit_geometry(mut s: Scene, id: GeometryId, change: (mut Geometry) -> ()) {
+    if id.index.to_u64() < s.geometries.len() { change(mut s.geometries[id.index.to_u64()]) }
+}
+
+pub fn Scene.add_shader(mut s: Scene, move shader: Shader) -> ShaderId {
+    s.shaders.push(move shader)
+    ShaderId { index: (s.shaders.len() - 1).to_u32() }
+}
+
+/// Changes what a shader's functions are given, such as the time.
+pub fn Scene.set_uniform(mut s: Scene, id: ShaderId, index: u64, value: math.Vec4) {
+    let at = id.index.to_u64()
+    if at < s.shaders.len() && index < s.shaders[at].uniforms.len() { s.shaders[at].uniforms[index] = value }
 }
 
 /// The texture's width over its height.
@@ -161,6 +303,36 @@ pub fn Scene.add_mesh(mut s: Scene, geometry: GeometryId, material: Material, pa
     s.add(Object { kind: Kind.Mesh { geometry }, material }, parent)
 }
 
+/// `InstancedMesh`: one shape drawn at many places.
+pub fn Scene.add_instanced(mut s: Scene, geometry: GeometryId, material: Material, move instances: Vec<Instance>, parent: Option<ObjectId> = .None) -> ObjectId {
+    s.add(Object { kind: Kind.Instanced { geometry }, material, instances: move instances }, parent)
+}
+
+/// `setMatrixAt`: does nothing if there is no such instance.
+pub fn Scene.set_instance(mut s: Scene, id: ObjectId, index: u64, transform: math.Transform) {
+    let .Some(i) = s.slot(id) else { return }
+    if index < s.objects[i].instances.len() { s.objects[i].instances[index].transform = transform }
+}
+
+pub fn Scene.set_instance_color(mut s: Scene, id: ObjectId, index: u64, color: math.Vec3) {
+    let .Some(i) = s.slot(id) else { return }
+    if index < s.objects[i].instances.len() { s.objects[i].instances[index].color = color }
+}
+
+/// Lines one pixel wide through a geometry's points, in their order or that of its indices.
+pub fn Scene.add_lines(mut s: Scene, geometry: GeometryId, material: Material, mode: LineMode = LineMode.Strip, parent: Option<ObjectId> = .None) -> ObjectId {
+    let m = material
+    m.shading = Shading.Basic
+    s.add(Object { kind: Kind.Lines { geometry, mode }, material: m }, parent)
+}
+
+/// A square at each of a geometry's points; see `Material.size`.
+pub fn Scene.add_points(mut s: Scene, geometry: GeometryId, material: Material, parent: Option<ObjectId> = .None) -> ObjectId {
+    let m = material
+    m.shading = Shading.Basic
+    s.add(Object { kind: Kind.Points { geometry }, material: m }, parent)
+}
+
 /// `SpriteUtils.fromFile`: a picture facing the camera, one unit tall and as wide as it should be.
 pub fn Scene.add_sprite(mut s: Scene, texture: TextureId, parent: Option<ObjectId> = .None) -> ObjectId {
     let kind = Kind.Sprite { center: math.Vec2.splat(0.5), rotation: 0.0, aspect: s.texture_aspect(texture) }
@@ -201,6 +373,112 @@ pub fn Scene.add_point_light(mut s: Scene, color: math.Vec3, intensity: f32 = 1.
     s.add(Object { kind: Kind.PointLight { color, intensity, distance, decay }, position })
 }
 
+/// `angle` and `penumbra` are `Kind.SpotLight`'s.
+pub fn Scene.add_spot_light(mut s: Scene, color: math.Vec3, intensity: f32 = 1.0, position: math.Vec3 = math.Vec3.Y, target: math.Vec3 = math.Vec3.ZERO, angle: f32 = 1.0471976, penumbra: f32 = 0.0, distance: f32 = 0.0, decay: f32 = 2.0) -> ObjectId {
+    s.add(Object { kind: Kind.SpotLight { color, intensity, distance, decay, angle, penumbra, target }, position })
+}
+
+/// Light from everywhere, `sky` from above and `ground` from below.
+pub fn Scene.add_hemisphere_light(mut s: Scene, sky: math.Vec3, ground: math.Vec3, intensity: f32 = 1.0) -> ObjectId {
+    s.add(Object { kind: Kind.HemisphereLight { sky, ground, intensity }, position: math.Vec3.Y })
+}
+
+/// Puts a light in a group, one bit or several: see `Material.light_groups`.
+pub fn Scene.set_light_group(mut s: Scene, light: ObjectId, group: u32) {
+    if s.slot(light) is .Some(i) { s.objects[i].light_group = group }
+}
+
+/// Changes how bright a light is, and its colour (a hemisphere light's `sky`).
+pub fn Scene.set_light(mut s: Scene, light: ObjectId, color: math.Vec3, intensity: f32) {
+    let .Some(i) = s.slot(light) else { return }
+    s.objects[i].kind = match s.objects[i].kind {
+        .AmbientLight { .. } => Kind.AmbientLight { color, intensity },
+        .DirectionalLight { target, .. } => Kind.DirectionalLight { color, intensity, target },
+        .PointLight { distance, decay, .. } => Kind.PointLight { color, intensity, distance, decay },
+        .SpotLight { distance, decay, angle, penumbra, target, .. } => Kind.SpotLight { color, intensity, distance, decay, angle, penumbra, target },
+        .HemisphereLight { ground, .. } => Kind.HemisphereLight { sky: color, ground, intensity },
+        other => other,
+    }
+}
+
+/// Turns a light's shadows on, or off with `.None`. Only objects with `cast_shadow` cast them, and only
+/// those with `receive_shadow` show them.
+pub fn Scene.set_light_shadow(mut s: Scene, light: ObjectId, shadow: Option<Shadow> = .Some(Shadow {})) {
+    let .Some(i) = s.slot(light) else { return }
+    s.objects[i].cast_shadow = shadow.is_some()
+    if shadow is .Some(v) { s.objects[i].shadow = v }
+}
+
+/// Whether an object stands in the light of others, and whether shadows show on it.
+pub fn Scene.set_shadows(mut s: Scene, id: ObjectId, cast: bool, receive: bool) {
+    let .Some(i) = s.slot(id) else { return }
+    s.objects[i].cast_shadow = cast
+    s.objects[i].receive_shadow = receive
+}
+
+/// `getObjectByName`: the first object with this name.
+pub fn Scene.find(s: Scene, name: str) -> Option<ObjectId> {
+    for i in 0..s.objects.len() {
+        if s.objects[i].alive && s.objects[i].name == name { return .Some(ObjectId { index: i.to_u32(), generation: s.objects[i].generation }) }
+    }
+    .None
+}
+
+/// An object, to read.
+pub fn Scene.object(s: Scene, id: ObjectId) -> Option<view Object> from { s } {
+    let .Some(i) = s.slot(id) else { return .None }
+    s.objects.get_view(i)
+}
+
+/// A shared shape or texture, to read.
+pub fn Scene.geometry(s: Scene, id: GeometryId) -> Option<view Geometry> from { s } { s.geometries.get_view(id.index.to_u64()) }
+pub fn Scene.texture(s: Scene, id: TextureId) -> Option<view Texture> from { s } { s.textures.get_view(id.index.to_u64()) }
+
+/// The objects directly under another, in the order of their places in the scene.
+pub fn Scene.children(s: Scene, id: ObjectId) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    if !s.exists(id) { return out }
+    for i in 0..s.objects.len() {
+        if s.objects[i].alive && s.objects[i].parent == Option.Some(id.index) { out.push(ObjectId { index: i.to_u32(), generation: s.objects[i].generation }) }
+    }
+    out
+}
+
+/// Every mesh, plain or instanced, that is an object or under it.
+pub fn Scene.meshes_under(s: Scene, id: ObjectId) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    let waiting: Vec<ObjectId> = [id]
+    let next: u64 = 0
+    while next < waiting.len() {
+        let here = waiting[next]
+        next += 1
+        if s.shape_of(here).is_some() { out.push(here) }
+        for c in s.children(here) { waiting.push(c) }
+    }
+    out
+}
+
+/// The geometry of a mesh, or of each of its instances.
+pub fn Scene.shape_of(s: Scene, id: ObjectId) -> Option<GeometryId> {
+    let .Some(i) = s.slot(id) else { return .None }
+    match s.objects[i].kind { .Mesh { geometry } | .Instanced { geometry } => .Some(geometry), _ => .None }
+}
+
+/// The box in the world that holds a mesh and its instances (`Box3.setFromObject`, for one object).
+pub fn Scene.bounds(s: Scene, id: ObjectId) -> math.Aabb {
+    let out = math.Aabb.EMPTY
+    let .Some(i) = s.slot(id) else { return out }
+    let .Some(shape) = s.shape_of(id) else { return out }
+    let .Some(world) = s.world_transform(id) else { return out }
+    let g = s.geometry(shape) ?? return out
+    if s.objects[i].kind is .Mesh { .. } { for v in g.vertices { out = out.expand(world.transform_point3(v.position)) } }
+    for one in s.objects[i].instances {
+        let place = world.mul(one.transform)
+        for v in g.vertices { out = out.expand(place.transform_point3(v.position)) }
+    }
+    out
+}
+
 pub fn Scene.exists(s: Scene, id: ObjectId) -> bool { s.slot(id).is_some() }
 
 /// Removes an object and everything under it.
@@ -218,6 +496,8 @@ pub fn Scene.remove(mut s: Scene, id: ObjectId) {
     for i in doomed {
         s.objects[i].alive = false
         s.objects[i].quads.clear()
+        s.objects[i].instances.clear()
+        s.objects[i].materials.clear()
     }
 }
 

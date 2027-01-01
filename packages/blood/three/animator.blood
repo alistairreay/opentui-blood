@@ -39,6 +39,10 @@ pub struct SpriteDefinition {
     pub scale: f32 = 1.0
     pub render_order: i32 = 0
     pub depth_write: bool = true
+    /// A material of your own to draw with, such as one with a `shader` or other `blending`; the sheet
+    /// becomes its `map`. This is the original's `materialFactory`: materials are plain values here, so
+    /// no function is needed to make one each.
+    pub material: Option<Material> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -91,10 +95,10 @@ fn sheet_part(sheet: SpriteSheet, frame: u32, flip_x: bool, flip_y: bool) -> (ma
 fn TiledSprite.sync(t: TiledSprite, mut scene: Scene) {
     let anim = t.definition.animations.get_view(t.current) ?? return
     let (offset, repeat) = sheet_part(anim.sheet, anim.frame_offset + t.frame, anim.flip_x, anim.flip_y)
-    let material = Material {
-        shading: Shading.Basic, map: .Some(anim.sheet.texture), transparent: true, alpha_test: 0.1,
-        depth_write: t.definition.depth_write, uv_offset: offset, uv_repeat: repeat,
-    }
+    let material = t.definition.material ?? Material { shading: Shading.Basic, transparent: true, alpha_test: 0.1, depth_write: t.definition.depth_write }
+    material.map = .Some(anim.sheet.texture)
+    material.uv_offset = offset
+    material.uv_repeat = repeat
     scene.set_material(t.object, material)
     scene.set_position(t.object, t.position)
     scene.set_scale(t.object, math.Vec3.new(t.scale.y * anim.sheet.aspect, t.scale.y, t.scale.z))
@@ -113,11 +117,13 @@ pub fn SpriteAnimator.create_sprite(mut a: SpriteAnimator, mut scene: Scene, mov
     let plane = match a.plane { .Some(g) => g, .None => scene.add_geometry(Geometry.plane()) }
     a.plane = .Some(plane)
     let object = scene.add_mesh(plane, Material {})
-    scene.edit(object) { mut o => o.render_order = definition.render_order }
+    if scene.slot(object) is .Some(i) { scene.objects[i].render_order = definition.render_order }
     a.last += 1
+    let frame = definition.animations[current].initial_frame
+    let scale = math.Vec3.splat(definition.scale)
     let sprite = TiledSprite {
-        number: a.last, object, current, frame: definition.animations[current].initial_frame, waited: 0.0, playing: true, visible: true,
-        position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.splat(definition.scale), definition: move definition,
+        number: a.last, object, current, frame, waited: 0.0, playing: true, visible: true,
+        position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale, definition: move definition,
     }
     sprite.sync(mut scene)
     a.sprites.push(move sprite)
@@ -193,6 +199,25 @@ pub fn SpriteAnimator.go_to_frame(mut a: SpriteAnimator, mut scene: Scene, id: S
 /// The frame of the current animation that shows, counted from its start.
 pub fn SpriteAnimator.current_frame(a: SpriteAnimator, id: SpriteId) -> u32 {
     match a.index(id) { .Some(i) => a.sprites[i].frame, .None => 0 }
+}
+
+/// Moves, turns or resizes a sprite and leaves the rest as it is.
+pub fn SpriteAnimator.set_position(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, position: math.Vec3) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].position = position
+    a.sprites[i].sync(mut scene)
+}
+
+pub fn SpriteAnimator.set_rotation(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, rotation: math.Quat) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].rotation = rotation
+    a.sprites[i].sync(mut scene)
+}
+
+pub fn SpriteAnimator.set_scale(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, scale: math.Vec3) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].scale = scale
+    a.sprites[i].sync(mut scene)
 }
 
 /// Hides or shows a sprite. Showing it starts its animation over.

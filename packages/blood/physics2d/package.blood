@@ -1,0 +1,5 @@
+/// `physics2d`: rigid bodies in two dimensions (`namespace physics2d`).
+Package {
+    name: "physics2d"
+    deps: [Dep { name: "math", source: .Blood }]
+}

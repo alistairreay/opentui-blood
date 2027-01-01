@@ -1,0 +1,66 @@
+/// Shaders written in WGSL, run on the CPU by Blood's `shader` package into a texture.
+namespace three
+
+/// A WGSL program with a function `shade(uv: vec2f, px: vec2f) -> vec4f` that colours a picture, `uv` running from
+/// 0 to 1 with Y down. Its `struct Params` becomes named settings, `frame.time` is the time in seconds, and
+/// noise, colour and shape helpers are at hand: see Blood's `shader` package, which also has a library of
+/// ready ones.
+///
+/// It is interpreted, pixel by pixel, so keep the picture small. There are no textures or matrices, and its
+/// loops may go round 256 times a pixel in all. Where that is too little, write a Blood function: see `Shader`.
+pub struct WgslTexture {
+    /// Use it as a material's `map`.
+    pub texture: TextureId
+    program: shader.Shader
+    settings: Map<str, str>
+    width: u32
+    height: u32
+}
+
+/// Why a WGSL program was refused, and on which of its lines.
+pub struct WgslError {
+    pub message: str
+    pub line: u64
+}
+
+/// Compiles `source` and adds a texture for it to the scene, blank until `update`.
+pub fn WgslTexture.new(mut scene: Scene, source: str, width: u32 = 64, height: u32 = 64) -> WgslTexture fails { WgslError } {
+    let program = shader.load_source("three", source) catch { e => fail WgslError { message: e.msg.clone(), line: e.line } }
+    WgslTexture.from_shader(mut scene, move program, width, height)
+}
+
+/// The same for a shader that is loaded already, such as `shader.load("plasma")`.
+pub fn WgslTexture.from_shader(mut scene: Scene, move program: shader.Shader, width: u32 = 64, height: u32 = 64) -> WgslTexture {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let texture = scene.add_texture(Texture { width: w, height: h, texels: Vec.filled(w.to_u64() * h.to_u64(), opentui.TRANSPARENT) })
+    WgslTexture { texture, program: move program, settings: Map.new(), width: w, height: h }
+}
+
+/// One of the `shader` package's own programs: `aurora`, `plasma`, `starfield`, `voronoi`, `halftone` and others.
+pub fn WgslTexture.from_library(mut scene: Scene, name: str, width: u32 = 64, height: u32 = 64) -> WgslTexture fails { WgslError } {
+    let program = shader.load(name) catch { e => fail WgslError { message: e.msg.clone(), line: e.line } }
+    WgslTexture.from_shader(mut scene, move program, width, height)
+}
+
+/// Changes a field of `Params`, written as text: `0.5`, `#ff8800`, `1, 2`, or a choice's name.
+pub fn WgslTexture.set(mut t: WgslTexture, name: str, value: str) { t.settings.insert(name.clone(), value.clone()) }
+
+/// Draws the picture as it is `seconds` in. Call it when something changed, before drawing the scene.
+pub fn WgslTexture.update(t: WgslTexture, mut scene: Scene, seconds: f32) fails { WgslError } {
+    let values = shader.default_values(t.program.schema())
+    let fields = t.program.schema().params()
+    for i in 0..fields.len() {
+        if t.settings.get_view_str(fields[i].name) is .Some(text) {
+            values[i] = shader.value_of(fields[i], text) catch { e => fail WgslError { message: e.msg.clone(), line: e.line } }
+        }
+    }
+    let bytes: Vec<u8> = []
+    t.program.render_cpu(values, t.width.to_u64(), t.height.to_u64(), seconds, mut bytes) catch { e => fail WgslError { message: e.msg.clone(), line: e.line } }
+    let made = Texture.from_image(image.Image { w: t.width, h: t.height, pixels: move bytes })
+    let at = t.texture.index.to_u64()
+    if at >= scene.textures.len() { return }
+    std.mem.swap(mut scene.textures[at].texels, mut made.texels)
+    let filter = scene.textures[at].mip_filter
+    if scene.textures[at].mips.len() > 0 { scene.textures[at].generate_mipmaps(filter) }
+}

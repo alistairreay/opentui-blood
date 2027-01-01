@@ -1,0 +1,11 @@
+Package {
+    name: "fractal"
+    caps: [.Env]
+    entry: "fractal.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "three", caps: [.Env], allow_ffi: true },
+        Dep { name: "math", source: .Blood },
+    ]
+}

@@ -43,6 +43,11 @@ blood run plugin_host.main -- notes.so   # loads, reloads and unloads that plugi
 blood run todo.main       # a to-do list written as a view of its state
 blood run keys.main       # key sequences, a leader key, animation and a QR code
 blood run cube.main       # a 3D cube with post-processing effects
+blood run physics.main    # crates that fall, pile up and burst
+blood run star.main       # OpenTUI's golden star
+blood run lights.main     # teapots under moving lights, in fog
+blood run fractal.main    # shaders, as Blood functions and in WGSL
+blood run model.main -- thing.glb   # a viewer for glTF, OBJ and STL
 blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
@@ -97,7 +102,8 @@ Package {
   the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
 - `fetch/`, `fetch_http/`: getting URLs beside the event loop, for pictures and audio streams. HTTPS is Blood's own and early
   pre-alpha.
-- `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
+- `three/`: a software 3D renderer in place of three.js, with its materials, lights, shadows and model files, and shaders
+  as Blood functions or WGSL. `physics2d/`: rigid bodies, for its physics explosions. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - [`ssh/`](ssh/README.md): a server that gives each SSH client its own `Ui`, like `@opentui/ssh`, with middleware.
 - The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
@@ -120,7 +126,8 @@ Package {
 ## Not ported
 
 - React and Solid themselves (`view/` is the Blood way to describe a view).
-- three.js itself, and so physics explosions, custom shaders, shadows, fog and PBR materials.
+- three.js itself: `three/` draws on the CPU and leaves out environment maps, morph targets and a few other parts
+  ([its README](three/README.md) lists them).
 - Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
 - Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.

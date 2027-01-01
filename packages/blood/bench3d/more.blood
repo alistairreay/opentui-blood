@@ -1,0 +1,91 @@
+/// What the features beyond `bench3d.main` cost: `blood build bench3d.more.main --release`.
+namespace bench3d.more
+
+struct Times { all: Vec<u64> }
+
+fn Times.report(mut t: Times, name: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    t.all.sort()
+    let n = t.all.len()
+    std.sys.Stdio.write_out("$name median_us=${t.all[n / 2] / 1000} p99_us=${t.all[n * 99 / 100] / 1000}\n")?
+}
+
+fn waves(p: three.Fragment, uniforms: Vec<math.Vec4>, _textures: Vec<three.Texture>) -> math.Vec4 {
+    let v = 0.5 + 0.5 * std.f32.sin(p.uv.x * 20.0 + uniforms[0].x) * std.f32.cos(p.uv.y * 20.0)
+    math.Vec4.new(v, 1.0 - v, 0.5, 1.0)
+}
+
+/// The cube of `bench3d.main` with one thing added.
+fn time_scene(name: str, cols: u32, rows: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let scene = three.Scene.new()
+    let checks = scene.add_texture(three.Texture.checkerboard())
+    let bumps = scene.add_texture(three.Texture.noise(64, 4.0, 2))
+    let shape = scene.add_geometry(three.Geometry.r#box(1.8, 1.8, 1.8))
+    let _ = scene.add_ambient_light(math.Vec3.ONE, 0.8)
+    let sun = scene.add_directional_light(math.Vec3.ONE, 2.5, math.Vec3.new(2.0, 3.0, 4.0))
+    let _ = scene.add_point_light(math.Vec3.new(0.4, 0.6, 1.0), 10.0, math.Vec3.new(-2.0, 1.0, 2.0))
+    let m = three.Material { map: .Some(checks) }
+    match name {
+        "standard" => { m.shading = .Standard },
+        "normal-map" => { m.normal_map = .Some(bumps) },
+        "fog" => { scene.fog = .Some(.Linear { color: math.Vec3.ZERO, near: 2.0, far: 6.0 }) },
+        "shader" => {
+            let id = scene.add_shader(three.Shader { color: .Some(waves), uniforms: [math.Vec4.ZERO] })
+            m = three.Material { shading: .Basic, shader: .Some(id) }
+        },
+        "mipmaps" => scene.edit_texture(checks) { mut t => t.generate_mipmaps() },
+        _ => {},
+    }
+    let cube = if name == "instances-150" {
+        let g = scene.add_geometry(three.Geometry.extrude(three.Shape.star(0.18, 0.07), .{ depth: 0.05, bevel_thickness: 0.012, bevel_size: 0.012, bevel_segments: 2 }))
+        let many: Vec<three.Instance> = []
+        for i in 0..150u32 { many.push(three.Instance { transform: math.Transform.from_translation(math.Vec3.new((i % 15).to_f32() * 0.25 - 1.75, (i / 15).to_f32() * 0.25 - 1.1, 0.0)) }) }
+        scene.add_instanced(g, three.Material {}, move many)
+    } else if name == "teapot" {
+        let g = scene.add_geometry(three.Geometry.teapot(1.2, 10))
+        scene.add_mesh(g, three.Material {})
+    } else {
+        scene.add_mesh(shape, m)
+    }
+    if name == "shadow" {
+        scene.set_light_shadow(sun)
+        scene.set_shadows(cube, true, true)
+    }
+    let camera = three.Camera.perspective(45.0, three.cell_aspect(cols, rows))
+    camera.position = math.Vec3.new(0.0, 0.0, 4.0)
+    let renderer = three.Renderer.new(cols, rows)
+    let buffer = opentui.Buffer.new(cols, rows)
+    let times = Times { all: [] }
+    for i in 0..350u64 {
+        let angle = i.to_f32() * 0.02
+        scene.set_rotation(cube, angle * 0.7, angle, 0.0)
+        let start = std.perf.now_ns()
+        renderer.draw_scene(scene, camera, mut buffer)
+        if i >= 50 { times.all.push(std.perf.now_ns() - start) }
+    }
+    times.report("$name ${cols}x$rows")?
+}
+
+/// A heap of boxes that is still moving, and one that has come to rest.
+fn time_physics(count: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = physics2d.World.new()
+    let g = w.create_body(.{ kind: .Static, position: math.Vec2.new(0.0, -0.5) })
+    let _ = w.add_box(g, 200.0, 1.0)
+    for i in 0..count {
+        let b = w.create_body(.{ position: math.Vec2.new((i % 20).to_f32() * 1.1 - 11.0, 0.6 + (i / 20).to_f32() * 1.3), angle: (i % 5).to_f32() * 0.1, can_sleep: false })
+        let _ = w.add_box(b, 1.0, 1.0, .{ friction: 0.7, restitution: 0.3 })
+    }
+    let times = Times { all: [] }
+    for _i in 0..300u32 {
+        let start = std.perf.now_ns()
+        w.step(1.0 / 60.0)
+        times.all.push(std.perf.now_ns() - start)
+    }
+    times.report("physics-$count")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for (cols, rows) in [(80u32, 24u32), (200u32, 60u32)] {
+        for name in ["phong", "standard", "normal-map", "shadow", "fog", "mipmaps", "shader", "teapot", "instances-150"] { time_scene(name, cols, rows)? }
+    }
+    for n in [100u32, 400u32] { time_physics(n)? }
+}
