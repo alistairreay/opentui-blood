@@ -1,0 +1,390 @@
+/// A `Ui` on a pretended terminal: keys, mouse and time go in, frames come out (`test-renderer.ts`).
+namespace opentui.testing
+
+pub struct TestOptions {
+    pub width: u32 = 80
+    pub height: u32 = 24
+    pub keys: KeyProtocol = KeyProtocol.Legacy
+    pub capabilities: Capabilities = Capabilities { truecolor: true, ansi256: true, hyperlinks: true }
+    /// `SplitFooter` records what the app prints above its footer; see `take_external_output`.
+    pub screen_mode: opentui.ScreenMode = opentui.ScreenMode.AlternateScreen
+    pub footer_height: u32 = 12
+    /// As in `opentui.RunOptions`, by the test's own clock.
+    pub tick_ms: u64 = 0
+    pub frame_events: bool = false
+}
+
+/// One piece of output that went to the scrollback above a footer.
+pub struct ExternalCommit {
+    /// The rows without the spaces at their ends, and the same as one text.
+    pub rows: Vec<str>
+    pub text: str
+    pub width: u32
+    pub height: u32
+    /// How much of each row counts.
+    pub row_columns: u32
+    pub start_on_new_line: bool
+    pub trailing_newline: bool
+}
+
+/// What a wait gave up on.
+pub struct WaitTimeout {
+    pub message: str
+    pub last_frame: str
+}
+
+/// A `Ui`, and everything around it that `opentui.run` would take from a real terminal. Each method that
+/// can cause events takes the app's handler, as `opentui.run` does.
+pub struct TestRenderer {
+    pub ui: opentui.Ui
+    pub pointer: Pointer = Pointer {}
+    pub recorder: Recorder = Recorder {}
+    /// Whether the handler asked to quit.
+    pub quit: bool = false
+    options: TestOptions
+    screen: terminal.Screen
+    now: u64 = 0
+    next_tick: Option<u64> = Option<u64>.None
+    /// When `Ui.wake_after` wants a tick, by the test's clock.
+    wake: Option<u64> = Option<u64>.None
+    frames: u64 = 0
+    last_bytes: u64 = 0
+    external: Vec<ExternalCommit> = []
+}
+
+priv fn size_u16(n: u32) -> u16 { std.num.min(n, 65_535).to_u16() }
+
+pub fn TestRenderer.new(options: TestOptions) -> TestRenderer {
+    let caps = options.capabilities.build()
+    let screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, size_u16(options.width), size_u16(options.height))
+    let split = options.screen_mode == opentui.ScreenMode.SplitFooter
+    let height = if split { std.num.min(options.footer_height, options.height) } else { options.height }
+    let view = opentui.Ui.new(options.width, height)
+    view.clock = .Some(0)
+    view.caps = .Some(caps)
+    view.split.mode = options.screen_mode
+    if split {
+        view.split.footer = std.num.max(options.footer_height, 1)
+        view.split.cols = options.width
+        view.split.rows = options.height
+        screen.inline = size_u16(height)
+        terminal.encoder_inline(mut screen.enc)
+        screen.fit(size_u16(options.width), size_u16(options.height))
+        view.split.begin(options.height)
+    }
+    let next_tick = if options.tick_ms > 0 { Option<u64>.Some(options.tick_ms) } else { Option<u64>.None }
+    TestRenderer { ui: view, options: options.clone(), screen, next_tick }
+}
+
+/// The test's clock, in milliseconds from 0. `Ui.clock` follows it.
+pub fn TestRenderer.now(t: TestRenderer) -> u64 { t.now }
+
+/// How many frames were drawn, and how many bytes the last one took.
+pub fn TestRenderer.frame_count(t: TestRenderer) -> u64 { t.frames }
+
+pub fn TestRenderer.last_frame_bytes(t: TestRenderer) -> u64 { t.last_bytes }
+
+/// Changes what the terminal can do, as far as `Ui.caps` says.
+pub fn TestRenderer.set_capabilities(mut t: TestRenderer, capabilities: Capabilities) {
+    let caps = capabilities.build()
+    t.screen.caps = caps.clone()
+    t.ui.caps = .Some(caps)
+}
+
+// ---- input ----
+
+/// Sends bytes as if the terminal had.
+pub fn TestRenderer.feed(mut t: TestRenderer, bytes: [u8], on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.screen.keys_from_start()
+    if t.ui.feed(mut t.screen, bytes, on) == opentui.Action.Quit { t.quit = true }
+    // An escape on its own counts as the key only once nothing has followed it for a while.
+    let due = t.screen.wait_deadline(0)
+    if due > 0 {
+        while std.perf.now_ns() <= due {}
+        if t.ui.feed(mut t.screen, [], on) == opentui.Action.Quit { t.quit = true }
+    }
+    t.note_wake()
+}
+
+/// Presses a key: a character, or a name such as `"up"`, `"return"` or `"ARROW_UP"`.
+pub fn TestRenderer.press(
+    mut t: TestRenderer, key: str, modifiers: KeyModifiers, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) {
+    let bytes = key_bytes(key, modifiers, t.options.keys)
+    t.feed(bytes, on)
+}
+
+/// Presses keys one after another, `delay_ms` apart.
+pub fn TestRenderer.press_keys(
+    mut t: TestRenderer, keys: [str], delay_ms: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) {
+    for key in keys {
+        t.press(key, KeyModifiers {}, on)
+        if delay_ms > 0 { t.advance(delay_ms, on) }
+    }
+}
+
+/// Types text a character at a time.
+pub fn TestRenderer.type_text(mut t: TestRenderer, text: str, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    for c in opentui.split_clusters(text) { t.press(c, KeyModifiers {}, on) }
+}
+
+/// Pastes text with the marks that terminals put around it.
+pub fn TestRenderer.paste(mut t: TestRenderer, text: str, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    let bytes = paste_bytes(text)
+    t.feed(bytes, on)
+}
+
+pub struct MouseOptions {
+    pub button: MouseButton = MouseButton.Left
+    pub modifiers: opentui.MouseModifiers = opentui.MouseModifiers {}
+    /// The time between the steps of a click or a drag.
+    pub delay_ms: u64 = 10
+}
+
+/// Sends one mouse report. Cells count from 0.
+pub fn TestRenderer.mouse_event(
+    mut t: TestRenderer, action: MouseAction, x: i32, y: i32, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) {
+    // What is under the pointer is known once it has been laid out.
+    t.ui.render()
+    let bytes = mouse_bytes(action, x, y, options.button, options.modifiers)
+    t.pointer.follow(action, x, y, options.button)
+    t.feed(bytes, on)
+}
+
+pub fn TestRenderer.mouse_down(mut t: TestRenderer, x: i32, y: i32, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.mouse_event(.Down, x, y, options, on)
+}
+
+pub fn TestRenderer.mouse_up(mut t: TestRenderer, x: i32, y: i32, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.mouse_event(.Up, x, y, options, on)
+}
+
+/// Moves the pointer, which drags if a button is down.
+pub fn TestRenderer.move_to(mut t: TestRenderer, x: i32, y: i32, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    if t.pointer.pressed.len() == 0 { t.mouse_event(.Move, x, y, options, on) } else {
+        let own = options.clone()
+        own.button = t.pointer.pressed[0]
+        t.mouse_event(.Drag, x, y, own, on)
+    }
+}
+
+pub fn TestRenderer.click(mut t: TestRenderer, x: i32, y: i32, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.mouse_event(.Down, x, y, options, on)
+    t.advance(options.delay_ms, on)
+    t.mouse_event(.Up, x, y, options, on)
+}
+
+pub fn TestRenderer.double_click(mut t: TestRenderer, x: i32, y: i32, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.click(x, y, options, on)
+    t.advance(options.delay_ms, on)
+    t.click(x, y, options, on)
+}
+
+/// Presses at one cell, moves to another in five steps and lets go.
+pub fn TestRenderer.drag(
+    mut t: TestRenderer, from: (i32, i32), to: (i32, i32), options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) {
+    t.mouse_event(.Down, from.0, from.1, options, on)
+    for i in 1..6i32 {
+        t.mouse_event(.Drag, between(from.0, to.0, i), between(from.1, to.1, i), options, on)
+        t.advance(options.delay_ms, on)
+    }
+    t.mouse_event(.Up, to.0, to.1, options, on)
+}
+
+/// Step `i` of five from `a` to `b`, to the nearest cell.
+priv fn between(a: i32, b: i32, i: i32) -> i32 { std.f64.floor(a.to_f64() + (b - a).to_f64() * i.to_f64() / 5.0 + 0.5).to_i32() }
+
+/// Turns the wheel a step.
+pub fn TestRenderer.scroll(
+    mut t: TestRenderer, x: i32, y: i32, direction: ScrollDirection, options: MouseOptions, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) {
+    let own = options.clone()
+    own.button = wheel(direction)
+    t.mouse_event(.Scroll, x, y, own, on)
+}
+
+/// Gives the terminal another size.
+pub fn TestRenderer.resize(mut t: TestRenderer, width: u32, height: u32, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.options.width = width
+    t.options.height = height
+    if t.ui.split.takes_output() {
+        t.ui.split.resize(width, height)
+        t.screen.inline = size_u16(t.ui.split.wanted())
+    }
+    t.screen.fit(size_u16(width), size_u16(height))
+    t.ui.resize(t.screen.cols.to_u32(), t.screen.rows.to_u32())
+    t.deliver(on)
+}
+
+// ---- time and frames ----
+
+/// Takes over what `Ui.wake_after` asked for, which goes by the system's clock.
+priv fn TestRenderer.note_wake(mut t: TestRenderer) {
+    if t.ui.wake == 0 { return }
+    let left = (t.ui.wake.saturating_sub(std.perf.now_ns()) + 999_999) / 1_000_000
+    t.ui.wake = 0
+    let due = t.now + left
+    if t.wake is .Some(old) && old <= due { return }
+    t.wake = .Some(due)
+}
+
+/// Hands waiting events to the app.
+priv fn TestRenderer.deliver(mut t: TestRenderer, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    if t.ui.drain(on) == opentui.Action.Quit { t.quit = true }
+    t.note_wake()
+}
+
+priv fn TestRenderer.set_now(mut t: TestRenderer, now: u64) {
+    t.now = now
+    t.ui.clock = .Some(now)
+}
+
+/// When something is set to happen without input.
+priv fn TestRenderer.next_due(t: TestRenderer) -> Option<u64> {
+    if t.next_tick is .Some(a) { return .Some(if t.wake is .Some(b) { std.num.min(a, b) } else { a }) }
+    t.wake
+}
+
+/// Lets time pass: the app gets its ticks, and a frame is drawn after each.
+pub fn TestRenderer.advance(mut t: TestRenderer, ms: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    let until = t.now + ms
+    while t.next_due() is .Some(due) && due <= until { t.tick_at(due, on) }
+    t.set_now(until)
+}
+
+priv fn TestRenderer.tick_at(mut t: TestRenderer, due: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.set_now(std.num.max(due, t.now))
+    if t.wake is .Some(at) && at <= t.now { t.wake = .None }
+    if t.next_tick is .Some(at) && at <= t.now { t.next_tick = .Some(t.now + t.options.tick_ms) }
+    if on(mut t.ui, opentui.Event.Tick(t.now)) == opentui.Action.Quit { t.quit = true }
+    t.deliver(on)
+    t.render(on)
+}
+
+/// Draws one frame, as `opentui.run` does after each event. The recorder keeps it if it is on.
+pub fn TestRenderer.render(mut t: TestRenderer, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    t.deliver(on)
+    t.ui.render()
+    if t.options.frame_events && on(mut t.ui, opentui.Event.Frame(t.now)) == opentui.Action.Quit { t.quit = true }
+    t.note_wake()
+    t.ui.paint_debug_overlay()
+    t.frames += 1
+    if t.ui.split.takes_output() {
+        t.keep_external()
+        t.ui.leave_direct(mut t.screen)
+        t.ui.present_into(mut t.screen.grid)
+        t.ui.shown_revision = 0
+        t.last_bytes = t.screen.present(t.frames)
+    } else {
+        t.last_bytes = t.ui.present_frame(mut t.screen, t.frames)
+    }
+    let _ = t.ui.take_raw()
+    t.recorder.capture(t.ui.buffer, t.now)
+}
+
+/// Records the rows on their way to the scrollback and sends them off.
+priv fn TestRenderer.keep_external(mut t: TestRenderer) {
+    t.ui.flush_print()
+    for c in t.ui.split.queue {
+        let rows: Vec<str> = []
+        for line in c.rows.char_frame().split("\n") { if rows.len() < c.rows.height.to_u64() { rows.push(line.replace("\0", " ").trim_end().clone()) } }
+        t.external.push(ExternalCommit {
+            text: std.text.join(rows, "\n"), rows, width: c.rows.width, height: c.rows.height, row_columns: c.columns,
+            start_on_new_line: c.new_line, trailing_newline: c.trailing,
+        })
+    }
+    let out = std.bytes.Bytes.new()
+    t.ui.split.write_above(t.screen.look, mut out)
+    t.ui.split.redraw = false
+}
+
+/// What went above the footer since the last call.
+pub fn TestRenderer.take_external_output(mut t: TestRenderer) -> Vec<ExternalCommit> { std.mem.replace(mut t.external, []) }
+
+/// The same as text, a line for each row.
+pub fn TestRenderer.take_external_text(mut t: TestRenderer) -> str {
+    let rows: Vec<str> = []
+    for c in t.take_external_output() { for r in c.rows { rows.push(r.clone()) } }
+    std.text.join(rows, "\n")
+}
+
+// ---- looking ----
+
+/// The last frame as text, a line for each row.
+pub fn TestRenderer.char_frame(t: TestRenderer) -> str { t.ui.buffer.char_frame() }
+
+/// The last frame with its colours and attributes.
+pub fn TestRenderer.spans(t: TestRenderer) -> CapturedFrame {
+    CapturedFrame { cols: t.ui.width(), rows: t.ui.height(), cursor: t.ui.cursor, lines: span_lines(t.ui.buffer) }
+}
+
+pub fn TestRenderer.start_recording(mut t: TestRenderer, options: RecordOptions = RecordOptions {}) { t.recorder.start(t.now, options) }
+
+/// Whether a frame or an event is due without anything else happening.
+pub fn TestRenderer.has_scheduled_work(t: TestRenderer) -> bool { t.ui.events.len() > 0 || t.ui.stale != 0 || t.next_due().is_some() }
+
+priv fn TestRenderer.give_up(t: TestRenderer, what: str) -> WaitTimeout {
+    WaitTimeout {
+        message: "$what\nframes: ${t.frames}\nbytes in the last: ${t.last_bytes}\nscheduled work: ${t.has_scheduled_work()}\nquit: ${t.quit}",
+        last_frame: t.char_frame(),
+    }
+}
+
+/// Draws until a frame changes nothing and no event is left. Time stands still.
+pub fn TestRenderer.flush(
+    mut t: TestRenderer, max_passes: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) fails { WaitTimeout } {
+    for _ in 0..max_passes {
+        t.render(on)
+        if t.last_bytes == 0 && t.ui.events.len() == 0 && t.ui.stale == 0 { return }
+    }
+    fail t.give_up("Still changing after $max_passes frames")
+}
+
+/// Draws, and lets time pass to what is scheduled, until `quiet_frames` frames in a row change nothing or
+/// nothing is left to do.
+pub fn TestRenderer.wait_for_visual_idle(
+    mut t: TestRenderer, quiet_frames: u64, max_frames: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) fails { WaitTimeout } {
+    let quiet: u64 = 0
+    for _ in 0..max_frames {
+        if !t.has_scheduled_work() && t.frames > 0 { return }
+        t.pass(on)
+        quiet = if t.last_bytes == 0 { quiet + 1 } else { 0 }
+        if quiet >= std.num.max(quiet_frames, 1) { return }
+    }
+    fail t.give_up("Timed out waiting for visual idle after $max_frames frames")
+}
+
+/// One frame of waiting: what there is to draw now, or else what comes next.
+priv fn TestRenderer.pass(mut t: TestRenderer, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
+    if t.ui.events.len() == 0 && t.ui.stale == 0 && t.frames > 0 && t.next_due() is .Some(due) { t.tick_at(due, on) } else { t.render(on) }
+}
+
+/// Draws and lets time pass to what is scheduled until `done`, at most `max_passes` times.
+pub fn TestRenderer.wait_for(
+    mut t: TestRenderer, done: (opentui.Ui) -> bool, max_passes: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) fails { WaitTimeout } {
+    for pass in 0..max_passes + 1 {
+        if done(t.ui) { return }
+        if pass == max_passes || (!t.has_scheduled_work() && t.frames > 0) { break }
+        t.pass(on)
+    }
+    fail t.give_up("Timed out waiting for predicate after $max_passes passes")
+}
+
+/// The same until a frame's text is as wanted, which it returns.
+pub fn TestRenderer.wait_for_frame(
+    mut t: TestRenderer, wanted: (str) -> bool, max_passes: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action,
+) -> str fails { WaitTimeout } {
+    for pass in 0..max_passes + 1 {
+        let frame = t.char_frame()
+        if wanted(frame) { return frame }
+        if pass == max_passes || (!t.has_scheduled_work() && t.frames > 0) { break }
+        t.pass(on)
+    }
+    fail t.give_up("Timed out waiting for frame predicate after $max_passes passes")
+}

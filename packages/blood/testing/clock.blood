@@ -1,0 +1,89 @@
+/// Time that only moves when told to (`manual-clock.ts`).
+namespace opentui.testing
+
+@derive(Copy, Eq, Show)
+pub struct TimerId { raw: u64 }
+
+@derive(Copy)
+priv struct Timer { id: u64, fire_at: u64, order: u64, delay: u64, repeats: bool, token: u64 }
+
+/// A clock with timers. A timer carries a `token` of yours in place of a callback.
+pub struct ManualClock {
+    now: u64 = 0
+    next: u64 = 1
+    timers: Vec<Timer> = []
+}
+
+pub fn ManualClock.now(clock: ManualClock) -> u64 { clock.now }
+
+/// Timers that have not fired or been cleared.
+pub fn ManualClock.pending_timers(clock: ManualClock) -> u64 { clock.timers.len() }
+
+priv fn ManualClock.schedule(mut clock: ManualClock, delay: u64, token: u64, repeats: bool) -> TimerId {
+    let id = clock.next
+    clock.next += 1
+    clock.timers.push(Timer { id, fire_at: clock.now + delay, order: id, delay, repeats, token })
+    TimerId { raw: id }
+}
+
+pub fn ManualClock.set_timeout(mut clock: ManualClock, delay_ms: u64, token: u64) -> TimerId { clock.schedule(delay_ms, token, false) }
+
+/// An interval, at least a millisecond long.
+pub fn ManualClock.set_interval(mut clock: ManualClock, delay_ms: u64, token: u64) -> TimerId {
+    clock.schedule(std.num.max(delay_ms, 1), token, true)
+}
+
+/// Stops a timeout or an interval.
+pub fn ManualClock.clear(mut clock: ManualClock, id: TimerId) { clock.timers.retain { t => t.id != id.raw } }
+
+/// The time the next timer fires.
+pub fn ManualClock.next_due(clock: ManualClock) -> Option<u64> {
+    let .Some(i) = clock.first() else { return .None }
+    .Some(clock.timers[i].fire_at)
+}
+
+priv fn ManualClock.first(clock: ManualClock) -> Option<u64> {
+    let best = Option<u64>.None
+    for i in 0..clock.timers.len() {
+        let t = clock.timers[i]
+        if best is .Some(b) && (clock.timers[b].fire_at, clock.timers[b].order) <= (t.fire_at, t.order) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Fires the first timer due by `until` and returns its token. Call it until it says `None`, which also
+/// moves the clock to `until`: a loop in place of `advance`, where a closure is in the way.
+pub fn ManualClock.step(mut clock: ManualClock, until: u64) -> Option<u64> {
+    if clock.first() is .Some(i) && clock.timers[i].fire_at <= until {
+        let t = clock.timers[i]
+        clock.now = std.num.max(t.fire_at, clock.now)
+        if t.repeats {
+            clock.timers[i].fire_at = clock.now + t.delay
+            clock.timers[i].order = clock.next
+            clock.next += 1
+        } else {
+            let _ = (try clock.timers.remove(i))
+        }
+        return .Some(t.token)
+    }
+    clock.now = std.num.max(clock.now, until)
+    .None
+}
+
+/// Moves on by `ms`, and calls `fire` with the token of each timer that comes due, in order. `fire` may
+/// set and clear timers.
+pub fn ManualClock.advance(mut clock: ManualClock, ms: u64, fire: (mut ManualClock, u64) -> ()) {
+    let until = clock.now + ms
+    while clock.step(until) is .Some(token) { fire(mut clock, token) }
+}
+
+/// Goes to a time. Going back fires nothing.
+pub fn ManualClock.set_time(mut clock: ManualClock, now: u64, fire: (mut ManualClock, u64) -> ()) {
+    if now >= clock.now { clock.advance(now - clock.now, fire) } else { clock.now = now }
+}
+
+/// Fires timers until none is left. An interval has to be cleared on the way.
+pub fn ManualClock.run_all(mut clock: ManualClock, fire: (mut ManualClock, u64) -> ()) {
+    while clock.next_due() is .Some(due) { if clock.step(due) is .Some(token) { fire(mut clock, token) } }
+}

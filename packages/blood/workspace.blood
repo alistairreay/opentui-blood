@@ -18,6 +18,7 @@ Workspace {
         "plugins",
         "clipboard",
         "console",
+        "testing",
         "parity",
         "bench",
         "bench3d",

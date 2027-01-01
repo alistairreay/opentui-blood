@@ -1,0 +1,11 @@
+/// `opentui.testing`: driving an app without a terminal (`packages/core/src/testing`).
+Package {
+    name: "opentui.testing"
+    caps: [.Env]
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {}
+}

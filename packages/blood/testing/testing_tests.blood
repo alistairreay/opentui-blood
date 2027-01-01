@@ -1,0 +1,186 @@
+namespace opentui.testing
+
+priv fn ascii(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).replace("\x1b", "^") }
+
+/// The keys an app gets for one press, as text.
+priv fn arrives(protocol: KeyProtocol, key: str, mods: KeyModifiers) -> str {
+    let t = TestRenderer.new(.{ width: 10, height: 2, keys: protocol })
+    let out = ""
+    t.press(key, mods) { _, ev =>
+        if ev is .Key(k) {
+            for (on, name) in [(k.ctrl, "ctrl+"), (k.shift, "shift+"), (k.meta, "meta+"), (k.super_key, "super+"), (k.hyper, "hyper+")] { if on { out.push(name) } }
+            out.push("${k.name} ")
+        }
+        .Continue
+    }
+    out.trim().clone()
+}
+
+test "keys become the bytes that terminals send" {
+    assert ascii(key_bytes("up")) == "^[A" && ascii(key_bytes("ARROW_UP", .{ shift: true, ctrl: true })) == "^[1;6A"
+    assert ascii(key_bytes("delete", .{ meta: true })) == "^[3;3~" && ascii(key_bytes("f1", .{ ctrl: true })) == "^[1;5P"
+    assert key_bytes("a", .{ ctrl: true }) == [1u8] && key_bytes("/", .{ ctrl: true, meta: true }) == [0x1b, 0x1f]
+    assert ascii(key_bytes("a", .{ shift: true, meta: true })) == "^A" && ascii(key_bytes("TAB", .{ shift: true })) == "^[Z"
+    assert ascii(key_bytes("backspace", .{ ctrl: true })) == "^[27;5;127~"
+    assert ascii(key_bytes("return", .{ hyper: true }, .Kitty)) == "^[13;17u" && ascii(key_bytes("é", .{}, .Kitty)) == "^[233u"
+    assert ascii(key_bytes(" ", .{ ctrl: true }, .ModifyOtherKeys)) == "^[27;5;32~" && ascii(key_bytes("a", .{}, .ModifyOtherKeys)) == "a"
+}
+
+test "the app reads back every key in every protocol" {
+    for protocol in [KeyProtocol.Legacy, KeyProtocol.Kitty, KeyProtocol.ModifyOtherKeys] {
+        for key in ["a", "up", "left", "home", "end", "delete", "insert", "pageup", "f1", "f5", "f12", "return", "tab", "backspace", "escape", "space"] {
+            assert arrives(protocol, key, .{}) == key
+        }
+        for key in ["up", "delete", "f5", "backspace"] { assert arrives(protocol, key, .{ ctrl: true }) == "ctrl+$key" }
+        assert arrives(protocol, "x", .{ ctrl: true }) == "ctrl+x" && arrives(protocol, "x", .{ meta: true }) == "meta+x"
+        assert arrives(protocol, "tab", .{ shift: true }) == "shift+tab"
+    }
+    assert arrives(.Kitty, "k", .{ super_key: true, hyper: true }) == "super+hyper+k"
+    assert arrives(.ModifyOtherKeys, "return", .{ shift: true }) == "shift+return"
+}
+
+test "typing, pasting and editing go through the terminal's bytes" {
+    let t = TestRenderer.new(.{ width: 20, height: 3 })
+    let field = t.ui.input(t.ui.root(), .{})
+    t.ui.focus(field)
+    t.type_text("naïve") { _, _ => .Continue }
+    t.paste(" text") { _, _ => .Continue }
+    t.press("left", .{}) { _, _ => .Continue }
+    t.press("backspace", .{}) { _, _ => .Continue }
+    assert t.ui.value(field) == "naïve tet"
+    t.press("c", .{ ctrl: true }) { _, _ => .Continue }
+    assert t.quit
+}
+
+test "the mouse clicks, drags and scrolls, and remembers" {
+    let t = TestRenderer.new(.{ width: 20, height: 4 })
+    let _ = t.ui.box(t.ui.root(), .{ layout: .{ width: .Cells(20.0), height: .Cells(4.0) } })
+    let seen: Vec<str> = []
+    let log = ""
+    t.double_click(3, 1, .{}) { _, ev =>
+        if ev is .Mouse { kind, button, x, y, .. } { log.push("$kind $button $x,$y; ") }
+        .Continue
+    }
+    assert log == "MouseKind.Press 0 3,1; MouseKind.Release 0 3,1; MouseKind.Press 0 3,1; MouseKind.Release 0 3,1; "
+    assert t.now() == 30
+    t.drag((0, 0), (10, 2), .{ button: .Right, modifiers: .{ alt: true } }) { _, ev =>
+        if ev is .Mouse { kind, button, x, y, modifiers, .. } && modifiers.alt { seen.push("$kind $button $x,$y") }
+        .Continue
+    }
+    assert seen.len() == 7 && seen[1] == "MouseKind.Drag 2 2,0" && seen[6] == "MouseKind.Release 2 10,2"
+    t.mouse_down(5, 1, .{}) { _, _ => .Continue }
+    assert t.pointer.pressed == [MouseButton.Left]
+    let moved = ""
+    t.move_to(6, 2, .{}) { _, ev =>
+        if ev is .Mouse { kind, .. } { moved = "$kind" }
+        .Continue
+    }
+    assert moved == "MouseKind.Drag" && t.pointer.x == 6 && t.pointer.y == 2
+    t.mouse_up(6, 2, .{}) { _, _ => .Continue }
+    t.move_to(7, 2, .{}) { _, ev =>
+        if ev is .Mouse { kind, .. } { moved = "$kind" }
+        .Continue
+    }
+    assert moved == "MouseKind.Move" && t.pointer.pressed.len() == 0
+    t.scroll(1, 1, .Down, .{}) { _, ev =>
+        if ev is .Mouse { kind, .. } { moved = "$kind" }
+        .Continue
+    }
+    assert moved == "MouseKind.ScrollDown"
+}
+
+test "spans keep colours, attributes, widths and the cursor" {
+    let t = TestRenderer.new(.{ width: 10, height: 2 })
+    let _ = t.ui.text(t.ui.root(), .{ spans: [
+        opentui.Span { text: "ab", fg: "#ff0000", attrs: opentui.BOLD }, opentui.Span { text: "漢", link: "https://example.com" }, opentui.Span { text: "c" },
+    ] })
+    let field = t.ui.input(t.ui.root(), .{})
+    t.ui.focus(field)
+    t.render() { _, _ => .Continue }
+    let frame = t.spans()
+    assert frame.lines[0][0].text == "ab" && frame.lines[0][0].fg == opentui.rgb(255, 0, 0) && frame.lines[0][0].attributes == opentui.BOLD
+    assert frame.lines[0][1].text == "漢" && frame.lines[0][1].width == 2 && frame.lines[0][1].link == "https://example.com"
+    assert frame.line_text(0) == "ab漢c     " && frame.cursor == .Some((0, 1))
+    assert frame.find("c") is .Some(c) && c.text == "c     "
+}
+
+test "time moves only when told, and waits draw on" {
+    let t = TestRenderer.new(.{ width: 10, height: 1, tick_ms: 100 })
+    let label = t.ui.text(t.ui.root(), .{ content: "0" })
+    t.start_recording(.{ fg: true })
+    t.advance(250) { ui, ev =>
+        if ev is .Tick(ms) { ui.set_text(label, "$ms") }
+        .Continue
+    }
+    assert t.now() == 250 && t.recorder.frames.len() == 2
+    assert t.recorder.frames[1].frame.starts_with("200") && t.recorder.frames[1].timestamp == 200 && t.recorder.frames[1].fg.len() == 10
+    let found = t.wait_for_frame({ frame => frame.contains("500") }, 20) { ui, ev =>
+        if ev is .Tick(ms) { ui.set_text(label, "$ms") }
+        .Continue
+    }?
+    assert found.starts_with("500") && t.now() == 500
+    t.recorder.stop()
+    t.flush(20) { _, _ => .Continue }?
+    assert t.last_frame_bytes() == 0 && t.recorder.frames.len() == 5
+    let never = try t.wait_for({ _ => false }, 3) { _, _ => .Continue }
+    assert never is .Err(e) && e.message.starts_with("Timed out waiting for predicate after 3 passes") && e.last_frame.starts_with("500")
+}
+
+test "a wake the app asked for comes by the test's clock" {
+    let t = TestRenderer.new(.{ width: 10, height: 1 })
+    let label = t.ui.text(t.ui.root(), .{ content: "-" })
+    t.ui.wake_after(5000)
+    t.press("a", .{}) { _, _ => .Continue }
+    t.wait_for({ ui => ui.buffer.char_frame().contains("up") }, 5) { ui, ev =>
+        if ev is .Tick(_) { ui.set_text(label, "up") }
+        .Continue
+    }?
+    assert t.now() == 5000
+    t.wait_for_visual_idle(1, 10) { _, _ => .Continue }?
+}
+
+test "output above a footer is recorded" {
+    let t = TestRenderer.new(.{ width: 20, height: 10, screen_mode: .SplitFooter, footer_height: 3 })
+    let _ = t.ui.text(t.ui.root(), .{ content: "prompt" })
+    let _ = t.ui.print("one\ntwo\n")
+    t.render() { _, _ => .Continue }
+    assert t.char_frame().starts_with("prompt") && t.ui.height() == 3
+    let commits = t.take_external_output()
+    assert commits[0].rows == ["one"] && commits[0].trailing_newline
+    let _ = t.ui.write_to_scrollback(.{}) { ui, root => let _ = ui.text(root, .{ content: "block" }) }
+    t.render() { _, _ => .Continue }
+    assert t.take_external_text().trim() == "block" && t.take_external_output().len() == 0
+    t.resize(30, 12) { _, _ => .Continue }
+    assert t.ui.width() == 30 && t.ui.height() == 3
+}
+
+test "a manual clock fires in order and repeats" {
+    let clock = ManualClock {}
+    let _ = clock.set_timeout(30, 1)
+    let beat = clock.set_interval(20, 2)
+    let _ = clock.set_timeout(20, 3)
+    let fired: Vec<u64> = []
+    clock.advance(40) { mut c, token =>
+        fired.push(token)
+        if token == 3 { let _ = c.set_timeout(0, 4) }
+    }
+    assert fired == [2, 3, 4, 1, 2] && clock.now() == 40 && clock.pending_timers() == 1
+    clock.clear(beat)
+    let _ = clock.set_timeout(5, 5)
+    clock.run_all { _, token => fired.push(token) }
+    assert clock.now() == 45 && fired.len() == 6
+}
+
+test "capabilities and highlights are what the test says" {
+    let t = TestRenderer.new(.{ width: 10, height: 1, capabilities: .{ kitty_graphics: true, name: "kitty" } })
+    assert t.ui.caps is .Some(caps) && caps.kitty_graphics && !caps.osc8 && caps.term_name == "kitty"
+    let h = MockHighlighter.new(.Some(50))
+    h.set_result(.{ highlights: [Highlight { start: 0, end: 3, group: "keyword" }] })
+    let id = h.highlight("let x", "ts")
+    h.advance_to(49)
+    assert h.is_highlighting() && h.take(id).is_none()
+    h.advance_to(50)
+    let .Some(result) = h.take(id) else { return }
+    let spans = highlighted_spans("let x", result.highlights, [("keyword", "#ff0000")])
+    assert spans.len() == 2 && spans[0].fg == "#ff0000" && spans[1].text == " x"
+}
