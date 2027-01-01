@@ -1,11 +1,7 @@
-# Porting an effect
+# Working on an effect
 
-The engine is done and proven: nine effects built on it (wipe, highlight, slide, slice, pour,
-expand, burn, smoke, laseretch) print exactly the bytes ttfx prints. What is left is to turn the
-other `ttfx/src/effects/*.rs` files into `effects/*.blood`, one file each.
-
-**You edit only `effects/<name>.blood`.** It exists already as a placeholder, and the registry, the
-golden test and the tools already know it. Setting `X.PORTED` to true switches the test on.
+All 37 effects are ported. This is the map for changing one, or for bringing across an effect
+that ttfx adds later: one `ttfx/src/effects/*.rs` file becomes one `effects/*.blood` file.
 
 1. Read `effects/<name>.rs` in ttfx (port from this, not from `src/fx`). Use the Python
    `tte-7a91dd9/terminaltexteffects/effects/effect_<name>.py` to understand it.

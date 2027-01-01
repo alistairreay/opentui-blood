@@ -4,7 +4,7 @@ namespace saver.effects
 
 const CENTRED_ART: str = "▄▀█ one\n\n  two  █\nthree"
 
-priv fn centred_ctx(art: str, width: i64, height: i64, seed: u64) -> saver.engine.Ctx fails { saver.engine.Error } {
+priv fn small_ctx(art: str, width: i64, height: i64, seed: u64) -> saver.engine.Ctx fails { saver.engine.Error } {
     saver.engine.Ctx.new(art, width, height, .C, saver.engine.Rng.seeded(seed), FRAME_RATE)?
 }
 
@@ -26,7 +26,7 @@ test "effects that use the whole canvas end on the centred text" {
         let index = index_of(name) ?? EFFECT_COUNT
         for size in sizes {
             for seed in 1u64..4 {
-                let ctx = centred_ctx(CENTRED_ART, size.0, size.1, seed)?
+                let ctx = small_ctx(CENTRED_ART, size.0, size.1, seed)?
                 let stage = Stage.empty()
                 stage.build(index, mut ctx)
                 while stage.next_frame(mut ctx) {}
@@ -38,7 +38,7 @@ test "effects that use the whole canvas end on the centred text" {
 
 test "spotlights ends with the centred text in full light" {
     for size in [(60i64, 20i64), (274, 67)] {
-        let ctx = centred_ctx(CENTRED_ART, size.0, size.1, 1)?
+        let ctx = small_ctx(CENTRED_ART, size.0, size.1, 1)?
         let s = Spotlights.new()
         s.build(mut ctx)
         while s.next_frame(mut ctx) {}
@@ -47,7 +47,7 @@ test "spotlights ends with the centred text in full light" {
 }
 
 test "print types a centred line from its first letter, but the margin of the first line too" {
-    let ctx = centred_ctx("ab\ncd", 20, 6, 1)?
+    let ctx = small_ctx("ab\ncd", 20, 6, 1)?
     let p = Print.new()
     p.build(mut ctx)
     while p.next_frame(mut ctx) {}
@@ -59,7 +59,7 @@ test "print types a centred line from its first letter, but the margin of the fi
 }
 
 test "overflow's copies take the gradient over the whole canvas" {
-    let ctx = centred_ctx("ab", 10, 9, 1)?
+    let ctx = small_ctx("ab", 10, 9, 1)?
     let o = Overflow.new()
     o.build(mut ctx)
     assert o.colours.len() == 9 && o.rows.len() == o.finals + 9

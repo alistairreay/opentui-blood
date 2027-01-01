@@ -99,6 +99,24 @@ pub fn set_cursor_hidden(hidden: bool) needs { std.sys.Fs, std.sys.Env, std.sys.
     }
 }
 
+/// A Blood trap (a bug caught by the runtime) ends the process with no clean-up, which would
+/// leave the cursor hidden. This small shell outlives us and puts it back. Returns its pid, to
+/// be stopped after an orderly exit; 0 if there is none.
+pub fn watch_cursor() -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !command_exists("hyprctl") { return 0 }
+    // The `sh` script: wait for our pid to go, restore, and say who is waiting.
+    let script = "(while kill -0 \"$$1\"; do sleep 1; done; hyprctl eval 'hl.config({ cursor = { invisible = false } })' || hyprctl keyword cursor:invisible false) >/dev/null 2>&1 & echo $$!"
+    let command = quiet("sh", ["-c", script, "cursor-watch", "${std.sys.Process.pid()}"])
+    command.stdout = .Capture
+    let output = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return 0 }
+    std.text.parse_u64(output.stdout.trim()) ?? 0
+}
+
+/// Stops the shell from [[watch_cursor]], once the cursor is back.
+pub fn stop_watching(watcher: u64) needs { std.sys.Process } {
+    if watcher != 0 { std.sys.Process.kill(watcher, 9) ?? () }
+}
+
 priv fn quiet(program: str, args: [str]) -> std.sys.Command {
     let command = std.sys.command(program)
     for arg in args { command.args.push(arg.clone()) }

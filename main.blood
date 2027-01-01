@@ -54,11 +54,13 @@ fn start<S: saver.frame.Source>(options: saver.options.Options, mut source: S) -
     let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return complain("installing signal handler", 1)
     }
+    let watcher = saver.launch.watch_cursor()
     saver.launch.set_cursor_hidden(true)
     let cols: u32 = if options.cols > 0 { options.cols.to_u32() } else { 0 }
     let rows: u32 = if options.rows > 0 { options.rows.to_u32() } else { 0 }
     let result: Result<(), saver.frame.Fault> = try saver.wayland.run(mut source, cols, rows, signals)
     saver.launch.set_cursor_hidden(false)
+    saver.launch.stop_watching(watcher)
     // Closing the watcher gives signals their default action back, so take in the ones we
     // have already obeyed.
     while (std.sys.Signals.try_recv(signals) ?? .None).is_some() {}

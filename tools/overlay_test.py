@@ -74,6 +74,8 @@ class Saver:
 
     def __init__(self, *args, wait=True, **extra):
         self.log_start = len(trace())
+        # One effect that shows the art from its first frame, so screenshots can be judged.
+        args = ("--effect", "colorshift", *args)
         self.process = subprocess.Popen([BINARY, *args], env={**env, **extra}, stderr=subprocess.PIPE, text=True)
         if wait:
             count = len(outputs())
@@ -220,6 +222,14 @@ def check_signals():
     saver.process.terminate()
     saver.ends()
     assert [line.split()[-3] for line in called()] == ["true", "false"]
+    # Killed outright, as a runtime trap would end it: the watcher restores the cursor.
+    stub("hyprctl", "exit 0")
+    called()
+    saver = Saver()
+    saver.process.kill()
+    saver.process.wait(2)
+    until("the cursor to come back", lambda: "invisible = false" in calls.read_text())
+    called()
     # An older hyprctl without `eval`.
     stub("hyprctl", 'test "$1" = keyword')
     saver = Saver()
