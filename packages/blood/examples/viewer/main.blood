@@ -1,0 +1,63 @@
+/// Shows a file in the colours of its Tree-sitter grammar, if the data folder has one, and of Blood's lexer if not.
+/// `tree_sitter/build_grammar.sh` puts grammars in the data folder.
+namespace viewer
+
+priv fn build(mut ui: opentui.Ui, path: str, filetype: str, content: str) -> opentui.NodeId {
+    let root = ui.root()
+    let code = ui.code(root, .{
+        content: content.clone(), filetype: filetype.clone(), line_numbers: true, syntax_style: .Some(opentui.SyntaxStyle.dark()),
+        layout: .{ flex_grow: 1.0, flex_shrink: 1.0 },
+    })
+    let _ = ui.text(root, .{ content: "$path   arrows scroll, q quits", fg: "#888888", layout: .{ height: .Cells(1.0), flex_shrink: 0.0 } })
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, opentui.Live, opentui.tree_sitter.Live } {
+        let args = std.os.args()
+        if args.len() < 1 || args.len() > 2 {
+            std.sys.Stdio.eprintln("usage: viewer <file> [file type]")
+            return 2
+        }
+        let content = std.sys.Fs.read_text(args[0]) catch { _ => return 1 }
+        let data = opentui.tree_sitter.default_data_path()
+        let client = opentui.tree_sitter.TreeSitterClient.new(.{ data_path: data.clone() })
+        let filetype = opentui.path_to_filetype(args[0]) ?? ""
+        if args.len() == 2 {
+            // A grammar that the client does not know by itself.
+            filetype = args[1].clone()
+            client.add_filetype_parser(.{
+                filetype: filetype.clone(), library: opentui.tree_sitter.library_path(data, filetype),
+                highlights: [opentui.tree_sitter.query_path(data, filetype, "highlights")],
+            })
+        }
+        let ui = opentui.Ui.new(80, 24)
+        client.connect(mut ui)
+        let code = build(mut ui, args[0], filetype, content)
+        client.sync(mut ui)
+        let status = opentui.run(mut ui, .{}) { mut ui, ev =>
+            if ev is .Key(key) {
+                let (x, y) = ui.code_scroll(code)
+                match key.name {
+                    "q" => return .Quit,
+                    "up" => ui.set_code_scroll(code, x, y - 1),
+                    "down" => ui.set_code_scroll(code, x, y + 1),
+                    "pageup" => ui.set_code_scroll(code, x, y - 20),
+                    "pagedown" => ui.set_code_scroll(code, x, y + 20),
+                    _ => {},
+                }
+            }
+            .Continue
+        }
+        client.close()
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+test "a file without a grammar is coloured by the lexer" {
+    let ui = opentui.Ui.new(40, 4)
+    let _ = build(mut ui, "a/x.ts", "typescript", "let a = 1\n")
+    let frame = ui.capture_char_frame()
+    let at = ((try frame.find("let a = 1")).ok() ?? 0).to_i32()
+    assert at > 0 && ui.buffer.get(at.to_u32(), 0).fg != ui.buffer.get(at.to_u32() + 4, 0).fg
+}
