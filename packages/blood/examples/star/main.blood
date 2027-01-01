@@ -1,0 +1,243 @@
+/// A golden star that jumps among coloured lights and throws off small ones, as in OpenTUI's golden-star demo. `h` is
+/// for its other mood, `b` for the band behind the words and `q` to quit.
+namespace star
+
+const TICK_MS: u64 = 33
+const MANY: u32 = 150
+const TAU: f32 = 6.2831855
+
+const COOL: [math.Vec3; 6] = [
+    math.Vec3 { x: 0.0, y: 0.9, z: 1.0 }, math.Vec3 { x: 0.4, y: 0.5, z: 1.0 }, math.Vec3 { x: 0.8, y: 0.2, z: 1.0 },
+    math.Vec3 { x: 1.0, y: 0.3, z: 0.7 }, math.Vec3 { x: 1.0, y: 0.85, z: 0.2 }, math.Vec3 { x: 0.0, y: 1.0, z: 0.85 },
+]
+const HOT: [math.Vec3; 6] = [
+    math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.3, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.65, z: 0.0 },
+    math.Vec3 { x: 1.0, y: 0.95, z: 0.0 }, math.Vec3 { x: 0.6, y: 0.0, z: 0.0 }, math.Vec3 { x: 0.5, y: 0.05, z: 0.0 },
+]
+const ORBIT_COOL: [math.Vec3; 4] = [
+    math.Vec3 { x: 0.0, y: 0.9, z: 1.0 }, math.Vec3 { x: 1.0, y: 0.2, z: 0.9 }, math.Vec3 { x: 0.6, y: 0.3, z: 1.0 }, math.Vec3 { x: 1.0, y: 0.85, z: 0.2 },
+]
+const ORBIT_HOT: [math.Vec3; 4] = [
+    math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.3, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.5, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.8, z: 0.0 },
+]
+
+@derive(Copy)
+struct Spark {
+    position: math.Vec3
+    velocity: math.Vec3
+    turn: math.Vec3
+    spin: math.Vec3
+    age: f32
+    life: f32
+    size: f32
+    color: u64
+}
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    star: three.ObjectId
+    horns: three.ObjectId
+    room: three.ObjectId
+    orbit: Vec<three.ObjectId>
+    flash: three.ObjectId
+    swarm: three.ObjectId
+    sparks: Vec<Spark>
+    random: std.rand.Rng
+    band: opentui.NodeId
+    time: f32
+    owed: f32
+    hot: bool
+    banded: bool
+    facing: f32
+    aim: f32
+    next_aim: f32
+    next_flash: f32
+}
+
+fn gold(hot: bool) -> three.Material {
+    if hot {
+        three.Material { color: math.Vec3.new(0.4, 0.0, 0.0), specular: math.Vec3.new(0.5, 0.1, 0.1), shininess: 200.0, emissive: math.Vec3.new(0.2, 0.0, 0.0), emissive_intensity: 1.2 }
+    } else {
+        three.Material { color: math.Vec3.new(1.0, 0.88, 0.2), specular: math.Vec3.new(1.0, 1.0, 0.85), shininess: 200.0, emissive: math.Vec3.new(0.7, 0.55, 0.15), emissive_intensity: 1.2 }
+    }
+}
+
+fn walls(hot: bool) -> three.Material {
+    three.Material { color: if hot { math.Vec3.new(0.15, 0.02, 0.0) } else { math.Vec3.new(0.1, 0.05, 0.15) }, side: .Back, shininess: 10.0 }
+}
+
+fn build(mut ui: opentui.Ui, seed: u64) -> App {
+    ui.background = opentui.BLACK
+    let view = three.View.new(mut ui, ui.root(), .{ flex_grow: 1.0 })
+    let band = ui.box(ui.root(), .{ background_color: "#0a051a80", layout: .{ position: .Absolute, left: .Cells(0.0), right: .Cells(0.0), bottom: .Cells(1.0), height: .Cells(8.0), align_items: .Center, justify_content: .Center } })
+    let _ = ui.ascii_font(band, .{ text: "opentui", font: .Block, colors: ["#ff5078", "#ff3cd7"] })
+
+    let scene = three.Scene.new()
+    let room_shape = scene.add_geometry(three.Geometry.r#box(10.0, 10.0, 10.0))
+    let room = scene.add_mesh(room_shape, walls(false))
+    let _ = scene.add_ambient_light(math.Vec3.new(0.2, 0.15, 0.25), 0.5)
+    let _ = scene.add_directional_light(math.Vec3.new(1.0, 0.95, 0.85), 2.5, math.Vec3.new(3.0, 4.0, 5.0))
+    let flash = scene.add_directional_light(math.Vec3.new(1.0, 0.98, 0.95), 0.0, math.Vec3.new(0.0, 5.0, 8.0))
+    let orbit: Vec<three.ObjectId> = [scene.add_point_light(c, 15.0, math.Vec3.new(0.0, 0.0, -3.0), 25.0) for c in ORBIT_COOL]
+    let solid = scene.add_geometry(three.Geometry.extrude(three.Shape.star(1.0, 0.4), .{ depth: 0.3, bevel_thickness: 0.08, bevel_size: 0.08, bevel_segments: 5 }))
+    let star = scene.add_mesh(solid, gold(false))
+    scene.set_rotation(star, 0.0, 0.0, std.f32.PI)
+    let horns = scene.add_group(.Some(star))
+    scene.set_visible(horns, false)
+    let cone = scene.add_geometry(three.Geometry.cone(0.15, 0.6, 8))
+    for side in [-1.0f32, 1.0f32] {
+        let horn = scene.add_mesh(cone, three.Material { color: math.Vec3.splat(0.85), emissive: math.Vec3.splat(0.1), shininess: 50.0 }, .Some(horns))
+        scene.set_position(horn, math.Vec3.new(0.32 * side, -0.5, 0.4))
+        scene.set_rotation(horn, std.f32.PI - 0.6, 0.0, -0.25 * side)
+    }
+    let bit = scene.add_geometry(three.Geometry.extrude(three.Shape.star(0.18, 0.07), .{ depth: 0.05, bevel_thickness: 0.012, bevel_size: 0.012, bevel_segments: 1 }))
+    let swarm = scene.add_instanced(bit, three.Material { color: math.Vec3.ONE, emissive: math.Vec3.splat(0.15), shininess: 55.0 }, [])
+    scene.edit(swarm) { mut o => o.render_order = -1 }
+    let camera = three.Camera.perspective(45.0, 1.0, 1.0, 100.0)
+    camera.position = math.Vec3.new(0.0, 0.0, 3.0)
+    App {
+        view, scene: move scene, camera, star, horns, room, orbit: move orbit, flash, swarm, sparks: [], random: std.rand.seeded(seed), band,
+        time: 0.0, owed: 0.0, hot: false, banded: true, facing: 0.0, aim: 0.0, next_aim: 0.0, next_flash: 0.0,
+    }
+}
+
+fn App.between(mut app: App, low: f32, high: f32) -> f32 { low + app.random.unit().to_f32() * (high - low) }
+
+fn App.emit(mut app: App, from: math.Vec3) {
+    if app.sparks.len() >= MANY.to_u64() { let _ = try app.sparks.remove(0) }
+    let angle = app.between(-0.4, 0.4) * std.f32.PI
+    let speed = if app.hot { app.between(0.8, 1.8) } else { app.between(1.5, 3.5) }
+    app.sparks.push(Spark {
+        position: from.add(math.Vec3.new(app.between(-0.05, 0.05), -0.1, -0.2)),
+        velocity: math.Vec3.new(std.f32.sin(angle) * speed * 0.9, app.between(0.4, 1.1) * speed, app.between(-0.5, -0.2)),
+        turn: math.Vec3.new(app.between(0.0, TAU), app.between(0.0, TAU), app.between(0.0, TAU)),
+        spin: math.Vec3.new(app.between(-5.0, 5.0), app.between(-5.0, 5.0), app.between(-5.0, 5.0)),
+        age: 0.0, life: app.between(5.0, 8.0), size: app.between(0.8, 1.2), color: (app.random.unit() * 6.0).to_u64(),
+    })
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui, ms: u64) {
+    let dt = ms.to_f32() / 1000.0
+    app.time += dt
+    let t = app.time
+    let at = math.Vec3.ZERO
+    if app.hot {
+        let beat = std.f32.sin(t * 8.0)
+        at.y = beat * 0.08
+        app.scene.set_rotation(app.star, beat * 0.6, std.f32.sin(t * 4.0) * 0.3, std.f32.PI)
+        app.scene.set_scale(app.star, math.Vec3.splat(1.0 + beat.abs() * 0.08))
+    } else {
+        if t > app.next_aim {
+            app.aim = app.between(-1.0, 1.0) * std.f32.PI / 3.0
+            app.next_aim = t + app.between(0.4, 1.2)
+        }
+        app.facing += (app.aim - app.facing) * 2.0 * dt
+        let jump = std.f32.sin(t * 6.0)
+        at.y = (if jump < 0.0 { jump } else { std.f32.pow(jump, 0.6) }) * 0.25
+        let squash = std.f32.max(0.0, -jump) * 0.08
+        let size = 1.0 + std.f32.sin(t * 3.0) * 0.03
+        app.scene.set_rotation(app.star, 0.0, app.facing, std.f32.PI)
+        app.scene.set_scale(app.star, math.Vec3.new(size * (1.0 + squash * 0.5), size * (1.0 - squash), size * (1.0 + squash * 0.5)))
+    }
+    app.scene.set_position(app.star, at)
+    app.owed += dt
+    while app.owed >= 0.03 {
+        app.owed -= 0.03
+        for _i in 0..3u32 { app.emit(at) }
+    }
+    let gravity: f32 = if app.hot { -0.5 } else { -2.5 }
+    for i in 0..app.sparks.len() {
+        let s = app.sparks[i]
+        s.age += dt
+        s.velocity.y += gravity * dt
+        s.position = s.position.add(s.velocity.scale(dt))
+        s.turn = s.turn.add(s.spin.scale(dt))
+        app.sparks[i] = s
+    }
+    app.sparks.retain { s => s.age < s.life }
+    let placed: Vec<three.Instance> = []
+    for s in app.sparks {
+        let share = s.age / s.life
+        let size = s.size * (if share > 0.7 { 1.0 - (share - 0.7) / 0.3 } else { 1.0 })
+        placed.push(three.Instance {
+            transform: math.Transform.from_scale_rotation_translation(math.Vec3.splat(size), math.Quat.from_euler(.Xyz, s.turn.x, s.turn.y, s.turn.z), s.position),
+            color: if app.hot { HOT[s.color] } else { COOL[s.color] },
+        })
+    }
+    app.scene.edit(app.swarm) { mut o => o.instances = placed.clone() }
+    for i in 0..app.orbit.len() {
+        let (y, x) = std.f32.sin_cos(t * 1.5 + i.to_f32() * std.f32.HALF_PI)
+        app.scene.set_position(app.orbit[i], math.Vec3.new(x * 2.5, y * 2.5, -3.0))
+    }
+    let bolt: f32 = 0.0
+    if app.hot {
+        if t > app.next_flash { app.next_flash = t + app.between(0.4, 1.2) }
+        // Lit for the first quarter second, unevenly.
+        if app.next_flash - t > 0.9 { bolt = app.between(5.0, 20.0) }
+    }
+    app.scene.set_light(app.flash, math.Vec3.new(1.0, 0.98, 0.95), bolt)
+    app.view.draw(mut ui, app.scene, mut app.camera)
+}
+
+fn App.turn_mood(mut app: App) {
+    app.hot = !app.hot
+    app.scene.set_material(app.star, gold(app.hot))
+    app.scene.set_material(app.room, walls(app.hot))
+    app.scene.set_visible(app.horns, app.hot)
+    for i in 0..app.orbit.len() {
+        let color = if app.hot { ORBIT_HOT[i] } else { ORBIT_COOL[i] }
+        app.scene.set_light(app.orbit[i], color, 15.0)
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui, TICK_MS),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "h" => app.turn_mood(),
+            "b" => {
+                app.banded = !app.banded
+                ui.set_visible(app.band, app.banded)
+            },
+            "i" => { app.view.show_stats = !app.view.show_stats },
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui, std.perf.now_ns())
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+/// How much green there is where the star is.
+fn green_of(ui: opentui.Ui) -> u32 {
+    let sum: u32 = 0
+    for y in 5..12u32 { for x in 36..44u32 { sum += ui.buffer.get(x, y).fg.g.to_u32() } }
+    sum
+}
+
+test "the star shines in both moods" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui, 3)
+    ui.render()
+    for _i in 0..60u32 { app.step(mut ui, TICK_MS) }
+    ui.render()
+    let gold_green = green_of(ui)
+    app.turn_mood()
+    app.step(mut ui, TICK_MS)
+    ui.render()
+    // The same pose, in red: its lights flash, so look between two.
+    app.next_flash = app.time + 0.5
+    app.step(mut ui, 0)
+    ui.render()
+    assert green_of(ui) < gold_green
+    assert app.sparks.len() == MANY.to_u64()
+}

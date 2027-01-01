@@ -1,0 +1,237 @@
+/// Looks at a 3D model: `blood run model.main -- thing.glb` (or .gltf, .obj, .stl). Without a file it shows a few
+/// shapes. Drag to turn it, scroll to zoom, click to pick a part; space stops the turning, `w` shows the edges and
+/// `q` quits.
+namespace model
+
+const TICK_MS: u64 = 33
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    stand: three.ObjectId
+    marker: three.ObjectId
+    wires: Vec<three.ObjectId>
+    /// None or one.
+    file: Vec<three.GltfModel>
+    status: opentui.NodeId
+    yaw: f32
+    pitch: f32
+    distance: f32
+    seconds: f32
+    spinning: bool
+    from: (i32, i32)
+    moved: bool
+}
+
+fn lower_end(path: str) -> str { (std.path.extension(path) catch { _ => "" }).lower() }
+
+/// Adds the file's model under `parent`.
+fn load(mut scene: three.Scene, path: str, parent: three.ObjectId) -> Vec<three.GltfModel> needs { std.sys.Fs } fails { three.LoadError } {
+    match lower_end(path) {
+        "glb" | "gltf" => [three.load_gltf(mut scene, path, .Some(parent))?],
+        "obj" => {
+            let _ = three.load_obj(mut scene, path, .Some(parent))?
+            []
+        },
+        "stl" => {
+            let shape = three.load_stl(mut scene, path)?
+            let _ = scene.add_mesh(shape, three.Material { shading: .Standard, color: math.Vec3.new(0.6, 0.65, 0.75), roughness: 0.5 }, .Some(parent))
+            []
+        },
+        _ => fail .Content { path: path.clone(), reason: "only .glb, .gltf, .obj and .stl files can be shown" },
+    }
+}
+
+fn shapes(mut scene: three.Scene, parent: three.ObjectId) {
+    let all = [
+        ("teapot", three.Geometry.teapot(0.6, 6)), ("torus", three.Geometry.torus(0.5, 0.2, 10, 20)), ("cone", three.Geometry.cone(0.5, 1.1, 20)),
+        ("cylinder", three.Geometry.cylinder(0.35, 0.5, 1.0, 20)), ("star", three.Geometry.extrude(three.Shape.star(0.6, 0.25), .{ depth: 0.2, bevel_thickness: 0.05, bevel_size: 0.05 })),
+    ]
+    let i: u32 = 0
+    for (name, shape) in move all {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 1.2566371)
+        let g = scene.add_geometry(move shape)
+        let color = math.Vec3.new(0.5 + 0.4 * c, 0.5 + 0.4 * s, 0.7 - 0.3 * c)
+        let id = scene.add_mesh(g, three.Material { shading: .Standard, color, roughness: 0.25 + i.to_f32() * 0.15, metalness: if i % 2 == 0 { 0.0 } else { 0.5 } }, .Some(parent))
+        scene.set_position(id, math.Vec3.new(c * 1.5, 0.0, s * 1.5))
+        scene.edit(id) { mut o => o.name = name.clone() }
+        i += 1
+    }
+}
+
+fn build(mut ui: opentui.Ui, move scene: three.Scene, stand: three.ObjectId, move file: Vec<three.GltfModel>) -> App {
+    ui.background = opentui.parse_color("#10141c")
+    let view = three.View.new(mut ui, ui.root(), .{ flex_grow: 1.0 }, .{ background_color: ui.background })
+    let status = ui.text(ui.root(), .{ content: " drag: turn | scroll: zoom | click: pick | space: spin | w: edges | q: quit", fg: "#94a3b8" })
+    // Bring whatever it is to a handy size, standing on the floor.
+    let s = move scene
+    let low = math.Vec3.splat(std.f32.INFINITY)
+    let high = low.neg()
+    for id in s.meshes_under(stand) {
+        let b = s.bounds(id)
+        if b.is_empty() { continue }
+        low = low.min(b.min)
+        high = high.max(b.max)
+        s.set_shadows(id, true, true)
+    }
+    if low.is_finite() && high.is_finite() {
+        let size = high.sub(low)
+        let scale = 2.6 / std.f32.max(std.f32.max(size.x, size.y), std.f32.max(size.z, 0.0001))
+        s.set_scale(stand, math.Vec3.splat(scale))
+        s.set_position(stand, math.Vec3.new(-(low.x + high.x) * 0.5, -low.y, -(low.z + high.z) * 0.5).scale(scale).sub(math.Vec3.Y))
+    }
+    let _ = s.add_hemisphere_light(math.Vec3.new(0.7, 0.8, 1.0), math.Vec3.new(0.3, 0.25, 0.2), 1.2)
+    let sun = s.add_directional_light(math.Vec3.ONE, 3.0, math.Vec3.new(3.0, 5.0, 4.0))
+    s.set_light_shadow(sun, .Some(.{ bias: -0.002, near: 1.0, far: 15.0, left: -3.0, right: 3.0, top: 3.0, bottom: -3.0 }))
+    let disc = s.add_geometry(three.Geometry.cylinder(2.6, 2.6, 0.05, 40))
+    let floor = s.add_mesh(disc, three.Material { shading: .Lambert, color: math.Vec3.new(0.35, 0.4, 0.5) })
+    s.set_position(floor, math.Vec3.new(0.0, -1.03, 0.0))
+    s.set_shadows(floor, false, true)
+    let dot = s.add_geometry(three.Geometry.sphere(0.04, 8, 6))
+    let marker = s.add_mesh(dot, three.Material { shading: .Basic, color: math.Vec3.new(1.0, 0.2, 0.2) })
+    s.set_visible(marker, false)
+    App {
+        view, scene: move s, camera: three.Camera.perspective(40.0), stand, marker, wires: [], file: move file, status, yaw: 0.6, pitch: 0.4, distance: 6.0,
+        seconds: 0.0, spinning: true, from: (0, 0), moved: false,
+    }
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui, ms: u64) {
+    app.seconds += ms.to_f32() / 1000.0
+    if app.spinning { app.yaw += ms.to_f32() / 3000.0 }
+    for f in app.file {
+        if f.animations.len() == 0 { continue }
+        let length = std.f32.max(f.animations[0].duration, 0.001)
+        f.animate(mut app.scene, 0, app.seconds - length * std.f32.floor(app.seconds / length))
+    }
+    let (sy, cy) = std.f32.sin_cos(app.yaw)
+    let (sp, cp) = std.f32.sin_cos(app.pitch)
+    app.camera.position = math.Vec3.new(sy * cp, sp, cy * cp).scale(app.distance)
+    app.camera.look_at(math.Vec3.ZERO)
+    app.view.draw(mut ui, app.scene, mut app.camera)
+}
+
+/// Marks what is under a cell and says what it is.
+fn App.pick(mut app: App, mut ui: opentui.Ui, x: i32, y: i32) {
+    let r = ui.rect_of(app.view.node)
+    let ray = three.Raycaster.from_cell(app.camera, x - r.x, y - r.y, r.w.to_u32(), r.h.to_u32())
+    let hits = ray.intersect_object(app.scene, app.stand)
+    app.scene.set_visible(app.marker, hits.len() > 0)
+    if hits.len() == 0 {
+        ui.set_text(app.status, " nothing there")
+        return
+    }
+    app.scene.set_position(app.marker, hits[0].point)
+    let name = if app.scene.object(hits[0].object) is .Some(o) && o.name.len() > 0 { o.name.clone() } else { "a mesh" }
+    ui.set_text(app.status, " $name, triangle ${hits[0].face}, ${(hits[0].distance * 100.0).to_i32() / 100} units away")
+}
+
+fn App.toggle_edges(mut app: App) {
+    if app.wires.len() > 0 {
+        for id in app.wires { app.scene.remove(id) }
+        app.wires.clear()
+        return
+    }
+    for id in app.scene.meshes_under(app.stand) {
+        let .Some(shape) = app.scene.shape_of(id) else { continue }
+        let edges = (app.scene.geometry(shape) ?? continue).edges(20.0)
+        let g = app.scene.add_geometry(move edges)
+        app.wires.push(app.scene.add_lines(g, three.Material { color: math.Vec3.ONE }, .Segments, .Some(id)))
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui, TICK_MS),
+        .Mouse { kind, x, y, .. } => match kind {
+            .Press => {
+                app.from = (x, y)
+                app.moved = false
+            },
+            .Drag => {
+                app.yaw -= (x - app.from.0).to_f32() * 0.05
+                app.pitch = std.f32.clamp(app.pitch + (y - app.from.1).to_f32() * 0.1, -1.5, 1.5)
+                app.from = (x, y)
+                app.moved = true
+                app.spinning = false
+            },
+            .Release => if !app.moved { app.pick(mut ui, x, y) },
+            .ScrollUp => { app.distance = std.f32.max(app.distance * 0.9, 1.0) },
+            .ScrollDown => { app.distance = std.f32.min(app.distance * 1.1, 40.0) },
+            _ => {},
+        },
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "space" => { app.spinning = !app.spinning },
+            "w" => app.toggle_edges(),
+            "i" => { app.view.show_stats = !app.view.show_stats },
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let status = provide { opentui.Live } {
+        let args = std.os.args()
+        let scene = three.Scene.new()
+        let stand = scene.add_group()
+        let file: Vec<three.GltfModel> = []
+        if args.len() > 0 {
+            try { file = load(mut scene, args[0], stand)? } catch {
+                three.LoadError.File { path, reason } | three.LoadError.Content { path, reason } => {
+                    let _ = ui.text(ui.root(), .{ content: " $path: $reason (q: quit)", fg: "#ff6b6b" })
+                },
+            }
+        } else {
+            shapes(mut scene, stand)
+        }
+        let app = build(mut ui, move scene, stand, move file)
+        opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev => app.on(mut ui, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the shapes stand in the light, and a click names one" {
+    let ui = opentui.Ui.new(80, 24)
+    let scene = three.Scene.new()
+    let stand = scene.add_group()
+    shapes(mut scene, stand)
+    let app = build(mut ui, move scene, stand, [])
+    app.spinning = false
+    ui.render()
+    app.step(mut ui, TICK_MS)
+    ui.render()
+    let named = false
+    for y in 4..20i32 { for x in 20..60i32 {
+        if named { continue }
+        app.pick(mut ui, x, y)
+        if app.scene.object(app.marker) is .Some(o) && o.visible { named = true }
+    } }
+    assert named
+    app.toggle_edges()
+    assert app.wires.len() == 5
+    app.step(mut ui, TICK_MS)
+    app.toggle_edges()
+    assert app.wires.len() == 0
+}
+
+test "each kind of file loads" {
+    let dir = "parity3d_more/fixtures"
+    provide { std.sys.Host } {
+        for name in ["tower.glb", "tower.gltf", "house.obj", "corner.stl", "corner-binary.stl"] {
+            let scene = three.Scene.new()
+            let stand = scene.add_group()
+            let file = load(mut scene, "$dir/$name", stand)?
+            let ui = opentui.Ui.new(60, 20)
+            let app = build(mut ui, move scene, stand, move file)
+            ui.render()
+            app.step(mut ui, 500)
+            ui.render()
+            assert ui.buffer.get(30, 10).fg != ui.background
+        }
+    }
+}

@@ -383,6 +383,24 @@ pub fn Scene.add_hemisphere_light(mut s: Scene, sky: math.Vec3, ground: math.Vec
     s.add(Object { kind: Kind.HemisphereLight { sky, ground, intensity }, position: math.Vec3.Y })
 }
 
+/// Puts a light in a group, one bit or several: see `Material.light_groups`.
+pub fn Scene.set_light_group(mut s: Scene, light: ObjectId, group: u32) {
+    if s.slot(light) is .Some(i) { s.objects[i].light_group = group }
+}
+
+/// Changes how bright a light is, and its colour (a hemisphere light's `sky`).
+pub fn Scene.set_light(mut s: Scene, light: ObjectId, color: math.Vec3, intensity: f32) {
+    let .Some(i) = s.slot(light) else { return }
+    s.objects[i].kind = match s.objects[i].kind {
+        .AmbientLight { .. } => Kind.AmbientLight { color, intensity },
+        .DirectionalLight { target, .. } => Kind.DirectionalLight { color, intensity, target },
+        .PointLight { distance, decay, .. } => Kind.PointLight { color, intensity, distance, decay },
+        .SpotLight { distance, decay, angle, penumbra, target, .. } => Kind.SpotLight { color, intensity, distance, decay, angle, penumbra, target },
+        .HemisphereLight { ground, .. } => Kind.HemisphereLight { sky: color, ground, intensity },
+        other => other,
+    }
+}
+
 /// Turns a light's shadows on, or off with `.None`. Only objects with `cast_shadow` cast them, and only
 /// those with `receive_shadow` show them.
 pub fn Scene.set_light_shadow(mut s: Scene, light: ObjectId, shadow: Option<Shadow> = .Some(Shadow {})) {
@@ -422,6 +440,41 @@ pub fn Scene.children(s: Scene, id: ObjectId) -> Vec<ObjectId> {
     if !s.exists(id) { return out }
     for i in 0..s.objects.len() {
         if s.objects[i].alive && s.objects[i].parent == Option.Some(id.index) { out.push(ObjectId { index: i.to_u32(), generation: s.objects[i].generation }) }
+    }
+    out
+}
+
+/// Every mesh, plain or instanced, that is an object or under it.
+pub fn Scene.meshes_under(s: Scene, id: ObjectId) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    let waiting: Vec<ObjectId> = [id]
+    let next: u64 = 0
+    while next < waiting.len() {
+        let here = waiting[next]
+        next += 1
+        if s.shape_of(here).is_some() { out.push(here) }
+        for c in s.children(here) { waiting.push(c) }
+    }
+    out
+}
+
+/// The geometry of a mesh, or of each of its instances.
+pub fn Scene.shape_of(s: Scene, id: ObjectId) -> Option<GeometryId> {
+    let .Some(i) = s.slot(id) else { return .None }
+    match s.objects[i].kind { .Mesh { geometry } | .Instanced { geometry } => .Some(geometry), _ => .None }
+}
+
+/// The box in the world that holds a mesh and its instances (`Box3.setFromObject`, for one object).
+pub fn Scene.bounds(s: Scene, id: ObjectId) -> math.Aabb {
+    let out = math.Aabb.EMPTY
+    let .Some(i) = s.slot(id) else { return out }
+    let .Some(shape) = s.shape_of(id) else { return out }
+    let .Some(world) = s.world_transform(id) else { return out }
+    let g = s.geometry(shape) ?? return out
+    if s.objects[i].kind is .Mesh { .. } { for v in g.vertices { out = out.expand(world.transform_point3(v.position)) } }
+    for one in s.objects[i].instances {
+        let place = world.mul(one.transform)
+        for v in g.vertices { out = out.expand(place.transform_point3(v.position)) }
     }
     out
 }

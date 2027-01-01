@@ -201,6 +201,25 @@ pub fn SpriteAnimator.current_frame(a: SpriteAnimator, id: SpriteId) -> u32 {
     match a.index(id) { .Some(i) => a.sprites[i].frame, .None => 0 }
 }
 
+/// Moves, turns or resizes a sprite and leaves the rest as it is.
+pub fn SpriteAnimator.set_position(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, position: math.Vec3) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].position = position
+    a.sprites[i].sync(mut scene)
+}
+
+pub fn SpriteAnimator.set_rotation(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, rotation: math.Quat) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].rotation = rotation
+    a.sprites[i].sync(mut scene)
+}
+
+pub fn SpriteAnimator.set_scale(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, scale: math.Vec3) {
+    let .Some(i) = a.index(id) else { return }
+    a.sprites[i].scale = scale
+    a.sprites[i].sync(mut scene)
+}
+
 /// Hides or shows a sprite. Showing it starts its animation over.
 pub fn SpriteAnimator.set_visible(mut a: SpriteAnimator, mut scene: Scene, id: SpriteId, visible: bool) {
     let .Some(i) = a.index(id) else { return }

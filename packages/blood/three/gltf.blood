@@ -728,7 +728,7 @@ fn Track.at(t: Track, seconds: f32) -> math.Vec4 {
 }
 
 /// Puts the model as animation `index` has it at `seconds`. For one that goes round, pass the time modulo its `duration`.
-pub fn GltfModel.animate(mut m: GltfModel, mut scene: Scene, index: u64, seconds: f32) {
+pub fn GltfModel.animate(m: GltfModel, mut scene: Scene, index: u64, seconds: f32) {
     let a = m.animations.get_view(index) ?? return
     for t in a.tracks {
         let .Some(id) = m.nodes[t.node] else { continue }

@@ -1,0 +1,192 @@
+/// Crates that fall, pile up and burst, as in OpenTUI's Planck and Rapier demos. Space drops a crate, `b` ten of
+/// them, `e` bursts one, `c` clears them all, a click bursts the crate under the mouse and `q` quits.
+namespace physics
+
+const TICK_MS: u64 = 16
+const VIEW_HEIGHT: f32 = 20.0
+const MOST: u64 = 100
+
+struct Crate {
+    body: physics2d.BodyId
+    sprite: three.SpriteId
+}
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    world: physics2d.World
+    sprites: three.SpriteAnimator
+    explosions: three.PhysicsExplosionManager
+    sheet: three.SpriteSheet
+    crates: Vec<Crate>
+    random: std.rand.Rng
+    status: opentui.NodeId
+    waited_ms: u64
+}
+
+/// Planks in a frame.
+fn crate_picture() -> three.Texture {
+    let texels: Vec<opentui.Rgba> = []
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let frame = x < 4 || x >= 28 || y < 4 || y >= 28
+            let edge = x == 0 || x == 31 || y == 0 || y == 31
+            let brace = (x.to_i32() - y.to_i32()).abs() < 3
+            let gap = y % 6 == 3
+            let grain = ((x * 7 + y * 13) % 5 * 4).to_u8()
+            texels.push(if edge { opentui.rgb(70, 42, 20) } else if frame || brace { opentui.rgb(190 - grain, 130 - grain, 70) } else if gap { opentui.rgb(80, 50, 25) } else { opentui.rgb(150 - grain, 98 - grain, 50) })
+        }
+    }
+    three.Texture { width: 32, height: 32, texels: move texels }
+}
+
+fn build(mut ui: opentui.Ui, seed: u64) -> App {
+    ui.background = opentui.BLACK
+    let view = three.View.new(mut ui, ui.root(), .{ flex_grow: 1.0 })
+    let help = opentui.Layout { position: .Absolute, left: .Cells(1.0), top: .Cells(0.0) }
+    let _ = ui.text(ui.root(), .{ content: "space: crate  b: ten crates  e or click: burst one  c: clear  q: quit", fg: "#ffffff", layout: help })
+    help.top = .Cells(1.0)
+    let status = ui.text(ui.root(), .{ content: "", fg: "#94a3b8", layout: help })
+
+    let scene = three.Scene.new()
+    let picture = scene.add_texture(crate_picture())
+    let sheet = scene.sprite_sheet(picture, 1)
+    let _ = scene.add_ambient_light(math.Vec3.ONE, 1.2)
+    let _ = scene.add_directional_light(math.Vec3.ONE, 1.5, math.Vec3.new(5.0, 10.0, 5.0))
+    let slab = scene.add_geometry(three.Geometry.r#box(30.0, 0.4, 0.2))
+    let floor = scene.add_mesh(slab, three.Material { color: math.Vec3.splat(0.4), transparent: true, opacity: 0.8 })
+    scene.set_position(floor, math.Vec3.new(0.0, -8.0, -0.5))
+
+    let world = physics2d.World.new()
+    let ground = world.create_body(.{ kind: .Static, position: math.Vec2.new(0.0, -8.0) })
+    let _ = world.add_box(ground, 30.0, 0.4)
+    let camera = three.Camera.orthographic()
+    camera.position = math.Vec3.new(0.0, 0.0, 5.0)
+    App {
+        view, scene: move scene, camera, world: move world, sprites: three.SpriteAnimator.new(), explosions: three.PhysicsExplosionManager.new(seed), sheet,
+        crates: [], random: std.rand.seeded(seed), status, waited_ms: 0,
+    }
+}
+
+fn App.between(mut app: App, low: f32, high: f32) -> f32 { low + app.random.unit().to_f32() * (high - low) }
+
+fn App.drop(mut app: App) {
+    if app.crates.len() >= MOST { return }
+    let size = app.between(0.8, 2.0)
+    let at = math.Vec2.new(app.between(-8.0, 8.0), app.between(8.0, 10.0))
+    let body = app.world.create_body(.{ position: at, angle: app.between(-0.25, 0.25) })
+    let _ = app.world.add_box(body, size * 1.2, size * 1.2, .{ friction: 0.7, restitution: 0.3 })
+    let look = three.SpriteDefinition { animations: [three.Animation { name: "idle", sheet: app.sheet, frame_duration: 1000.0 }], scale: size * 1.2 }
+    let .Some(sprite) = app.sprites.create_sprite(mut app.scene, move look) else { return }
+    app.crates.push(Crate { body, sprite })
+}
+
+fn App.burst(mut app: App, index: u64) {
+    if index >= app.crates.len() { return }
+    let c = app.crates.remove(index) catch { _ => return }
+    app.world.destroy_body(c.body)
+    let _ = app.explosions.explode(mut app.scene, mut app.sprites, mut app.world, c.sprite, .{
+        rows: 4, cols: 4, force: 2.0, torque_strength: 2.0, duration_ms: 5000.0, linear_damping: 1.2, angular_damping: 0.8, friction: 0.9, density: 1.2,
+    })
+}
+
+fn App.clear(mut app: App) {
+    for c in app.crates {
+        app.sprites.remove_sprite(mut app.scene, c.sprite)
+        app.world.destroy_body(c.body)
+    }
+    app.crates.clear()
+    app.explosions.dispose_all(mut app.scene, mut app.world)
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui, ms: u64) {
+    app.waited_ms += ms
+    if app.waited_ms > 800 {
+        app.waited_ms = 0
+        app.drop()
+    }
+    app.world.step(ms.to_f32() / 1000.0)
+    let i: u64 = 0
+    while i < app.crates.len() {
+        let c = app.crates.get_view(i) ?? break
+        let at = app.world.position(c.body)
+        if at.y < -15.0 {
+            app.sprites.remove_sprite(mut app.scene, c.sprite)
+            app.world.destroy_body(c.body)
+            let _ = try app.crates.remove(i)
+            continue
+        }
+        app.sprites.set_position(mut app.scene, c.sprite, at.extend(0.0))
+        app.sprites.set_rotation(mut app.scene, c.sprite, math.Quat.from_rotation_z(app.world.angle(c.body)))
+        i += 1
+    }
+    app.sprites.update(mut app.scene, ms.to_f64())
+    app.explosions.update(mut app.scene, mut app.world, ms.to_f64())
+    let wide = VIEW_HEIGHT * three.cell_aspect(ui.rect_of(app.view.node).w.to_u32(), ui.rect_of(app.view.node).h.to_u32())
+    app.camera.projection = .Orthographic { left: -wide * 0.5, right: wide * 0.5, top: VIEW_HEIGHT * 0.5, bottom: -VIEW_HEIGHT * 0.5 }
+    app.view.draw(mut ui, app.scene, mut app.camera)
+    ui.set_text(app.status, "crates: ${app.crates.len()}  bodies: ${app.world.body_count()}  bursts: ${app.explosions.active_count()}")
+}
+
+/// Bursts the crate at a cell, if there is one.
+fn App.click(mut app: App, ui: opentui.Ui, x: i32, y: i32) {
+    let r = ui.rect_of(app.view.node)
+    let ray = three.Raycaster.from_cell(app.camera, x - r.x, y - r.y, r.w.to_u32(), r.h.to_u32())
+    let .Some(body) = app.world.body_at(ray.origin.truncate()) else { return }
+    for i in 0..app.crates.len() {
+        if app.crates[i].body == body {
+            app.burst(i)
+            return
+        }
+    }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui, TICK_MS),
+        .Mouse { kind, x, y, .. } => if kind == opentui.MouseKind.Press { app.click(ui, x, y) },
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "space" => app.drop(),
+            "b" => for _i in 0..10u32 { app.drop() },
+            "e" => if app.crates.len() > 0 {
+                let pick = (app.random.unit() * app.crates.len().to_f64()).to_u64()
+                app.burst(pick)
+            },
+            "c" => app.clear(),
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui, std.perf.now_ns())
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "crates land, and a click bursts one" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui, 7)
+    ui.render()
+    for _i in 0..5u32 { app.drop() }
+    for _i in 0..300u32 { app.step(mut ui, TICK_MS) }
+    ui.render()
+    let n = app.crates.len()
+    assert n > 5
+    for c in app.crates { assert app.world.position(c.body).y > -8.0 }
+    // The cell over the first crate.
+    let at = app.world.position(app.crates[0].body)
+    let .Orthographic { right, top, .. } = app.camera.projection else { return }
+    let x = ((at.x / right * 0.5 + 0.5) * 80.0).to_i32()
+    let y = ((0.5 - at.y / top * 0.5) * 24.0).to_i32()
+    app.click(ui, x, y)
+    assert app.crates.len() == n - 1
+    assert app.explosions.active_count() == 1
+    app.clear()
+    assert app.world.body_count() == 1
+}

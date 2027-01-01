@@ -1,0 +1,174 @@
+/// Pictures made by shaders: the fractal of OpenTUI's fractal-shader demo (by @XorDev) as a Blood function, and
+/// WGSL programs of Blood's `shader` library. Tab goes to the next, `+` and `-` change the speed, space pauses and
+/// `q` quits.
+namespace fractal
+
+const TICK_MS: u64 = 33
+const WGSL: [str; 4] = ["plasma", "aurora", "voronoi", "starfield"]
+
+@inline
+fn length3(x: f32, y: f32, z: f32) -> f32 { std.f32.sqrt(x * x + y * y + z * z) }
+
+/// A sine good to five digits. The picture needs 200,000 of them per row of cells, and this is several times as quick
+/// as `std.f32.sin`.
+@inline(always)
+fn sine(v: f32) -> f32 {
+    let t = v * 0.15915494
+    let x = t - std.f32.floor(t + 0.5)
+    let y = x * 6.2831855
+    // Folded into a quarter turn each way, where a short series will do.
+    let z = if y > 1.5707964 { 3.1415927 - y } else if y < -1.5707964 { -3.1415927 - y } else { y }
+    let q = z * z
+    z * (1.0 + q * (-0.16666667 + q * (0.008333331 + q * (-0.00019840874 + q * 0.0000027525562))))
+}
+
+@inline(always)
+fn cosine(v: f32) -> f32 { sine(v + 1.5707964) }
+
+/// `tanh` near enough, as in the original.
+@inline
+fn squash(v: f32) -> f32 {
+    let x = v * v / 800.0
+    x * (x * x + 27.0) / (x * x * 9.0 + 27.0)
+}
+
+/// The original's shader, step by step. Uniform 0 holds the time.
+fn tunnel(p: three.Fragment, uniforms: Vec<math.Vec4>, _textures: Vec<three.Texture>) -> math.Vec4 {
+    let t = uniforms[0].x
+    // Pixels are half as wide as tall.
+    let r = math.Vec2.new(p.resolution.x, p.resolution.y * 2.0)
+    let dx = p.screen.x * 2.0 - r.x
+    let dy = p.screen.y * 4.0 - r.y
+    let n = 1.0 / length3(dx, dy, r.x)
+    let x = dx * n
+    let y = dy * n
+    let forward = -r.x * n
+    let angle = std.f32.atan2(y, x)
+    let wide = std.f32.sqrt(x * x + y * y)
+    let z: f32 = 0.0
+    let red: f32 = 0.0
+    let green: f32 = 0.0
+    let blue: f32 = 0.0
+    for i in 1..90u32 {
+        let a = if z == 0.0 { 0.0 } else { angle }
+        let b = z * forward / 3.0 - t
+        let c = z * wide - 9.0
+        for k in 1..5u32 {
+            let d = k.to_f32()
+            let inv = 1.0 / d
+            let ga = std.f32.ceil(b * d - i.to_f32() * 0.2)
+            let gb = std.f32.ceil(c * d)
+            let gc = std.f32.ceil(a * d)
+            a += sine(ga) * inv
+            b += sine(gb) * inv
+            c += sine(gc) * inv
+        }
+        let ca = cosine(a * 6.0) * 0.2 - 0.2
+        let cb = cosine(b * 6.0) * 0.2 - 0.2
+        let cc = cosine(c * 6.0) * 0.2 - 0.2
+        let d = std.f32.sqrt(ca * ca + cb * cb + cc * cc + c * c) * 0.2
+        z += d
+        let light = 1.0 / (d * z)
+        let sin = sine(a)
+        let cos = cosine(a)
+        // cos(a), cos(a + 0.5) and cos(a + 1).
+        red += (cos + 1.0) * light
+        green += (cos * 0.87758256 - sin * 0.47942554 + 1.0) * light
+        blue += (cos * 0.5403023 - sin * 0.84147098 + 1.0) * light
+    }
+    math.Vec4.new(squash(red), squash(green), squash(blue), 1.0)
+}
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    plane: three.ObjectId
+    shader: three.ShaderId
+    programs: Vec<three.WgslTexture>
+    status: opentui.NodeId
+    /// 0 is the fractal, then the WGSL ones.
+    shown: u64
+    seconds: f32
+    speed: f32
+    paused: bool
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    ui.background = opentui.BLACK
+    let view = three.View.new(mut ui, ui.root(), .{ flex_grow: 1.0 })
+    let status = ui.text(ui.root(), .{ content: "", fg: "#ffffff" })
+    let scene = three.Scene.new()
+    let shader_id = scene.add_shader(three.Shader { color: .Some(tunnel), uniforms: [math.Vec4.ZERO] })
+    let shape = scene.add_geometry(three.Geometry.plane(2.0, 2.0))
+    let plane = scene.add_mesh(shape, three.Material { shading: .Basic, shader: .Some(shader_id) })
+    let programs: Vec<three.WgslTexture> = []
+    for name in WGSL { programs.push(three.WgslTexture.from_library(mut scene, name, 64, 40) catch { _ => continue }) }
+    App {
+        view, scene: move scene, camera: three.Camera.orthographic(), plane, shader: shader_id, programs: move programs, status,
+        shown: 0, seconds: 0.0, speed: 1.0, paused: false,
+    }
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui, ms: u64) {
+    if !app.paused { app.seconds += ms.to_f32() / 1000.0 * app.speed }
+    app.camera.position = math.Vec3.Z
+    let m = three.Material { shading: .Basic }
+    if app.shown == 0 {
+        app.scene.set_uniform(app.shader, 0, math.Vec4.new(app.seconds, 0.0, 0.0, 0.0))
+        m.shader = .Some(app.shader)
+    } else {
+        let program = app.programs.get_view(app.shown - 1) ?? return
+        try { program.update(mut app.scene, app.seconds)? } catch { _ => return }
+        m.map = .Some(program.texture)
+    }
+    app.scene.set_material(app.plane, m)
+    app.view.draw(mut ui, app.scene, mut app.camera)
+    let name = if app.shown == 0 { "fractal by @XorDev" } else { "${WGSL[app.shown - 1]}, WGSL" }
+    ui.set_text(app.status, " $name | tab: next | space: pause | +/-: speed ${(app.speed * 10.0 + 0.5).to_u32()}/10 | q: quit")
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui, TICK_MS),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "tab" => { app.shown = (app.shown + 1) % (app.programs.len() + 1) },
+            "space" => { app.paused = !app.paused },
+            "i" => { app.view.show_stats = !app.view.show_stats },
+            "+" | "=" => { app.speed = std.f32.min(app.speed + 0.1, 3.0) },
+            "-" | "_" => { app.speed = std.f32.max(app.speed - 0.1, 0.1) },
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "every shader draws something, and moves" {
+    let ui = opentui.Ui.new(40, 12)
+    let app = build(mut ui)
+    assert app.programs.len() == WGSL.len()
+    ui.render()
+    for i in 0..=WGSL.len() {
+        app.shown = i
+        app.step(mut ui, 100)
+        ui.render()
+        let before: Vec<opentui.Rgba> = [c.fg for c in ui.buffer.cells]
+        let colours: Set<u32> = Set.new()
+        for c in before { let _ = colours.insert(c.r.to_u32() * 65536 + c.g.to_u32() * 256 + c.b.to_u32()) }
+        assert colours.len() > 20
+        app.step(mut ui, 1000)
+        ui.render()
+        let moved = false
+        for k in 0..before.len() { if before[k] != ui.buffer.cells[k].fg { moved = true } }
+        assert moved
+    }
+}

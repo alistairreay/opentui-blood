@@ -1,0 +1,12 @@
+Package {
+    name: "physics"
+    caps: [.Env]
+    entry: "physics.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "three", caps: [.Env], allow_ffi: true },
+        Dep { name: "math", source: .Blood },
+        Dep { name: "physics2d" },
+    ]
+}

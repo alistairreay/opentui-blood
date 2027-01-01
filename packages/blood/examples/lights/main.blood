@@ -1,0 +1,147 @@
+/// Three teapots under four moving lights, in fog, as in OpenTUI's lights-phong demo: each pot has its own lights, and
+/// its own way of shining. `w a s d` move, `z x` go in and out, arrows turn, `r` goes back and `q` quits.
+namespace lights
+
+const TICK_MS: u64 = 33
+const BLUE: u32 = 2
+const WHITE: u32 = 4
+const GREEN: u32 = 8
+const AMBER: u32 = 16
+
+struct App {
+    view: three.View
+    scene: three.Scene
+    camera: three.Camera
+    lamps: Vec<three.ObjectId>
+    seconds: f32
+}
+
+/// Ripples, as a normal map.
+fn water() -> three.Texture {
+    let n: u32 = 64
+    let texels: Vec<opentui.Rgba> = []
+    for y in 0..n {
+        for x in 0..n {
+            let u = x.to_f32() / n.to_f32() * 6.2831855
+            let v = y.to_f32() / n.to_f32() * 6.2831855
+            let dx = std.f32.cos(u * 3.0 + std.f32.sin(v * 2.0)) * 0.3 + std.f32.cos(u * 7.0 + v * 2.0) * 0.15
+            let dy = std.f32.cos(v * 4.0 + std.f32.sin(u * 3.0)) * 0.3 + std.f32.cos(v * 5.0 - u * 3.0) * 0.15
+            let d = math.Vec3.new(-dx, -dy, 1.0).normalize_or_zero()
+            texels.push(opentui.rgb(((d.x * 0.5 + 0.5) * 255.0).to_u8(), ((d.y * 0.5 + 0.5) * 255.0).to_u8(), ((d.z * 0.5 + 0.5) * 255.0).to_u8()))
+        }
+    }
+    three.Texture { width: n, height: n, texels: move texels, filter: .Linear, wrap: .Repeat }
+}
+
+/// TSL's `mix(blue, red, checker(uv().mul(5)))`.
+fn red_and_blue(p: three.Fragment, _uniforms: Vec<math.Vec4>, _textures: Vec<three.Texture>) -> math.Vec3 {
+    math.Vec3.Z.lerp(math.Vec3.X, three.checker(p.uv.scale(5.0)))
+}
+
+/// The highlight's colour is a texture's.
+fn from_picture(p: three.Fragment, uniforms: Vec<math.Vec4>, textures: Vec<three.Texture>) -> math.Vec3 {
+    three.texture(textures, three.uniform_texture(uniforms[0]), p.uv).truncate()
+}
+
+fn build(mut ui: opentui.Ui) -> App {
+    ui.background = opentui.BLACK
+    let view = three.View.new(mut ui, ui.root(), .{ flex_grow: 1.0 })
+    let _ = ui.text(ui.root(), .{ content: " wasd: move | zx: zoom | arrows: turn | r: back | i: timings | q: quit", fg: "#94a3b8" })
+    let scene = three.Scene.new()
+    scene.fog = .Some(.Linear { color: math.Vec3.new(1.0, 0.0, 1.0), near: 12.0, far: 30.0 })
+    let bulb = scene.add_geometry(three.Geometry.sphere(0.1, 16, 8))
+    let lamps: Vec<three.ObjectId> = []
+    // A lamp of 1700 lumens, all around.
+    let power = 1700.0 / (4.0 * std.f32.PI)
+    for (name, group) in [("#0040ff", BLUE), ("#ffffff", WHITE), ("#80ff80", GREEN), ("#ffaa00", AMBER)] {
+        let color = three.color(name)
+        let lamp = scene.add_point_light(color, power, math.Vec3.ZERO, 100.0)
+        scene.set_light_group(lamp, group)
+        let _ = scene.add_mesh(bulb, three.Material { shading: .Basic, color }, .Some(lamp))
+        lamps.push(lamp)
+    }
+    let ripples = scene.add_texture(water())
+    let blotches = scene.add_texture(three.Texture.noise(64, 4.0, 2))
+    let pot = scene.add_geometry(three.Geometry.teapot(0.8, 10))
+    let base = three.Material { color: three.color("#555555") }
+    let left = scene.add_shader(three.Shader { specular: .Some(from_picture), uniforms: [blotches.uniform()] })
+    let right = scene.add_shader(three.Shader { specular: .Some(red_and_blue) })
+    let looks = [
+        three.Material { light_groups: BLUE, shader: .Some(left), ..base },
+        three.Material { normal_map: .Some(ripples), shininess: 80.0, ..base },
+        three.Material { light_groups: WHITE, shader: .Some(right), shininess: 90.0, ..base },
+    ]
+    for i in 0..3u64 {
+        let id = scene.add_mesh(pot, looks[i])
+        scene.set_rotation(id, 0.0, -std.f32.HALF_PI, 0.0)
+        scene.set_position(id, math.Vec3.new(i.to_f32() * 3.0 - 3.0, -1.0, 0.0))
+    }
+    App { view, scene: move scene, camera: start(), lamps: move lamps, seconds: 0.0 }
+}
+
+fn start() -> three.Camera {
+    let c = three.Camera.perspective(50.0, 1.0, 0.01, 100.0)
+    c.position = math.Vec3.new(0.0, 0.0, 7.0)
+    c
+}
+
+fn App.step(mut app: App, mut ui: opentui.Ui, ms: u64) {
+    app.seconds += ms.to_f32() / 1000.0
+    let t = app.seconds * 0.5
+    let (s3, c3) = std.f32.sin_cos(t * 0.3)
+    let (s5, c5) = std.f32.sin_cos(t * 0.5)
+    let (s7, c7) = std.f32.sin_cos(t * 0.7)
+    let places = [
+        math.Vec3.new(s7 * 3.0, c5 * 4.0, c3 * 3.0), math.Vec3.new(c3 * 3.0, s5 * 4.0, s7 * 3.0),
+        math.Vec3.new(s7 * 3.0, c3 * 4.0, s5 * 3.0), math.Vec3.new(s3 * 3.0, c7 * 4.0, s5 * 3.0),
+    ]
+    for i in 0..app.lamps.len() { app.scene.set_position(app.lamps[i], places[i]) }
+    app.view.draw(mut ui, app.scene, mut app.camera)
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action {
+    match ev {
+        .Tick { .. } => app.step(mut ui, TICK_MS),
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "w" => app.camera.translate(math.Vec3.new(0.0, 0.5, 0.0)),
+            "s" => app.camera.translate(math.Vec3.new(0.0, -0.5, 0.0)),
+            "a" => app.camera.translate(math.Vec3.new(-0.5, 0.0, 0.0)),
+            "d" => app.camera.translate(math.Vec3.new(0.5, 0.0, 0.0)),
+            "z" => app.camera.translate(math.Vec3.Z),
+            "x" => app.camera.translate(math.Vec3.NEG_Z),
+            "left" => app.camera.rotate(math.Vec3.Y, 0.1),
+            "right" => app.camera.rotate(math.Vec3.Y, -0.1),
+            "r" => { app.camera = start() },
+            "u" => app.view.renderer.toggle_super_sampling(),
+            "i" => { app.view.show_stats = !app.view.show_stats },
+            _ => {},
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    let status = provide { opentui.Live } { opentui.run(mut ui, .{ tick_ms: TICK_MS }) { mut ui, ev => app.on(mut ui, ev) } }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the left pot is lit by the blue lamp only" {
+    let ui = opentui.Ui.new(80, 24)
+    let app = build(mut ui)
+    ui.render()
+    app.step(mut ui, 2000)
+    ui.render()
+    let red: u32 = 0
+    let blue: u32 = 0
+    for y in 12..20i32 { for x in 5..20i32 {
+        let c = ui.buffer.get(x.to_u32(), y.to_u32()).fg
+        red += c.r.to_u32()
+        blue += c.b.to_u32()
+    } }
+    assert blue > 100
+    assert red < blue / 4
+}

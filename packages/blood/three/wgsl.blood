@@ -37,6 +37,12 @@ pub fn WgslTexture.from_shader(mut scene: Scene, move program: shader.Shader, wi
     WgslTexture { texture, program: move program, settings: Map.new(), width: w, height: h }
 }
 
+/// One of the `shader` package's own programs: `aurora`, `plasma`, `starfield`, `voronoi`, `halftone` and others.
+pub fn WgslTexture.from_library(mut scene: Scene, name: str, width: u32 = 64, height: u32 = 64) -> WgslTexture fails { WgslError } {
+    let program = shader.load(name) catch { e => fail WgslError { message: e.msg.clone(), line: e.line } }
+    WgslTexture.from_shader(mut scene, move program, width, height)
+}
+
 /// Changes a field of `Params`, written as text: `0.5`, `#ff8800`, `1, 2`, or a choice's name.
 pub fn WgslTexture.set(mut t: WgslTexture, name: str, value: str) { t.settings.insert(name.clone(), value.clone()) }
 

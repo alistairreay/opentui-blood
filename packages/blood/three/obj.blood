@@ -318,3 +318,10 @@ fn stl_binary(bytes: [u8]) -> Geometry fails { std.Malformed } {
     }
     g
 }
+
+/// Adds the shape of an STL file to the scene.
+pub fn load_stl(mut scene: Scene, path: str) -> GeometryId needs { std.sys.Fs } fails { LoadError } {
+    let bytes = read_file(path)?
+    let g = Geometry.from_stl(bytes) catch { e => fail LoadError.Content { path: path.clone(), reason: "it goes wrong at ${e.at}" } }
+    scene.add_geometry(move g)
+}
