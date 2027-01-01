@@ -1,0 +1,91 @@
+namespace saver.engine
+
+/// The rows of a parsed input as text, `.` for blanks inside a row, and the characters made.
+priv fn parsed(art: str) -> (str, Vec<Character>) fails { Error } {
+    let chars: Vec<Character> = []
+    let lines = read_art(art, mut chars)?
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("/") }
+        for id in lines[i] { if is_blank(chars[id]) { out.push(".") } else { out.push_scalar(chars[id].symbol) } }
+    }
+    (out, chars)
+}
+
+priv fn shape_of(art: str) -> str fails { Error } { parsed(art)?.0.clone() }
+
+priv fn refused(art: str) -> bool {
+    let chars: Vec<Character> = []
+    (try read_art(art, mut chars)).is_err()
+}
+
+test "plain text: tabs, blank ends and line breaks" {
+    assert shape_of("ab\n c ")? == "ab/.c"
+    assert shape_of("a\tb\n\tc")? == "a...b/....c"
+    assert shape_of("a\r\nb\rc")? == "a/c"
+    assert shape_of("\n\nx\n\n")? == "//x"
+    assert shape_of("  \n ")? == "."
+    assert shape_of("█—é")? == "█—é"
+}
+
+test "ids count every character made, also overwritten and padding ones" {
+    // Row 0 makes ids 0 to 2, row 1 makes 3, and the padding of row 1 makes 4 and 5.
+    let (_, chars) = parsed("abc\nd")?
+    assert chars.len() == 6 && chars[3].symbol == 'd' && chars[5].symbol == ' '
+}
+
+test "cursor movement" {
+    assert shape_of("ab\x1b[2Dc")? == "cb"
+    assert shape_of("a\x1b[Bb\x1b[1;4Hc")? == "a..c/.b"
+    assert shape_of("a\x1b[3Cb\x1b[2Gc")? == "ac..b"
+    assert shape_of("a\x1b[Eb\x1b[Fc")? == "c/b"
+    assert shape_of("\x1b[?25la\x1b[?7h")? == "a"
+}
+
+test "colours" {
+    let (_, chars) = parsed("\x1b[31ma\x1b[1mb\x1b[22mc\x1b[39md\x1b[38;5;196;48;2;1;2;3me\x1b[0mf\x1b[97;100mg\x1b[7mh")?
+    assert chars[0].input_fg == 0x1800000 && chars[1].input_fg == 0x1ff0000 && chars[2].input_fg == 0x1800000
+    assert chars[3].input_fg == 0 && chars[4].input_fg == 0x1ff0000 && chars[4].input_bg == 0x1010203
+    assert chars[5].input_fg == 0 && chars[5].input_bg == 0
+    assert chars[6].input_fg == 0x1ffffff && chars[6].input_bg == 0x1808080 && chars[7].input_fg == 0x1ffffff
+    // A coloured space is a character of its own, not fill.
+    assert shape_of("a\x1b[41m ")? == "a "
+}
+
+test "what the original refuses" {
+    assert refused("a\x1b") && refused("\x1b]0;title\x07a") && refused("\x1bM") && refused("\x1b[2J")
+    assert refused("\x1b[?1049h") && refused("\x1b[38;5m") && refused("\x1b[38;3;1m") && refused("\x1b[38;5;256m")
+    assert !refused("\x1b[38;2;256;0;0m") && refused("\x1b[38;2;256;256;0m")
+}
+
+test "the text is centred and then cropped" {
+    // The default logo's size on a 1920 by 1080 screen.
+    let line = ""
+    for _ in 0..81 { line.push("█") }
+    let art = line.clone()
+    for _ in 0..9 {
+        art.push("\n")
+        art.push(line)
+    }
+    let canvas = Ctx.new(art, 137, 33, .C, Rng.seeded(1), 120)?.canvas
+    assert canvas.center == Coord.new(69, 17)
+    assert canvas.text_left == 30 && canvas.text_right == 110 && canvas.text_bottom == 13 && canvas.text_top == 22
+    let small = Ctx.new(art, 11, 4, .C, Rng.seeded(1), 120)?
+    assert small.input.len() == 44 && small.canvas.text_width == 11 && small.canvas.text_height == 4
+    assert small.inner_fill.is_empty() && small.outer_fill.is_empty()
+}
+
+test "anchors" {
+    // Centred: column 10 / 2 - 3 / 2 + 1 = 5, row 6 / 2 - 2 / 2 + 1 = 3.
+    let places: [(Anchor, i64, i64); 9] = [(.Sw, 1, 1), (.S, 5, 1), (.Se, 8, 1), (.W, 1, 3), (.C, 5, 3), (.E, 8, 3), (.Nw, 1, 5), (.N, 5, 5), (.Ne, 8, 5)]
+    for (anchor, left, bottom) in places {
+        let canvas = Ctx.new("abc\ndef", 10, 6, anchor, Rng.seeded(1), 120)?.canvas
+        assert canvas.text_left == left
+        assert canvas.text_bottom == bottom
+    }
+}
+
+test "blank art has no text" {
+    let made = try Ctx.new("  \n ", 10, 5, .C, Rng.seeded(1), 120)
+    assert made is .Err(.NoText)
+}

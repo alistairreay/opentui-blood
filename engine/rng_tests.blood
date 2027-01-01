@@ -1,0 +1,47 @@
+namespace saver.engine
+
+test "the generator follows the xoshiro256++ stream of its seed" {
+    // Worked out separately from the published algorithms.
+    let r = Rng.seeded(42)
+    assert r.next_u64() == 0xd0764d4f4476689f
+    assert r.next_u64() == 0x519e4174576f3791
+    assert r.next_u64() == 0xfbe07cfb0c24ed8c
+}
+
+test "below rejects, and draws once even for a single choice" {
+    let r = Rng.seeded(42)
+    for want in [5u64, 9, 2, 9, 3, 8, 1, 6, 8, 3, 0, 9, 99, 99] { assert r.below(if want == 99 { 1 } else { 10 }) == want % 99 }
+    assert r.next_u64() == 0xdcda5b94829765e3
+}
+
+test "shuffle goes from the top down" {
+    let r = Rng.seeded(7)
+    let xs: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    r.shuffle(mut xs)
+    assert xs == [1, 4, 9, 7, 8, 6, 3, 5, 2, 0]
+    assert r.below(37) == 11
+}
+
+test "ranges keep their ends" {
+    let r = Rng.seeded(7)
+    let low: i64 = 0
+    let high: i64 = 0
+    for _ in 0..1000 {
+        let v = r.randint(-3, 3)
+        assert -3 <= v && v <= 3
+        low = min_of(low, v)
+        high = max_of(high, v)
+        assert r.randrange(0, 2) < 2
+        let u = r.uniform(1.0, 2.0)
+        assert 1.0 <= u && u <= 2.0
+    }
+    assert low == -3 && high == 3
+}
+
+test "rounding, division and remainder follow Python" {
+    for (x, want) in [(0.5f64, 0i64), (1.5, 2), (2.5, 2), (-0.5, 0), (-1.5, -2), (-2.5, -2), (1.4999, 1), (-2.6, -3), (2.675, 3)] {
+        assert round_half_even(x) == want
+    }
+    assert floor_div(7, 2) == 3 && floor_div(-7, 2) == -4 && floor_div(7, -2) == -4 && floor_div(-7, -2) == 3
+    assert floor_mod(7, 2) == 1 && floor_mod(-7, 2) == 1 && floor_mod(7, -2) == -1 && floor_mod(-8, 2) == 0
+}

@@ -1,0 +1,117 @@
+namespace saver.effects
+
+const ART: str = "▄▀█ one\n  two  █\nthree"
+
+priv fn blank_grid(cols: u32, rows: u32) -> saver.frame.Grid {
+    saver.frame.Grid { cols, rows, cells: Vec.filled((cols * rows).to_u64(), .{ ch: 32, fg: 0, bg: 0 }) }
+}
+
+/// Whether the grid shows `ART` centred, whatever its colours.
+priv fn shows_art(grid: saver.frame.Grid) -> bool {
+    // 20 by 7: 8 columns from column 7, rows 4 to 6 (counting from 1, upwards).
+    let rows = ART.lines()
+    for y in 0..7 {
+        for x in 0..20 {
+            let want: u32 = ' '
+            if 1 <= y && y <= 3 {
+                let column: u64 = 0
+                for c in rows[y - 1].chars() {
+                    let code: u32 = c
+                    if column + 6 == x { want = code }
+                    column += 1
+                }
+            }
+            if grid.cells[y * 20 + x].ch != want { return false }
+        }
+    }
+    true
+}
+
+test "every ported effect ends on the finished text, and the next one starts at once" {
+    for index in 0..EFFECT_COUNT {
+        if !is_ported(index) { continue }
+        let a = Animator.new(ART.clone(), 20, 7, seed: .Some(5), entropy: 0, effect: NAMES[index].clone())?
+        let grid = blank_grid(20, 7)
+        let first = true
+        let finished = false
+        let ticks: u64 = 0
+        // The seed makes every run alike, so the run after the end starts the same way.
+        let opening: Vec<saver.frame.Cell> = []
+        while ticks < 50_000 {
+            let done_before = shows_art(grid)
+            a.step(mut grid)?
+            ticks += 1
+            if first {
+                opening = grid.cells.clone()
+                first = false
+            } else if done_before && a.ctx.now < 0.01 {
+                assert grid.cells == opening
+                finished = true
+                break
+            }
+        }
+        assert finished && a.effect_name() == NAMES[index]
+    }
+}
+
+test "the choice is the seed's first draw, in registry order" {
+    for seed in 0u64..40 {
+        let rng = saver.engine.Rng.seeded(seed)
+        let want = NAMES[rng.below(37)]
+        assert Animator.new(ART.clone(), 20, 7, seed: .Some(seed), entropy: 0)?.effect_name() == want
+        let some = Animator.new(ART.clone(), 20, 7, seed: .Some(seed), entropy: 0, include: ["wipe", "expand", "slide"], exclude: ["slide"])?
+        let rng = saver.engine.Rng.seeded(seed)
+        assert some.effect_name() == (if rng.below(2) == 0 { "expand" } else { "wipe" })
+    }
+}
+
+test "without a seed, entropy decides and effects vary" {
+    let a = Animator.new("x", 3, 1, entropy: 1)?
+    let b = Animator.new("x", 3, 1, entropy: 1)?
+    let seen: Set<str> = Set.new()
+    for i in 1u32..40 {
+        assert a.effect_name() == b.effect_name()
+        seen.insert(a.effect_name())
+        a.resize(3 + i, 1)?
+        b.resize(3 + i, 1)?
+    }
+    assert seen.len() > 15
+}
+
+test "a new size starts over, the same size does not" {
+    let a = Animator.new(ART.clone(), 20, 7, seed: .Some(1), entropy: 0, effect: "highlight")?
+    let grid = blank_grid(20, 7)
+    for _ in 0..10 { a.step(mut grid)? }
+    a.resize(20, 7)?
+    assert a.ctx.now > 0.05
+    a.resize(40, 12)?
+    assert a.ctx.now == 0.0
+    let grid = blank_grid(40, 12)
+    assert a.step(mut grid)?
+    a.resize(0, 0)?
+    let grid = blank_grid(1, 1)
+    assert a.step(mut grid)?
+}
+
+test "a canvas smaller or larger than the grid" {
+    let a = Animator.new("abcdefghij", 20, 7, seed: .Some(1), entropy: 0, effect: "highlight", canvas_width: 4, canvas_height: 2)?
+    let grid = blank_grid(20, 7)
+    assert a.step(mut grid)?
+    // The canvas is the grid's top left corner. Its centre is column 2, row 1, so letter 5 lands on
+    // column 2 and the line on row 2, the upper one.
+    let shown = ""
+    for i in 0..4 { shown.push_scalar(grid.cells[i].ch) }
+    assert shown == "defg"
+    for i in 4..grid.cells.len() { assert grid.cells[i].ch == 32 }
+    let b = Animator.new("abcdefghij", 4, 1, seed: .Some(1), entropy: 0, effect: "highlight", canvas_width: 10, canvas_height: 3, anchor_text: "nw")?
+    let grid = blank_grid(4, 1)
+    b.step(mut grid)?
+    assert grid.cells[0].ch == 'a' && grid.cells[3].ch == 'd'
+}
+
+test "wrong settings are refused" {
+    assert (try Animator.new(ART.clone(), 20, 7, entropy: 0, effect: "nope")) is .Err(.UnknownEffect { .. })
+    assert (try Animator.new(ART.clone(), 20, 7, entropy: 0, include: ["nope"])) is .Err(.UnknownEffect { .. })
+    assert (try Animator.new(ART.clone(), 20, 7, entropy: 0, include: ["wipe"], exclude: ["wipe"])) is .Err(.NoEffects)
+    assert (try Animator.new("  ", 20, 7, entropy: 0)) is .Err(.Input { .. })
+}

@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Burn.PORTED: bool = false
 
+@derive(Copy)
 pub struct Burn {
     placeholder: Placeholder = .{}
 }

@@ -1,0 +1,46 @@
+/// Measures how long an effect takes per tick, drawing included. A tick has 8333 microseconds.
+///
+///     blood run --release saver.tools.speed.main -- 274 67 pour expand
+///
+/// The arguments are the grid size and the effects (none means every ported one). The text fills
+/// nearly the whole grid, which is far more than the logo has. Prints the mean and the slowest
+/// tick, the time to set the effect up, and heap allocations per tick after the first.
+namespace saver.tools.speed
+
+pub fn main() -> u8 fails { saver.engine.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cols: u64 = if args.len() > 0 { std.num.parse_u64(args[0])? } else { 274 }
+        let rows: u64 = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 67 }
+        // One column short of the grid on each side, and one row.
+        let art = saver.tools.golden.golden_input(cols + 8, rows + 2)
+        let grid = saver.frame.Grid { cols: cols.to_u32(), rows: rows.to_u32(), cells: Vec.filled(cols * rows, .{ ch: 32, fg: 0, bg: 0 }) }
+        for index in 0..saver.effects.EFFECT_COUNT {
+            let name = saver.effects.NAMES[index]
+            let chosen = if args.len() > 2 { args.contains(name) } else { saver.effects.is_ported(index) }
+            if !chosen { continue }
+            let started = std.perf.now_ns()
+            let ctx = saver.engine.Ctx.new(art, cols.to_i64(), rows.to_i64(), .C, saver.engine.Rng.seeded(1), saver.effects.FRAME_RATE)?
+            let stage = saver.effects.Stage.empty()
+            stage.build(index, mut ctx)
+            let setup = std.perf.now_ns() - started
+            let ticks: u64 = 0
+            let total: u64 = 0
+            let worst: u64 = 0
+            let allocations: u64 = 0
+            loop {
+                let allocated = std.perf.heap_allocs()
+                let from = std.perf.now_ns()
+                if !stage.next_frame(mut ctx) { break }
+                ctx.draw(mut grid)
+                let took = std.perf.now_ns() - from
+                total += took
+                if took > worst { worst = took }
+                if ticks > 0 { allocations += std.perf.heap_allocs() - allocated }
+                ticks += 1
+            }
+            std.sys.Stdio.write_out("$name ${cols}x$rows: $ticks ticks, mean ${total / ticks / 1000} us, slowest ${worst / 1000} us, setup ${setup / 1000} us, ${allocations / ticks} allocations a tick\n")?
+        }
+        0
+    }
+}

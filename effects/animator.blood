@@ -65,11 +65,11 @@ pub struct Animator {
 pub fn Animator.new(move art: str, cols: u32, rows: u32, move settings: Settings) -> Animator fails { AnimatorError } {
     let entropy = settings.entropy
     let stage = Stage.empty()
-    let cols = if cols == 0 { 1 } else { cols }
-    let rows = if rows == 0 { 1 } else { rows }
-    let ctx = start_effect(art, settings, cols, rows, mut entropy, mut stage)?
-    Animator { art: move art, settings: move settings, cols, rows, ctx: move ctx, stage: move stage, entropy }
+    let ctx = start_effect(art, settings, at_least_one(cols), at_least_one(rows), mut entropy, mut stage)?
+    Animator { art: move art, settings: move settings, cols: at_least_one(cols), rows: at_least_one(rows), ctx: move ctx, stage: move stage, entropy }
 }
+
+priv fn at_least_one(size: u32) -> u32 { if size == 0 { 1 } else { size } }
 
 /// `pick_effect`: the named effect, or one draw over the allowed ones in registry order.
 priv fn pick_effect(settings: Settings, mut rng: saver.engine.Rng) -> u64 fails { AnimatorError } {
@@ -131,11 +131,9 @@ pub fn Animator.step(mut a: Animator, mut grid: saver.frame.Grid) -> bool fails 
 
 /// Starts a new effect at a new size; does nothing when the size is the same.
 pub fn Animator.resize(mut a: Animator, cols: u32, rows: u32) fails { AnimatorError } {
-    let cols = if cols == 0 { 1 } else { cols }
-    let rows = if rows == 0 { 1 } else { rows }
-    if cols == a.cols && rows == a.rows { return }
-    a.cols = cols
-    a.rows = rows
+    if at_least_one(cols) == a.cols && at_least_one(rows) == a.rows { return }
+    a.cols = at_least_one(cols)
+    a.rows = at_least_one(rows)
     a.restart()?
 }
 

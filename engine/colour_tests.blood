@@ -1,0 +1,87 @@
+/// Gradients against ttfx's goldens. The fixture keeps the letter case of hexadecimal stops,
+/// which has no meaning here, so it is compared in lower case.
+namespace saver.engine
+
+priv fn hex_of(colour: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in [red_of(colour), green_of(colour), blue_of(colour)] { out.push_byte(c.to_u8()) }
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn show_spectrum(colours: [u32]) -> str {
+    let out = ""
+    for i in 0..colours.len() {
+        if i > 0 { out.push(";") }
+        out.push(hex_of(colours[i]))
+    }
+    out
+}
+
+priv fn show_map(map: ColourMap, bottom: i64, top: i64, left: i64, right: i64, by_column: bool) -> str {
+    let out = ""
+    let cells: Vec<Coord> = []
+    if by_column {
+        for column in left..=right { for row in bottom..=top { cells.push(Coord.new(column, row)) } }
+    } else {
+        for row in bottom..=top { for column in left..=right { cells.push(Coord.new(column, row)) } }
+    }
+    for c in cells {
+        if !out.is_empty() { out.push(";") }
+        out.push("${c.column},${c.row}=${hex_of(map.at(c))}")
+    }
+    out
+}
+
+/// The part of a fixture line after its label, in lower case.
+priv fn golden_value(line: str) -> str {
+    let at = line.find(": ") ?? 0
+    let value = line[at + 2..].clone()
+    std.text.ascii_lower_str(value)
+}
+
+test "gradients match CPython line for line" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("tests/fixtures/graphics_goldens.txt")?.lines()
+        let purple: [u32; 3] = [0x18A008A, 0x100D1FF, 0x1FFFFFF]
+        let made: Vec<str> = [
+            show_spectrum(gradient(purple, [12])),
+            show_spectrum(gradient(purple, [6, 3])),
+            show_spectrum(gradient([0x1ffffff, 0x1000000], [10])),
+            show_spectrum(gradient([0x1000000, 0x1ffffff], [7])),
+            show_spectrum(gradient([0x1ff0000, 0x100ff00, 0x10000ff], [5], true)),
+            show_spectrum(gradient([0x1123456], [4])),
+            show_spectrum(gradient([0x1ff5733, 0x133ff57, 0x15733ff, 0x1f0f0f0], [3, 9])),
+            show_spectrum(gradient([0x10a0b0c, 0x1f1e2d3], [1])),
+        ]
+        let spectrum = gradient(purple, [12])
+        for i in 0i64..=20 { made.push(hex_of(colour_at(spectrum, i.to_f64() / 20.0))) }
+        let directions: [GradientDirection; 4] = [.Vertical, .Horizontal, .Radial, .Diagonal]
+        for d in directions {
+            let by_column = d == .Horizontal
+            made.push(show_map(ColourMap.new(spectrum, 1, 5, 1, 8, d), 1, 5, 1, 8, by_column))
+            made.push(show_map(ColourMap.new(spectrum, 2, 6, 3, 9, d), 2, 6, 3, 9, by_column))
+        }
+        for factor in [0.0f64, 0.1, 0.25, 0.5, 0.75, 0.99, 1.0] { made.push(hex_of(shift_towards(0x1ff8040, 0x1103050, factor))) }
+        assert made.len() == lines.len()
+        for i in 0..made.len() { assert made[i] == golden_value(lines[i]) }
+    }
+}
+
+test "a colour map knows nothing outside its rectangle" {
+    let map = ColourMap.new([0x1123456], 2, 3, 2, 3, .Vertical)
+    assert map.at(Coord.new(2, 2)) == 0x1123456
+    assert map.at(Coord.new(1, 2)) == 0 && map.at(Coord.new(4, 2)) == 0
+    assert map.at(Coord.new(2, 1)) == 0 && map.at(Coord.new(2, 4)) == 0
+}
+
+test "xterm codes" {
+    assert xterm(9) == 0x1ff0000 && xterm(21) == 0x10000ff && xterm(196) == 0x1ff0000
+    assert xterm(110) == 0x187afd7 && xterm(232) == 0x1080808 && xterm(255) == 0x1eeeeee
+}
+
+test "brightness" {
+    assert adjust_brightness(0x1808080, 0.5) == 0x1404040
+    assert adjust_brightness(0x1ff0000, 1.5) == 0x1ff8080
+    assert adjust_brightness(0x1123456, 9.0) == 0x1ffffff
+    assert adjust_brightness(0x1123456, 0.0) == 0x1000000
+}

@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const OrbittingVolley.PORTED: bool = false
 
+@derive(Copy)
 pub struct OrbittingVolley {
     placeholder: Placeholder = .{}
 }

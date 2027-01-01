@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Rings.PORTED: bool = false
 
+@derive(Copy)
 pub struct Rings {
     placeholder: Placeholder = .{}
 }

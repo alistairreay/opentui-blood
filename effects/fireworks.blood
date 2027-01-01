@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Fireworks.PORTED: bool = false
 
+@derive(Copy)
 pub struct Fireworks {
     placeholder: Placeholder = .{}
 }

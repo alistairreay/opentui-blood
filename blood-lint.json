@@ -1,0 +1,4 @@
+{
+    "affine": ["saver.engine.Rng"],
+    "allow": ["large_copy_struct", "unwired_export"]
+}

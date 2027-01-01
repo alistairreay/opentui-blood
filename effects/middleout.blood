@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Middleout.PORTED: bool = false
 
+@derive(Copy)
 pub struct Middleout {
     placeholder: Placeholder = .{}
 }

@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Print.PORTED: bool = false
 
+@derive(Copy)
 pub struct Print {
     placeholder: Placeholder = .{}
 }

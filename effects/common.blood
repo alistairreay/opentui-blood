@@ -24,6 +24,7 @@ pub fn over_text(ctx: saver.engine.Ctx, spectrum: [u32], direction: saver.engine
 pub const PURPLE_TO_WHITE: [u32; 3] = [0x18A008A, 0x100D1FF, 0x1FFFFFF]
 
 /// What an effect that is not ported yet does: shows the plain text for two seconds.
+@derive(Copy)
 pub struct Placeholder {
     left: i64 = 240
 }

@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const LaserEtch.PORTED: bool = false
 
+@derive(Copy)
 pub struct LaserEtch {
     placeholder: Placeholder = .{}
 }

@@ -24,6 +24,7 @@ pub struct Frame {
     pub end: i64
 }
 
+@derive(Copy)
 pub struct SceneOptions {
     pub id: u32 = AUTO
     pub looping: bool = false
@@ -91,6 +92,7 @@ priv fn scene_frame_at(s: Scene, tick: i64) -> saver.frame.Cell {
 
 /// Walks a longer list against a shorter one: every short item is used `long / short` times, and
 /// the earliest ones once more until the remainder is used up (`cyclic_distribution`).
+@derive(Copy)
 struct Spread {
     repeat: u64
     overflow: u64

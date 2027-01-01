@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Expand.PORTED: bool = true
 
+@derive(Copy)
 pub struct Expand {}
 
 pub fn Expand.new() -> Expand { Expand {} }

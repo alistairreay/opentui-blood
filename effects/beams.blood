@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Beams.PORTED: bool = false
 
+@derive(Copy)
 pub struct Beams {
     placeholder: Placeholder = .{}
 }

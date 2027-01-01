@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Blackhole.PORTED: bool = false
 
+@derive(Copy)
 pub struct Blackhole {
     placeholder: Placeholder = .{}
 }

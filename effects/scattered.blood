@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Scattered.PORTED: bool = false
 
+@derive(Copy)
 pub struct Scattered {
     placeholder: Placeholder = .{}
 }

@@ -17,6 +17,7 @@ pub struct ParticleReset {
     pub reset_appearance: bool = false
 }
 
+@derive(Copy)
 pub struct EmitOptions {
     /// Overrides the symbol; 0 keeps a reused particle's and picks a random one for a new one.
     pub symbol: u32 = 0
@@ -98,13 +99,11 @@ pub fn ParticlePool.emit(mut pool: ParticlePool, mut ctx: Ctx, origin: Coord, o:
     .Some(emitted)
 }
 
-/// Gives a particle back. Giving back a free one changes nothing more.
-pub fn ParticlePool.reclaim(mut pool: ParticlePool, mut ctx: Ctx, id: u64, hide: bool = true, deactivate: bool = true) {
-    if hide { ctx.set_visible(id, false) }
-    if deactivate {
-        ctx.chars[id].deactivate_path()
-        ctx.chars[id].deactivate_scene()
-    }
+/// Hides a particle, stops its path and scene, and gives it back. Giving back a free one changes nothing more.
+pub fn ParticlePool.reclaim(mut pool: ParticlePool, mut ctx: Ctx, id: u64) {
+    ctx.set_visible(id, false)
+    ctx.chars[id].deactivate_path()
+    ctx.chars[id].deactivate_scene()
     ctx.active.remove(id)
     if !ctx.chars[id].pooled {
         ctx.chars[id].pooled = true

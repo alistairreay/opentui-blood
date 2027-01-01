@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Spotlights.PORTED: bool = false
 
+@derive(Copy)
 pub struct Spotlights {
     placeholder: Placeholder = .{}
 }

@@ -1,0 +1,286 @@
+/// The state machines against ttfx's goldens: six scenarios played in the reference
+/// implementation, with every event and the state after every tick.
+namespace saver.engine
+
+const PA: u32 = 1000
+
+const PB: u32 = 1001
+
+const HOLD: u32 = 1002
+
+const LOOPER: u32 = 1003
+
+const P1: u32 = 1004
+
+const P2: u32 = 1005
+
+const P3: u32 = 1006
+
+const SP: u32 = 1007
+
+const DP: u32 = 1008
+
+const MOVER: u32 = 1009
+
+const PLAIN: u32 = 1010
+
+const LOOPING: u32 = 1011
+
+const EASED: u32 = 1012
+
+const S1: u32 = 1013
+
+const S2: u32 = 1014
+
+const SYNC_SP: u32 = 1015
+
+const SYNC_DP: u32 = 1016
+
+const TRACE_NAMES: [str; 17] = ["pa", "pb", "hold", "looper", "p1", "p2", "p3", "sp", "dp", "mover", "plain", "looping",
+    "eased", "s1", "s2", "sync_sp", "sync_dp"]
+
+priv fn name_of(id: u32) -> str {
+    if id == AUTO { "-" } else if id >= 1000 { TRACE_NAMES[(id - 1000).to_u64()].clone() } else { "$id" }
+}
+
+priv fn trace_world() -> Ctx fails { Error } {
+    let ctx = Ctx.new("abcdef\nghijkl", 20, 10, .Sw, Rng.seeded(0), 60)?
+    ctx.tracing = true
+    ctx
+}
+
+priv fn show_visual(cell: saver.frame.Cell) -> str {
+    let out = ""
+    for (kind, colour) in [(38u64, cell.fg), (48, cell.bg)] {
+        if colour != 0 { out.push("\\e[$kind;2;${red_of(colour)};${green_of(colour)};${blue_of(colour)}m") }
+    }
+    out.push_scalar(cell.ch)
+    if cell.fg != 0 || cell.bg != 0 { out.push("\\e[0m") }
+    out
+}
+
+priv fn flush(mut ctx: Ctx, mut log: Vec<str>) {
+    for t in ctx.trace {
+        let event = match t.event {
+            .SegmentEntered => "SEGMENT_ENTERED caller=wp",
+            .SegmentExited => "SEGMENT_EXITED caller=wp",
+            .PathActivated => "PATH_ACTIVATED caller=path",
+            .PathComplete => "PATH_COMPLETE caller=path",
+            .PathHolding => "PATH_HOLDING caller=path",
+            .SceneActivated => "SCENE_ACTIVATED caller=scene",
+            .SceneComplete => "SCENE_COMPLETE caller=scene",
+        }
+        log.push("EVENT char=${t.character} $event:${name_of(t.caller)}")
+    }
+    ctx.trace.clear()
+}
+
+/// Ticks the first `count` characters while they are active, logging all of them every tick.
+priv fn play(mut ctx: Ctx, mut log: Vec<str>, count: u64, from: u64, to: u64) {
+    ctx.active.clear()
+    for id in 0..count { ctx.active.insert(id) }
+    for tick in from..to {
+        ctx.update()
+        flush(mut ctx, mut log)
+        for id in 0..count {
+            let c = ctx.chars[id].clone()
+            let active = if c.is_active() { "True" } else { "False" }
+            log.push("tick=$tick char=$id coord=${c.coord.column},${c.coord.row} layer=${c.layer} path=${name_of(c.active_path)} scene=${name_of(c.active_scene)} vis=${show_visual(c.visual)} active=$active")
+        }
+    }
+}
+
+/// Compares the log with one scenario of the fixture.
+priv fn check_scenario(name: str, log: [str]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let n: u64 = 0
+    let inside = false
+    for line in std.sys.Fs.read_text("tests/fixtures/engine_traces.txt")?.lines() {
+        if line.starts_with("===") {
+            inside = line == "=== scenario_$name ==="
+            continue
+        }
+        if !inside { continue }
+        // Bold is not carried: the screensaver's renderer ignores it.
+        let want = line.replace("\\e[1mZ\\e[0m", "Z")
+        assert n < log.len() && log[n] == want
+        n += 1
+    }
+    assert n > 0 && n == log.len()
+}
+
+test "trace: paths with a curve and an overshooting ease" {
+    provide { std.sys.Host } {
+        let ctx = trace_world()?
+        let log: Vec<str> = []
+        ctx.chars[0].new_path(id: PA, speed: 0.7)
+        ctx.chars[0].path_to(PA, Coord.new(15, 8))
+        ctx.chars[0].path_curve_to(PA, Coord.new(18, 2), Coord.new(1, 1))
+        ctx.chars[1].new_path(id: PB, speed: 1.3, ease: .Some(.OutBack))
+        ctx.chars[1].path_to(PB, Coord.new(3, 9))
+        ctx.activate_path(0, PA)
+        ctx.activate_path(1, PB)
+        play(mut ctx, mut log, 2, 0, 30)
+        check_scenario("motion_basic", log)?
+    }
+}
+
+test "trace: holding and looping paths" {
+    provide { std.sys.Host } {
+        let ctx = trace_world()?
+        let log: Vec<str> = []
+        ctx.chars[0].new_path(id: HOLD, speed: 2.0, hold: 3)
+        ctx.chars[0].path_to(HOLD, Coord.new(10, 5))
+        ctx.chars[1].new_path(id: LOOPER, speed: 2.0, looping: true)
+        ctx.chars[1].path_to(LOOPER, Coord.new(6, 3))
+        ctx.chars[1].path_to(LOOPER, Coord.new(9, 6))
+        ctx.activate_path(0, HOLD)
+        ctx.activate_path(1, LOOPER)
+        play(mut ctx, mut log, 2, 0, 20)
+        check_scenario("hold_and_loop", log)?
+    }
+}
+
+test "trace: chained paths and event actions" {
+    provide { std.sys.Host } {
+        let ctx = trace_world()?
+        let log: Vec<str> = []
+        ctx.chars[0].new_path(id: P1, speed: 1.5)
+        ctx.chars[0].path_to(P1, Coord.new(5, 5))
+        ctx.chars[0].new_path(id: P2, speed: 1.5, layer: .Some(2))
+        ctx.chars[0].path_to(P2, Coord.new(10, 2))
+        ctx.chars[0].new_path(id: P3, speed: 1.5)
+        ctx.chars[0].path_to(P3, Coord.new(1, 1))
+        ctx.chars[0].chain_paths([P1, P2, P3])
+        ctx.chars[0].on(.PathComplete, P3, .SetCoordinate(Coord.new(19, 9)))
+        ctx.chars[0].on(.PathHolding, P1, .SetLayer(7))
+        ctx.activate_path(0, P1)
+        play(mut ctx, mut log, 1, 0, 25)
+        check_scenario("chained_paths_and_events", log)?
+    }
+}
+
+test "trace: plain, looping and eased scenes" {
+    provide { std.sys.Host } {
+        let ctx = trace_world()?
+        let log: Vec<str> = []
+        ctx.chars[0].new_scene(id: PLAIN)
+        ctx.chars[0].add_frame(PLAIN, 'X', 2, 0x1ff0000)
+        ctx.chars[0].add_frame(PLAIN, 'Y', 3, 0x100ff00, xterm(21))
+        ctx.chars[0].add_frame(PLAIN, 'Z', 1)
+        ctx.activate_scene(0, PLAIN)
+        ctx.chars[1].new_scene(id: LOOPING, looping: true)
+        ctx.chars[1].add_frame(LOOPING, '1', 2)
+        ctx.chars[1].add_frame(LOOPING, '2', 2)
+        ctx.activate_scene(1, LOOPING)
+        ctx.chars[2].new_scene(id: EASED, ease: .Some(.InOutCubic))
+        ctx.chars[2].apply_gradient(EASED, ['*', '+', 'o'], 2, gradient([0x1000000, 0x1ffffff], [8]))
+        ctx.activate_scene(2, EASED)
+        play(mut ctx, mut log, 3, 0, 24)
+        check_scenario("scenes", log)?
+    }
+}
+
+test "trace: scenes synced to a path" {
+    provide { std.sys.Host } {
+        let ctx = trace_world()?
+        let log: Vec<str> = []
+        for (id, path, scene, sync) in [(0u64, SP, SYNC_SP, Sync.Step), (1, DP, SYNC_DP, Sync.Distance)] {
+            ctx.chars[id].new_path(id: path, speed: 0.9)
+            ctx.chars[id].path_to(path, Coord.new(16, 9))
+            ctx.chars[id].path_to(path, Coord.new(2, 2))
+            ctx.chars[id].new_scene(id: scene, sync: sync)
+            let symbols: [u32; 8] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+            for symbol in symbols { ctx.chars[id].add_frame(scene, symbol, 1) }
+            ctx.activate_path(id, path)
+            ctx.activate_scene(id, scene)
+        }
+        play(mut ctx, mut log, 2, 0, 30)
+        check_scenario("synced_scene", log)?
+    }
+}
+
+test "trace: scenes resume, and start paths when they end" {
+    provide { std.sys.Host } {
+        let ctx = trace_world()?
+        let log: Vec<str> = []
+        ctx.chars[0].new_scene(id: S1)
+        ctx.chars[0].add_frame(S1, 'A', 3)
+        ctx.chars[0].add_frame(S1, 'B', 3)
+        ctx.chars[0].new_scene(id: S2)
+        ctx.chars[0].add_frame(S2, 'C', 2)
+        ctx.chars[0].new_path(id: MOVER, speed: 1.0)
+        ctx.chars[0].path_to(MOVER, Coord.new(8, 8))
+        ctx.chars[0].on(.SceneComplete, S1, .ActivateScene(S2))
+        ctx.chars[0].on(.SceneComplete, S2, .ActivatePath(MOVER))
+        ctx.activate_scene(0, S1)
+        play(mut ctx, mut log, 1, 0, 2)
+        ctx.activate_scene(0, S1)
+        play(mut ctx, mut log, 1, 2, 22)
+        check_scenario("scene_events_and_resume", log)?
+    }
+}
+
+/// Counts callbacks and sends the character on from inside one.
+struct Counting {
+    calls: Vec<i64>
+}
+
+impl Hooks for Counting {
+    fn on_callback(mut effect: Counting, mut ctx: Ctx, character: u64, callback: Callback) -> () {
+        effect.calls.push(callback.arg)
+        if callback.id == 1 { ctx.activate_scene_with(mut effect, character, S2) }
+    }
+}
+
+test "callbacks run in order, at once, and may fire more events" {
+    let ctx = trace_world()?
+    ctx.chars[0].new_scene(id: S1)
+    ctx.chars[0].add_frame(S1, 'A', 1)
+    ctx.chars[0].new_scene(id: S2)
+    ctx.chars[0].add_frame(S2, 'B', 1)
+    ctx.chars[0].on(.SceneComplete, S1, .Call(Callback { id: 1, arg: 10 }))
+    ctx.chars[0].on(.SceneComplete, S1, .Call(Callback { id: 2, arg: 30 }))
+    ctx.chars[0].on(.SceneActivated, S2, .Call(Callback { id: 2, arg: 20 }))
+    let effect = Counting { calls: [] }
+    ctx.active.insert(0)
+    ctx.activate_scene_with(mut effect, 0, S1)
+    ctx.update_with(mut effect)
+    assert effect.calls == [10, 20, 30]
+    assert ctx.chars[0].visual.ch == 'B' && ctx.active.contains(0)
+    ctx.update_with(mut effect)
+    assert ctx.active.is_empty()
+}
+
+test "segment events fire for the waypoint they were registered on" {
+    let ctx = trace_world()?
+    ctx.chars[0].new_path(id: PA, speed: 1.0)
+    ctx.chars[0].path_to(PA, Coord.new(3, 2))
+    ctx.chars[0].path_to(PA, Coord.new(6, 2))
+    ctx.chars[0].on_segment(.SegmentEntered, PA, 1, .SetLayer(5))
+    ctx.activate_path(0, PA)
+    ctx.tick(0)
+    ctx.tick(0)
+    assert ctx.chars[0].layer == 0 && ctx.chars[0].coord.column == 3
+    ctx.tick(0)
+    assert ctx.chars[0].layer == 5 && ctx.chars[0].coord.column == 4
+}
+
+test "the topmost character wins a cell: layer first, then the newer one, blanks included" {
+    let ctx = Ctx.new("ab", 2, 1, .Sw, Rng.seeded(0), 60)?
+    let grid = saver.frame.Grid { cols: 2, rows: 1, cells: Vec.filled(2, BLANK) }
+    let blank = ctx.add_character(' ', Coord.new(1, 1))
+    for id in [0u64, 1, blank] { ctx.set_visible(id, true) }
+    ctx.frame()
+    assert ctx.draw(mut grid)
+    assert grid.cells[0].ch == ' ' && grid.cells[1].ch == 'b'
+    ctx.chars[0].layer = 1
+    ctx.frame()
+    assert ctx.draw(mut grid)
+    assert grid.cells[0].ch == 'a'
+    ctx.frame()
+    assert !ctx.draw(mut grid)
+    ctx.set_visible(0, false)
+    ctx.set_visible(blank, false)
+    ctx.frame()
+    assert ctx.draw(mut grid) && grid.cells[0] == BLANK && grid.cells[1].ch == 'b'
+}

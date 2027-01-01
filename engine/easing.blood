@@ -40,7 +40,8 @@ pub enum Easing {
 
 priv const C1: f64 = 1.70158
 
-priv fn two_to(x: f64) -> f64 { std.f64.exp2(x) }
+/// `2 ** x`. (`std.f64.exp2` is as accurate but rounds differently from the C library more often.)
+priv fn two_to(x: f64) -> f64 { std.f64.pow(2.0, x) }
 
 priv fn in_out_pow(p: f64, n: u64, scale: f64) -> f64 {
     if p < 0.5 { scale * pow_int(p, n) } else { 1.0 - pow_int(-2.0 * p + 2.0, n) / 2.0 }

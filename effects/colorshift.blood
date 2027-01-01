@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const ColorShift.PORTED: bool = false
 
+@derive(Copy)
 pub struct ColorShift {
     placeholder: Placeholder = .{}
 }

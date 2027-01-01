@@ -1,0 +1,79 @@
+/// Geometry against ttfx's goldens: every line of the fixture is rebuilt and compared.
+namespace saver.engine
+
+priv fn show_coords(coords: [Coord]) -> str {
+    let out = ""
+    for i in 0..coords.len() {
+        if i > 0 { out.push(";") }
+        out.push("${coords[i].column},${coords[i].row}")
+    }
+    out
+}
+
+/// The bytes of a float in hexadecimal, lowest first.
+priv fn show_bits(x: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(x.to_bits())
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn check_line(lines: [str], mut at: u64, label: str, value: str) {
+    assert lines[at] == "$label: $value"
+    at += 1
+}
+
+test "geometry matches CPython line for line" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("tests/fixtures/geometry_goldens.txt")?.lines()
+        let n: u64 = 0
+        for radius in [1i64, 2, 3, 5, 8, 13, 20] {
+            for limit in [0i64, 7, 100] {
+                let u = coords_on_circle(at_cell(10, 10), radius, limit, true)
+                check_line(lines, mut n, "on_circle r=$radius l=$limit u=True", show_coords(u))
+                let all = coords_on_circle(at_cell(10, 10), radius, limit, false)
+                check_line(lines, mut n, "on_circle r=$radius l=$limit u=False", show_coords(all))
+            }
+        }
+        for d in [1i64, 2, 3, 4, 7, 10, 15] { check_line(lines, mut n, "in_circle d=$d", show_coords(coords_in_circle(at_cell(5, -3), d))) }
+        for d in [0i64, 1, 2, 5] { check_line(lines, mut n, "in_rect d=$d", show_coords(coords_in_rect(at_cell(3, 4), d))) }
+        for size in [(0i64, 3i64), (3, 0), (1, 1), (4, 2), (5, 7)] {
+            check_line(lines, mut n, "on_rect ${size.0},${size.1}", show_coords(coords_on_rect(at_cell(0, 0), size.0, size.1)))
+        }
+        let rays: [(Coord, Coord); 3] = [(at_cell(0, 0), at_cell(10, 5)), (at_cell(3, 3), at_cell(3, 3)), (at_cell(-5, 2), at_cell(7, -9))]
+        let offsets: [(f64, str); 5] = [(0.0, "0.0"), (1.5, "1.5"), (4.0, "4.0"), (10.25, "10.25"), (-2.0, "-2.0")]
+        for ray in rays {
+            for offset in offsets {
+                let c = extrapolate_along_ray(ray.0, ray.1, offset.0)
+                let label = "extrapolate ${show_coords([ray.0])}->${show_coords([ray.1])}+${offset.1}"
+                check_line(lines, mut n, label, show_coords([c]))
+            }
+        }
+        check_bezier(lines, mut n, at_cell(0, 0), [at_cell(5, 10)], at_cell(10, 0))
+        check_bezier(lines, mut n, at_cell(0, 0), [at_cell(3, 8), at_cell(7, -2)], at_cell(12, 4))
+        check_bezier(lines, mut n, at_cell(-4, -4), [at_cell(0, 20), at_cell(9, 9), at_cell(-3, 2)], at_cell(6, -6))
+        let on_line: Vec<Coord> = []
+        for i in -5i64..=25 { on_line.push(coord_on_line(at_cell(-3, 7), at_cell(14, -2), i.to_f64() / 20.0)) }
+        check_line(lines, mut n, "on_line", show_coords(on_line))
+        check_line(lines, mut n, "line_len double=False", show_bits(line_length(at_cell(1, 2), at_cell(-7, 11), false)))
+        check_line(lines, mut n, "line_len double=True", show_bits(line_length(at_cell(1, 2), at_cell(-7, 11), true)))
+        for c in [at_cell(1, 1), at_cell(5, 3), at_cell(10, 8), at_cell(3, 8), at_cell(10, 1)] {
+            check_line(lines, mut n, "norm_dist ${show_coords([c])}", show_bits(distance_from_center(1, 8, 1, 10, c)))
+        }
+        assert n == lines.len()
+    }
+}
+
+priv fn at_cell(column: i64, row: i64) -> Coord { Coord.new(column, row) }
+
+priv fn check_bezier(lines: [str], mut at: u64, start: Coord, controls: [Coord], end: Coord) {
+    let points: Vec<Coord> = []
+    for i in 0i64..=20 {
+        let t = i.to_f64() / 20.0
+        points.push(coord_on_bezier(start, controls, end, t))
+        // The one-control shortcut the paths use must agree with the general routine.
+        if controls.len() == 1 { assert coord_on_curve(start, controls[0], end, t) == points[i.to_u64()] }
+    }
+    check_line(lines, mut at, "bezier ${controls.len()}cp", show_coords(points))
+    check_line(lines, mut at, "bezier_len ${controls.len()}cp", show_bits(bezier_length(start, controls, end)))
+    if controls.len() == 1 { assert curve_length(start, controls[0], end) == bezier_length(start, controls, end) }
+}

@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const Slice.PORTED: bool = true
 
+@derive(Copy)
 pub struct Slice {}
 
 pub fn Slice.new() -> Slice { Slice {} }

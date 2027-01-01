@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const RandomSequence.PORTED: bool = false
 
+@derive(Copy)
 pub struct RandomSequence {
     placeholder: Placeholder = .{}
 }

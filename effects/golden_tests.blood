@@ -1,0 +1,90 @@
+/// Every ported effect, run to its end, must print what ttfx printed, byte for byte. Setting
+/// `X.PORTED` switches an effect's test on. See `tools/golden.blood`, which also does the larger
+/// sizes.
+namespace saver.effects
+
+/// Runs effect `name` at 100x30 and compares it with ttfx's published hash.
+priv fn check_golden(name: str) needs { std.sys.Fs } fails { saver.engine.Error, std.sys.IoError, std.Malformed } {
+    let index = index_of(name) ?? EFFECT_COUNT
+    assert index < EFFECT_COUNT
+    if !is_ported(index) { return }
+    let table = std.sys.Fs.read_text("tests/fixtures/stream_hashes.txt")?
+    let got = saver.tools.golden.run(index, 100, 30)?
+    let .Some(want) = saver.tools.golden.expected(table, "100x30", name) else { fail std.Malformed { at: 0 } }
+    assert got.bytes == want.bytes
+    assert got.hash == want.hash
+}
+
+test "golden: beams" { provide { std.sys.Host } { check_golden("beams")? } }
+
+test "golden: binarypath" { provide { std.sys.Host } { check_golden("binarypath")? } }
+
+test "golden: blackhole" { provide { std.sys.Host } { check_golden("blackhole")? } }
+
+test "golden: bouncyballs" { provide { std.sys.Host } { check_golden("bouncyballs")? } }
+
+test "golden: bubbles" { provide { std.sys.Host } { check_golden("bubbles")? } }
+
+test "golden: burn" { provide { std.sys.Host } { check_golden("burn")? } }
+
+test "golden: colorshift" { provide { std.sys.Host } { check_golden("colorshift")? } }
+
+test "golden: crumble" { provide { std.sys.Host } { check_golden("crumble")? } }
+
+test "golden: decrypt" { provide { std.sys.Host } { check_golden("decrypt")? } }
+
+test "golden: errorcorrect" { provide { std.sys.Host } { check_golden("errorcorrect")? } }
+
+test "golden: expand" { provide { std.sys.Host } { check_golden("expand")? } }
+
+test "golden: fireworks" { provide { std.sys.Host } { check_golden("fireworks")? } }
+
+test "golden: highlight" { provide { std.sys.Host } { check_golden("highlight")? } }
+
+test "golden: laseretch" { provide { std.sys.Host } { check_golden("laseretch")? } }
+
+test "golden: matrix" { provide { std.sys.Host } { check_golden("matrix")? } }
+
+test "golden: middleout" { provide { std.sys.Host } { check_golden("middleout")? } }
+
+test "golden: orbittingvolley" { provide { std.sys.Host } { check_golden("orbittingvolley")? } }
+
+test "golden: overflow" { provide { std.sys.Host } { check_golden("overflow")? } }
+
+test "golden: pour" { provide { std.sys.Host } { check_golden("pour")? } }
+
+test "golden: print" { provide { std.sys.Host } { check_golden("print")? } }
+
+test "golden: rain" { provide { std.sys.Host } { check_golden("rain")? } }
+
+test "golden: randomsequence" { provide { std.sys.Host } { check_golden("randomsequence")? } }
+
+test "golden: rings" { provide { std.sys.Host } { check_golden("rings")? } }
+
+test "golden: scattered" { provide { std.sys.Host } { check_golden("scattered")? } }
+
+test "golden: slice" { provide { std.sys.Host } { check_golden("slice")? } }
+
+test "golden: slide" { provide { std.sys.Host } { check_golden("slide")? } }
+
+test "golden: smoke" { provide { std.sys.Host } { check_golden("smoke")? } }
+
+test "golden: spotlights" { provide { std.sys.Host } { check_golden("spotlights")? } }
+
+test "golden: spray" { provide { std.sys.Host } { check_golden("spray")? } }
+
+test "golden: swarm" { provide { std.sys.Host } { check_golden("swarm")? } }
+
+test "golden: sweep" { provide { std.sys.Host } { check_golden("sweep")? } }
+
+test "golden: synthgrid" { provide { std.sys.Host } { check_golden("synthgrid")? } }
+
+test "golden: thunderstorm" { provide { std.sys.Host } { check_golden("thunderstorm")? } }
+
+test "golden: unstable" { provide { std.sys.Host } { check_golden("unstable")? } }
+
+test "golden: vhstape" { provide { std.sys.Host } { check_golden("vhstape")? } }
+
+test "golden: waves" { provide { std.sys.Host } { check_golden("waves")? } }
+
+test "golden: wipe" { provide { std.sys.Host } { check_golden("wipe")? } }

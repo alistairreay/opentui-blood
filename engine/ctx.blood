@@ -12,6 +12,7 @@ pub trait Hooks {
 }
 
 /// The hooks of an effect without callbacks. Traps if a callback fires after all.
+@derive(Copy)
 struct NoHooks {
     fired: u64 = 0
 }
@@ -323,6 +324,11 @@ pub fn Ctx.move_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64) {
     } else {
         fire(mut ctx, mut hooks, id, .PathComplete, Caller { id: path })
     }
+}
+
+pub fn Ctx.move_one(mut ctx: Ctx, id: u64) {
+    let none = NoHooks {}
+    ctx.move_with(mut none, id)
 }
 
 // ---- animation ----

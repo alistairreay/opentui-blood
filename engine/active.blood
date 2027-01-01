@@ -21,7 +21,10 @@ pub fn ActiveSet.contains(s: ActiveSet, id: u64) -> bool {
 /// Adds `id`; false when it was there already.
 pub fn ActiveSet.insert(mut s: ActiveSet, id: u64) -> bool {
     let word = id >> 6
-    while s.words.len() <= word { s.words.push(0) }
+    if s.words.len() <= word {
+        s.words.reserve(word + 1 - s.words.len())
+        while s.words.len() <= word { s.words.push(0) }
+    }
     let bit: u64 = 1 << (id & 63)
     if s.words[word] & bit != 0 { return false }
     s.words[word] |= bit

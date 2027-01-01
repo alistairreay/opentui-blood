@@ -1,0 +1,67 @@
+/// Easing functions against ttfx's goldens, which CPython made with the system C library.
+namespace saver.engine
+
+const GOLDEN_EASINGS: [Easing; 34] = [.Linear, .InSine, .OutSine, .InOutSine, .InQuad, .OutQuad, .InOutQuad, .InCubic,
+    .OutCubic, .InOutCubic, .InQuart, .OutQuart, .InOutQuart, .InQuint, .OutQuint, .InOutQuint, .InExpo, .OutExpo,
+    .InOutExpo, .InCirc, .OutCirc, .InOutCirc, .InBack, .OutBack, .InOutBack, .InElastic, .OutElastic, .InOutElastic,
+    .InBounce, .OutBounce, .InOutBounce, .Bezier(0.25, 0.1, 0.25, 1.0), .Bezier(0.42, 0.0, 0.58, 1.0),
+    .Bezier(0.68, -0.55, 0.265, 1.55)]
+
+priv fn golden_f64(data: [u8], index: u64) -> f64 {
+    let bits: u64 = 0
+    for k in 0..8 { bits |= data[index * 8 + k].to_u64() << (k * 8) }
+    std.f64.from_bits(bits)
+}
+
+test "easings match CPython, all but the transcendental ones bit for bit" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("tests/fixtures/easing_goldens.bin")?
+        assert data.len() == 34 * 1001 * 8
+        let exact: u64 = 0
+        let worst: f64 = 0.0
+        for e in 0..34 {
+            for i in 0..1001 {
+                let want = golden_f64(data, e * 1001 + i)
+                let got = GOLDEN_EASINGS[e].ease(i.to_f64() / 1000.0)
+                if got == want { exact += 1 }
+                worst = std.f64.max(worst, (got - want).abs())
+            }
+        }
+        // The rest (sine and elastic curves, mostly) are off by one unit in the last place.
+        assert exact >= 33_860
+        assert worst < 2.3e-16
+    }
+}
+
+priv fn assert_bits(k: u64, n: u64, want: [u64; 3]) {
+    let p = k.to_f64() / n.to_f64()
+    let easings: [Easing; 3] = [.InSine, .OutSine, .InOutSine]
+    for i in 0..3 { assert easings[i].ease(p).to_bits() == want[i] }
+}
+
+test "sine easings are exact where their value is a round fraction" {
+    // Elsewhere one unit in the last place cannot change a rounded cell; at a half or a quarter
+    // it can. The values are the system C library's.
+    assert_bits(1, 12, [0x3f81855b44e5d940, 0x3fc0b5150f6da2d0, 0x3f91722b8b740eb0])
+    assert_bits(1, 2, [0x3fd2bec333018866, 0x3fe6a09e667f3bcc, 0x3fdfffffffffffff])
+    assert_bits(1, 3, [0x3fc126145e9ecd54, 0x3fdfffffffffffff, 0x3fcffffffffffffe])
+    assert_bits(1, 4, [0x3fb37ca1866b95d0, 0x3fd87de2a6aea963, 0x3fc2bec333018866])
+    assert_bits(1, 6, [0x3fa1722b8b740eb0, 0x3fd0907dc1930690, 0x3fb126145e9ecd54])
+    assert_bits(10, 12, [0x3fe7b7c11f367cb8, 0x3feee8dd4748bf15, 0x3feddb3d742c2656])
+    assert_bits(11, 12, [0x3febd2babc24974b, 0x3fefb9ea92ec689b, 0x3fef746ea3a45f8a])
+    assert_bits(2, 12, [0x3fa1722b8b740eb0, 0x3fd0907dc1930690, 0x3fb126145e9ecd54])
+    assert_bits(2, 3, [0x3fdffffffffffffe, 0x3febb67ae8584caa, 0x3fe7ffffffffffff])
+    assert_bits(2, 4, [0x3fd2bec333018866, 0x3fe6a09e667f3bcc, 0x3fdfffffffffffff])
+    assert_bits(2, 6, [0x3fc126145e9ecd54, 0x3fdfffffffffffff, 0x3fcffffffffffffe])
+    assert_bits(3, 12, [0x3fb37ca1866b95d0, 0x3fd87de2a6aea963, 0x3fc2bec333018866])
+    assert_bits(3, 4, [0x3fe3c10eaca8ab4e, 0x3fed906bcf328d46, 0x3feb504f333f9de6])
+    assert_bits(3, 6, [0x3fd2bec333018866, 0x3fe6a09e667f3bcc, 0x3fdfffffffffffff])
+    assert_bits(4, 12, [0x3fc126145e9ecd54, 0x3fdfffffffffffff, 0x3fcffffffffffffe])
+    assert_bits(4, 6, [0x3fdffffffffffffe, 0x3febb67ae8584caa, 0x3fe7ffffffffffff])
+    assert_bits(5, 12, [0x3fca7365d2a36db8, 0x3fe37af93f9513ea, 0x3fd7b7c11f367cb8])
+    assert_bits(5, 6, [0x3fe7b7c11f367cb8, 0x3feee8dd4748bf15, 0x3feddb3d742c2656])
+    assert_bits(6, 12, [0x3fd2bec333018866, 0x3fe6a09e667f3bcc, 0x3fdfffffffffffff])
+    assert_bits(7, 12, [0x3fd90a0d80d5d82c, 0x3fe963268b572492, 0x3fe4241f7064c1a4])
+    assert_bits(8, 12, [0x3fdffffffffffffe, 0x3febb67ae8584caa, 0x3fe7ffffffffffff])
+    assert_bits(9, 12, [0x3fe3c10eaca8ab4e, 0x3fed906bcf328d46, 0x3feb504f333f9de6])
+}

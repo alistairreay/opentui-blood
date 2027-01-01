@@ -1,0 +1,131 @@
+namespace saver.engine
+
+/// `A C`, ` DE`, `F G` on an 8 by 6 canvas, with characters added in and around it.
+priv fn query_world() -> Ctx fails { Error } {
+    let ctx = Ctx.new("A C\n DE\nF G", 8, 6, .Sw, Rng.seeded(3), 60)?
+    for at in [Coord.new(0, 0), Coord.new(-5, 2), Coord.new(2, 99), Coord.new(1, 3), Coord.new(1, 3), Coord.new(99, 99)] { ctx.add_character('+', at) }
+    ctx
+}
+
+priv fn symbols(ctx: Ctx, ids: [u64]) -> str {
+    let out = ""
+    for id in ids { out.push_scalar(ctx.chars[id].symbol) }
+    out
+}
+
+test "sorting" {
+    let ctx = query_world()?
+    for (sort, want) in [(CharacterSort.TopToBottomLeftToRight, "ACDEFG"), (.BottomToTopRightToLeft, "GFEDCA"),
+        (.BottomToTopLeftToRight, "FGDEAC"), (.TopToBottomRightToLeft, "CAEDGF"), (.OutsideRowToMiddle, "AGCFDE"),
+        (.MiddleRowToOutside, "EDFCGA")] { assert symbols(ctx, ctx.get_characters(sort)) == want }
+    let before = ctx.rng.clone()
+    let order: Vec<u64> = ctx.get_characters(.TopToBottomLeftToRight)
+    before.shuffle(mut order)
+    assert ctx.get_characters(.Random) == order
+}
+
+test "grouping agrees with a scan over every key" {
+    let ctx = query_world()?
+    let groups: [CharacterGroup; 10] = [.ColumnLeftToRight, .ColumnRightToLeft, .RowTopToBottom, .RowBottomToTop,
+        .DiagonalBottomLeftToTopRight, .DiagonalTopRightToBottomLeft, .DiagonalTopLeftToBottomRight,
+        .DiagonalBottomRightToTopLeft, .CenterToOutside, .OutsideToCenter]
+    let pools: [Pool; 4] = [Pool {}, Pool { inner_fill: true, outer_fill: true, added: true }, Pool { input: false, added: true }, Pool { input: false }]
+    // First key, last key, and whether the order is reversed.
+    let keys: [(i64, i64, bool); 10] = [(0, 8, false), (0, 8, true), (0, 6, true), (0, 6, false), (0, 14, false),
+        (0, 14, true), (-5, 7, false), (-5, 7, true), (0, 400, false), (0, 400, true)]
+    for g in 0..10 {
+        for pool in pools {
+            let all = ctx.collect(pool)
+            all.sort_by_key { id => (ctx.chars[id].home.row, ctx.chars[id].home.column) }
+            let want: Vec<Vec<u64>> = []
+            for key in keys[g].0..=keys[g].1 {
+                let bucket: Vec<u64> = []
+                for id in all { if group_key(ctx.canvas, ctx.chars[id].home, groups[g]) == key { bucket.push(id) } }
+                if !bucket.is_empty() { want.push(bucket) }
+            }
+            if keys[g].2 { want.reverse() }
+            assert ctx.get_characters_grouped(groups[g], pool) == want
+        }
+    }
+}
+
+test "neighbours" {
+    let ctx = query_world()?
+    let d = ctx.character_at(Coord.new(2, 2)) ?? 0
+    assert ctx.chars[d].symbol == 'D' && ctx.chars[ctx.chars[d].east].symbol == 'E'
+    assert ctx.chars[ctx.chars[d].north].home == Coord.new(2, 3) && ctx.chars[ctx.chars[d].west].is_fill
+    let corner = ctx.character_at(Coord.new(8, 6)) ?? 0
+    assert ctx.chars[corner].north == NO_CHARACTER && ctx.chars[corner].east == NO_CHARACTER
+    assert ctx.character_at(Coord.new(9, 1)) is .None
+}
+
+test "random cells draw in the original's order" {
+    let ctx = query_world()?
+    let twin = ctx.rng.clone()
+    let inside = ctx.canvas.random_coord(mut ctx.rng)
+    assert inside == Coord.new(twin.randint(1, 8), twin.randint(1, 6))
+    let outside = ctx.canvas.random_coord_outside(mut ctx.rng)
+    let above = Coord.new(twin.randint(1, 8), 7)
+    let below = Coord.new(twin.randint(1, 8), 0)
+    let left = Coord.new(0, twin.randint(1, 6))
+    let right = Coord.new(9, twin.randint(1, 6))
+    let picks: [Coord; 4] = [above, below, left, right]
+    assert outside == picks[twin.below(4)]
+}
+
+test "the active set walks upwards" {
+    let set = ActiveSet.new()
+    for id in [130u64, 1, 64, 63] { assert set.insert(id) }
+    assert !set.insert(1) && set.len() == 4 && set.ids() == [1, 63, 64, 130]
+    assert set.remove(130) && !set.remove(130) && !set.remove(9999) && set.contains(64)
+    set.clear()
+    assert set.is_empty() && set.ids().is_empty()
+}
+
+/// Checks that `order` reaches every cell of the text box once, each next to a linked one.
+priv fn check_tree(ctx: Ctx, order: [u64]) {
+    assert order.len() == (ctx.canvas.text_width * ctx.canvas.text_height).to_u64()
+    let links: u64 = 0
+    for id in order {
+        links += ctx.chars[id].links.len()
+        for other in ctx.chars[id].links { assert line_length(ctx.chars[id].home, ctx.chars[other].home, false) == 1.0 }
+    }
+    assert links == 2 * (order.len() - 1)
+}
+
+test "spanning trees cover the text box" {
+    let ctx = query_world()?
+    let simple = PrimsSimple.new(mut ctx, true)
+    while !simple.complete { simple.step(mut ctx) }
+    check_tree(ctx, simple.order)
+    let flood = BreadthFirst.new(mut ctx, simple.order[0], true)
+    while !flood.complete { flood.step(ctx) }
+    assert flood.order.len() == simple.order.len() - 1
+
+    let other = query_world()?
+    let weighted = PrimsWeighted.new(mut other, NO_CHARACTER, true)
+    while !weighted.complete { weighted.step(mut other) }
+    check_tree(other, weighted.order)
+
+    let third = query_world()?
+    let walk = RecursiveBacktracker.new(mut third, true)
+    while !walk.complete { walk.step(mut third) }
+    check_tree(third, walk.order)
+}
+
+test "particles are reused last in, first out, up to the limit" {
+    let ctx = query_world()?
+    let pool = ParticlePool.new(['.', ','], .Some(3))
+    let a = pool.preallocate(mut ctx)
+    let b = pool.preallocate(mut ctx)
+    let from = Coord.new(2, 2)
+    assert pool.emit(mut ctx, from) == .Some(Emitted { id: b, fresh: false })
+    assert pool.emit(mut ctx, from, symbol: '#') == .Some(Emitted { id: a, fresh: false })
+    assert ctx.chars[a].visual.ch == '#' && ctx.chars[a].visible && ctx.active.contains(a) && ctx.chars[a].coord == from
+    let .Some(c) = pool.emit(mut ctx, from) else { fail Error.NoText }
+    assert c.fresh && pool.emit(mut ctx, from) is .None
+    pool.reclaim(mut ctx, a)
+    pool.reclaim(mut ctx, a)
+    assert !ctx.chars[a].visible && !ctx.active.contains(a)
+    assert pool.emit(mut ctx, from) == .Some(Emitted { id: a, fresh: false }) && pool.emit(mut ctx, from) is .None
+}

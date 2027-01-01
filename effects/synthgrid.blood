@@ -4,6 +4,7 @@ namespace saver.effects
 
 pub const SynthGrid.PORTED: bool = false
 
+@derive(Copy)
 pub struct SynthGrid {
     placeholder: Placeholder = .{}
 }
