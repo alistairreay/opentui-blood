@@ -50,7 +50,16 @@ pub enum PaletteStatus { Idle, Detecting, Cached }
 
 /// A palette query on its way: `sentinels` DA1 replies end it, or the time `due`.
 @derive(Copy)
-priv struct PaletteQuery { sentinels: u32, due: u64 }
+priv struct PaletteQuery {
+    sentinels: u32
+    due: u64
+    /// How long after the last answer it ends, 0 for no such limit: an old tmux answers its own DA1
+    /// before the terminal behind it has sent the colours.
+    idle_ns: u64 = 0
+}
+
+/// A command line that brings the program back.
+priv struct ResumeCommand { argv: Vec<str>, cwd: str }
 
 /// Everything a `Ui` keeps about its terminal.
 priv struct TerminalState {
@@ -74,6 +83,33 @@ priv struct TerminalState {
     sentinels: u32 = 0
     suspend: bool = false
     mode: Option<ScreenMode> = Option<ScreenMode>.None
+    /// Whether the start-up questions were sent, and `sentinels` counts their answer.
+    probed: bool = false
+    /// The mouse and the Kitty keyboard as asked for, and whether the terminal has yet to hear of it.
+    mouse: bool = true
+    movement: bool = true
+    mouse_due: bool = false
+    kitty_flags: u8 = 31
+    kitty_due: bool = false
+    sync: SyncOutput = SyncOutput.Auto
+    background: Option<Rgba> = Option<Rgba>.None
+    background_kept: bool = false
+    /// When those who wait for the theme, and for an answer to an OSC question, give up; 0 for nobody.
+    theme_due: u64 = 0
+    osc_due: u64 = 0
+    palette_idle_ms: u64 = 300
+    resume_token: str = ""
+    /// The command to report, kept; with `resume_due` off it was. Nothing to report means forget it.
+    resume: Option<ResumeCommand> = Option<ResumeCommand>.None
+    resume_due: bool = false
+    /// The size an app with a transport of its own asked for.
+    wanted_size: Option<(u32, u32)> = Option<(u32, u32)>.None
+    /// Whether `run` decides when the app follows a new size.
+    holds_size: bool = false
+    debug: bool = false
+    debug_from: u64 = 0
+    inputs: Vec<DebugInput> = []
+    dump: str = ""
 }
 
 /// Names the terminal's window. `run` clears the name again when it ends.
@@ -159,6 +195,11 @@ priv fn cursor_shape(style: CursorStyle, blinking: bool) -> terminal.CursorShape
     }
 }
 
+/// Whether the cursor or pointer has a new look that the terminal has not heard of.
+fn Ui.looks_due(ui: Ui) -> bool {
+    ui.term.cursor_shape_due || ui.term.cursor_color_due || ui.term.pointer_due || ui.term.mouse_due || ui.term.kitty_due || ui.term.resume_due
+}
+
 /// Queues the cursor and pointer changes that no host has taken, as bytes.
 fn Ui.queue_looks(mut view: Ui) {
     if !view.term.cursor_shape_due && !view.term.cursor_color_due && !view.term.pointer_due { return }
@@ -191,6 +232,9 @@ fn Ui.sync_host(mut view: Ui, mut host: terminal.Host, out_fd: i32) needs { term
     if view.term.title is .Some(_) && !view.term.title_kept {
         view.term.title_kept = std.os.term_exit_step_for(out_fd, 1, b"", b"\x1b]0;\x07") == 0
     }
+    if view.term.background is .Some(_) && !view.term.background_kept {
+        view.term.background_kept = std.os.term_exit_step_for(out_fd, 1, b"", b"\x1b]111\x07") == 0
+    }
 }
 
 /// Asks for everything again on a terminal that was handed back in between.
@@ -200,6 +244,9 @@ fn Ui.repeat_looks(mut view: Ui) {
     view.term.pointer_due = view.term.pointer is .Some(_)
     view.term.pointer_kept = false
     view.term.title_kept = false
+    view.term.background_kept = false
+    view.term.resume_due = view.term.resume is .Some(_)
+    if view.term.background is .Some(c) { view.set_terminal_background(rgb_to_hex(c)) }
     let title = view.term.title.clone()
     if title is .Some(t) { view.set_terminal_title(t) }
 }
@@ -211,6 +258,7 @@ pub fn Ui.reset_looks(ui: Ui) -> str {
     if ui.term.cursor_color is .Some(_) { out.push("\x1b]112\x07") }
     if ui.term.pointer is .Some(_) { out.push("\x1b]22;\x1b\\") }
     if ui.term.title is .Some(_) { out.push("\x1b]0;\x07") }
+    if ui.term.background is .Some(_) { out.push("\x1b]111\x07") }
     out
 }
 
@@ -234,6 +282,13 @@ pub fn Ui.palette_status(ui: Ui) -> PaletteStatus {
 
 pub fn Ui.clear_palette_cache(mut ui: Ui) { if ui.term.query is .None { ui.term.colors = .None } }
 
+/// Whether the terminal is a tmux before 3.6, which answers questions about the palette only when asked
+/// through it, and never the colours past 12.
+fn Ui.behind_old_tmux(ui: Ui) -> bool {
+    let .Some(caps) = ui.caps else { return false }
+    caps.kind == terminal.Kind.Tmux && (caps.ver_major < 3 || (caps.ver_major == 3 && caps.ver_minor < 6)) && caps.ver_major > 0
+}
+
 /// Asks the terminal for its first `size` palette colours and its own special colours. The answer comes as
 /// `Event.Palette`, at the latest after `timeout_ms`, and is kept for `Ui.palette`. A query that is
 /// out, or an answer kept, that has as many colours serves again; the event then follows at once.
@@ -244,10 +299,7 @@ pub fn Ui.request_palette(mut ui: Ui, size: u32 = 16, timeout_ms: u64 = 1000) {
         return
     }
     let mux = if ui.caps is .Some(caps) { caps.mux } else { terminal.Mux.None }
-    // tmux before 3.6 answers the palette itself only when asked through it, and never the colours past 12.
-    let old_tmux = if ui.caps is .Some(caps) {
-        caps.kind == terminal.Kind.Tmux && (caps.ver_major < 3 || (caps.ver_major == 3 && caps.ver_minor < 6)) && caps.ver_major > 0
-    } else { false }
+    let old_tmux = ui.behind_old_tmux()
     let ask = std.bytes.Bytes.new()
     for i in 0..n { ask.push_str("\x1b]4;$i;?\x07") }
     let out = std.bytes.Bytes.new()
@@ -259,14 +311,22 @@ pub fn Ui.request_palette(mut ui: Ui, size: u32 = 16, timeout_ms: u64 = 1000) {
     out.push_str("\x1b[c")
     ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
     ui.term.sentinels += 1
-    ui.term.query = .Some(PaletteQuery { sentinels: ui.term.sentinels, due: std.perf.now_ns() + timeout_ms * 1_000_000 })
+    let now = std.perf.now_ns()
+    let idle_ns = if old_tmux { ui.term.palette_idle_ms * 1_000_000 } else { 0 }
+    let most = now + timeout_ms * 1_000_000
+    // Its DA1 reply says nothing there, so silence has to.
+    let sentinels = if old_tmux { 0xffff_ffff } else { ui.term.sentinels }
+    ui.term.query = .Some(PaletteQuery { sentinels, due: if old_tmux { std.num.min(most, now + idle_ns) } else { most }, idle_ns })
     let palette: Vec<Option<Rgba>> = Vec.filled(n, Option<Rgba>.None)
     ui.term.colors = .Some(TerminalColors { palette })
 }
 
 /// Tells the `Ui` that its terminal was sent a DA1 query (`CSI c`), for callers that open the terminal
 /// themselves: a palette query ends at its own.
-pub fn Ui.note_probe(mut ui: Ui) { ui.term.sentinels += 1 }
+pub fn Ui.note_probe(mut ui: Ui) {
+    ui.term.sentinels += 1
+    ui.term.probed = true
+}
 
 /// When a palette query gives up, 0 for never.
 fn Ui.palette_due(ui: Ui) -> u64 { if ui.term.query is .Some(q) { q.due } else { 0 } }
@@ -290,7 +350,12 @@ priv fn Ui.hear_color(mut ui: Ui, code: u32, slot: u64, color: Rgba) {
         if ui.term.theme != Option<ThemeMode>.Some(mode) {
             ui.term.theme = .Some(mode)
             ui.events.push(Event.ThemeMode(mode))
+            ui.answer_theme(0)
         }
+    }
+    if code == 4 { ui.answer_osc(true) }
+    if ui.term.query is .Some(q) && q.idle_ns > 0 {
+        ui.term.query = .Some(PaletteQuery { sentinels: q.sentinels, due: std.perf.now_ns() + q.idle_ns, idle_ns: q.idle_ns })
     }
     let taken = std.mem.replace(mut ui.term.colors, Option<TerminalColors>.None)
     let .Some(colors) = move taken else { return }
@@ -379,9 +444,10 @@ fn Ui.hear_terminal(mut ui: Ui, ev: terminal.Event, input: [u8]) {
         },
         .DeviceAttrs => {
             if ui.term.sentinels > 0 { ui.term.sentinels -= 1 }
-            if ui.term.query is .Some(q) {
+            if ui.term.query is .Some(q) && q.idle_ns == 0 {
                 if q.sentinels <= 1 { ui.finish_palette() } else { ui.term.query = .Some(PaletteQuery { sentinels: q.sentinels - 1, due: q.due }) }
             }
+            ui.answer_theme(std.perf.now_ns())
         },
         _ => {},
     }
@@ -411,6 +477,31 @@ pub fn ansi256_color(index: u8) -> Rgba {
 pub fn TerminalColors.color(c: TerminalColors, index: u8) -> Rgba {
     let i = index.to_u64()
     if i < c.palette.len() && c.palette[i] is .Some(known) { known } else { ansi256_color(index) }
+}
+
+/// A palette with no gaps: 256 colours and the two defaults.
+pub struct NormalizedPalette {
+    pub palette: Vec<Rgba>
+    pub default_foreground: Rgba
+    pub default_background: Rgba
+}
+
+/// What the terminal said, with standard colours for what it did not. `None` gives only those.
+pub fn normalize_palette(colors: Option<TerminalColors>) -> NormalizedPalette {
+    let c = colors.clone() ?? TerminalColors {}
+    let palette: Vec<Rgba> = []
+    for i in 0..256u32 { palette.push(c.color(i.to_u8())) }
+    NormalizedPalette { palette, default_foreground: c.default_foreground ?? WHITE, default_background: c.default_background ?? BLACK }
+}
+
+/// A text that is the same for palettes that look the same, to tell whether one has changed.
+pub fn palette_signature(colors: Option<TerminalColors>) -> str {
+    let n = normalize_palette(colors)
+    let parts: Vec<str> = []
+    for c in n.palette { parts.push("${c.r},${c.g},${c.b},${c.a}") }
+    let f = n.default_foreground
+    let b = n.default_background
+    "${std.text.join(parts, ";")}|${f.r},${f.g},${f.b},${f.a}|${b.r},${b.g},${b.b},${b.a}"
 }
 
 /// The URL that the cell at `(x, y)` links to, or an empty string.

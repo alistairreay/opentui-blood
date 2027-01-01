@@ -3,10 +3,25 @@ namespace opentui
 
 pub struct RunOptions {
     pub mouse: bool = true
+    /// Whether the mouse is reported as it moves with no button down; see `Ui.set_mouse_movement`.
+    pub mouse_movement: bool = true
+    /// What the Kitty keyboard protocol reports where the terminal has it, and `None` for not to use it. This
+    /// port reads all of it, so it asks for all.
+    pub kitty_keyboard: Option<KittyKeyboard> = every_key()
     /// Sends `Event.Tick` this often; 0 sends none and the loop only wakes for input.
     pub tick_ms: u64 = 0
+    /// Frames a second while something is live, and the most there ever are; 0 leaves `Ui.target_fps` and
+    /// `Ui.max_fps` as they are.
+    pub target_fps: f64 = 0.0
+    pub max_fps: f64 = 0.0
     /// Sends `Event.Frame` after each frame is painted and before it is shown.
     pub frame_events: bool = false
+    /// Sends `Event.FrameShown` after each frame went to the terminal.
+    pub shown_events: bool = false
+    /// A frame of more bytes than this is not sent, and `Event.FrameDropped` says so; 0 for no limit.
+    pub max_frame_bytes: u64 = 0
+    /// Looks at the program's memory this often and sends `Event.MemorySnapshot`; 0 never does.
+    pub memory_snapshot_ms: u64 = 0
     /// Sends `Event.KeyRelease` where the terminal reports keys coming up (the Kitty keyboard
     /// protocol). The same as setting `Ui.key_releases`.
     pub key_releases: bool = false
@@ -15,16 +30,40 @@ pub struct RunOptions {
     /// The rows of `ScreenMode.SplitFooter`.
     pub footer_height: u32 = 12
     /// With `ScreenMode.SplitFooter`, sends what the program and its children write to standard output
-    /// to `Ui.print`. Without it, such writes land on the footer.
+    /// to `Ui.print`. Without it, such writes land on the footer. `Ui.set_external_output_mode` changes it.
     pub capture_stdout: bool = true
     /// Wipes the app off the main screen on exit.
     pub clear_on_exit: bool = true
     /// Waits this long at the start for the terminal to say whether it is dark or light, so that the
     /// first frame can go by `Ui.theme_mode`.
     pub theme_wait_ms: u64 = 0
+    /// Waits until the terminal's size has held still this long before the app follows it. The app follows at
+    /// once by default, as a frame is cheap here; the original waits 100 ms.
+    pub resize_debounce_ms: u64 = 0
+    /// Whether each frame is wrapped for the terminal to show it whole.
+    pub synchronized_output: SyncOutput = SyncOutput.Auto
+    /// Whether the terminal is on another machine; `None` goes by the environment (SSH, mosh).
+    pub remote: Option<bool> = Option<bool>.None
+    /// The environment variables that may say what the terminal can do; `None` for all of this program's. Give
+    /// an empty list for a terminal that is not the one this program was started on.
+    pub forward_env_keys: Option<Vec<str>> = Option<Vec<str>>.None
+    /// Variables to go by beside those or in their place, such as the `TERM` of a remote client.
+    pub environment: Vec<(str, str)> = []
+    /// The descriptor to read input from.
+    pub input_fd: i32 = 0
     /// The terminal's descriptor to draw on, where the program has put something else in standard
-    /// output's place, as `OutputPipe` does.
+    /// output's place, as `OutputPipe` does. With `width` and `height` set, neither needs to be a terminal: a
+    /// socket or pipe to one will do, and `Ui.request_resize` passes on its size.
     pub output_fd: i32 = 1
+    /// The size where the system does not know the terminal's.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Ends the app when this descriptor can be read, such as that of a `std.sys.Signals` watcher over the
+    /// signals it should end on. Without one, a signal that ends the program still puts the terminal
+    /// right, but the app is not told.
+    pub stop_fd: i32 = -1
+    /// Runs last, when the terminal has been given back.
+    pub on_destroy: Option<fn(mut Ui) -> ()> = .None
 }
 
 fn terminal_color(c: Rgba) -> terminal.Color {
@@ -136,11 +175,17 @@ priv fn Ui.copy_rows(view: Ui, mut grid: terminal.Grid, from: u32, to: u32) {
     }
 }
 
-/// Renders one frame into `screen` and returns the bytes it takes to show it.
+/// Renders one frame into `screen` and returns the bytes it takes to show it. It runs what is due before and
+/// after a frame; `Ui.next_frame_ms` says when to call it again.
 pub fn Ui.frame(mut ui: Ui, mut screen: terminal.Screen, revision: u64) -> u64 {
+    let delta = ui.begin_frame()
     ui.render()
+    ui.finish_frame(delta)
     ui.paint_debug_overlay()
-    ui.present_frame(mut screen, revision)
+    if ui.term.sync != SyncOutput.Auto { screen.enc.sync = ui.term.sync == SyncOutput.Always }
+    let bytes = ui.present_frame(mut screen, revision)
+    ui.frame_sent()
+    bytes
 }
 
 /// Asks `run` for one `Event.Tick` this many milliseconds from now, for what moves only at times and
@@ -167,17 +212,17 @@ priv fn mouse_kind(kind: u8) -> MouseKind {
 /// Buttons past the third are 8 and up, as OpenTUI counts them.
 priv fn app_button(button: u8) -> u8 { if button >= 4 { button + 4 } else { button } }
 
-/// Copies what the terminal can do from `screen` and queues `Event.Capabilities` if its graphics or
-/// links changed. The first call always queues it.
+/// Copies what the terminal can do from `screen` and queues `Event.Capabilities` if any of it changed. The
+/// first call always queues it.
 pub fn Ui.sync_caps(mut view: Ui, screen: terminal.Screen) -> bool {
-    if view.caps is .Some(old) && old.kitty_graphics == screen.caps.kitty_graphics && old.sixel == screen.caps.sixel && old.osc8 == screen.caps.osc8
-        && old.kind == screen.caps.kind && old.from_xtversion == screen.caps.from_xtversion { return false }
+    if view.caps is .Some(old) && same_caps(old, screen.caps) { return false }
+    view.repaint()
     view.caps = .Some(screen.caps.clone())
     view.events.push(Event.Capabilities)
     true
 }
 
-priv fn Ui.set_pixels(mut view: Ui, size: terminal.Winsize) {
+fn Ui.set_pixels(mut view: Ui, size: terminal.Winsize) {
     view.pixel_width = size.ws_xpixel.to_u32()
     view.pixel_height = size.ws_ypixel.to_u32()
 }
@@ -190,6 +235,15 @@ priv const KITTY_GRAPHICS_QUERY: [u8] = b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAA
 @inline
 pub fn Ui.feed(mut view: Ui, mut screen: terminal.Screen, input: [u8], on: (mut Ui, Event) -> Action) -> Action {
     view.feed_at(mut screen, input, std.perf.now_ns(), on)
+}
+
+/// Keeps a sequence for `Ui.debug_inputs`.
+priv fn Ui.keep_heard(mut view: Ui, screen: terminal.Screen, heard: Heard) {
+    if heard.before is .Some(key) { view.note_input(key.raw) }
+    if heard.key is .Some(key) { view.note_input(key.raw) } else if !(heard.ev is .None) {
+        let span = screen.keys.last_span
+        view.note_input(std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()]))
+    }
 }
 
 /// Offers what was just read to the app's raw handlers, unless it is the mouse's or a paste.
@@ -209,14 +263,15 @@ priv fn Ui.hear_raw(mut view: Ui, screen: terminal.Screen, heard: Heard) -> bool
 @inline
 pub fn Ui.feed_at(mut view: Ui, mut screen: terminal.Screen, input: [u8], now: u64, on: (mut Ui, Event) -> Action) -> Action {
     prepare_decoder(mut screen.keys)
-    if view.palette_due() > 0 {
-        view.expire_palette(std.perf.now_ns())
+    if view.answers_due() > 0 {
+        view.expire_answers(std.perf.now_ns())
         if view.drain(on) == Action.Quit { return .Quit }
     }
     loop {
         let heard = next_heard(mut screen, input, now)
         let ev = heard.ev
         let quit = false
+        if view.term.debug { view.keep_heard(screen, heard) }
         if heard.before is .Some(key) && !(view.raw_handlers.len() > 0 && view.offer_raw(key.raw)) && view.dispatch_key(key, on) == Action.Quit { return .Quit }
         if view.raw_handlers.len() > 0 && view.hear_raw(screen, heard) {
             if view.drain(on) == Action.Quit { return .Quit }
@@ -266,7 +321,7 @@ pub fn Ui.feed_at(mut view: Ui, mut screen: terminal.Screen, input: [u8], now: u
         let _ = view.sync_caps(screen)
         if view.drain(on) == Action.Quit { return .Quit }
         // The screen has already followed a resize; make the Ui match it.
-        if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
+        if !view.term.holds_size && (size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height()) {
             view.resize(size_u32(screen.cols), size_u32(screen.rows))
             if view.drain(on) == Action.Quit { return .Quit }
         }
@@ -291,300 +346,16 @@ priv fn leading_number(text: str) -> u64 {
     n
 }
 
-/// What one stay on the terminal ended with.
-@derive(Copy, Eq)
-priv enum Stay { Done, Suspended, Moved }
-
-/// What lasts from one stay to the next.
-priv struct Loop {
-    start: u64
-    next_tick: u64
-    status: i32 = 0
+/// Whether two terminals can do the same. That the start-up questions were answered changes nothing.
+priv fn same_caps(a: terminal.Caps, b: terminal.Caps) -> bool {
+    a.color == b.color && a.glyphs == b.glyphs && a.glyph_override == b.glyph_override && a.osc8 == b.osc8 && a.osc52 == b.osc52 && a.rep == b.rep
+        && a.bce == b.bce && a.grapheme_clusters == b.grapheme_clusters && a.mux == b.mux && a.kind == b.kind && a.ver_major == b.ver_major
+        && a.ver_minor == b.ver_minor && a.ver_patch == b.ver_patch && a.from_xtversion == b.from_xtversion && a.remote == b.remote
+        && a.in_screen == b.in_screen && a.kitty_keyboard == b.kitty_keyboard && a.explicit_cursor_pos == b.explicit_cursor_pos
+        && a.mode_2027 == b.mode_2027 && a.width_method == b.width_method && a.notify == b.notify && a.explicit_width == b.explicit_width
+        && a.scaled_text == b.scaled_text && a.sgr_pixels == b.sgr_pixels && a.kitty_graphics == b.kitty_graphics && a.sixel == b.sixel
+        && a.sync == b.sync && a.bracketed_paste == b.bracketed_paste && a.focus_tracking == b.focus_tracking
+        && a.color_scheme_updates == b.color_scheme_updates && a.program_status == b.program_status && a.osc52_support == b.osc52_support
+        && a.image_protocol == b.image_protocol && a.graphics_disabled == b.graphics_disabled && a.term_name == b.term_name
+        && a.term_version == b.term_version
 }
-
-/// Opens the terminal (raw mode, mouse, Kitty keyboard and, by `options.screen_mode`, its screen), then
-/// renders and dispatches input until `on` returns `Quit`, Ctrl-C, or the terminal closes. Restores
-/// the terminal before returning 0, or an errno.
-pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> i32
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys, MediaSys }
-{
-    if options.key_releases { view.key_releases = true }
-    let _ = view.take_events()
-    view.split.mode = options.screen_mode
-    view.split.footer = std.num.max(options.footer_height, 1)
-    let start = std.perf.now_ns()
-    let state = Loop { start, next_tick: if options.tick_ms > 0 { start + options.tick_ms * 1_000_000 } else { 0 } }
-    loop {
-        match stay(mut view, options, mut state, on) {
-            .Done => break,
-            .Suspended => {
-                view.term.suspend = false
-                if on(mut view, Event.Suspended) == Action.Quit { break }
-                view.events.push(Event.Resumed)
-            },
-            .Moved => {},
-        }
-        if view.term.mode is .Some(mode) {
-            view.split.mode = mode
-            view.term.mode = .None
-        }
-        view.repeat_looks()
-    }
-    view.split.mode = .AlternateScreen
-    view.split.offset = 0
-    state.status
-}
-
-/// One stay on the terminal, from opening to closing it.
-priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Event) -> Action) -> Stay
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, CaptureSys, MediaSys }
-{
-    let split = view.split.mode != ScreenMode.AlternateScreen
-    let capture = if options.capture_stdout && options.output_fd == 1 && view.split.takes_output() { Capture.open() } else { Option<Capture>.None }
-    let out_fd: i32 = if capture is .Some(c) { c.tty } else { options.output_fd }
-    // One inline row keeps the host off the alternate screen; the rows are this package's own.
-    let host = terminal.host_open_fds(0, out_fd, terminal.HostOptions { mouse: options.mouse, inline: if split { 1 } else { 0 } })
-    if !host.is_tty() {
-        state.status = terminal.Host.close(move host)
-        if capture is .Some(c) { c.close() }
-        return .Done
-    }
-    let size = host.size()
-    let cols = if size.ws_col > 0 { size.ws_col } else { 80u16 }
-    let rows = if size.ws_row > 0 { size.ws_row } else { 24u16 }
-    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cols, rows)
-    if split {
-        view.split.cols = cols.to_u32()
-        view.split.rows = rows.to_u32()
-        view.split.offset = 0
-        screen.inline = view.split.wanted().to_u16()
-        terminal.encoder_inline(mut screen.enc)
-    }
-    screen.fit(cols, rows)
-    view.resize(size_u32(screen.cols), size_u32(screen.rows))
-    view.set_pixels(size)
-    // A Kitty graphics reply is longer than the decoder keeps by default.
-    screen.keys.options.max_string_bytes = 4096
-    let over_ssh = std.sys.Env.var_non_empty("SSH_CONNECTION") is .Some(_) || std.sys.Env.var_non_empty("SSH_CLIENT") is .Some(_)
-        || std.sys.Env.var_non_empty("SSH_TTY") is .Some(_)
-    view.set_local_terminal(!over_ssh)
-    if std.sys.Env.var_non_empty("TMPDIR") is .Some(dir) && dir.starts_with("/") { view.media.temp_dir = dir.clone() }
-    view.term.sentinels = 1
-    view.term.query = .None
-    let _ = view.sync_caps(screen)
-    if !screen.caps.in_screen && screen.caps.mux is .None && !screen.caps.graphics_disabled {
-        let _ = host.write(KITTY_GRAPHICS_QUERY)
-    }
-    let scratch: [u8; 4096] = [0; 4096]
-    let quit = view.drain(on) == Action.Quit
-    if split {
-        if options.mouse { let _ = std.os.term_exit_step_for(out_fd, 1, b"\x1b[?1003h\x1b[?1006h", b"\x1b[?1006l\x1b[?1003l") }
-        view.split.cursor_row = .None
-        if host.write(b"\x1b[6n") {
-            screen.keys.form.expect_cpr = true
-            let due = std.perf.now_ns() + 120_000_000
-            if view.wait_for(mut host, mut screen, due, mut scratch, on, { v => v.split.cursor_row is .Some(_) }) == Action.Quit { quit = true }
-            screen.keys.form.expect_cpr = false
-        }
-        // Without an answer the footer starts at the bottom, which is always clear of the prompt.
-        let cursor = view.split.cursor_row ?? view.split.rows
-        let room = std.bytes.Bytes.new()
-        room.resize(view.split.wanted().to_u64(), 10)
-        let _ = host.write(room.view_of())
-        view.split.begin(cursor)
-    }
-    if options.theme_wait_ms > 0 && view.term.theme is .None && !quit {
-        // The DA1 answer comes after the colour's, if that comes at all.
-        let due = std.perf.now_ns() + options.theme_wait_ms * 1_000_000
-        if view.wait_for(mut host, mut screen, due, mut scratch, on, { v => v.term.theme is .Some(_) || v.term.sentinels == 0 }) == Action.Quit { quit = true }
-    }
-    // Only a pipe needs watching beside the terminal.
-    let watch: Option<terminal.WakeChannel> = if capture is .Some(_) { .Some(terminal.WakeChannel.open()) } else { .None }
-    let printed = std.bytes.Bytes.new()
-    let revision: u64 = 0
-    let tick_ns = options.tick_ms * 1_000_000
-    while !quit && host.is_tty() && !view.term.suspend && view.term.mode is .None {
-        revision += 1
-        let began = std.perf.now_ns()
-        if capture is .Some(c) { c.drain(mut view, mut printed) }
-        if split && size_u32(screen.inline) != view.split.wanted() {
-            screen.inline = view.split.wanted().to_u16()
-            screen.fit(screen.cols, screen.trows)
-            view.resize(size_u32(screen.cols), size_u32(screen.rows))
-            if view.drain(on) == Action.Quit { break }
-        }
-        view.render()
-        let painted = std.perf.now_ns()
-        if options.frame_events {
-            if on(mut view, Event.Frame((painted - state.start) / 1_000_000)) == Action.Quit { break }
-        }
-        let called = std.perf.now_ns()
-        view.paint_debug_overlay()
-        let cells = screen.enc.stats.cells + screen.enc.stats.erase_cells + screen.enc.stats.rep_cells
-        let encoded: u64 = 0
-        if split {
-            view.leave_direct(mut screen)
-            view.present_into(mut screen.grid)
-            view.shown_revision = 0
-            let (went, at) = view.show_split(mut host, mut screen, revision)
-            if !went { break }
-            encoded = at
-        } else {
-            let bytes = view.present_frame(mut screen, revision)
-            encoded = std.perf.now_ns()
-            if !host.show(mut screen, bytes) { break }
-        }
-        view.sync_host(mut host, out_fd)
-        let extra = view.take_raw_local()
-        if extra.len() > 0 {
-            let out = std.bytes.Bytes.with_capacity(extra.len())
-            out.push_str(extra)
-            if !host.write(out.view_of()) { break }
-        }
-        let shown = std.perf.now_ns()
-        view.stats.add(began, FrameSample {
-            frame: 0, callback: called - painted, overall: shown - began, render: (painted - began) + (encoded - called), output: shown - encoded,
-            cells: screen.enc.stats.cells + screen.enc.stats.erase_cells + screen.enc.stats.rep_cells - cells,
-        })
-        let wake = sooner(sooner(sooner(state.next_tick, view.wake), view.palette_due()), view.media_due())
-        // A drag held at the edge of a text field scrolls it with no more input.
-        if view.drag_scrolling() { wake = sooner(wake, std.perf.now_ns() + 33_000_000) }
-        let deadline = screen.wait_deadline(wake)
-        if capture is .Some(c) {
-            // Reading comes after waiting for either.
-            let now = std.perf.now_ns()
-            let left: i64 = if deadline == 0 { -1 } else if deadline > now { (deadline - now).to_i64() } else { 0 }
-            let ready = false
-            let got = 0
-            if watch is .Some(w) && w.is_open() {
-                ready = true
-                got = w.wait_host(mut host, c.pipe, left)
-            }
-            if (got & terminal.WAIT_RESIZE) != 0 || (got & terminal.WAIT_RESUMED) != 0 {
-                let now_size = host.size()
-                if now_size.ws_col > 0 && now_size.ws_row > 0 { screen.fit(now_size.ws_col, now_size.ws_row) }
-                view.split.redraw = true
-            }
-            if ready { deadline = 1 } else { deadline = sooner(deadline, now + 50_000_000) }
-        }
-        let got = host.read(deadline, mut scratch)
-        if got < 0 { break }
-        screen.keys_from_host(host)
-        view.set_pixels(host.size())
-        if view.feed(mut screen, scratch[0..got.to_u64()], on) == Action.Quit { quit = true }
-        if split {
-            // The host asks for its own rows after a resize; the footer keeps its own books.
-            if screen.enc.area != 0 {
-                screen.enc.area = 0
-                view.split.redraw = true
-            }
-            if size_u32(screen.cols) != view.split.cols || size_u32(screen.trows) != view.split.rows {
-                view.flush_print()
-                view.split.resize(size_u32(screen.cols), size_u32(screen.trows))
-                screen.inline = view.split.wanted().to_u16()
-                screen.fit(screen.cols, screen.trows)
-                screen.enc.area = 0
-            }
-        }
-        if size_u32(screen.cols) != view.width() || size_u32(screen.rows) != view.height() {
-            view.resize(size_u32(screen.cols), size_u32(screen.rows))
-        }
-        let now = std.perf.now_ns()
-        view.expire_palette(now)
-        view.settle_media()
-        if tick_ns > 0 && now >= state.next_tick {
-            state.next_tick = now + tick_ns
-            if on(mut view, Event.Tick((now - state.start) / 1_000_000)) == Action.Quit { quit = true }
-        }
-        if view.wake > 0 && now >= view.wake {
-            view.wake = 0
-            if on(mut view, Event.Tick((now - state.start) / 1_000_000)) == Action.Quit { quit = true }
-        }
-        if view.drain(on) == Action.Quit { quit = true }
-    }
-    if capture is .Some(c) { c.drain(mut view, mut printed) }
-    if move watch is .Some(w) { terminal.WakeChannel.close(move w) }
-    // What the last events queued, such as freeing the images on screen.
-    let rest = std.bytes.Bytes.new()
-    let queued = view.take_raw_local()
-    rest.push_str(queued)
-    if split && host.is_tty() {
-        view.flush_print()
-        if view.split.queue.len() > 0 {
-            view.present_into(mut screen.grid)
-            let _ = view.show_split(mut host, mut screen, revision + 1)
-        }
-        rest.push_str(view.split.leave(options.clear_on_exit))
-    }
-    if rest.len() > 0 && host.is_tty() { let _ = host.write(rest.view_of()) }
-    // After the write, so the terminal has the chance to read what it was just told about.
-    view.release_media()
-    let again = host.is_tty() && !quit
-    state.status = terminal.Host.close(move host)
-    if capture is .Some(c) { c.close() }
-    if again && view.term.suspend { .Suspended } else if again && view.term.mode is .Some(_) { .Moved } else { .Done }
-}
-
-/// Handles input until `done`, the time `due`, or the app's `Quit`, without drawing.
-priv fn Ui.wait_for(
-    mut view: Ui, mut host: terminal.Host, mut screen: terminal.Screen, due: u64, mut scratch: [u8; 4096],
-    on: (mut Ui, Event) -> Action, done: (Ui) -> bool,
-) -> Action needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    while !done(view) && std.perf.now_ns() < due {
-        let got = host.read(screen.wait_deadline(due), mut scratch)
-        if got < 0 { break }
-        screen.keys_from_host(host)
-        if view.feed(mut screen, scratch[0..got.to_u64()], on) == Action.Quit { return .Quit }
-    }
-    .Continue
-}
-
-/// Writes the rows going up and the footer in one synchronized frame. Returns whether the terminal took
-/// it, and when the frame was ready to write.
-priv fn Ui.show_split(mut view: Ui, mut host: terminal.Host, mut screen: terminal.Screen, revision: u64) -> (bool, u64)
-    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
-{
-    // Late answers first: they may change what the frame may use.
-    if !host.show(mut screen, 0) { return (false, 0) }
-    view.flush_print()
-    let above = std.bytes.Bytes.new()
-    view.split.write_above(screen.look, mut above)
-    screen.enc.area = 0
-    if view.split.redraw {
-        terminal.redraw(mut screen.grid, mut screen.enc)
-        view.split.redraw = false
-        if above.len() == 0 { above.push_str("\x1b[${view.split.offset + 1};1H") }
-    }
-    if above.len() > 0 {
-        // The cursor now stands at the footer's corner.
-        screen.enc.pen_known = false
-        screen.enc.cursor_known = false
-        screen.enc.pos_known = true
-        screen.enc.col = 0
-        screen.enc.row = 0
-        screen.dirty = true
-    }
-    let sync = screen.enc.sync
-    screen.enc.sync = false
-    let bytes = screen.present(revision)
-    screen.enc.sync = sync
-    let ready = std.perf.now_ns()
-    if above.len() == 0 && bytes == 0 { return (true, ready) }
-    let out = std.bytes.Bytes.with_capacity(above.len() + bytes + 32)
-    if sync { out.push_str("\x1b[?2026h") }
-    if above.len() > 0 { out.push_str("\x1b[?25l") }
-    out.push_bytes(above.view_of())
-    out.push_bytes(screen.out.view_of()[0..bytes])
-    if view.cursor is .None && view.split.height > 0 {
-        // A terminal that gets lower drops the rows under its cursor and keeps those above.
-        out.push_str("\x1b[${view.split.offset + view.split.height};1H")
-        screen.enc.row = (view.split.height - 1).to_u64()
-        screen.enc.col = 0
-        screen.enc.pos_known = true
-    }
-    if sync { out.push_str("\x1b[?2026l") }
-    (host.write(out.view_of()), ready)
-}
-
-/// Everything `run` needs from the host: `provide { opentui.Live } { opentui.run(..) }`.
-pub layer Live = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, CaptureSys, MediaSys }

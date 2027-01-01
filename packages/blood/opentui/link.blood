@@ -1,0 +1,164 @@
+/// The way to the terminal that `run` writes on. It never waits for a slow one: what the terminal does not
+/// take yet stays here, no new frame is made until it has gone, and input is handled all the while. OpenTUI
+/// does this with a thread of its own for standard output (`stdout-writer.zig`).
+///
+/// It also waits for more than input at once: for room to write, for captured output and for the app's
+/// `RunOptions.stop_fd`.
+namespace opentui
+
+/// The calls that `run` makes of the system beside the terminal package's.
+pub extern service LinkSys {
+    priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn tcflush(fd: i32, queue: i32) -> i32 = "tcflush";
+    priv fn getpid() -> i32 = "getpid";
+    priv fn time(out: u64) -> i64 = "time";
+}
+
+priv const O_WRONLY: i32 = 1
+priv const O_CREAT: i32 = 0o100
+priv const O_TRUNC: i32 = 0o1000
+priv const O_NOCTTY: i32 = 0o400
+priv const O_NONBLOCK: i32 = 0o4000
+priv const O_CLOEXEC: i32 = 0o2000000
+priv const TCOFLUSH: i32 = 1
+
+/// What the terminal still has to take.
+struct Link {
+    /// The terminal opened once more, so that not waiting for it is this descriptor's alone: the shell shares
+    /// the one it gave the program. -1 where that cannot be, and then writing waits.
+    fd: i32 = -1
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// An epoll instance over everything but input, -1 until there is something to wait for.
+    poll: i32 = -1
+    writing: bool = false
+}
+
+/// Opens the terminal behind `out_fd` again, if `free` and the system lets it.
+fn Link.open(out_fd: i32, free: bool) -> Link needs { std.os.Libc } {
+    let l = Link {}
+    if free && std.os.target() == .Linux {
+        l.fd = open_raw("/proc/self/fd/$out_fd", O_WRONLY | O_NONBLOCK | O_NOCTTY)
+    }
+    l
+}
+
+/// Whether the terminal has not taken everything yet.
+fn Link.busy(l: Link) -> bool { l.sent < l.bytes.len() }
+
+/// Writes `bytes`, as much as goes now. Returns false when the terminal is gone.
+fn Link.send(mut l: Link, mut host: terminal.Host, bytes: [u8]) -> bool needs { LinkSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if bytes.len == 0 { return true }
+    if l.fd < 0 { return host.write(bytes) }
+    if l.busy() {
+        l.bytes.push_bytes(bytes)
+        return l.pump()
+    }
+    let went = l.write_some(bytes)
+    if went < 0 { return false }
+    let n = went.to_u64()
+    if n < bytes.len {
+        l.bytes.clear()
+        l.sent = 0
+        l.bytes.push_bytes(bytes[n..bytes.len])
+    }
+    true
+}
+
+/// Writes what goes, and returns how much that was, or -1 when the terminal is gone.
+priv fn Link.write_some(l: Link, bytes: [u8]) -> i64 needs { LinkSys } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let code: i32 = 0
+        let n: i64 = try { LinkSys.write(l.fd, bytes[at..bytes.len])? } catch { std.os.Errno { code: why } => -why.to_i64() }
+        if n < 0 { code = (-n).to_i32() }
+        if n > 0 { at += n.to_u64() }
+        else if code == std.os.EINTR { continue }
+        else if code == std.os.EAGAIN { break }
+        else { return -1 }
+    }
+    at.to_i64()
+}
+
+/// Writes more of what waits. Returns false when the terminal is gone.
+fn Link.pump(mut l: Link) -> bool needs { LinkSys } {
+    if !l.busy() { return true }
+    let went = l.write_some(l.bytes.view_of()[l.sent..l.bytes.len()])
+    if went < 0 { return false }
+    l.sent += went.to_u64()
+    if !l.busy() {
+        l.bytes.clear()
+        l.sent = 0
+    }
+    true
+}
+
+/// Gives the terminal up to `ms` to take the rest, then drops it, so that a link that has died does not hold
+/// the program.
+fn Link.finish(mut l: Link, ms: u64) needs { LinkSys, std.os.Libc } {
+    let due = std.perf.now_ns() + ms * 1_000_000
+    while l.busy() && l.pump() && l.busy() {
+        if std.perf.now_ns() >= due {
+            // What the system holds would keep the last words, which put the terminal right, waiting too.
+            let _ = LinkSys.tcflush(l.fd, TCOFLUSH)
+            break
+        }
+        let _ = std.os.term_poll(l.fd, std.os.POLLOUT, 25)
+    }
+    l.bytes.clear()
+    l.sent = 0
+}
+
+fn Link.close(mut l: Link) needs { LinkSys } {
+    if l.fd >= 0 { let _ = LinkSys.close(l.fd) }
+    if l.poll >= 0 { let _ = LinkSys.close(l.poll) }
+    l.fd = -1
+    l.poll = -1
+}
+
+priv const EPOLLIN: u32 = 1
+priv const EPOLLOUT: u32 = 4
+priv const EPOLL_CTL_ADD: i32 = 1
+priv const EPOLL_CTL_DEL: i32 = 2
+
+priv fn Link.poll_set(mut l: Link) -> i32 needs { std.os.EpollSys } {
+    if l.poll < 0 { l.poll = try { std.os.EpollSys.epoll_create1(O_CLOEXEC)? } catch { std.os.Errno { .. } => -1 } }
+    l.poll
+}
+
+/// Wakes `watched` when `fd` can be read, until `ignore`.
+fn Link.watch(mut l: Link, fd: i32) needs { std.os.EpollSys } {
+    let set = l.poll_set()
+    if set >= 0 && fd >= 0 { let _ = std.os.ep_arm_for(std.os.host_cpu(), set, EPOLL_CTL_ADD, fd, EPOLLIN, fd.to_i64().to_u64()) }
+}
+
+fn Link.ignore(l: Link, fd: i32) needs { std.os.EpollSys } {
+    if l.poll >= 0 && fd >= 0 { let _ = std.os.ep_arm_for(std.os.host_cpu(), l.poll, EPOLL_CTL_DEL, fd, 0, 0) }
+}
+
+/// The descriptor that is ready when there is room to write or something watched has come, or -1 when only
+/// input matters.
+fn Link.watched(mut l: Link) -> i32 needs { std.os.EpollSys } {
+    if l.busy() != l.writing && l.fd >= 0 {
+        let set = l.poll_set()
+        if set >= 0 {
+            l.writing = l.busy()
+            let _ = std.os.ep_arm_for(std.os.host_cpu(), set, if l.writing { EPOLL_CTL_ADD } else { EPOLL_CTL_DEL }, l.fd, EPOLLOUT, l.fd.to_i64().to_u64())
+        }
+    }
+    l.poll
+}
+
+/// Whether `fd` can be read now.
+fn readable(fd: i32) -> bool needs { std.os.Libc } { fd >= 0 && std.os.term_poll(fd, std.os.POLLIN, 0) > 0 }
+
+/// The program's number and the time in seconds since 1970, for `Ui.set_program_resume`.
+fn this_program() -> (u64, u64) needs { LinkSys } { (LinkSys.getpid().to_i64().to_u64(), LinkSys.time(0).to_u64()) }
+
+/// Opens the file that raw input is written to, or returns -1.
+fn open_log(path: str) -> i32 needs { std.os.Libc } { open_raw(path, O_WRONLY | O_CREAT | O_TRUNC) }
+
+priv fn open_raw(path: str, flags: i32) -> i32 needs { std.os.Libc } {
+    try { std.os.into_raw(std.os.open(path, flags | O_CLOEXEC, 0o600)?) } catch { std.os.Errno { .. } => -1 }
+}

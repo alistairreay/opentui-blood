@@ -1,0 +1,105 @@
+/// An app for `loop.py`: each key tries one thing that `opentui.run` does, and what happens is told on standard
+/// error, a line at a time.
+namespace renderer_parity.loop
+
+pub struct App {
+    text: opentui.NodeId
+    frames: opentui.NodeId
+    count: u64 = 0
+    live: bool = false
+}
+
+pub fn build(mut ui: opentui.Ui) -> App {
+    let root = ui.root()
+    let text = ui.text(root, .{ content: "ready", layout: .{ height: .Cells(1.0) } })
+    let frames = ui.text(root, .{ content: "-", layout: .{ height: .Cells(1.0) } })
+    App { text, frames }
+}
+
+fn tell(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn count_frame(mut ui: opentui.Ui, delta: f64, node: u64) {
+    let id = opentui.NodeId { index: node.to_u32(), generation: 0 }
+    ui.set_text(id, "frame ${ui.frame_id()}")
+}
+
+priv fn tick(mut ui: opentui.Ui, t: opentui.AnimationTick) {
+    if t.node is .Some(id) { ui.set_text(id, "tick ${t.ticks}") }
+}
+
+priv fn tint(mut b: opentui.Buffer, delta: f64, context: u64) { b.edit_cells { mut cells => cells[0].attrs = opentui.BOLD } }
+
+pub fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Stdio } {
+    match ev {
+        .Key(key) => match key.name {
+            "q" => return .Quit,
+            "x" => {
+                app.count += 1
+                ui.set_text(app.text, "pressed ${app.count}")
+            },
+            "l" => {
+                app.live = !app.live
+                if app.live {
+                    ui.request_live()
+                    let _ = ui.add_frame_callback(count_frame, app.frames.index.to_u64())
+                } else {
+                    ui.drop_live()
+                    ui.clear_frame_callbacks()
+                }
+                tell("state ${ui.control_state()}")
+            },
+            "a" => ui.set_animation_fps(app.frames, 10.0, tick),
+            "z" => ui.set_animation_fps(app.frames, 0.0, tick),
+            "p" => { let _ = ui.add_post_process(tint) },
+            "o" => { let _ = ui.toggle_debug_overlay() },
+            "m" => ui.set_use_mouse(!ui.use_mouse()),
+            "n" => ui.set_mouse_movement(!ui.mouse_movement()),
+            "k" => ui.set_kitty_keyboard(.Some(opentui.KittyKeyboard {})),
+            "j" => ui.set_kitty_keyboard(.None),
+            "b" => ui.set_terminal_background("#102030"),
+            "v" => ui.reset_terminal_background(),
+            "i" => ui.notify_idle(),
+            "t" => ui.wait_for_theme_mode(200),
+            "s" => ui.suspend(),
+            "r" => tell("resume ${ui.report_program_resume(["app", "--again"], "/tmp")}"),
+            "c" => { for d in ui.debug_inputs() { tell("input ${d.timestamp} ${std.enc.hex_str(d.sequence)}") } },
+            "e" => ui.report_error("it broke", .Handler, .Some(app.text)),
+            "u" => ui.detect_osc_support(100),
+            _ => tell("key ${key.name}"),
+        },
+        .Idle => tell("idle ${ui.is_idle()}"),
+        .Suspended => tell("suspended ${ui.control_state()}"),
+        .Resumed => tell("resumed"),
+        .Destroy => {
+            ui.keep_for_dump("Last", "words")
+            tell("destroy")
+        },
+        .Resize { width, height } => tell("resize ${width}x$height"),
+        .FrameDropped { bytes, limit } => tell("dropped $bytes of $limit"),
+        .FrameShown { id } => tell("shown"),
+        .ThemeKnown { mode } => tell("theme ${if mode is .Some(m) { "$m" } else { "unknown" }}"),
+        .OscSupport { supported } => tell("osc $supported"),
+        .HandlerError { message, .. } => tell("error $message"),
+        .DebugOverlay { enabled } => tell("overlay $enabled"),
+        .MemorySnapshot { memory } => tell("memory ${memory.resident_bytes > 0 && memory.heap_bytes > 0}"),
+        .Capabilities => tell("capabilities"),
+        .Mouse { kind, x, y, .. } => tell("mouse $kind $x $y"),
+        _ => {},
+    }
+    .Continue
+}
+
+/// Runs the app with one option changed. `stop_fd` ends it when it can be read.
+pub fn start(option: str, stop_fd: i32) -> i32
+    needs { std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys, std.sys.Env, opentui.CaptureSys, opentui.MediaSys, opentui.LinkSys }
+{
+    let view = opentui.Ui.new(80, 24)
+    let app = build(mut view)
+    let options = opentui.RunOptions {
+        shown_events: option == "shown", max_frame_bytes: if option == "small" { 50 } else { 0 }, resize_debounce_ms: if option == "debounce" { 150 } else { 0 },
+        memory_snapshot_ms: if option == "memory" { 50 } else { 0 }, synchronized_output: if option == "sync" { .Always } else { .Auto },
+        width: if option == "pipe" { 30 } else { 0 }, height: if option == "pipe" { 5 } else { 0 }, stop_fd,
+        environment: if option == "env" { [("COLORTERM", ""), ("TERM", "xterm-256color")] } else { [] },
+    }
+    opentui.run(mut view, options) { mut view, ev => app.on(mut view, ev) }
+}

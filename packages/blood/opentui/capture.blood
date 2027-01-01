@@ -12,7 +12,8 @@ pub extern service CaptureSys {
     priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
 }
 
-/// Standard output's descriptor while it is swapped: `tty` is the terminal, `pipe` the end to read.
+/// The terminal held under a descriptor of its own, `tty`, and while standard output goes elsewhere the end of
+/// its pipe to read, else -1.
 @derive(Copy)
 struct Capture { tty: i32, pipe: i32 }
 
@@ -21,23 +22,30 @@ priv const F_SETFL: i32 = 4
 priv const F_SETPIPE_SZ: i32 = 1031
 priv const CLOSE_ON_EXEC: i32 = 1
 
+/// Holds on to the terminal that is standard output now.
+fn Capture.hold() -> Option<Capture> needs { CaptureSys } {
+    let tty = try { CaptureSys.dup(1)? } catch { std.os.Errno { .. } => -1 }
+    if tty < 0 { return .None }
+    let _ = CaptureSys.fcntl(tty, F_SETFD, CLOSE_ON_EXEC)
+    .Some(Capture { tty, pipe: -1 })
+}
+
 /// Puts a pipe in standard output's place. The pipe holds 1 MiB on Linux: one handler that prints more
 /// than that before it returns would wait for itself.
-fn Capture.open() -> Option<Capture> needs { CaptureSys } {
+fn Capture.start(mut c: Capture) -> bool needs { CaptureSys } {
     let fds = std.sys.PipePair { read: -1, write: -1 }
     let made = try {
-        let tty = CaptureSys.dup(1)?
         let _ = CaptureSys.pipe(mut fds)?
         let _ = CaptureSys.dup2(fds.write, 1)?
-        Option<i32>.Some(tty)
-    } catch { std.os.Errno { .. } => Option<i32>.None }
-    let .Some(tty) = made else { return .None }
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !made { return false }
     let _ = CaptureSys.close(fds.write)
     let _ = CaptureSys.fcntl(fds.read, F_SETFL, if std.os.target() == .Linux { 2048 } else { 4 })
     let _ = CaptureSys.fcntl(fds.read, F_SETFD, CLOSE_ON_EXEC)
-    let _ = CaptureSys.fcntl(tty, F_SETFD, CLOSE_ON_EXEC)
     if std.os.target() == .Linux { let _ = CaptureSys.fcntl(1, F_SETPIPE_SZ, 1_048_576) }
-    .Some(Capture { tty, pipe: fds.read })
+    c.pipe = fds.read
+    true
 }
 
 /// Reads what has been written since the last call and prints it.
@@ -67,10 +75,18 @@ fn Capture.drain(c: Capture, mut ui: Ui, mut part: std.bytes.Bytes) needs { Capt
 }
 
 /// Gives standard output back.
-fn Capture.close(c: Capture) needs { CaptureSys } {
+fn Capture.stop(mut c: Capture) needs { CaptureSys } {
+    if c.pipe < 0 { return }
     let _ = try { CaptureSys.dup2(c.tty, 1)? } catch { std.os.Errno { .. } => 0 }
-    let _ = CaptureSys.close(c.tty)
     let _ = CaptureSys.close(c.pipe)
+    c.pipe = -1
+}
+
+/// `stop`, and lets go of the terminal.
+fn Capture.close(c: Capture) needs { CaptureSys } {
+    let last = c
+    last.stop()
+    let _ = CaptureSys.close(c.tty)
 }
 
 /// A pipe in the place of standard output (1) or standard error (2), for a program that shows what is

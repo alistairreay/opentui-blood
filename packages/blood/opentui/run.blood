@@ -1,0 +1,636 @@
+/// The loop that runs an app on a terminal: OpenTUI's `setupTerminal`, its render loop and `destroy`.
+namespace opentui
+
+/// What one stay on the terminal ended with.
+@derive(Copy, Eq)
+priv enum Stay { Done, Suspended, Moved }
+
+/// What lasts from one stay to the next.
+priv struct Loop {
+    start: u64
+    next_tick: u64
+    status: i32 = 0
+    /// Whether the app was told that it ends.
+    told: bool = false
+    /// What the environment asks for: where raw input is written, whether writing may go on by itself, and
+    /// whether to print at the end what was kept.
+    log: i32 = -1
+    free: bool = true
+    dump: bool = false
+}
+
+/// Opens the terminal (raw mode, mouse, Kitty keyboard and, by `options.screen_mode`, its screen), then
+/// renders and dispatches input until `on` returns `Quit`, Ctrl-C, or the terminal closes. Restores
+/// the terminal before returning 0, or an errno. The `OTUI_` variables of `EnvRegistry.new` count for more
+/// than the options.
+pub fn run(mut view: Ui, options: RunOptions, on: (mut Ui, Event) -> Action) -> i32
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys, std.sys.Env, CaptureSys, MediaSys, LinkSys }
+{
+    let start = std.perf.now_ns()
+    let state = Loop { start, next_tick: if options.tick_ms > 0 { start + options.tick_ms * 1_000_000 } else { 0 } }
+    view.take_options(options)
+    view.take_environment(mut state, options)
+    let _ = view.take_events()
+    loop {
+        match stay(mut view, options, mut state, on) {
+            .Done => break,
+            .Suspended => {
+                view.term.suspend = false
+                view.sched.suspended = true
+                let left = on(mut view, Event.Suspended) == Action.Quit
+                view.sched.suspended = false
+                if left { break }
+                view.events.push(Event.Resumed)
+            },
+            .Moved => {},
+        }
+        if view.term.mode is .Some(mode) {
+            view.split.mode = mode
+            view.term.mode = .None
+        }
+        view.repeat_looks()
+    }
+    if !state.told { let _ = on(mut view, Event.Destroy) }
+    view.split.mode = .AlternateScreen
+    view.split.offset = 0
+    if state.dump { view.dump_captures(options.output_fd) }
+    view.split.queue.clear()
+    if state.log >= 0 { let _ = LinkSys.close(state.log) }
+    if options.on_destroy is .Some(f) { f(mut view) }
+    state.status
+}
+
+priv fn Ui.take_options(mut view: Ui, options: RunOptions) {
+    if options.key_releases { view.key_releases = true }
+    if options.target_fps > 0.0 { view.set_target_fps(options.target_fps) }
+    if options.max_fps > 0.0 { view.set_max_fps(options.max_fps) }
+    view.term.mouse = options.mouse
+    view.term.movement = options.mouse_movement
+    if !view.term.kitty_due {
+        let keyboard = options.kitty_keyboard
+        view.set_kitty_keyboard(keyboard)
+    }
+    if options.synchronized_output != SyncOutput.Auto { view.term.sync = options.synchronized_output }
+    if options.memory_snapshot_ms > 0 { view.set_memory_snapshot_interval(options.memory_snapshot_ms) }
+    view.term.holds_size = true
+    view.split.mode = options.screen_mode
+    view.split.footer = std.num.max(options.footer_height, 1)
+    view.split.capture = options.capture_stdout
+}
+
+priv fn Ui.take_environment(mut view: Ui, mut state: Loop, options: RunOptions) needs { std.sys.Env, std.os.Libc, LinkSys } {
+    if flag_of("OTUI_USE_ALTERNATE_SCREEN") is .Some(on) { view.split.mode = if on { .AlternateScreen } else { .MainScreen } }
+    if flag_of("OTUI_OVERRIDE_STDOUT") is .Some(on) { view.split.capture = on }
+    if flag_of("OTUI_SHOW_STATS") is .Some(on) && on && !view.stats.overlay { let _ = view.toggle_debug_overlay() }
+    if flag_of("OTUI_DEBUG") is .Some(on) && on { view.term.debug = true }
+    let (_, seconds) = this_program()
+    view.term.debug_from = (seconds * 1_000_000_000).saturating_sub(std.perf.now_ns())
+    if flag_of("OTUI_STDOUT_THREAD") is .Some(on) { state.free = on }
+    state.dump = flag_of("OTUI_DUMP_CAPTURES") ?? false
+    if std.sys.Env.var_non_empty("OTUI_PALETTE_IDLE_TIMEOUT_MS") is .Some(text) { view.term.palette_idle_ms = text.parse_u64() ?? view.term.palette_idle_ms }
+    if std.sys.Env.var_non_empty("OTUI_STDIN_LOG") is .Some(path) { state.log = open_log(path) }
+    // The token belongs to the terminal that this program was started on.
+    if options.output_fd == 1 && view.term.resume_token.len() == 0 && std.sys.Env.var_non_empty("OSC7577_TOKEN") is .Some(token) {
+        view.term.resume_token = token
+    }
+}
+
+/// Prints what was still on its way, for `OTUI_DUMP_CAPTURES`.
+priv fn Ui.dump_captures(mut view: Ui, fd: i32) needs { std.os.Libc } {
+    let out = ""
+    if view.term.dump.len() > 0 || view.split.queue.len() > 0 { out.push("=== CAPTURED OUTPUT ===\n") }
+    out.push(view.term.dump)
+    if view.split.queue.len() > 0 {
+        out.push("\nCaptured external output:\n")
+        for c in view.split.queue { out.push("[snapshot ${c.rows.width}x${c.rows.height}]\n") }
+    }
+    out.push("\x1b[0m")
+    let bytes: [u8] = out
+    let _ = try { std.os.write_raw_all(fd, bytes)? } catch { std.os.Errno { .. } => () }
+}
+
+/// What the environment says the terminal can do, as far as the options let it say.
+priv fn caps_for_run(options: RunOptions) -> terminal.Caps needs { std.sys.Env } {
+    let caps = if options.forward_env_keys is .None && options.environment.len() == 0 && options.remote != Option<bool>.Some(true) {
+        terminal.caps_from_env()
+    } else {
+        // For a terminal elsewhere, this program's own variables say nothing unless asked for.
+        let pairs: Vec<(str, str)> = []
+        for pair in options.environment { pairs.push((pair.0.clone(), pair.1.clone())) }
+        let theirs = pairs.len()
+        for pair in std.sys.Env.vars() {
+            let wanted = if options.forward_env_keys is .Some(keys) { keys.contains(pair.0) } else { options.remote != Option<bool>.Some(true) }
+            for k in 0..theirs { if pairs[k].0 == pair.0 { wanted = false } }
+            if wanted { pairs.push((pair.0.clone(), pair.1.clone())) }
+        }
+        let known = try { std.sys.EnvMap.from(pairs)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+        provide { std.sys.Env.Fixed(move known) } { terminal.caps_from_env() }
+    }
+    if options.remote is .Some(remote) { caps.remote = remote }
+    caps
+}
+
+/// Modes that `terminal.Host` puts a terminal in and takes back, for a stream with no terminal behind it in
+/// this system.
+priv struct Stream { on: bool = false, leave: str = "" }
+
+priv fn Stream.enter(mut s: Stream, mut host: terminal.Host, options: RunOptions, split: bool) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let out = std.bytes.Bytes.new()
+    if !split { out.push_str("\x1b[?1049h") }
+    out.push_str("\x1b[?25l\x1b[?1004h\x1b[?2004h")
+    terminal.write_caps_probe_options(mut out, terminal.HostOptions { mouse: false })
+    s.leave = "\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[0 q\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25h"
+    if !split { s.leave.push("\x1b[r\x1b[?1049l") }
+    host.write(out.view_of())
+}
+
+/// Turns on what the other end said it has, in place of `terminal.Host.apply`.
+priv fn Stream.apply(mut s: Stream, mut host: terminal.Host, mut modes: terminal.Modes) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let want = modes.want
+    modes.want = 0
+    if want == 0 { return true }
+    modes.tried |= want
+    let out = ""
+    if (want & KITTY_MODE) != 0 && modes.kitty != 0 {
+        modes.on |= KITTY_MODE
+        out.push("\x1b[>${modes.kitty}u\x1b[?u")
+        s.leave = "\x1b[<u${s.leave}"
+    }
+    if (want & 4) != 0 {
+        out.push("\x1b[?2031h")
+        s.leave = "\x1b[?2031l${s.leave}"
+    }
+    if (want & 16) != 0 {
+        out.push("\x1b[?2027h")
+        s.leave = "\x1b[?2027l${s.leave}"
+    }
+    if (want & 8) != 0 { out.push("\x1b]11;?\x1b\\") }
+    let bytes: [u8] = out
+    bytes.len == 0 || host.write(bytes)
+}
+
+/// The Kitty keyboard among the bits of `terminal.Modes`.
+priv const KITTY_MODE: u8 = 1
+
+/// The terminal and everything around it during one stay.
+priv struct Place {
+    host: terminal.Host
+    screen: terminal.Screen
+    link: Link
+    stream: Stream
+    /// Where the host writes.
+    out_fd: i32
+    split: bool
+    revision: u64 = 0
+    /// The last frame was too big to send, and is not tried again before something changes.
+    dropped: bool = false
+    mouse_step: bool = false
+}
+
+/// One stay on the terminal, from opening to closing it.
+priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Event) -> Action) -> Stay
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys, std.sys.Env, CaptureSys, MediaSys, LinkSys }
+{
+    let split = view.split.mode != ScreenMode.AlternateScreen
+    let capture = if options.output_fd == 1 && view.split.takes_output() { Capture.hold() } else { Option<Capture>.None }
+    let out_fd: i32 = if capture is .Some(c) { c.tty } else { options.output_fd }
+    // One inline row keeps the host off the alternate screen; the rows are this package's own.
+    let host = terminal.host_open_fds(options.input_fd, out_fd, terminal.HostOptions { mouse: view.term.mouse && view.term.movement, inline: if split { 1 } else { 0 } })
+    let stream = Stream {}
+    if !host.is_tty() {
+        let status = terminal.Host.close(move host)
+        if options.width == 0 || options.height == 0 {
+            state.status = status
+            if capture is .Some(c) { c.close() }
+            return .Done
+        }
+        host = terminal.Host.from_fds(options.input_fd, out_fd)
+        stream.on = true
+        let _ = stream.enter(mut host, options, split)
+    }
+    let size = host.size()
+    let cols = if options.width > 0 && (stream.on || size.ws_col == 0) { options.width.to_u16() } else if size.ws_col > 0 { size.ws_col } else { 80u16 }
+    let rows = if options.height > 0 && (stream.on || size.ws_row == 0) { options.height.to_u16() } else if size.ws_row > 0 { size.ws_row } else { 24u16 }
+    let screen = terminal.Screen.from_caps(caps_for_run(options), ui.tokens.Theme.Dark, cols, rows)
+    if split {
+        view.split.cols = cols.to_u32()
+        view.split.rows = rows.to_u32()
+        view.split.offset = 0
+        screen.inline = view.split.wanted().to_u16()
+        terminal.encoder_inline(mut screen.enc)
+    }
+    if screen.caps.kitty_keyboard { screen.modes.kitty = view.term.kitty_flags }
+    view.term.kitty_due = false
+    screen.fit(cols, rows)
+    view.resize(size_u32(screen.cols), size_u32(screen.rows))
+    view.set_pixels(size)
+    // A Kitty graphics reply is longer than the decoder keeps by default.
+    screen.keys.options.max_string_bytes = 4096
+    let over_ssh = std.sys.Env.var_non_empty("SSH_CONNECTION") is .Some(_) || std.sys.Env.var_non_empty("SSH_CLIENT") is .Some(_)
+        || std.sys.Env.var_non_empty("SSH_TTY") is .Some(_)
+    view.set_local_terminal(!stream.on && !(options.remote ?? over_ssh))
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(dir) && dir.starts_with("/") { view.media.temp_dir = dir.clone() }
+    view.term.sentinels = 1
+    view.term.probed = true
+    view.term.query = .None
+    let _ = view.sync_caps(screen)
+    if !screen.caps.in_screen && screen.caps.mux is .None && !screen.caps.graphics_disabled {
+        let _ = host.write(KITTY_GRAPHICS_QUERY)
+    }
+    view.term.mouse_due = view.term.mouse && (split || stream.on || !view.term.movement)
+    let scratch: [u8; 4096] = [0; 4096]
+    let quit = view.drain(on) == Action.Quit
+    if split {
+        view.split.cursor_row = .None
+        if host.write(b"\x1b[6n") {
+            screen.keys.form.expect_cpr = true
+            let due = std.perf.now_ns() + 120_000_000
+            if view.wait_for(mut host, mut screen, state, due, mut scratch, on, { v => v.split.cursor_row is .Some(_) }) == Action.Quit { quit = true }
+            screen.keys.form.expect_cpr = false
+        }
+        // Without an answer the footer starts at the bottom, which is always clear of the prompt.
+        let cursor = view.split.cursor_row ?? view.split.rows
+        let room = std.bytes.Bytes.new()
+        room.resize(view.split.wanted().to_u64(), 10)
+        let _ = host.write(room.view_of())
+        view.split.begin(cursor)
+    }
+    if options.theme_wait_ms > 0 && view.term.theme is .None && !quit {
+        // The DA1 answer comes after the colour's, if that comes at all.
+        let due = std.perf.now_ns() + options.theme_wait_ms * 1_000_000
+        if view.wait_for(mut host, mut screen, state, due, mut scratch, on, { v => v.term.theme is .Some(_) || v.term.sentinels == 0 }) == Action.Quit { quit = true }
+    }
+    let link = Link.open(out_fd, state.free && !stream.on)
+    let place = Place { host: move host, screen: move screen, link, stream, out_fd, split }
+    if options.stop_fd >= 0 { place.link.watch(options.stop_fd) }
+    let watch = terminal.WakeChannel.open()
+    let printed = std.bytes.Bytes.new()
+    let tick_ns = options.tick_ms * 1_000_000
+    let resize_due: u64 = 0
+    let resize_to: (u16, u16) = (place.screen.cols, place.screen.trows)
+    // The terminal is new to this frame, whatever the app last drew.
+    view.sched.last = -1.0
+    while !quit && place.host.is_tty() && !view.term.suspend && view.term.mode is .None {
+        if capture is .Some(c) {
+            if c.pipe < 0 && view.split.capture {
+                let next = c
+                if next.start() { place.link.watch(next.pipe) }
+                capture = .Some(next)
+            } else if c.pipe >= 0 && !view.split.capture {
+                let next = c
+                next.drain(mut view, mut printed)
+                place.link.ignore(next.pipe)
+                next.stop()
+                capture = .Some(next)
+            } else if c.pipe >= 0 && !place.link.busy() {
+                // While the terminal is behind, the pipe fills up and its writers wait.
+                c.drain(mut view, mut printed)
+            }
+        }
+        if !place.link.pump() { break }
+        let now = std.perf.now_ns()
+        if !place.link.busy() && resize_due == 0 {
+            if place.screen.modes.want != 0 && !place.apply_modes() { break }
+            let due = view.next_frame_ms()
+            if due is .None && place.needs_frame(view) { due = .Some(0.0) }
+            if due is .Some(at) && at <= view.time_ms() {
+                match view.show_frame(mut place, options, state, on) {
+                    .Gone => break,
+                    .Quit => {
+                        quit = true
+                        break
+                    },
+                    .Shown => {},
+                }
+            }
+        }
+        if view.sched.tell_idle && !place.link.busy() && view.is_idle() {
+            view.sched.tell_idle = false
+            view.events.push(Event.Idle)
+        }
+        let memory_due = view.watch_memory()
+        if view.events.len() > 0 && view.drain(on) == Action.Quit { break }
+
+        // ---- waiting ----
+        let wake = sooner(sooner(sooner(state.next_tick, view.wake), view.answers_due()), sooner(view.media_due(), resize_due))
+        // A drag held at the edge of a text field scrolls it with no more input.
+        if view.drag_scrolling() { wake = sooner(wake, std.perf.now_ns() + 33_000_000) }
+        if memory_due is .Some(at) { wake = sooner(wake, view.monotonic(at)) }
+        if !place.link.busy() && resize_due == 0 {
+            if view.next_frame_ms() is .Some(at) { wake = sooner(wake, view.monotonic(at)) }
+        }
+        let deadline = place.screen.wait_deadline(wake)
+        let watched = place.link.watched()
+        if watched >= 0 && (place.link.busy() || options.stop_fd >= 0 || (capture is .Some(c) && c.pipe >= 0)) {
+            // Reading comes after waiting for either.
+            let before = std.perf.now_ns()
+            let left: i64 = if deadline == 0 { -1 } else if deadline > before { (deadline - before).to_i64() } else { 0 }
+            let ready = watch.is_open()
+            let got = if ready { watch.wait_host(mut place.host, watched, left) } else { 0 }
+            if (got & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+                let now_size = place.host.size()
+                if now_size.ws_col > 0 && now_size.ws_row > 0 { place.screen.fit(now_size.ws_col, now_size.ws_row) }
+                // A window can come back to the size it had, and the terminal has moved or cut what it showed.
+                place.repaint()
+                view.split.redraw = true
+                if (got & terminal.WAIT_RESUMED) != 0 { view.tell_modes_again() }
+            }
+            if ready { deadline = 1 } else { deadline = sooner(deadline, before + 25_000_000) }
+            if readable(options.stop_fd) { break }
+        }
+        let got = place.host.read(deadline, mut scratch)
+        if got < 0 { break }
+        if got > 0 {
+            view.sched.stirred = true
+            if state.log >= 0 { let _ = try { LinkSys.write(state.log, scratch[0..got.to_u64()])? } catch { std.os.Errno { .. } => 0 } }
+        }
+        place.screen.keys_from_host(place.host)
+        if !stream_on(place) { view.set_pixels(place.host.size()) }
+        if view.feed(mut place.screen, scratch[0..got.to_u64()], on) == Action.Quit { quit = true }
+        if view.term.wanted_size is .Some((w, h)) {
+            view.term.wanted_size = .None
+            place.screen.fit(std.num.min(w, 65_535).to_u16(), std.num.min(h, 65_535).to_u16())
+        }
+
+        // ---- a new size ----
+        let after = std.perf.now_ns()
+        let size_now = (place.screen.cols, place.screen.trows)
+        let other = size_u32(size_now.0) != view.width() || (if split { size_u32(size_now.1) != view.split.rows } else { size_u32(size_now.1) != view.height() })
+        if !other {
+            resize_due = 0
+        } else if options.resize_debounce_ms > 0 && (resize_due == 0 || size_now != resize_to) {
+            resize_due = after + options.resize_debounce_ms * 1_000_000
+            resize_to = size_now
+        }
+        if other && after >= resize_due {
+            resize_due = 0
+            if split {
+                view.flush_print()
+                view.split.resize(size_u32(size_now.0), size_u32(size_now.1))
+                place.screen.inline = view.split.wanted().to_u16()
+                place.screen.fit(size_now.0, size_now.1)
+                place.screen.enc.area = 0
+            }
+            view.resize(size_u32(place.screen.cols), size_u32(place.screen.rows))
+        } else if split && place.screen.enc.area != 0 {
+            // The host asks for its own rows after a resize; the footer keeps its own books.
+            place.screen.enc.area = 0
+            view.split.redraw = true
+        }
+
+        // ---- time ----
+        view.expire_answers(after)
+        view.settle_media()
+        if (tick_ns > 0 && after >= state.next_tick) || (view.wake > 0 && after >= view.wake) {
+            if tick_ns > 0 && after >= state.next_tick { state.next_tick = after + tick_ns }
+            if view.wake > 0 && after >= view.wake { view.wake = 0 }
+            view.sched.stirred = true
+            if on(mut view, Event.Tick((after - state.start) / 1_000_000)) == Action.Quit { quit = true }
+        }
+        if view.drain(on) == Action.Quit { quit = true }
+    }
+
+    if capture is .Some(c) && c.pipe >= 0 { c.drain(mut view, mut printed) }
+    terminal.WakeChannel.close(move watch)
+    let again = place.host.is_tty() && !quit
+    let end = if again && view.term.suspend { Stay.Suspended } else if again && view.term.mode is .Some(_) { Stay.Moved } else { Stay.Done }
+    if end == Stay.Done && !state.told {
+        state.told = true
+        let _ = on(mut view, Event.Destroy)
+    }
+    place.leave(mut view, options)
+    // After the write, so the terminal has the chance to read what it was just told about.
+    view.release_media()
+    let Place { host: last, .. } = move place
+    state.status = terminal.Host.close(move last)
+    if capture is .Some(c) { c.close() }
+    end
+}
+
+priv fn stream_on(p: Place) -> bool { p.stream.on }
+
+/// A time on the renderer's clock as one on the system's.
+priv fn Ui.monotonic(view: Ui, ms: f64) -> u64 {
+    let now = std.perf.now_ns()
+    let left = ms - view.time_ms()
+    if left <= 0.0 { now } else { now + (left * 1_000_000.0).to_u64() + 1 }
+}
+
+/// Has the modes that an app changed sent once more, to a terminal that the shell had in between.
+priv fn Ui.tell_modes_again(mut view: Ui) {
+    view.term.mouse_due = true
+    view.term.resume_due = view.term.resume is .Some(_)
+}
+
+/// Whether the terminal is owed a frame although nothing in the app changed.
+priv fn Place.needs_frame(p: Place, view: Ui) -> bool {
+    if p.dropped { return false }
+    p.screen.dirty || p.screen.drawn is .None || p.screen.enc.depth_dirty
+        || (p.split && (view.split.redraw || view.split.queue.len() > 0 || view.split.held.len() > 0 || view.split.wipe is .Some(_)
+            || size_u32(p.screen.inline) != view.split.wanted()))
+}
+
+/// Forgets what the terminal shows.
+priv fn Place.repaint(mut p: Place) {
+    terminal.redraw(mut p.screen.grid, mut p.screen.enc)
+    p.screen.drawn = .None
+    p.screen.dirty = true
+}
+
+priv fn Place.apply_modes(mut p: Place) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if p.stream.on { p.stream.apply(mut p.host, mut p.screen.modes) } else { p.host.show(mut p.screen, 0) }
+}
+
+/// Sends the mouse and keyboard modes that the app changed.
+priv fn Place.send_modes(mut p: Place, mut view: Ui) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if view.term.mouse_due {
+        view.term.mouse_due = false
+        if !p.mouse_step && !p.stream.on {
+            p.mouse_step = true
+            let _ = std.os.term_exit_step_for(p.out_fd, 1, b"", b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
+        }
+        let mode: [u8] = mouse_mode(view.term.mouse, view.term.movement)
+        if !p.host.write(mode) { return false }
+    }
+    if view.term.kitty_due {
+        view.term.kitty_due = false
+        if p.screen.caps.kitty_keyboard {
+            p.screen.modes.kitty = view.term.kitty_flags
+            // The answer tells the decoder what to expect, and where the protocol was not on yet it has
+            // `Modes` turn it on.
+            if (p.screen.modes.on & KITTY_MODE) == 0 { p.screen.modes.tried &= 255 - KITTY_MODE }
+            let text = if (p.screen.modes.on & KITTY_MODE) != 0 { "\x1b[=${view.term.kitty_flags};1u\x1b[?u" } else { "\x1b[?u" }
+            let bytes: [u8] = text
+            if !p.host.write(bytes) { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Sent { Shown, Gone, Quit }
+
+/// Makes one frame and sends it, with everything around it.
+priv fn Ui.show_frame(mut view: Ui, mut p: Place, options: RunOptions, state: Loop, on: (mut Ui, Event) -> Action) -> Sent
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, MediaSys, LinkSys }
+{
+    p.revision += 1
+    p.dropped = false
+    let began = std.perf.now_ns()
+    // Late answers first: they may change what the frame may use.
+    if !p.stream.on && !p.host.show(mut p.screen, 0) { return .Gone }
+    if !p.send_modes(mut view) { return .Gone }
+    if p.split && size_u32(p.screen.inline) != view.split.wanted() {
+        p.screen.inline = view.split.wanted().to_u16()
+        p.screen.fit(p.screen.cols, p.screen.trows)
+        view.resize(size_u32(p.screen.cols), size_u32(p.screen.rows))
+    }
+    let delta = view.begin_frame()
+    if view.events.len() > 0 && view.drain(on) == Action.Quit { return .Quit }
+    let calls = std.perf.now_ns()
+    view.render()
+    let painted = std.perf.now_ns()
+    view.finish_frame(delta)
+    if options.frame_events && on(mut view, Event.Frame((painted - state.start) / 1_000_000)) == Action.Quit { return .Quit }
+    let called = std.perf.now_ns()
+    view.paint_debug_overlay()
+    let drawn = p.screen.enc.stats.cells + p.screen.enc.stats.erase_cells + p.screen.enc.stats.rep_cells
+    p.screen.enc.sync = view.wraps_frames(p.screen.caps, p.screen.caps.sync)
+    let bytes: u64 = 0
+    let split_out = std.bytes.Bytes.new()
+    if p.split {
+        view.leave_direct(mut p.screen)
+        view.present_into(mut p.screen.grid)
+        view.shown_revision = 0
+        view.encode_split(mut p.screen, p.revision, mut split_out)
+        bytes = split_out.len()
+    } else {
+        bytes = view.present_frame(mut p.screen, p.revision)
+    }
+    view.frame_sent()
+    let encoded = std.perf.now_ns()
+    if options.max_frame_bytes > 0 && bytes > options.max_frame_bytes {
+        p.dropped = true
+        p.repaint()
+        view.events.push(Event.FrameDropped { bytes, limit: options.max_frame_bytes })
+    } else if bytes > 0 {
+        let sent = if p.split { p.link.send(mut p.host, split_out.view_of()) } else { p.link.send(mut p.host, p.screen.out.view_of()[0..bytes]) }
+        if !sent { return .Gone }
+    }
+    if p.stream.on { view.queue_looks() } else { view.sync_host(mut p.host, p.out_fd) }
+    if view.term.resume_due {
+        let (pid, now) = this_program()
+        view.send_resume(pid, now)
+    }
+    let extra = view.take_raw_local()
+    if extra.len() > 0 {
+        let raw: [u8] = extra
+        if !p.link.send(mut p.host, raw) { return .Gone }
+    }
+    let shown = std.perf.now_ns()
+    view.stats.add(began, FrameSample {
+        frame: 0, callback: (calls - began) + (called - painted), overall: shown - began, render: (painted - calls) + (encoded - called), output: shown - encoded,
+        cells: p.screen.enc.stats.cells + p.screen.enc.stats.erase_cells + p.screen.enc.stats.rep_cells - drawn,
+    })
+    if options.shown_events && !p.dropped && on(mut view, Event.FrameShown(view.sched.frames)) == Action.Quit { return .Quit }
+    .Shown
+}
+
+/// Sends the last of everything and takes the app off a main screen.
+priv fn Place.leave(mut p: Place, mut view: Ui, options: RunOptions)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, MediaSys, LinkSys }
+{
+    // What the last events queued, such as freeing the images on screen.
+    let rest = std.bytes.Bytes.new()
+    if view.term.resume_due {
+        let (pid, now) = this_program()
+        view.send_resume(pid, now)
+    }
+    let queued = view.take_raw_local()
+    rest.push_str(queued)
+    if p.split && p.host.is_tty() {
+        view.flush_print()
+        if view.split.queue.len() > 0 {
+            let above = std.bytes.Bytes.new()
+            view.present_into(mut p.screen.grid)
+            view.encode_split(mut p.screen, p.revision + 1, mut above)
+            let _ = p.link.send(mut p.host, above.view_of())
+        }
+        rest.push_str(view.split.leave(options.clear_on_exit))
+    }
+    if p.stream.on {
+        let looks = view.reset_looks()
+        rest.push_str(looks)
+        rest.push_str(p.stream.leave)
+    }
+    if p.host.is_tty() { let _ = p.link.send(mut p.host, rest.view_of()) }
+    p.link.finish(EXIT_MS)
+    p.link.close()
+}
+
+/// How long the terminal gets for the last of the output.
+priv const EXIT_MS: u64 = 1000
+
+/// Handles input until `done`, the time `due`, or the app's `Quit`, without drawing.
+priv fn Ui.wait_for(
+    mut view: Ui, mut host: terminal.Host, mut screen: terminal.Screen, state: Loop, due: u64, mut scratch: [u8; 4096],
+    on: (mut Ui, Event) -> Action, done: (Ui) -> bool,
+) -> Action needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, LinkSys } {
+    while !done(view) && std.perf.now_ns() < due {
+        let got = host.read(screen.wait_deadline(due), mut scratch)
+        if got < 0 { break }
+        if state.log >= 0 && got > 0 { let _ = try { LinkSys.write(state.log, scratch[0..got.to_u64()])? } catch { std.os.Errno { .. } => 0 } }
+        screen.keys_from_host(host)
+        if view.feed(mut screen, scratch[0..got.to_u64()], on) == Action.Quit { return .Quit }
+    }
+    .Continue
+}
+
+/// Puts the rows going up and the footer into `out` as one synchronized frame.
+priv fn Ui.encode_split(mut view: Ui, mut screen: terminal.Screen, revision: u64, mut out: std.bytes.Bytes) {
+    view.flush_print()
+    if view.split.tell {
+        for c in view.split.queue {
+            view.events.push(Event.ExternalOutput { output: ExternalOutput { rows: c.rows.clone(), row_columns: c.columns, start_on_new_line: c.new_line, trailing_newline: c.trailing } })
+        }
+    }
+    let above = std.bytes.Bytes.new()
+    view.split.write_above(screen.look, mut above)
+    screen.enc.area = 0
+    if view.split.redraw {
+        terminal.redraw(mut screen.grid, mut screen.enc)
+        view.split.redraw = false
+        if above.len() == 0 { above.push_str("\x1b[${view.split.offset + 1};1H") }
+    }
+    if above.len() > 0 {
+        // The cursor now stands at the footer's corner.
+        screen.enc.pen_known = false
+        screen.enc.cursor_known = false
+        screen.enc.pos_known = true
+        screen.enc.col = 0
+        screen.enc.row = 0
+        screen.dirty = true
+    }
+    let sync = screen.enc.sync
+    screen.enc.sync = false
+    let bytes = screen.present(revision)
+    screen.enc.sync = sync
+    if above.len() == 0 && bytes == 0 { return }
+    if sync { out.push_str("\x1b[?2026h") }
+    if above.len() > 0 { out.push_str("\x1b[?25l") }
+    out.push_bytes(above.view_of())
+    out.push_bytes(screen.out.view_of()[0..bytes])
+    if view.cursor is .None && view.split.height > 0 {
+        // A terminal that gets lower drops the rows under its cursor and keeps those above.
+        out.push_str("\x1b[${view.split.offset + view.split.height};1H")
+        screen.enc.row = (view.split.height - 1).to_u64()
+        screen.enc.col = 0
+        screen.enc.pos_known = true
+    }
+    if sync { out.push_str("\x1b[?2026l") }
+}
+
+/// Everything `run` needs from the host: `provide { opentui.Live } { opentui.run(..) }`.
+pub layer Live = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys, terminal.HostSys, terminal.TermWakeCtlSys, CaptureSys, MediaSys, LinkSys }

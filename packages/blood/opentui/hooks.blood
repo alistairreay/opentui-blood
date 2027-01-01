@@ -266,7 +266,7 @@ fn Ui.tell_destroyed(mut ui: Ui, i: u64) {
 }
 
 /// Whether `i` is in the tree, and whether it shows.
-priv fn Ui.presence(ui: Ui, i: u64) -> (bool, bool) {
+fn Ui.presence(ui: Ui, i: u64) -> (bool, bool) {
     let shown = true
     let at = i
     loop {

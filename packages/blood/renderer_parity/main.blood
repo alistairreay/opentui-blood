@@ -1,6 +1,6 @@
 namespace renderer_parity
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
     let what = match std.sys.Env.var_non_empty("PARITY") { .Some(v) => v, .None => "" }
     if what == "footer" || what == "stdout" {
         let view = opentui.Ui.new(80, 24)
@@ -8,6 +8,20 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         let _ = provide { opentui.Live } {
             opentui.run(mut view, .{ screen_mode: .SplitFooter, footer_height: 4 }) { mut view, ev => app.on(mut view, ev) }
         }
+    }
+    if what == "loop" {
+        let option = match std.sys.Env.var_non_empty("OPTION") { .Some(v) => v, .None => "" }
+        let status = if option == "signal" {
+            // A signal ends the app as `q` does, in place of ending the program.
+            let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+            let fd = if std.sys.Signals.poll_fd(signals) is .Some(f) { f.raw_fd() } else { -1 }
+            let status = provide { opentui.Live } { renderer_parity.loop.start(option, fd) }
+            signals.close()?
+            status
+        } else {
+            provide { opentui.Live } { renderer_parity.loop.start(option, -1) }
+        }
+        std.sys.Stdio.eprintln("status $status")
     }
     if what == "drawing" { std.sys.Stdio.write_out(renderer_parity.drawing.run(500))? }
     if what == "extmarks" && std.sys.Env.var_non_empty("EXTMARKS") is .Some(path) {

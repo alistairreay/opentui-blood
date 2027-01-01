@@ -191,6 +191,10 @@ pub fn Ui.render(mut ui: Ui) {
     if ui.drag_scrolling() { ui.touch() }
     ui.scroll_drag()
     if ui.hooked.len() > 0 { ui.run_updates() }
+    if ui.sched.overdrawn && (ui.stale != STALE_NOTHING || ui.damaged.len() > 0) {
+        ui.sched.overdrawn = false
+        ui.repaint()
+    }
     if ui.frame.width != ui.buffer.width || ui.frame.height != ui.buffer.height { ui.touch() }
     // Writing to `buffer` or `background` directly also calls for a new painting.
     let recolor = ui.background != ui.painted_background || ui.buffer.scribbled

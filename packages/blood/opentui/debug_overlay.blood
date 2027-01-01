@@ -34,7 +34,30 @@ pub struct RenderStats {
 @derive(Copy)
 struct FrameSample { frame: u64, callback: u64, overall: u64, render: u64, output: u64, cells: u64 }
 
+/// The program's memory in bytes.
+@derive(Copy, Show)
+pub struct MemorySnapshot {
+    /// What Blood's heap has handed out, and in how many pieces.
+    pub heap_bytes: u64 = 0
+    pub heap_allocations: u64 = 0
+    /// What the program takes of the machine, as far as the system says, and the most it ever took.
+    pub resident_bytes: u64 = 0
+    pub peak_bytes: u64 = 0
+}
+
+pub fn MemorySnapshot.take() -> MemorySnapshot {
+    MemorySnapshot {
+        heap_bytes: std.perf.heap_bytes(), heap_allocations: std.perf.heap_allocs(),
+        resident_bytes: std.perf.rss_bytes() ?? 0, peak_bytes: std.perf.peak_rss_bytes() ?? 0,
+    }
+}
+
 struct Stats {
+    /// How often to look at the memory, 0 for never, and whether the overlay asked for that.
+    snapshot_ms: u64 = 0
+    snapshot_auto: bool = false
+    snapshot_due: f64 = 0.0
+    memory: Option<MemorySnapshot> = Option<MemorySnapshot>.None
     overlay: bool = false
     corner: DebugOverlayCorner = DebugOverlayCorner.BottomRight
     samples: Vec<FrameSample> = []
@@ -91,6 +114,8 @@ pub fn Ui.stats(ui: Ui) -> RenderStats {
     }
 }
 
+priv fn to_mb(bytes: u64) -> str { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 2)}MB" }
+
 priv fn to_ms(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
 
 priv fn time_pair(now: f64, mean: f64) -> str { "${std.text.fmt_f64_fixed(now, 3)}ms (avg: ${std.text.fmt_f64_fixed(mean, 3)}ms)" }
@@ -98,7 +123,34 @@ priv fn time_pair(now: f64, mean: f64) -> str { "${std.text.fmt_f64_fixed(now, 3
 pub fn Ui.reset_stats(mut ui: Ui) {
     let overlay = ui.stats.overlay
     let corner = ui.stats.corner
-    ui.stats = Stats { overlay, corner }
+    ui.stats = Stats {
+        overlay, corner, snapshot_ms: ui.stats.snapshot_ms, snapshot_auto: ui.stats.snapshot_auto, snapshot_due: ui.stats.snapshot_due, memory: ui.stats.memory,
+    }
+}
+
+/// Has `run` look at the memory this often: `Event.MemorySnapshot` and the overlay say what it takes. 0
+/// ends it.
+pub fn Ui.set_memory_snapshot_interval(mut ui: Ui, ms: u64) {
+    ui.stats.snapshot_ms = ms
+    ui.stats.snapshot_auto = false
+    ui.stats.snapshot_due = ui.time_ms() + ms.to_f64()
+}
+
+/// What the last snapshot found.
+pub fn Ui.memory_snapshot(ui: Ui) -> Option<MemorySnapshot> { ui.stats.memory }
+
+/// Takes a snapshot if one is due. Returns when the next one is, on the renderer's clock.
+fn Ui.watch_memory(mut ui: Ui) -> Option<f64> {
+    if ui.stats.snapshot_ms == 0 { return .None }
+    let now = ui.time_ms()
+    if now >= ui.stats.snapshot_due {
+        let memory = MemorySnapshot.take()
+        ui.stats.memory = .Some(memory)
+        ui.stats.snapshot_due = now + ui.stats.snapshot_ms.to_f64()
+        ui.events.push(Event.MemorySnapshot(memory))
+        if ui.stats.overlay { ui.repaint() }
+    }
+    .Some(ui.stats.snapshot_due)
 }
 
 /// Shows or hides the overlay, in `corner`.
@@ -111,8 +163,19 @@ pub fn Ui.configure_debug_overlay(mut ui: Ui, enabled: bool, corner: DebugOverla
 /// Returns whether the overlay now shows.
 pub fn Ui.toggle_debug_overlay(mut ui: Ui) -> bool {
     ui.touch()
-    ui.stats.overlay = !ui.stats.overlay
-    ui.stats.overlay
+    let on = !ui.stats.overlay
+    ui.stats.overlay = on
+    if on && ui.stats.snapshot_ms == 0 {
+        // The overlay has a line for it.
+        ui.stats.snapshot_ms = 3000
+        ui.stats.snapshot_auto = true
+        ui.stats.snapshot_due = ui.time_ms()
+    } else if !on && ui.stats.snapshot_auto {
+        ui.stats.snapshot_ms = 0
+        ui.stats.snapshot_auto = false
+    }
+    ui.events.push(Event.DebugOverlay(on))
+    on
 }
 
 priv const OVERLAY_WIDTH: i32 = 40
@@ -132,7 +195,7 @@ fn Ui.paint_debug_overlay(mut ui: Ui) {
     let s = ui.stats()
     ui.buffer.fill_rect(Rect { x, y, w: OVERLAY_WIDTH, h: OVERLAY_HEIGHT }, rgb(20, 20, 40))
     let _ = ui.buffer.draw_text(x + 1, y + 1, "Debug Information", rgb(255, 255, 100), TRANSPARENT, BOLD)
-    let lines = [
+    let lines: Vec<str> = [
         "FPS: ${s.fps}",
         "Frame: ${time_pair(s.last_frame_time, s.average_frame_time)}",
         "Frame Callback: ${time_pair(s.frame_callback_time, s.average_frame_callback_time)}",
@@ -141,5 +204,8 @@ fn Ui.paint_debug_overlay(mut ui: Ui) {
         "Output: ${time_pair(s.output_time, s.average_output_time)}",
         "Cells: ${s.cells_updated} (avg: ${s.average_cells_updated})",
     ]
+    if ui.stats.memory is .Some(m) {
+        lines.push("Memory: ${to_mb(m.heap_bytes)} / ${to_mb(m.resident_bytes)} / ${to_mb(m.peak_bytes)}")
+    }
     for k in 0..lines.len() { let _ = ui.buffer.draw_text(x + 1, y + 2 + k.to_i32(), lines[k], rgb(200, 200, 200), TRANSPARENT, 0) }
 }

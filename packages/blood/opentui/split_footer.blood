@@ -16,6 +16,25 @@ pub enum ScreenMode {
     SplitFooter
 }
 
+/// What `Event.ExternalOutput` tells of: rows on their way to the scrollback above a footer.
+pub struct ExternalOutput {
+    pub rows: Buffer
+    /// The part of each row that counts.
+    pub row_columns: u32
+    /// Whether they end a row that was left open before them, and their own last one.
+    pub start_on_new_line: bool
+    pub trailing_newline: bool
+}
+
+/// Where what the program writes to standard output goes while an app is in a footer.
+@derive(Copy, Eq, Show)
+pub enum ExternalOutputMode {
+    /// Above the footer, into the scrollback.
+    CaptureStdout
+    /// To the terminal as it is, over the footer.
+    Passthrough
+}
+
 /// Rows on their way to the scrollback.
 struct SplitCommit {
     rows: Buffer
@@ -27,6 +46,9 @@ struct SplitCommit {
 
 struct SplitFooter {
     mode: ScreenMode = ScreenMode.AlternateScreen
+    /// Whether standard output goes above the footer, and whether the app is told of what goes there.
+    capture: bool = true
+    tell: bool = false
     /// The height asked for.
     footer: u32 = 12
     cols: u32 = 80
@@ -220,6 +242,14 @@ pub fn Ui.screen_mode(ui: Ui) -> ScreenMode { ui.term.mode ?? ui.split.mode }
 pub fn Ui.set_screen_mode(mut ui: Ui, mode: ScreenMode) { ui.touch()
     if ui.screen_mode() != mode { ui.term.mode = .Some(mode) }
 }
+
+pub fn Ui.external_output_mode(ui: Ui) -> ExternalOutputMode { if ui.split.takes_output() && ui.split.capture { .CaptureStdout } else { .Passthrough } }
+
+/// Changes where standard output goes, while the app runs too. `Ui.print` and the scrollback work either way.
+pub fn Ui.set_external_output_mode(mut ui: Ui, mode: ExternalOutputMode) { ui.split.capture = mode == ExternalOutputMode.CaptureStdout }
+
+/// Whether `Event.ExternalOutput` tells of everything that goes above the footer.
+pub fn Ui.set_output_events(mut ui: Ui, on: bool) { ui.split.tell = on }
 
 pub fn Ui.footer_height(ui: Ui) -> u32 { ui.split.footer }
 

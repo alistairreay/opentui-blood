@@ -1,0 +1,385 @@
+/// When frames are drawn and what runs before and after them: OpenTUI's frame rates, live requests,
+/// animation ticks, `requestAnimationFrame`, frame callbacks and post-processing (`renderer.ts`).
+///
+/// `run` draws when something changed, no more often than `max_fps`, and waits for input in between.
+/// While something is live it draws at `target_fps`. A callback is a plain function with a `context`, a
+/// number of the app's that tells it what it is for, as Blood cannot keep a closure that captures.
+namespace opentui
+
+/// What decides whether frames follow one another. Apps ask for the two `Explicit` ones in the middle
+/// with `Ui.start` and `Ui.pause`; `Ui.auto` leaves it to what is live.
+@derive(Copy, Eq, Show)
+pub enum ControlState { Idle, AutoStarted, ExplicitStarted, ExplicitPaused, ExplicitSuspended, ExplicitStopped }
+
+@derive(Copy, Eq, Show)
+pub struct SchedulerState {
+    /// Whether frames follow one another at `target_fps`.
+    pub is_running: bool
+    /// Whether a frame is being made, as during a callback.
+    pub is_rendering: bool
+    /// Whether something changed since the last frame.
+    pub has_scheduled_render: bool
+}
+
+/// What an animation tick tells its callback.
+@derive(Copy, Show)
+pub struct AnimationTick {
+    /// The time since the last tick.
+    pub delta_ms: f64
+    /// How many ticks were due: more than one when frames came late.
+    pub ticks: u64
+    /// The renderer's clock.
+    pub time_ms: f64
+    /// The node it is for, with `Ui.set_animation_fps`.
+    pub node: Option<NodeId>
+    pub context: u64
+}
+
+@derive(Copy)
+priv struct Ticker {
+    id: u64
+    fps: f64
+    /// How far before its time a tick may run, in milliseconds times `fps`. Counted so, half of any
+    /// interval is exactly 500.
+    window: f64
+    /// The next tick is due at `next * 1000 / fps`.
+    next: f64
+    last: f64
+    run: fn(mut Ui, AnimationTick) -> ()
+    context: u64
+    node: Option<NodeId>
+    /// Whether its node showed at the last frame. One that comes back starts afresh.
+    shown: bool = true
+}
+
+@derive(Copy)
+priv struct FrameFunction {
+    id: u64
+    run: fn(mut Ui, f64, u64) -> ()
+    context: u64
+}
+
+@derive(Copy)
+priv struct PostProcess {
+    id: u64
+    run: fn(mut Buffer, f64, u64) -> ()
+    context: u64
+}
+
+@derive(Copy, Eq)
+priv enum Control { Auto, Started, Paused, Stopped }
+
+struct Scheduler {
+    control: Control = Control.Auto
+    suspended: bool = false
+    live: u32 = 0
+    live_nodes: Vec<NodeId> = []
+    target_fps: f64 = 30.0
+    max_fps: f64 = 60.0
+    last_id: u64 = 0
+    /// When the last frame began, on the renderer's clock; negative before the first.
+    last: f64 = -1.0
+    frames: u64 = 0
+    rendering: bool = false
+    /// Something changed while the last frame was made, and shows soon even in a running loop.
+    again: bool = false
+    tickers: Vec<Ticker> = []
+    requests: Vec<FrameFunction> = []
+    callbacks: Vec<FrameFunction> = []
+    post: Vec<PostProcess> = []
+    /// The buffer shows more than `render` painted, so the next frame has to paint all of it again.
+    overdrawn: bool = false
+    /// Input or a tick came since the last frame.
+    stirred: bool = false
+    /// `Event.Idle` is owed.
+    tell_idle: bool = false
+}
+
+/// Timers can wake a little before their time, so that a tick's window is never narrower than this.
+priv const TIMER_SLACK_MS: f64 = 1.0
+
+priv fn Scheduler.new_id(mut s: Scheduler) -> u64 {
+    s.last_id += 1
+    s.last_id
+}
+
+/// The renderer's clock in milliseconds: `Ui.clock` where that is set.
+fn Ui.time_ms(ui: Ui) -> f64 { if ui.clock is .Some(ms) { ms.to_f64() } else { std.perf.now_ns().to_f64() / 1_000_000.0 } }
+
+// ---- frame rates and the loop ----
+
+/// Frames a second while something is live, 30 at first.
+pub fn Ui.target_fps(ui: Ui) -> f64 { ui.sched.target_fps }
+
+pub fn Ui.set_target_fps(mut ui: Ui, fps: f64) { if fps > 0.0 { ui.sched.target_fps = fps } }
+
+/// The most frames a second, 60 at first. A change that comes sooner after a frame waits its turn.
+pub fn Ui.max_fps(ui: Ui) -> f64 { ui.sched.max_fps }
+
+pub fn Ui.set_max_fps(mut ui: Ui, fps: f64) { if fps > 0.0 { ui.sched.max_fps = fps } }
+
+/// Draws frame after frame at `target_fps`, until `pause`, `stop` or `auto`.
+pub fn Ui.start(mut ui: Ui) { ui.sched.control = .Started }
+
+/// Stops the loop, whatever is live. Changes still show.
+pub fn Ui.pause(mut ui: Ui) { ui.sched.control = .Paused }
+
+/// `pause`, and ends the memory snapshots as well.
+pub fn Ui.stop(mut ui: Ui) {
+    if ui.is_running() { ui.stats.snapshot_ms = 0 }
+    ui.sched.control = .Stopped
+}
+
+/// Leaves the loop to what is live: it runs while there is a live request, a live node that shows or an
+/// animation frame to come.
+pub fn Ui.auto(mut ui: Ui) { ui.sched.control = .Auto }
+
+/// Keeps the loop running until a `drop_live` for it. Requests add up.
+pub fn Ui.request_live(mut ui: Ui) { ui.sched.live += 1 }
+
+pub fn Ui.drop_live(mut ui: Ui) { ui.sched.live = ui.sched.live.saturating_sub(1) }
+
+/// Everything that is live now.
+pub fn Ui.live_count(ui: Ui) -> u64 {
+    let n = ui.sched.live.to_u64() + ui.sched.requests.len()
+    for id in ui.sched.live_nodes { if ui.shows(id) { n += 1 } }
+    n
+}
+
+/// Keeps the loop running while the node is in the tree and shows.
+pub fn Ui.set_live(mut ui: Ui, id: NodeId, live: bool) {
+    ui.sched.live_nodes.retain { n => n != id }
+    if live && ui.exists(id) { ui.sched.live_nodes.push(id) }
+}
+
+pub fn Ui.is_live(ui: Ui, id: NodeId) -> bool { ui.exists(id) && ui.sched.live_nodes.contains(id) }
+
+/// Whether a node is in the tree and neither it nor anything above it is hidden.
+priv fn Ui.shows(ui: Ui, id: NodeId) -> bool {
+    let .Some(i) = ui.slot(id) else { return false }
+    let (_, shown) = ui.presence(i)
+    shown
+}
+
+pub fn Ui.control_state(ui: Ui) -> ControlState {
+    if ui.sched.suspended { return .ExplicitSuspended }
+    match ui.sched.control {
+        .Started => .ExplicitStarted,
+        .Paused => .ExplicitPaused,
+        .Stopped => .ExplicitStopped,
+        .Auto => if ui.live_count() > 0 { .AutoStarted } else { .Idle },
+    }
+}
+
+/// Whether frames follow one another.
+pub fn Ui.is_running(ui: Ui) -> bool {
+    if ui.sched.suspended { return false }
+    match ui.sched.control { .Started => true, .Auto => ui.live_count() > 0, _ => false }
+}
+
+pub fn Ui.scheduler_state(ui: Ui) -> SchedulerState {
+    SchedulerState { is_running: ui.is_running(), is_rendering: ui.sched.rendering, has_scheduled_render: ui.wants_frame() }
+}
+
+/// Whether nothing is running and everything that changed has been drawn. A tick to come does not count.
+pub fn Ui.is_idle(ui: Ui) -> bool { !ui.is_running() && !ui.sched.rendering && !ui.wants_frame() }
+
+/// Has `run` send `Event.Idle` once, as soon as `is_idle` holds and the output is with the terminal.
+pub fn Ui.notify_idle(mut ui: Ui) { ui.sched.tell_idle = true }
+
+/// How many frames were drawn.
+pub fn Ui.frame_id(ui: Ui) -> u64 { ui.sched.frames }
+
+// ---- callbacks ----
+
+/// Calls `run` `fps` times a second on a clock that all ticks share. Due times are multiples of the
+/// interval, so equal rates tick together; each frame, whatever its cause, runs every tick that is due
+/// within `tolerance` milliseconds, half an interval unless given. Answers a number for
+/// `remove_animation_tick`, or 0, calling nothing, for a rate that is not above 0 or a tolerance that is
+/// not below the interval.
+pub fn Ui.on_animation_tick(mut ui: Ui, fps: f64, run: fn(mut Ui, AnimationTick) -> (), context: u64 = 0, tolerance: Option<f64> = .None) -> u64 {
+    ui.add_ticker(fps, run, context, tolerance, .None)
+}
+
+priv fn Ui.add_ticker(mut ui: Ui, fps: f64, run: fn(mut Ui, AnimationTick) -> (), context: u64, tolerance: Option<f64>, node: Option<NodeId>) -> u64 {
+    if !(fps > 0.0 && fps < 1.0e9) { return 0 }
+    if tolerance is .Some(t) && !(t >= 0.0 && t < 1000.0 / fps) { return 0 }
+    let wide = if tolerance is .Some(t) { t * fps } else { 500.0 }
+    let window = std.f64.max(wide, TIMER_SLACK_MS * fps)
+    let now = ui.time_ms()
+    let id = ui.sched.new_id()
+    ui.sched.tickers.push(Ticker { id, fps, window, next: first_tick(now, fps, window), last: now, run, context, node })
+    id
+}
+
+/// The first tick out of reach of `now`, so that nobody ticks in the frame they join.
+priv fn first_tick(now: f64, fps: f64, window: f64) -> f64 { std.f64.floor((now * fps + window) / 1000.0) + 1.0 }
+
+pub fn Ui.remove_animation_tick(mut ui: Ui, id: u64) { ui.sched.tickers.retain { t => t.id != id } }
+
+/// Ticks for one node, `fps` times a second while it is in the tree and shows, in place of those it had.
+/// A rate that is not above 0 ends them.
+pub fn Ui.set_animation_fps(mut ui: Ui, id: NodeId, fps: f64, run: fn(mut Ui, AnimationTick) -> (), context: u64 = 0) {
+    ui.sched.tickers.retain { t => !(t.node is .Some(n) && n == id) }
+    if ui.exists(id) { let _ = ui.add_ticker(fps, run, context, .None, .Some(id)) }
+}
+
+/// The rate of a node's ticks, 0 without any.
+pub fn Ui.animation_fps(ui: Ui, id: NodeId) -> f64 {
+    for t in ui.sched.tickers { if t.node is .Some(n) && n == id { return t.fps } }
+    0.0
+}
+
+/// Calls `run` once, before the next frame, with the milliseconds since the one before. Until then
+/// something is live, so that frame comes at `target_fps`. Answers a number for `cancel_animation_frame`.
+pub fn Ui.request_animation_frame(mut ui: Ui, run: fn(mut Ui, f64, u64) -> (), context: u64 = 0) -> u64 {
+    let id = ui.sched.new_id()
+    ui.sched.requests.push(FrameFunction { id, run, context })
+    id
+}
+
+pub fn Ui.cancel_animation_frame(mut ui: Ui, id: u64) { ui.sched.requests.retain { f => f.id != id } }
+
+/// Calls `run` before each frame, with the milliseconds since the one before. It does not ask for frames:
+/// see `start` and `request_live`. Answers a number for `remove_frame_callback`.
+pub fn Ui.add_frame_callback(mut ui: Ui, run: fn(mut Ui, f64, u64) -> (), context: u64 = 0) -> u64 {
+    let id = ui.sched.new_id()
+    ui.sched.callbacks.push(FrameFunction { id, run, context })
+    id
+}
+
+pub fn Ui.has_frame_callback(ui: Ui, id: u64) -> bool {
+    for f in ui.sched.callbacks { if f.id == id { return true } }
+    false
+}
+
+pub fn Ui.remove_frame_callback(mut ui: Ui, id: u64) { ui.sched.callbacks.retain { f => f.id != id } }
+
+pub fn Ui.clear_frame_callbacks(mut ui: Ui) { ui.sched.callbacks.clear() }
+
+/// Calls `run` on each painted frame before it is shown, after those added before, with the milliseconds
+/// since the frame before. Answers a number for `remove_post_process`.
+pub fn Ui.add_post_process(mut ui: Ui, run: fn(mut Buffer, f64, u64) -> (), context: u64 = 0) -> u64 {
+    ui.repaint()
+    let id = ui.sched.new_id()
+    ui.sched.post.push(PostProcess { id, run, context })
+    id
+}
+
+pub fn Ui.remove_post_process(mut ui: Ui, id: u64) {
+    ui.repaint()
+    ui.sched.post.retain { f => f.id != id }
+}
+
+pub fn Ui.clear_post_processes(mut ui: Ui) {
+    ui.repaint()
+    ui.sched.post.clear()
+}
+
+// ---- making a frame ----
+
+/// The first half of a frame, for callers that draw their own in place of `run`: runs the ticks that are
+/// due, the animation frames asked for and the frame callbacks. Call `render` next. Returns the
+/// milliseconds since the frame before.
+pub fn Ui.begin_frame(mut ui: Ui) -> f64 {
+    let now = ui.time_ms()
+    let delta = if ui.sched.last < 0.0 { 0.0 } else { std.f64.max(now - ui.sched.last, 0.0) }
+    ui.sched.last = now
+    ui.sched.frames += 1
+    ui.sched.stirred = false
+    if ui.sched.overdrawn {
+        ui.sched.overdrawn = false
+        ui.repaint()
+    }
+    if ui.sched.tickers.len() == 0 && ui.sched.requests.len() == 0 && ui.sched.callbacks.len() == 0 { return delta }
+    ui.sched.rendering = true
+    ui.run_ticks(now)
+    // What these ask for waits for the next frame.
+    let requests = ui.sched.requests.clone()
+    ui.sched.requests.clear()
+    for f in requests { (f.run)(mut ui, delta, f.context) }
+    for f in ui.sched.callbacks.clone() { if ui.has_frame_callback(f.id) { (f.run)(mut ui, delta, f.context) } }
+    ui.sched.rendering = false
+    delta
+}
+
+priv fn Ui.run_ticks(mut ui: Ui, now: f64) {
+    for k in 0..ui.sched.tickers.len() {
+        // A callback may have removed some.
+        if k >= ui.sched.tickers.len() { break }
+        let t = ui.sched.tickers[k]
+        if t.node is .Some(id) {
+            if !ui.exists(id) {
+                ui.sched.tickers[k].fps = 0.0
+                continue
+            }
+            let shown = ui.shows(id)
+            ui.sched.tickers[k].shown = shown
+            if !shown { continue }
+            if !t.shown {
+                ui.sched.tickers[k].next = first_tick(now, t.fps, t.window)
+                ui.sched.tickers[k].last = now
+                continue
+            }
+        }
+        let reach = std.f64.floor((now * t.fps + t.window) / 1000.0)
+        if reach < t.next { continue }
+        ui.sched.tickers[k].next = reach + 1.0
+        ui.sched.tickers[k].last = now
+        (t.run)(mut ui, AnimationTick {
+            delta_ms: std.f64.max(now - t.last, 0.0), ticks: (reach + 1.0 - t.next).to_u64(), time_ms: now, node: t.node, context: t.context,
+        })
+    }
+    ui.sched.tickers.retain { t => t.fps > 0.0 }
+}
+
+/// The second half of a frame, after `render`: the post-processing.
+pub fn Ui.finish_frame(mut ui: Ui, delta_ms: f64) {
+    if ui.sched.post.len() == 0 { return }
+    for f in ui.sched.post.clone() { (f.run)(mut ui.buffer, delta_ms, f.context) }
+}
+
+/// Notes what was drawn over the painted frame, now that it is on its way: by itself that asks for no
+/// other frame, but the next one starts from a clean buffer.
+fn Ui.frame_sent(mut ui: Ui) {
+    if ui.buffer.scribbled {
+        ui.buffer.scribbled = false
+        ui.sched.overdrawn = true
+    }
+    ui.sched.again = ui.wants_frame()
+}
+
+fn Ui.media_waits(ui: Ui) -> bool { ui.media.queued.len() > 0 || ui.media.ask_shm || ui.media.ask_file }
+
+/// Whether something is waiting to be drawn or sent.
+fn Ui.wants_frame(ui: Ui) -> bool {
+    ui.stale != STALE_NOTHING || ui.damaged.len() > 0 || ui.buffer.scribbled || ui.background != ui.painted_background
+        || ui.raw.len() > 0 || ui.looks_due() || ui.media_waits() || (ui.sched.stirred && ui.hooked.len() > 0)
+}
+
+/// When the next frame is due on the renderer's clock: now or earlier for at once, `None` for not until
+/// something happens. For callers that wait in place of `run`.
+pub fn Ui.next_frame_ms(ui: Ui) -> Option<f64> {
+    if ui.sched.suspended { return .None }
+    let soonest = if ui.sched.last < 0.0 { 0.0 } else { ui.sched.last + 1000.0 / ui.sched.max_fps }
+    if ui.is_running() {
+        let steady = ui.sched.last + 1000.0 / ui.sched.target_fps
+        return .Some(if ui.sched.last < 0.0 || ui.sched.again { soonest } else { std.f64.max(steady, soonest) })
+    }
+    if ui.sched.last < 0.0 || ui.wants_frame() { return .Some(soonest) }
+    if ui.sched.tickers.len() == 0 { return .None }
+    // The fastest ticks set the time; slower ones wait as long as they may, to share their frames.
+    let fastest = 0.0
+    for t in ui.sched.tickers { if ui.ticks(t) { fastest = std.f64.max(fastest, t.fps) } }
+    if fastest == 0.0 { return .None }
+    let due = 1.0e300
+    for t in ui.sched.tickers {
+        if !ui.ticks(t) { continue }
+        let late = if t.fps == fastest { 0.0 } else { t.window }
+        due = std.f64.min(due, (t.next * 1000.0 + late) / t.fps)
+    }
+    .Some(std.f64.max(due, soonest))
+}
+
+/// Whether a tick's node, if it has one, shows.
+priv fn Ui.ticks(ui: Ui, t: Ticker) -> bool { if t.node is .Some(id) { ui.shows(id) } else { true } }

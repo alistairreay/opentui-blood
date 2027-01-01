@@ -122,6 +122,27 @@ pub enum Event {
     /// Sent with `RunOptions.frame_events` when `Ui.buffer` holds a painted frame that is about to be
     /// shown, for post-processing it in place.
     Frame { elapsed_ms: u64 }
+    /// Sent with `RunOptions.shown_events` after a frame went to the terminal; `id` counts frames.
+    FrameShown { id: u64 }
+    /// A frame took more bytes than `RunOptions.max_frame_bytes` and was not sent.
+    FrameDropped { bytes: u64, limit: u64 }
+    /// Nothing is running and everything is drawn, after `Ui.notify_idle`.
+    Idle
+    /// `Ui.report_error` was told of something that went wrong while drawing, or while handling an event.
+    RenderError { message: str, node: Option<NodeId> }
+    HandlerError { message: str, node: Option<NodeId> }
+    /// With `Ui.set_output_events`: rows are on their way to the scrollback above a footer.
+    ExternalOutput { output: ExternalOutput }
+    /// The debug overlay was turned on or off.
+    DebugOverlay { enabled: bool }
+    /// Sent every `RunOptions.memory_snapshot_ms`.
+    MemorySnapshot { memory: MemorySnapshot }
+    /// The answer to `Ui.wait_for_theme_mode`; `None` when the terminal did not say in time.
+    ThemeKnown { mode: Option<ThemeMode> }
+    /// The answer to `Ui.detect_osc_support`.
+    OscSupport { supported: bool }
+    /// The app is ending and still has the terminal.
+    Destroy
 }
 
 /// What an event handler wants next.
@@ -177,6 +198,7 @@ pub struct Ui {
     pub pixel_width: u32 = 0
     pub pixel_height: u32 = 0
     term: TerminalState = TerminalState {}
+    sched: Scheduler = Scheduler {}
     split: SplitFooter = SplitFooter {}
     stats: Stats = Stats {}
     /// When it was made, for `Ui.time_to_first_draw`.

@@ -10,11 +10,12 @@ Package {
         Dep { name: "syntax", source: .Blood },
     ]
     // To catch standard output above a footer (`capture.blood`), and to hand a local terminal its
-    // pictures through shared memory or a file (`media.blood`). `pkg/terminal` talks to the tty.
+    // pictures through shared memory or a file (`media.blood`), and not to wait for a slow one (`link.blood`). `pkg/terminal` talks to the tty.
     ffi: Ffi {
         symbols: [
             "pipe", "dup", "dup2", "close", "read", "fcntl",
             "shm_open", "shm_unlink", "ftruncate", "mmap", "memcpy", "munmap", "mkstemp", "write", "access", "unlink", "usleep",
+            "tcflush", "getpid", "time",
         ]
     }
 }

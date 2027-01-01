@@ -1,0 +1,232 @@
+/// Modes of the terminal that an app can change while it runs: the mouse, the Kitty keyboard, the
+/// terminal's own background, synchronized output, and questions it answers later.
+namespace opentui
+
+/// What the Kitty keyboard protocol reports, on terminals that have it. All of it is on in `RunOptions`;
+/// `KittyKeyboard {}` is what OpenTUI asks for unless told otherwise.
+@derive(Copy, Eq, Show)
+pub struct KittyKeyboard {
+    /// Keys that are otherwise alike, such as Escape and Alt with a key, come as themselves.
+    pub disambiguate: bool = true
+    /// The shifted key, and the one in its place on a US keyboard.
+    pub alternate_keys: bool = true
+    /// Repeats, and keys coming up.
+    pub events: bool = false
+    /// Every key as an escape code, text included.
+    pub all_keys: bool = false
+    /// The text that a key types.
+    pub report_text: bool = false
+}
+
+/// Everything that the protocol can report.
+pub fn every_key() -> Option<KittyKeyboard> { .Some(KittyKeyboard { events: true, all_keys: true, report_text: true }) }
+
+/// The protocol's flags, 0 for none.
+pub fn KittyKeyboard.flags(k: KittyKeyboard) -> u8 {
+    (if k.disambiguate { 1u8 } else { 0 }) | (if k.events { 2u8 } else { 0 }) | (if k.alternate_keys { 4u8 } else { 0 })
+        | (if k.all_keys { 8u8 } else { 0 }) | (if k.report_text { 16u8 } else { 0 })
+}
+
+/// Whether each frame is wrapped so that the terminal shows it whole (DEC mode 2026).
+@derive(Copy, Eq, Show)
+pub enum SyncOutput {
+    /// Where the terminal said it can, and not over a link with a multiplexer on the far side of it, where it only
+    /// costs bytes.
+    Auto
+    Always
+    Never
+}
+
+/// Whether the terminal reports the mouse. `run` starts as `RunOptions.mouse` says.
+pub fn Ui.use_mouse(ui: Ui) -> bool { ui.term.mouse }
+
+/// Turns the mouse on or off while the app runs.
+pub fn Ui.set_use_mouse(mut ui: Ui, on: bool) {
+    if ui.term.mouse == on { return }
+    ui.term.mouse = on
+    ui.term.mouse_due = true
+    if on { return }
+    ui.dragging = .None
+    ui.pointer = Pointer {}
+}
+
+/// Whether the mouse is reported as it moves with no button down. Without it clicks, drags and the wheel
+/// still are, in fewer bytes.
+pub fn Ui.set_mouse_movement(mut ui: Ui, on: bool) {
+    if ui.term.movement == on { return }
+    ui.term.movement = on
+    ui.term.mouse_due = ui.term.mouse_due || ui.term.mouse
+}
+
+pub fn Ui.mouse_movement(ui: Ui) -> bool { ui.term.movement }
+
+/// What a terminal is sent for the mouse to be reported so.
+fn mouse_mode(on: bool, movement: bool) -> str {
+    if !on { "\x1b[?1003l\x1b[?1002l\x1b[?1000l" }
+    else if movement { "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h" }
+    else { "\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h" }
+}
+
+/// Changes what the Kitty keyboard reports, while the app runs too; `None` turns the protocol off.
+pub fn Ui.set_kitty_keyboard(mut ui: Ui, keyboard: Option<KittyKeyboard>) {
+    let flags = if keyboard is .Some(k) { k.flags() } else { 0 }
+    if ui.term.kitty_flags == flags { return }
+    ui.term.kitty_flags = flags
+    ui.term.kitty_due = true
+}
+
+/// The flags of the Kitty keyboard protocol that are asked for, 0 for none.
+pub fn Ui.kitty_keyboard_flags(ui: Ui) -> u8 { ui.term.kitty_flags }
+
+/// Whether the protocol is asked for at all.
+pub fn Ui.uses_kitty_keyboard(ui: Ui) -> bool { ui.term.kitty_flags != 0 }
+
+pub fn Ui.synchronized_output(ui: Ui) -> SyncOutput { ui.term.sync }
+
+pub fn Ui.set_synchronized_output(mut ui: Ui, mode: SyncOutput) { ui.term.sync = mode }
+
+/// Tells the writer whether to wrap frames for this terminal. `heard` is whether it said it can.
+fn Ui.wraps_frames(ui: Ui, caps: terminal.Caps, heard: bool) -> bool {
+    match ui.term.sync {
+        .Always => true,
+        .Never => false,
+        .Auto => heard && !(caps.remote && caps.reply_settled && (!(caps.mux is .None) || caps.in_screen)),
+    }
+}
+
+/// Gives the terminal itself another background, beyond the cells an app draws: its padding, and what
+/// shows through `TRANSPARENT`. `run` gives it back at the end. An empty string does so now.
+pub fn Ui.set_terminal_background(mut ui: Ui, color: str) {
+    let next = color_opt(color)
+    if next is .Some(c) {
+        let s = c.solid()
+        ui.write_raw("\x1b]11;rgb:${std.enc.hex_str([s.r])}/${std.enc.hex_str([s.g])}/${std.enc.hex_str([s.b])}\x07")
+    } else if ui.term.background is .Some(_) {
+        ui.write_raw("\x1b]111\x07")
+    }
+    ui.term.background = next
+}
+
+/// Gives the terminal its own background back (OSC 111).
+pub fn Ui.reset_terminal_background(mut ui: Ui) {
+    ui.term.background = .None
+    ui.write_raw("\x1b]111\x07")
+}
+
+/// Asks to be told whether the terminal is dark or light: `Event.ThemeKnown` follows, at once if it has
+/// said, and otherwise once it does, once it is known that it will not, or after `timeout_ms`.
+pub fn Ui.wait_for_theme_mode(mut ui: Ui, timeout_ms: u64 = 1000) {
+    if ui.term.theme is .Some(_) || (ui.term.probed && ui.term.sentinels == 0) {
+        ui.events.push(Event.ThemeKnown(ui.term.theme))
+        return
+    }
+    ui.term.theme_due = sooner(ui.term.theme_due, std.perf.now_ns() + timeout_ms * 1_000_000)
+}
+
+/// Answers those who wait for the theme, when it is known or time is up.
+fn Ui.answer_theme(mut ui: Ui, now: u64) {
+    if ui.term.theme_due == 0 { return }
+    if ui.term.theme is .None && now < ui.term.theme_due && !(ui.term.probed && ui.term.sentinels == 0) { return }
+    ui.term.theme_due = 0
+    ui.events.push(Event.ThemeKnown(ui.term.theme))
+}
+
+/// Asks the terminal for one palette colour, to see whether it answers such questions:
+/// `Event.OscSupport` says, at the latest after `timeout_ms`.
+pub fn Ui.detect_osc_support(mut ui: Ui, timeout_ms: u64 = 300) {
+    let ask: [u8] = b"\x1b]4;0;?\x07"
+    let out = std.bytes.Bytes.new()
+    if ui.behind_old_tmux() { terminal.write_passthrough(mut out, ask, .Tmux) } else { out.push_bytes(ask) }
+    ui.write_raw(std.text.from_utf8_lossy(out.view_of()))
+    ui.term.osc_due = std.perf.now_ns() + timeout_ms * 1_000_000
+}
+
+fn Ui.answer_osc(mut ui: Ui, supported: bool) {
+    if ui.term.osc_due == 0 { return }
+    ui.term.osc_due = 0
+    ui.events.push(Event.OscSupport(supported))
+}
+
+/// When something the terminal was asked gives up, 0 for never.
+fn Ui.answers_due(ui: Ui) -> u64 { sooner(sooner(ui.palette_due(), ui.term.theme_due), ui.term.osc_due) }
+
+/// Gives up on what the terminal did not answer in time.
+fn Ui.expire_answers(mut ui: Ui, now: u64) {
+    ui.expire_palette(now)
+    ui.answer_theme(now)
+    if ui.term.osc_due > 0 && now >= ui.term.osc_due { ui.answer_osc(false) }
+}
+
+/// The token that `Ui.report_program_resume` signs with, in place of the one `run` finds in
+/// `OSC7577_TOKEN`: for an app that takes the variable away so that no program it starts has it.
+pub fn Ui.set_program_resume_token(mut ui: Ui, token: str) { if token.len() > 0 { ui.term.resume_token = token.clone() } }
+
+/// Keeps the command that brings the program back after the terminal restarts, and has `run` report it:
+/// now, and again each time the app gets the terminal. Returns false, keeping nothing, without a command
+/// or a token.
+pub fn Ui.report_program_resume(mut ui: Ui, argv: [str], cwd: str) -> bool {
+    if argv.len == 0 || ui.term.resume_token.len() == 0 { return false }
+    ui.term.resume = .Some(ResumeCommand { argv: argv.to_vec(), cwd: cwd.clone() })
+    ui.term.resume_due = true
+    true
+}
+
+/// Forgets the command and has the terminal forget it. `run` never does that by itself.
+pub fn Ui.clear_program_resume(mut ui: Ui) -> bool {
+    if ui.term.resume_token.len() == 0 { return false }
+    ui.term.resume = .None
+    ui.term.resume_due = true
+    true
+}
+
+/// Queues the report that is due, now that the program's number and the time are known.
+fn Ui.send_resume(mut ui: Ui, pid: u64, time: u64) {
+    if !ui.term.resume_due { return }
+    ui.term.resume_due = false
+    let token = ui.term.resume_token.clone()
+    let command = std.mem.replace(mut ui.term.resume, Option<ResumeCommand>.None)
+    if move command is .Some(c) {
+        // What the protocol does not allow is forgotten, and takes the last report with it.
+        if ui.set_program_resume(token, pid, time, .Resume { argv: c.argv.clone(), cwd: c.cwd.clone() }) { ui.term.resume = .Some(move c) }
+        else { let _ = ui.set_program_resume(token, pid, time, .Clear) }
+    } else {
+        let _ = ui.set_program_resume(token, pid, time, .Clear)
+    }
+}
+
+/// Gives the app another size, for one on a transport of its own (`RunOptions.input_fd`) that hears of the
+/// other end's.
+pub fn Ui.request_resize(mut ui: Ui, width: u32, height: u32) { if width > 0 && height > 0 { ui.term.wanted_size = .Some((width, height)) } }
+
+/// Which part of an app something went wrong in.
+@derive(Copy, Eq, Show)
+pub enum ErrorSource { Render, Handler }
+
+/// Tells the app's event handler of an error that a hook or callback met. Those cannot fail by
+/// themselves: in Blood an error that nobody handles is refused when the program is built, where
+/// OpenTUI catches it and sends `render:error` or `handler:error`.
+pub fn Ui.report_error(mut ui: Ui, message: str, source: ErrorSource = .Handler, node: Option<NodeId> = .None) {
+    ui.events.push(if source == ErrorSource.Render { Event.RenderError { message: message.clone(), node } } else { Event.HandlerError { message: message.clone(), node } })
+}
+
+/// Input as it came, kept while `OTUI_DEBUG` or `Ui.keep_debug_inputs` is on.
+pub struct DebugInput {
+    /// When, as ISO 8601 in UTC.
+    pub timestamp: str
+    pub sequence: str
+}
+
+/// Starts or stops keeping each sequence that the terminal sends.
+pub fn Ui.keep_debug_inputs(mut ui: Ui, on: bool) { ui.term.debug = on }
+
+/// Keeps one sequence. `debug_from` is the time since 1970 at which the monotonic clock stood at 0.
+fn Ui.note_input(mut ui: Ui, sequence: str) {
+    let ns = ui.term.debug_from + std.perf.now_ns()
+    let at = std.time.Timestamp { ns: ns.to_i64() }
+    ui.term.inputs.push(DebugInput { timestamp: std.time.format_rfc3339(at), sequence: sequence.clone() })
+}
+
+pub fn Ui.debug_inputs(ui: Ui) -> Vec<DebugInput> { ui.term.inputs.clone() }
+
+/// Adds to what is printed when the app ends with `OTUI_DUMP_CAPTURES` on, under a heading.
+pub fn Ui.keep_for_dump(mut ui: Ui, heading: str, text: str) { if text.len() > 0 { ui.term.dump.push("$heading:\n$text\n") } }
