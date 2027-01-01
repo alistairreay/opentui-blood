@@ -1,0 +1,139 @@
+/// Repeats the scripts of `tree.ts`.
+namespace core_parity
+
+priv fn size_of(v: str) -> opentui.Size {
+    if v.ends_with("%") { opentui.percent(number(v[0..v.len() - 1]).to_f64()) } else { opentui.cells(number(v)) }
+}
+
+priv fn side_of(v: str) -> i32 {
+    if v == "auto" { opentui.AUTO } else if v.ends_with("%") { opentui.pct(number(v[0..v.len() - 1]).to_f64()) } else { number(v) }
+}
+
+priv fn align_of(v: str) -> opentui.Align {
+    match v {
+        "stretch" => .Stretch, "center" => .Center, "flex-end" => .FlexEnd, "flex-start" => .FlexStart, "baseline" => .Baseline,
+        "space-between" => .SpaceBetween, "space-around" => .SpaceAround, "space-evenly" => .SpaceEvenly, _ => .Auto,
+    }
+}
+
+priv fn set_option(mut l: opentui.Layout, key: str, v: str) {
+    match key {
+        "width" => l.width = size_of(v),
+        "height" => l.height = size_of(v),
+        "minWidth" => l.min_width = size_of(v),
+        "minHeight" => l.min_height = size_of(v),
+        "maxWidth" => l.max_width = size_of(v),
+        "maxHeight" => l.max_height = size_of(v),
+        "flexBasis" => l.flex_basis = size_of(v),
+        "left" => l.left = size_of(v),
+        "top" => l.top = size_of(v),
+        "right" => l.right = size_of(v),
+        "bottom" => l.bottom = size_of(v),
+        "flexGrow" => l.flex_grow = number(v).to_f64(),
+        "flexShrink" => l.flex_shrink = number(v).to_f64(),
+        "flexDirection" => l.flex_direction = match v { "row" => .Row, "row-reverse" => .RowReverse, "column-reverse" => .ColumnReverse, _ => .Column },
+        "flexWrap" => l.flex_wrap = match v { "wrap" => .Wrap, "wrap-reverse" => .WrapReverse, _ => .NoWrap },
+        "justifyContent" => l.justify_content = match v {
+            "center" => .Center, "flex-end" => .FlexEnd, "space-between" => .SpaceBetween, "space-evenly" => .SpaceEvenly, _ => .FlexStart,
+        },
+        "alignItems" => l.align_items = align_of(v),
+        "alignSelf" => l.align_self = align_of(v),
+        "alignContent" => l.align_content = align_of(v),
+        "position" => l.position = match v { "absolute" => .Absolute, "static" => .Static, _ => .Relative },
+        "margin" => l.margin = side_of(v),
+        "marginX" => l.margin_x = side_of(v),
+        "marginTop" => l.margin_top = side_of(v),
+        "marginLeft" => l.margin_left = side_of(v),
+        "padding" => l.padding = side_of(v),
+        "paddingY" => l.padding_y = side_of(v),
+        "paddingRight" => l.padding_right = side_of(v),
+        "gap" => l.gap = side_of(v),
+        "rowGap" => l.row_gap = side_of(v),
+        "overflow" => l.overflow = match v { "hidden" => .Hidden, "scroll" => .Scroll, _ => .Visible },
+        "aspectRatio" => l.aspect_ratio = if v == "0.5" { 0.5 } else { number(v).to_f64() },
+        "boxSizing" => l.box_sizing = if v == "content-box" { .ContentBox } else { .BorderBox },
+        "layoutMode" => l.layout_mode = if v == "list" { .List } else { .Flex },
+        _ => {},
+    }
+}
+
+priv struct Placed {
+    id: opentui.NodeId
+    layout: opentui.Layout
+}
+
+priv fn apply(mut l: opentui.Layout, options: str) -> (bool, str) {
+    let border = false
+    let content = ""
+    for pair in options.split(",") {
+        let .Some(at) = (try pair.find("=")).ok() else { continue }
+        let key = pair[0..at]
+        let value = pair[at + 1..pair.len()].clone()
+        if key == "border" { border = value == "true" }
+        if key == "content" { content = "${value.replace("\\n", "\n")}" }
+        set_option(mut l, key, value)
+    }
+    (border, "$content")
+}
+
+priv fn shown(view: opentui.Ui, id: opentui.NodeId) -> bool {
+    let at = id
+    loop {
+        if !view.is_visible(at) { return false }
+        if at == view.root() { return true }
+        let .Some(above) = view.parent_of(at) else { return false }
+        at = above
+    }
+    false
+}
+
+/// Repeats one script and lists where its nodes are at each `show`.
+fn grow(steps: str) -> str {
+    let view = opentui.Ui.new(50, 24)
+    let nodes: Vec<Placed> = []
+    let out = ""
+    for step in steps.split(";") {
+        let w = step.split(" ")
+        let rest = if w.len() > 2 { step[w[0].len() + w[1].len() + 2..step.len()].clone() } else { "" }
+        if w[0] == "show" {
+            view.render()
+            if out.len() > 0 { out.push("/") }
+            let first = true
+            for i in 0..nodes.len() {
+                let id = nodes[i].id
+                if !view.exists(id) || !shown(view, id) { continue }
+                let r = view.rect_of(id)
+                out.push("${if first { "" } else { " " }}$i:${r.x},${r.y},${std.num.max(r.w, 1)},${std.num.max(r.h, 1)}")
+                first = false
+            }
+            continue
+        }
+        let n = number(w[1])
+        match w[0] {
+            "n" => {
+                let parent = if n < 0 { view.root() } else { nodes[n.to_u64()].id }
+                let layout = opentui.Layout {}
+                let given = rest[w[2].len() + 1..rest.len()].clone()
+                let (border, content) = apply(mut layout, given)
+                let id = if w[2] == "text" { view.text(parent, .{ content, layout }) } else { view.box(parent, .{ border, layout }) }
+                nodes.push(Placed { id, layout })
+            },
+            "s" => {
+                let k = n.to_u64()
+                let layout = nodes[k].layout
+                let _ = apply(mut layout, rest)
+                nodes[k].layout = layout
+                view.set_layout(nodes[k].id, layout)
+            },
+            "v" => view.set_visible(nodes[n.to_u64()].id, w[2] == "1"),
+            "m" => {
+                let to = number(w[2])
+                let _ = view.add(if to < 0 { view.root() } else { nodes[to.to_u64()].id }, nodes[n.to_u64()].id, .Some(number(w[3]).to_u64()))
+            },
+            "r" => view.remove(nodes[n.to_u64()].id),
+            "t" => view.set_text(nodes[n.to_u64()].id, rest.replace("\\n", "\n")),
+            _ => {},
+        }
+    }
+    out
+}

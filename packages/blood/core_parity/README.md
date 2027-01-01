@@ -26,3 +26,9 @@ the same, but for boxes with `space-around` and no child in the flow: Yoga divid
 
 `yoga_tests.blood` holds Yoga's own 543 layout tests, run once through `yoga_record.ts` with the original and written by
 `yoga_upstream.py`.
+
+`tree.ts` does it with whole screens: random boxes and texts with every layout option, which then change, hide, move and
+go (`bun tree.ts /tmp/parity 1 1000`, lines `tree|<steps>`, played by `tree.blood`). Of 10,000 screens (seeds 7 to 16) 32
+differ, all after a change, for two reasons. A hidden child of a row lined up by baselines makes the original's sizes
+not-a-number. And the original forgets a `flexBasis` after some changes, where a first layout of the same tree would not;
+the port always answers as a first layout does.

@@ -69,8 +69,16 @@ Package {
 
 - `Ui`: a tree of renderables: `box`, `text`, `input`, `textarea`, `select`, `tab_select`, `slider`, `scroll_box`,
   `ascii_font`, `text_table` and `code` (highlighting by Blood's `syntax` package, Blood source included).
-- Flexbox layout, borders and titles, colours with transparency, z-order, word and character wrapping.
+- Layout by a port of Yoga, with every layout option of OpenTUI (percentages for margins, paddings and gaps are `pct(10.0)`),
+  borders with a style and colour per side or characters of your own, titles, colours with transparency, z-order, word and
+  character wrapping. `YogaTree` (`opentui/yoga.blood`) is the layout engine on its own, like `@opentui/core/yoga`.
+- Moving and finding nodes: `Ui.add`, `insert_before`, `detach`, `parent_of`, `find_under`; `Ui.tree_text` and
+  `hit_grid_text` show the tree and what the mouse meets.
 - Keyboard, mouse, paste, focus and resize, with events returned to one handler. `RunOptions.key_releases` adds keys coming up.
+- `Ui.set_hooks` gives one node functions of its own (mouse, drags and drops, keys, pastes, sizes, updates, painting,
+  removal), and `Ui.custom` makes a renderable of your own. Each is a plain function with a number for context, as Blood
+  cannot keep a closure that captures. `Event.PasteStart` lets the app keep a paste; `Ui.add_input_handler` and
+  `Ui.subscribe_osc` see the terminal's input before it is decoded.
 - Text selection with the mouse or Shift and the arrows, across renderables: `Event.Selection`, `Ui.selected_text`,
   `Ui.set_selection_colors`, and `Ui.copy_to_clipboard` (OSC 52).
 - `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
@@ -97,6 +105,7 @@ Package {
   Truecolour full-screen frames go to the terminal through OpenTUI's own kind of writer (`opentui/output.blood`);
   others through Blood's `terminal` package.
 - `parity/` compares 30 scenes cell by cell with `@opentui/core`; [`bench/`](bench/README.md) times both.
+  `core_parity/` compares wrapping and layout over random cases, and runs Yoga's own layout tests.
   `markdown_parity/` does the same for tables and Markdown, `renderer_parity/` for the split footer and extmarks.
 
 ## Not ported
@@ -108,8 +117,12 @@ Package {
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
 - Audio stream reconnect and record-to-file, loading pictures from a URL, and animated GIFs (the first frame shows).
 - Frame scheduling (`targetFps`, `requestAnimationFrame`): `run` draws after input and on `RunOptions.tick_ms`.
-- Raw input handlers and `subscribeOsc`, scroll acceleration, `detectLinks`, setting the terminal's own background colour,
+- Scroll acceleration, `detectLinks`, setting the terminal's own background colour,
   and images in scrollback.
+
+One limit of the compiler shows in apps: a function that takes `ui` and a closure, such as `Keymap.tick`, cannot be given a
+closure that captures a loop's variable, or something you move away later (`UseUninit`). Copy it to a variable outside the
+loop first. `Ui.draw`, `feed` and `dispatch_key` are free of this.
 
 Each package's README lists its own smaller gaps.
 
