@@ -53,6 +53,36 @@ priv fn line_content(line: str) -> (u64, u64) {
     (at, quotes)
 }
 
+/// `line_content` for a line inside a block that `quotes` quotes hold: markers after theirs are its text.
+priv fn held_content(line: str, quotes: u64) -> (u64, u64) {
+    let at: u64 = 0
+    let found: u64 = 0
+    loop {
+        while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+        if found == quotes || at >= line.len() || line.byte(at) != '>' { break }
+        found += 1
+        at += 1
+    }
+    (at, found)
+}
+
+/// Follows the list items a line leaves and opens: `items` holds where the text of each open one starts.
+priv fn follow_items(line: str, mut items: Vec<u64>) {
+    let at: u64 = 0
+    loop {
+        while at < line.len() && (is_ascii_space(line.byte(at)) || line.byte(at) == '>') { at += 1 }
+        while items.len() > 0 && items[items.len() - 1] > at { let _ = try items.pop() }
+        let end = at
+        while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+        let c: u8 = if end < line.len() { line.byte(end) } else { 0 }
+        let marker = if end > at { c == '.' || c == ')' } else { c == '-' || c == '*' || c == '+' }
+        if !marker || end + 1 >= line.len() || line.byte(end + 1) != ' ' { return }
+        at = end + 1
+        while at < line.len() && is_ascii_space(line.byte(at)) { at += 1 }
+        items.push(at)
+    }
+}
+
 /// `line` up to `end` as the prefix of a line that goes on in the same containers.
 priv fn continued_prefix(line: str, end: u64) -> str {
     let out = ""
@@ -82,20 +112,25 @@ priv fn patch_math(source: str, from: u64, to: u64, streaming: bool) -> Patch {
     let math: u8 = 0
     let quotes: u64 = 0
     let column: u64 = 0
+    // Where the text of each open list item starts.
+    let items: Vec<u64> = []
     while at < to {
         let end = std.num.min(line_end_of(source, at), to)
         let next = std.num.min(end + 1, to)
         let line = source[at..end].clone()
-        let (content, depth) = line_content(line)
+        let (content, depth) = if math != 0 || fence != 0 { held_content(line, quotes) } else { line_content(line) }
+        // A block ends with the quote or item around it.
+        if (math != 0 || fence != 0) && (depth < quotes || (content < line.len() && content < column)) {
+            math = 0
+            fence = 0
+            let whole = line_content(line)
+            content = whole.0
+            depth = whole.1
+        }
         let rest = line[content..].trim()
         let opener: u8 = if rest.len() > 0 { rest.byte(0) } else { 0 }
-        if math != 0 || fence != 0 {
-            // A block ends with the quote or item around it.
-            if depth < quotes || (rest.len() > 0 && content < column) {
-                math = 0
-                fence = 0
-            }
-        }
+        if math == 0 && fence == 0 && rest.len() > 0 { follow_items(line, mut items) }
+        let inside: u64 = if items.len() > 0 { items[items.len() - 1] } else { 0 }
         if math != 0 {
             if rest == (if math == '$' { "$$$$" } else { "\\]" }) {
                 p.marks.push((p.text.len(), at))
@@ -113,7 +148,7 @@ priv fn patch_math(source: str, from: u64, to: u64, streaming: bool) -> Patch {
             fence = opener
             fence_length = run_length(rest, 0, opener)
             quotes = depth
-            column = content
+            column = inside
             copy_source(mut p, source, at, next)
         } else if (!streaming || end < to) && (rest.starts_with("$$$$") || rest.starts_with("\\[")) {
             let body = one_line_math(rest)
@@ -127,7 +162,7 @@ priv fn patch_math(source: str, from: u64, to: u64, streaming: bool) -> Patch {
                 copy_source(mut p, source, end, next)
                 math = opener
                 quotes = depth
-                column = content
+                column = inside
             } else {
                 p.text.push(source[at..next])
             }

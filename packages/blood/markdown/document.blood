@@ -30,6 +30,10 @@ priv struct Block {
     /// A table's cells, header first, each row as wide as the header.
     rows: Vec<Vec<Vec<Chunk>>> = []
     align: Vec<opentui.TextAlign> = []
+    /// The source of a paragraph or heading without the markers of its block, and that of the cells. Both are kept
+    /// for an inline hook.
+    prose: str = ""
+    sources: Vec<Vec<str>> = []
 }
 
 @derive(Copy, Eq)
@@ -37,6 +41,8 @@ priv struct Shape {
     conceal: bool = true
     hyperlinks: bool = false
     math: bool = false
+    /// Whether an inline hook reads the source of cells.
+    hook: bool = false
 }
 
 priv struct Document {
@@ -180,6 +186,10 @@ priv fn read_patched(mut d: Document, patch: Patch) {
     for i in 0..blocks.len() {
         blocks[i].start = source_place(patch, blocks[i].start)
         blocks[i].end = source_place(patch, blocks[i].end)
+        // `md` ends a paragraph after the empty item that follows it.
+        if i > 0 && blocks[i - 1].kind == BlockKind.Paragraph && blocks[i].start > blocks[i - 1].start {
+            blocks[i - 1].end = std.num.min(blocks[i - 1].end, blocks[i].start)
+        }
     }
     let taken = std.mem.replace(mut d.blocks, [])
     taken.append_move(move blocks)
@@ -243,6 +253,7 @@ priv fn read_batch(
                 b.number = level
                 let raw = source[span.start..span.end].trim()
                 let setext = raw.contains("\n")
+                if show.hook { b.prose = std.text.from_utf8_lossy(text.slice(batch.text)).trim() }
                 let last_line = !source[span.end..].contains("\n")
                 let marker = if setext || show.conceal { "" } else { "${"#".repeat(level)} " }
                 b.chunks = read_leaf(mut inlines, text.slice(batch.text), show, definitions, streaming && !setext && last_line, WHOLE, marker, level.to_u16())
@@ -258,7 +269,9 @@ priv fn read_batch(
             .Code { info, text } => {
                 b.kind = .Code
                 b.info = std.text.from_utf8_lossy(info.slice(batch.text)).trim()
-                b.closed = fence_closed(source, span)
+                let quotes: u64 = 0
+                for i in open { if blocks[i - base].kind == BlockKind.Quote { quotes += 1 } }
+                b.closed = fence_closed(source, span, quotes)
                 if b.info == MATH_INFO {
                     b.math = true
                     b.info = "math"
@@ -286,6 +299,12 @@ priv fn read_leaf(mut inlines: md.Inlines, bytes: [u8], show: Shape, definitions
 }
 
 priv fn read_paragraph(mut b: Block, mut inlines: md.Inlines, bytes: [u8], source: str, show: Shape, streaming: bool, definitions: bool) {
+    // The text of a task may start with the spaces after its box.
+    let from: u64 = 0
+    while from < bytes.len && bytes[from] == ' ' { from += 1 }
+    let text = std.text.from_utf8_lossy(bytes[from..])
+    // A fence made from display math that turned out to be a paragraph's text.
+    if show.math && text.contains(MATH_FENCE) { text = text.replace("$MATH_FENCE$MATH_INFO", "$$$$").replace(MATH_FENCE, "$$$$") }
     let rest = source[b.end..]
     let lines: u64 = 0
     let ink = false
@@ -293,10 +312,10 @@ priv fn read_paragraph(mut b: Block, mut inlines: md.Inlines, bytes: [u8], sourc
         if rest.byte(i) == '\n' { lines += 1 } else if !is_ascii_space(rest.byte(i)) { ink = true }
     }
     if !streaming || lines > 1 || ink {
-        b.chunks = read_leaf(mut inlines, bytes, show, definitions, false, WHOLE)
+        if show.hook { b.prose = text.trim() }
+        b.chunks = read_leaf(mut inlines, std.bytes.of_str(text), show, definitions, false, WHOLE)
         return
     }
-    let text = std.text.from_utf8_lossy(bytes)
     let last = line_start_of(text, text.len())
     // What may still be a link definition waits.
     let complete = if lines > 0 { "$text\n" } else { text[0..last].clone() }
@@ -308,6 +327,7 @@ priv fn read_paragraph(mut b: Block, mut inlines: md.Inlines, bytes: [u8], sourc
         if at is .Some(pipe) { cut = pipe }
     }
     let shown = "$text${rest[0..line_end_of(rest, 0)]}${if lines > 0 { "\n" } else { "" }}"
+    if show.hook { b.prose = shown.trim() }
     b.chunks = read_leaf(mut inlines, std.bytes.of_str(shown), show, definitions, true, cut)
 }
 
@@ -330,8 +350,8 @@ priv fn may_define(c: str) -> bool {
     title > end && scan_title(c, title.to_u64(), false) == MORE
 }
 
-/// Whether a code block's last line closes its fence.
-priv fn fence_closed(source: str, span: md.Span) -> bool {
+/// Whether the last line of a code block that `quotes` quotes hold closes its fence.
+priv fn fence_closed(source: str, span: md.Span, quotes: u64) -> bool {
     let raw = source[span.start..span.end].trim_end()
     let at = line_start_of(raw, raw.len())
     if at == 0 || raw.len() == 0 { return false }
@@ -341,7 +361,11 @@ priv fn fence_closed(source: str, span: md.Span) -> bool {
     let opener = run_length(first, 0, mark)
     let closer: u64 = 0
     while raw.len() - closer > at && raw.byte(raw.len() - closer - 1) == mark { closer += 1 }
-    for i in at..raw.len() - closer { if raw.byte(i) != ' ' && raw.byte(i) != '>' && raw.byte(i) != '\t' { return false } }
+    let marks: u64 = 0
+    for i in at..raw.len() - closer {
+        if raw.byte(i) == '>' { marks += 1 } else if raw.byte(i) != ' ' && raw.byte(i) != '\t' { return false }
+    }
+    if marks > quotes { return false }
     opener >= 3 && closer >= opener
 }
 
@@ -358,6 +382,11 @@ priv fn read_table(
         header.push(read_cell(mut inlines, column.cell.slice(bytes), show, definitions, false))
     }
     b.rows.push(move header)
+    if show.hook {
+        let sources: Vec<str> = []
+        for c in layout.start..layout.end { sources.push(cell_source(batch.columns[c].cell.slice(bytes))) }
+        b.sources.push(move sources)
+    }
     let last_row = streaming && !source[b.end..].contains("\n")
     let at = layout.body
     let cells: Vec<md.Span> = []
@@ -375,9 +404,16 @@ priv fn read_table(
             }
         }
         b.rows.push(move row)
+        if show.hook {
+            let sources: Vec<str> = []
+            for c in 0..columns { sources.push(if c < cells.len() { cell_source(cells[c].slice(line)) } else { "" }) }
+            b.sources.push(move sources)
+        }
         at = end + 1
     }
 }
+
+priv fn cell_source(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).trim() }
 
 priv fn read_cell(mut inlines: md.Inlines, bytes: [u8], show: Shape, definitions: bool, unfinished: bool) -> Vec<Chunk> {
     let text = std.text.from_utf8_lossy(bytes).trim().replace("\\|", "|")

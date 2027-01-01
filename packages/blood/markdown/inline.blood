@@ -134,6 +134,7 @@ priv fn parse_inline(text: str, final: bool, math: bool, find: (str) -> Option<s
         // With math, the last word shows as far as it is plain or a whole `$` span.
         if math && p.at == p.limit && p.at < n && !is_ascii_space(text.byte(n - 1)) {
             p.limit = n - 1
+            while p.limit > p.at && (text.byte(p.limit) & 0xc0) == 0x80 { p.limit -= 1 }
             while p.at < p.limit {
                 let c = text.byte(p.at)
                 let next = text.byte(p.at + 1)

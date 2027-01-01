@@ -931,6 +931,25 @@ pub fn Ui.text_column_at(mut ui: Ui, id: NodeId, x: i32, y: i32) -> Option<i32> 
     .Some(m.offset_at(x - left, y - top))
 }
 
+/// Which of a `Text`'s spans is painted at a screen cell, by its place among them; `None` beside the text.
+pub fn Ui.span_at(mut ui: Ui, id: NodeId, x: i32, y: i32) -> Option<u64> {
+    let .Some(column) = ui.text_column_at(id, x, y) else { return .None }
+    let .Text(s) = ui.nodes[id.index.to_u64()].widget else { return .None }
+    let at: i32 = 0
+    for k in 0..s.runs.len() {
+        let text: str = s.runs[k].text.clone()
+        let i: u64 = 0
+        while i < text.len() {
+            let end = text.cluster_at(i).end
+            let c: str = text[i..end].clone()
+            at += if break_kind(c) == BREAK { 1 } else { text_cluster_width(c) }
+            if at > column { return .Some(k) }
+            i = end
+        }
+    }
+    .None
+}
+
 /// What two cells select in wrapped text, as columns: `None` when both are above it or below it. Cells count from
 /// its corner.
 fn select_in_lines(runs: [Run], lines: [Line], width: i32, align: TextAlign, anchor: (i32, i32), focus: (i32, i32), behavior: SelectionBehavior) -> Option<(i32, i32)> {

@@ -15,7 +15,13 @@ fn resolve_scope(s: opentui.SyntaxStyle, scope: u16) -> opentui.ScopeStyle {
         (link && !gap && !url, "markup.link.label"), (url, "markup.link.url"), ((scope & RAW) != 0, "markup.raw"),
         ((scope & MATH) != 0, "markup.math"), ((scope & ESCAPE) != 0, "string.escape"),
     ] {
-        if entry.0 && s.get(entry.1) is .Some(f) { out.add(f) }
+        if !entry.0 { continue }
+        // Struck text without a style of its own keeps the colours around it.
+        if entry.1 == "markup.strikethrough" && !s.has(entry.1) && !s.has("markup") {
+            out.add(opentui.ScopeStyle { attributes: opentui.STRIKETHROUGH })
+            continue
+        }
+        if s.get(entry.1) is .Some(f) { out.add(f) }
     }
     out
 }

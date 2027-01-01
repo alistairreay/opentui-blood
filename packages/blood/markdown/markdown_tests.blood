@@ -103,10 +103,10 @@ test "blocks that did not change keep their renderables" {
     assert m.committed_block_count() == 4
 }
 
-priv fn shout(move spans: Vec<InlineSpan>, cell: bool) -> Vec<InlineSpan> {
+priv fn shout(move spans: Vec<InlineSpan>, context: InlineContext, _token: u64) -> Vec<InlineSpan> {
     let out: Vec<InlineSpan> = []
     for i in 0..spans.len() {
-        if spans[i].code || cell { out.push(spans[i].clone()) } else { out.push(InlineSpan { text: std.text.ascii_upper_str(spans[i].text) }) }
+        if spans[i].code || context.table_cell { out.push(spans[i].clone()) } else { out.push(InlineSpan { text: std.text.ascii_upper_str(spans[i].text) }) }
     }
     out
 }
@@ -130,4 +130,19 @@ test "styles layer by scope" {
     assert resolve_scope(style, STRUCK).attributes == opentui.STRIKETHROUGH
     style.set("markup", .{ fg: "#00ff00" })
     assert resolve_scope(style, RAW).fg == "#00ff00"
+}
+
+test "fences and display math end where they should" {
+    assert frame_of("  ```\na\n$$$$\nx\n$$$$\n  ```\nb", .{ math: true }) == "a\n$$$$\nx\n$$$$\n\nb"
+    assert frame_of("```\n> ```\n$$$$\ny\n$$$$\n```", .{ math: true }) == "> ```\n$$$$\ny\n$$$$"
+    assert frame_of("- - a\n  $$$$\ny\n\nz", .{ math: true }) == "- - a\n\n\ny\n\nz"
+    assert streamed(["```\n> ```\n", "# "])[1] == "> ```\n#"
+}
+
+test "math in a text that ends in a wide character" {
+    let ui = opentui.Ui.new(20, 3)
+    let m = Markdown.new(mut ui, ui.root(), .{ streaming: true, math: true, content: "# 漢字 漢字" })
+    assert trim_frame(ui.capture_char_frame()) == "漢字 漢字"
+    m.append(mut ui, "é")
+    assert trim_frame(ui.capture_char_frame()) == "漢字 漢字é"
 }
