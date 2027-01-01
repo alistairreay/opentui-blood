@@ -41,6 +41,11 @@ blood run plugins_demo.main  # a status bar that plugins fill
 blood run todo.main       # a to-do list written as a view of its state
 blood run keys.main       # key sequences, a leader key, animation and a QR code
 blood run cube.main       # a 3D cube with post-processing effects
+blood run physics.main    # crates that fall, pile up and burst
+blood run star.main       # OpenTUI's golden star
+blood run lights.main     # teapots under moving lights, in fog
+blood run fractal.main    # shaders, as Blood functions and in WGSL
+blood run model.main -- thing.glb   # a viewer for glTF, OBJ and STL
 blood run gallery.main -- picture.png
 blood run cinema.main -- film.mp4   # needs ffmpeg
 blood run jukebox.main -- song.mp3
@@ -81,7 +86,8 @@ Package {
 - `keymap/`, `animation/`, `qrcode/`: the keymap package, timelines and easing, and QR codes.
 - `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine. On
   the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
-- `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.
+- `three/`: a software 3D renderer in place of three.js, with its materials, lights, shadows and model files, and shaders
+  as Blood functions or WGSL. `physics2d/`: rigid bodies, for its physics explosions. `post/`: the post-processing filters.
 - `embedded_terminal/`: a terminal emulator renderable, and programs in pseudo-terminals to fill it.
 - `ssh/`: a server that gives each SSH client its own `Ui`, like `@opentui/ssh`.
 - The terminal: title, desktop notifications, cursor shape and colour, mouse pointer, program status, dark or light theme
@@ -103,7 +109,8 @@ Package {
 
 - React and Solid themselves (`view/` is the Blood way to describe a view), and loading plugins at run time: Blood is
   compiled ahead and cannot keep a capturing callback.
-- three.js itself, and so physics explosions, custom shaders, shadows, fog and PBR materials.
+- three.js itself: `three/` draws on the CPU and leaves out environment maps, morph targets and a few other parts
+  ([its README](three/README.md) lists them).
 - Tree-sitter highlighting: `code`, Markdown and diffs use Blood's `syntax` lexer, so colours and languages differ.
 - Markdown's custom block renderers and `concealCode`; the diff view's `conceal` and `syntaxStyle`.
 - Audio stream reconnect and record-to-file, loading pictures from a URL, and animated GIFs (the first frame shows).
