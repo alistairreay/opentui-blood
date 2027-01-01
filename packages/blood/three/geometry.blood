@@ -79,7 +79,8 @@ fn Geometry.add_grid(mut g: Geometry, cols: u32, rows: u32, right: math.Vec3, up
     }
 }
 
-/// `BoxGeometry`: a box around the origin, each face showing the whole texture.
+/// `BoxGeometry`: a box around the origin, each face showing the whole texture. An object's `materials`
+/// are for its right, left, top, bottom, front and back.
 pub fn Geometry.r#box(width: f32 = 1.0, height: f32 = 1.0, depth: f32 = 1.0, segments: u32 = 1) -> Geometry {
     let g = Geometry { vertices: [], indices: [] }
     let x = math.Vec3.X.scale(width)
@@ -92,6 +93,8 @@ pub fn Geometry.r#box(width: f32 = 1.0, height: f32 = 1.0, depth: f32 = 1.0, seg
     g.add_grid(s, s, x, z, y.scale(-0.5), math.Vec3.NEG_Y)
     g.add_grid(s, s, x, y, z.scale(0.5), math.Vec3.Z)
     g.add_grid(s, s, x.neg(), y, z.scale(-0.5), math.Vec3.NEG_Z)
+    let side = (g.indices.len() / 6).to_u32()
+    for i in 0..6u32 { g.groups.push(GeometryGroup { start: i * side, count: side, material: i }) }
     g
 }
 

@@ -8,6 +8,7 @@ Workspace {
         "diff_view",
         "scroll_bar",
         "three",
+        "physics2d",
         "markdown",
         "images",
         "audio",

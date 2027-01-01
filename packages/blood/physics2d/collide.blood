@@ -1,0 +1,227 @@
+/// Finding which shapes touch, and where.
+namespace physics2d
+
+/// A shape's place in the world along X, and its height.
+@derive(Copy)
+struct Span {
+    x0: f32
+    x1: f32
+    y0: f32
+    y1: f32
+    collider: u32
+}
+
+/// A hull where it is in the world.
+fn Hull.place(h: Hull, b: Body) -> Hull {
+    let p = h
+    for i in 0..h.count {
+        p.points[i] = b.at.add(rotate(b.turn, h.points[i].sub(b.middle)))
+        p.normals[i] = rotate(b.turn, h.normals[i])
+    }
+    p.middle = b.at.add(rotate(b.turn, h.middle.sub(b.middle)))
+    p
+}
+
+/// Where hull `a` sticks out least past `b`: its side and the distance between them.
+fn widest(a: Hull, b: Hull) -> (u64, f32) {
+    let side: u64 = 0
+    let most = -std.f32.INFINITY
+    for i in 0..a.count {
+        let least = std.f32.INFINITY
+        for j in 0..b.count { least = std.f32.min(least, b.points[j].sub(a.points[i]).dot(a.normals[i])) }
+        if least > most {
+            most = least
+            side = i
+        }
+    }
+    (side, most)
+}
+
+fn blank_touch() -> Touch {
+    Touch {
+        on_a: math.Vec2.ZERO, on_b: math.Vec2.ZERO, feature: 0, gap: 0.0, push: 0.0, rub: 0.0, push_mass: 0.0, rub_mass: 0.0, approach: 0.0, most: 0.0,
+    }
+}
+
+/// A touching point as the two hulls meet it, `gap` apart along `normal`.
+struct Meeting {
+    normal: math.Vec2
+    points: [(math.Vec2, f32, u32); 2]
+    count: u64
+}
+
+fn meet_once(normal: math.Vec2, point: math.Vec2, gap: f32) -> Option<Meeting> {
+    .Some(Meeting { normal, points: [(point, gap, 0), (point, gap, 0)], count: 1 })
+}
+
+/// The end `p` of a side, brought along it to lie between 0 and `length`. `tp` and `tq` are where its ends are.
+fn trimmed(p: math.Vec2, q: math.Vec2, tp: f32, tq: f32, length: f32) -> math.Vec2 {
+    let t = std.f32.clamp(tp, 0.0, length)
+    if t == tp || tq == tp { p } else { p.lerp(q, (t - tp) / (tq - tp)) }
+}
+
+/// How hulls `a` and `b` touch, if they are no more than `margin` apart. `normal` is from `a` to `b`.
+fn meet(a: Hull, b: Hull, margin: f32) -> Option<Meeting> {
+    if a.count == 1 && b.count == 1 {
+        let d = b.points[0].sub(a.points[0])
+        let far = d.length()
+        let gap = far - a.radius - b.radius
+        if gap > margin { return .None }
+        let n = if far > 1e-9 { d.scale(1.0 / far) } else { math.Vec2.Y }
+        return meet_once(n, a.points[0].add(n.scale(a.radius + gap * 0.5)), gap)
+    }
+    if a.count == 1 {
+        let m = meet(b, a, margin) ?? return .None
+        m.normal = m.normal.neg()
+        return .Some(move m)
+    }
+    if b.count == 1 {
+        let p = b.points[0]
+        let (side, out) = widest(a, b)
+        if out > b.radius + margin { return .None }
+        let from = a.points[side]
+        let to = a.points[(side + 1) % a.count]
+        let along = to.sub(from)
+        let t = p.sub(from).dot(along) / along.length_sq()
+        // Nearest to a corner, unless the circle's middle is within.
+        if out > 1e-6 && (t < 0.0 || t > 1.0) {
+            let corner = if t < 0.0 { from } else { to }
+            let d = p.sub(corner)
+            let far = d.length()
+            if far > b.radius + margin { return .None }
+            return meet_once(d.scale(1.0 / std.f32.max(far, 1e-9)), corner, far - b.radius)
+        }
+        let n = a.normals[side]
+        return meet_once(n, p.sub(n.scale((out + b.radius) * 0.5)), out - b.radius)
+    }
+    let (side_a, gap_a) = widest(a, b)
+    if gap_a > margin { return .None }
+    let (side_b, gap_b) = widest(b, a)
+    if gap_b > margin { return .None }
+    // Prefer one of them, so that a box lying flat doesn't change its mind every step.
+    let swapped = gap_b > gap_a + 0.1 * SLOP
+    let (face, other, side) = if swapped { (b, a, side_b) } else { (a, b, side_a) }
+    let normal = face.normals[side]
+    let facing: u64 = 0
+    let least = std.f32.INFINITY
+    for j in 0..other.count {
+        let d = other.normals[j].dot(normal)
+        if d < least {
+            least = d
+            facing = j
+        }
+    }
+    let after = (facing + 1) % other.count
+    // The other's side, cut to the width of this one.
+    let from = face.points[side]
+    let along = face.points[(side + 1) % face.count].sub(from)
+    let length = along.length()
+    let way = along.scale(1.0 / length)
+    let p = other.points[facing]
+    let q = other.points[after]
+    let tp = p.sub(from).dot(way)
+    let tq = q.sub(from).dot(way)
+    let feature_p = (facing * 2).to_u32()
+    let feature_q = (after * 2).to_u32()
+    if tp < 0.0 && tq < 0.0 || tp > length && tq > length {
+        // They pass each other by a corner; the nearer end will do.
+        let nearer = if tp < 0.0 { tp > tq } else { tp < tq }
+        let c = if nearer { p } else { q }
+        let gap = c.sub(from).dot(normal)
+        if gap > margin { return .None }
+        return meet_once(if swapped { normal.neg() } else { normal }, c.sub(normal.scale(gap * 0.5)), gap)
+    }
+    let p1 = trimmed(p, q, tp, tq, length)
+    let q1 = trimmed(q, p, tq, tp, length)
+    if tp < 0.0 || tp > length { feature_p = (side * 2 + 1).to_u32() + 64 }
+    if tq < 0.0 || tq > length { feature_q = (((side + 1) % face.count) * 2 + 1).to_u32() + 128 }
+    let out = Meeting { normal: if swapped { normal.neg() } else { normal }, points: [(p1, 0.0, 0), (q1, 0.0, 0)], count: 0 }
+    for (c, feature) in [(p1, feature_p), (q1, feature_q)] {
+        let gap = c.sub(from).dot(normal)
+        if gap <= margin {
+            out.points[out.count] = (c.sub(normal.scale(gap * 0.5)), gap, side.to_u32() * 1024 + feature + if swapped { 65536 } else { 0 })
+            out.count += 1
+        }
+    }
+    if out.count == 0 { .None } else { .Some(move out) }
+}
+
+/// Finds all pairs that touch, or will within `dt`, keeping what is known about those that already did.
+fn World.find_contacts(mut w: World, dt: f32) {
+    w.spans.clear()
+    for i in 0..w.colliders.len() {
+        let c = w.colliders[i]
+        if !c.alive { continue }
+        let b = w.bodies.get_view(c.body.to_u64()) ?? continue
+        let h = c.hull.place(b)
+        let low = h.points[0]
+        let high = low
+        for k in 1..h.count {
+            low = low.min(h.points[k])
+            high = high.max(h.points[k])
+        }
+        // Where it will be counts too, so that something quick is stopped before it passes through.
+        let ahead = b.velocity.scale(dt)
+        let r = h.radius + MARGIN
+        w.spans.push(Span {
+            x0: low.x - r + std.f32.min(ahead.x, 0.0), x1: high.x + r + std.f32.max(ahead.x, 0.0),
+            y0: low.y - r + std.f32.min(ahead.y, 0.0), y1: high.y + r + std.f32.max(ahead.y, 0.0), collider: i.to_u32(),
+        })
+    }
+    w.spans.sort_by { (a: Span, b: Span) -> Ordering => if a.x0 < b.x0 { .Less } else if a.x0 > b.x0 { .Greater } else { a.collider.cmp(b.collider) } }
+    let old = std.mem.replace(mut w.contacts, [])
+    let known: Map<u64, u32> = Map.with_capacity(old.len())
+    for i in 0..old.len() { known.insert((old[i].a.to_u64() << 32) | old[i].b.to_u64(), i.to_u32()) }
+    for i in 0..w.spans.len() {
+        let s = w.spans[i]
+        for j in i + 1..w.spans.len() {
+            let o = w.spans[j]
+            if o.x0 > s.x1 { break }
+            if o.y0 > s.y1 || o.y1 < s.y0 { continue }
+            let (x, y) = if s.collider < o.collider { (s.collider, o.collider) } else { (o.collider, s.collider) }
+            let a = w.colliders[x.to_u64()]
+            let b = w.colliders[y.to_u64()]
+            if a.body == b.body { continue }
+            let ba = w.bodies.get_view(a.body.to_u64()) ?? continue
+            let bb = w.bodies.get_view(b.body.to_u64()) ?? continue
+            if ba.kind != BodyKind.Dynamic && bb.kind != BodyKind.Dynamic { continue }
+            let before = known.lookup((x.to_u64() << 32) | y.to_u64())
+            if (ba.asleep || ba.kind == BodyKind.Static) && (bb.asleep || bb.kind == BodyKind.Static) {
+                if before is .Some(k) { w.contacts.push(old[k.to_u64()]) }
+                continue
+            }
+            let quick = bb.velocity.sub(ba.velocity).length() * dt
+            let margin = std.f32.max(MARGIN, if quick > std.f32.min(ba.thin, bb.thin) * 0.5 { quick } else { 0.0 })
+            let m = meet(a.hull.place(ba), b.hull.place(bb), margin) ?? continue
+            let c = Contact {
+                a: x, b: y, body_a: a.body, body_b: b.body, normal: m.normal, count: m.count, touches: [blank_touch(), blank_touch()],
+                friction: std.f32.sqrt(std.f32.max(a.surface.friction * b.surface.friction, 0.0)),
+                restitution: std.f32.max(a.surface.restitution, b.surface.restitution),
+            }
+            for k in 0..m.count {
+                let (point, gap, feature) = m.points[k]
+                let half = m.normal.scale(gap * 0.5)
+                let t = blank_touch()
+                t.on_a = unrotate(ba.turn, point.sub(half).sub(ba.at))
+                t.on_b = unrotate(bb.turn, point.add(half).sub(bb.at))
+                t.feature = feature
+                t.gap = gap
+                if before is .Some(p) {
+                    let was = old[p.to_u64()]
+                    // By place, not by corner: where two corners meet, which one touches changes every step.
+                    let best: f32 = 0.0025
+                    for q in 0..was.count {
+                        let far = was.touches[q].on_a.distance_sq(t.on_a)
+                        if far < best && was.normal.dot(m.normal) > 0.9 {
+                            best = far
+                            t.push = was.touches[q].push
+                            t.rub = was.touches[q].rub
+                        }
+                    }
+                }
+                c.touches[k] = t
+            }
+            w.contacts.push(c)
+        }
+    }
+}

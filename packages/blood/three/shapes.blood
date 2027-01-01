@@ -1,0 +1,470 @@
+/// More shapes, listing the same vertices as three.js's: cylinders, cones, rings and outlines pushed
+/// out into solids.
+namespace three
+
+const TAU: f32 = 6.2831855
+
+/// `CylinderGeometry`: standing on Y, the sides with group 0, the top with 1 and the bottom with 2. Turning
+/// less than `length` leaves a wedge out.
+pub fn Geometry.cylinder(radius_top: f32 = 1.0, radius_bottom: f32 = 1.0, height: f32 = 1.0, radial_segments: u32 = 32, height_segments: u32 = 1, open_ended: bool = false, start: f32 = 0.0, length: f32 = TAU) -> Geometry {
+    let nx = std.num.max(radial_segments, 3)
+    let ny = std.num.max(height_segments, 1)
+    let g = Geometry { vertices: [], indices: [] }
+    let slope = (radius_bottom - radius_top) / height
+    for y in 0..=ny {
+        let v = y.to_f32() / ny.to_f32()
+        let radius = v * (radius_bottom - radius_top) + radius_top
+        for x in 0..=nx {
+            let u = x.to_f32() / nx.to_f32()
+            let (s, c) = std.f32.sin_cos(u * length + start)
+            g.vertices.push(Vertex {
+                position: math.Vec3.new(radius * s, -v * height + height * 0.5, radius * c),
+                normal: math.Vec3.new(s, slope, c).normalize_or_zero(), uv: math.Vec2.new(u, 1.0 - v),
+            })
+        }
+    }
+    for x in 0..nx {
+        for y in 0..ny {
+            let a = y * (nx + 1) + x
+            let b = (y + 1) * (nx + 1) + x
+            if radius_top > 0.0 || y != 0 { for i in [a, b, a + 1] { g.indices.push(i) } }
+            if radius_bottom > 0.0 || y != ny - 1 { for i in [b, b + 1, a + 1] { g.indices.push(i) } }
+        }
+    }
+    g.groups.push(GeometryGroup { start: 0, count: g.indices.len().to_u32(), material: 0 })
+    if !open_ended {
+        if radius_top > 0.0 { g.add_cap(radius_top, height * 0.5, true, nx, start, length) }
+        if radius_bottom > 0.0 { g.add_cap(radius_bottom, height * 0.5, false, nx, start, length) }
+    }
+    g
+}
+
+fn Geometry.add_cap(mut g: Geometry, radius: f32, height: f32, top: bool, segments: u32, start: f32, length: f32) {
+    let sign: f32 = if top { 1.0 } else { -1.0 }
+    let first = g.indices.len().to_u32()
+    let normal = math.Vec3.new(0.0, sign, 0.0)
+    let middle = g.vertices.len().to_u32()
+    for _i in 0..segments { g.vertices.push(Vertex { position: math.Vec3.new(0.0, height * sign, 0.0), normal, uv: math.Vec2.splat(0.5) }) }
+    let rim = g.vertices.len().to_u32()
+    for x in 0..=segments {
+        let (s, c) = std.f32.sin_cos(x.to_f32() / segments.to_f32() * length + start)
+        g.vertices.push(Vertex {
+            position: math.Vec3.new(radius * s, height * sign, radius * c), normal, uv: math.Vec2.new(c * 0.5 + 0.5, s * 0.5 * sign + 0.5),
+        })
+    }
+    for x in 0..segments {
+        let i = rim + x
+        for k in (if top { [i, i + 1, middle + x] } else { [i + 1, i, middle + x] }) { g.indices.push(k) }
+    }
+    g.groups.push(GeometryGroup { start: first, count: segments * 3, material: if top { 1 } else { 2 } })
+}
+
+/// `ConeGeometry`: a cylinder whose top is a point.
+pub fn Geometry.cone(radius: f32 = 1.0, height: f32 = 1.0, radial_segments: u32 = 32, height_segments: u32 = 1, open_ended: bool = false) -> Geometry {
+    Geometry.cylinder(0.0, radius, height, radial_segments, height_segments, open_ended)
+}
+
+/// `TorusGeometry`: a ring around Z, `tube` thick from its middle to its skin.
+pub fn Geometry.torus(radius: f32 = 1.0, tube: f32 = 0.4, radial_segments: u32 = 12, tubular_segments: u32 = 48, arc: f32 = TAU) -> Geometry {
+    let nr = std.num.max(radial_segments, 2)
+    let nt = std.num.max(tubular_segments, 3)
+    let g = Geometry { vertices: [], indices: [] }
+    for j in 0..=nr {
+        let (sv, cv) = std.f32.sin_cos(j.to_f32() / nr.to_f32() * TAU)
+        for i in 0..=nt {
+            let (su, cu) = std.f32.sin_cos(i.to_f32() / nt.to_f32() * arc)
+            let normal = math.Vec3.new(cv * cu, cv * su, sv)
+            g.vertices.push(Vertex {
+                position: math.Vec3.new(radius * cu, radius * su, 0.0).add(normal.scale(tube)), normal,
+                uv: math.Vec2.new(i.to_f32() / nt.to_f32(), j.to_f32() / nr.to_f32()),
+            })
+        }
+    }
+    for j in 1..=nr {
+        for i in 1..=nt {
+            let a = (nt + 1) * j + i - 1
+            let b = (nt + 1) * (j - 1) + i - 1
+            for k in [a, b, a + 1, b, b + 1, a + 1] { g.indices.push(k) }
+        }
+    }
+    g
+}
+
+/// A flat outline with holes, drawn like a path. Curves become `segments` straight pieces.
+pub struct Shape {
+    pub points: Vec<math.Vec2>
+    pub holes: Vec<Vec<math.Vec2>>
+    /// How many pieces each curve becomes.
+    pub segments: u32
+}
+
+pub fn Shape.new(move points: Vec<math.Vec2> = []) -> Shape { Shape { points: move points, holes: [], segments: 12 } }
+
+/// A star with `tips` points, the first one straight down, as OpenTUI's golden star has it.
+pub fn Shape.star(outer: f32, inner: f32, tips: u32 = 5) -> Shape {
+    let s = Shape.new()
+    for i in 0..tips * 2 {
+        let (y, x) = std.f32.sin_cos(i.to_f32() * std.f32.PI / tips.to_f32() - std.f32.HALF_PI)
+        let r = if i % 2 == 0 { outer } else { inner }
+        s.line_to(x * r, y * r)
+    }
+    s
+}
+
+pub fn Shape.line_to(mut s: Shape, x: f32, y: f32) { s.points.push(math.Vec2.new(x, y)) }
+
+/// A curve bent toward one point.
+pub fn Shape.quadratic_to(mut s: Shape, cx: f32, cy: f32, x: f32, y: f32) {
+    let a = if s.points.len() > 0 { s.points[s.points.len() - 1] } else { math.Vec2.ZERO }
+    let c = math.Vec2.new(cx, cy)
+    let b = math.Vec2.new(x, y)
+    for i in 1..=s.segments {
+        let t = i.to_f32() / s.segments.to_f32()
+        s.points.push(a.lerp(c, t).lerp(c.lerp(b, t), t))
+    }
+}
+
+/// A curve bent toward two points.
+pub fn Shape.bezier_to(mut s: Shape, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+    let a = if s.points.len() > 0 { s.points[s.points.len() - 1] } else { math.Vec2.ZERO }
+    let c1 = math.Vec2.new(c1x, c1y)
+    let c2 = math.Vec2.new(c2x, c2y)
+    let b = math.Vec2.new(x, y)
+    for i in 1..=s.segments {
+        let t = i.to_f32() / s.segments.to_f32()
+        let m = c1.lerp(c2, t)
+        s.points.push(a.lerp(c1, t).lerp(m, t).lerp(m.lerp(c2.lerp(b, t), t), t))
+    }
+}
+
+/// An arc about `(x, y)` from one angle to another, in radians. Three.js makes it of twice as many pieces.
+pub fn Shape.arc(mut s: Shape, x: f32, y: f32, radius: f32, from: f32 = 0.0, to: f32 = TAU) {
+    let n = s.segments * 2
+    for i in 0..=n {
+        let (sin, cos) = std.f32.sin_cos(from + (to - from) * i.to_f32() / n.to_f32())
+        s.points.push(math.Vec2.new(x + radius * cos, y + radius * sin))
+    }
+}
+
+pub fn Shape.add_hole(mut s: Shape, move points: Vec<math.Vec2>) { s.holes.push(move points) }
+
+/// Twice the area within, negative if the points run clockwise.
+fn twice_area(p: [math.Vec2]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+fn turn3(a: math.Vec2, b: math.Vec2, c: math.Vec2) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// The points without repeats, running clockwise or not as asked.
+fn tidy(points: [math.Vec2], clockwise: bool) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = []
+    for p in points { if out.len() == 0 || out[out.len() - 1].distance_sq(p) > 1e-14 { out.push(p) } }
+    while out.len() > 1 && out[0].distance_sq(out[out.len() - 1]) <= 1e-14 { out.truncate(out.len() - 1) }
+    if (twice_area(out) < 0.0) != clockwise { out.reverse() }
+    out
+}
+
+/// Whether the straight line from `a` to `b` crosses an edge of the loop.
+fn crosses(p: Vec<math.Vec2>, ring: Vec<u32>, a: math.Vec2, b: math.Vec2) -> bool {
+    for i in 0..ring.len() {
+        let c = p[ring[i].to_u64()]
+        let d = p[ring[(i + 1) % ring.len()].to_u64()]
+        if c == a || d == a || c == b || d == b { continue }
+        if (turn3(a, b, c) > 0.0) != (turn3(a, b, d) > 0.0) && (turn3(c, d, a) > 0.0) != (turn3(c, d, b) > 0.0) { return true }
+    }
+    false
+}
+
+/// Cuts an outline with holes into triangles, counter-clockwise, by clipping ears. `sizes` are how many of
+/// `p` are in the outline and in each hole, in turn.
+fn triangulate(p: Vec<math.Vec2>, sizes: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if sizes.len() == 0 { return out }
+    let ring: Vec<u32> = [i for i in 0..sizes[0]]
+    if loop_area(p, ring) < 0.0 { ring.reverse() }
+    let holes: Vec<Vec<u32>> = []
+    let start = sizes[0]
+    for k in 1..sizes.len() {
+        let hole: Vec<u32> = [i for i in start..start + sizes[k]]
+        start += sizes[k]
+        if hole.len() < 3 { continue }
+        if loop_area(p, hole) > 0.0 { hole.reverse() }
+        holes.push(move hole)
+    }
+    // Each hole is joined to the outline by a cut that crosses nothing, which leaves one loop.
+    for k in 0..holes.len() {
+        let best: Option<(u64, u64)> = .None
+        let least = std.f32.INFINITY
+        for i in 0..ring.len() {
+            for j in 0..holes[k].len() {
+                let a = p[ring[i].to_u64()]
+                let b = p[holes[k][j].to_u64()]
+                let d = a.distance_sq(b)
+                if d >= least || crosses(p, ring, a, b) { continue }
+                let blocked = false
+                for other in k..holes.len() { if crosses(p, holes[other], a, b) { blocked = true } }
+                if blocked { continue }
+                best = .Some((i, j))
+                least = d
+            }
+        }
+        let .Some((i, j)) = best else { continue }
+        let joined: Vec<u32> = []
+        for x in 0..=i { joined.push(ring[x]) }
+        for x in 0..=holes[k].len() { joined.push(holes[k][(j + x) % holes[k].len()]) }
+        for x in i..ring.len() { joined.push(ring[x]) }
+        ring = move joined
+    }
+    while ring.len() > 3 {
+        let n = ring.len()
+        let ear: Option<u64> = .None
+        let flat: Option<u64> = .None
+        for i in 0..n {
+            let a = p[ring[(i + n - 1) % n].to_u64()]
+            let b = p[ring[i].to_u64()]
+            let c = p[ring[(i + 1) % n].to_u64()]
+            let area = turn3(a, b, c)
+            if area == 0.0 && flat is .None { flat = .Some(i) }
+            if area <= 0.0 { continue }
+            let clear = true
+            for q in ring {
+                let v = p[q.to_u64()]
+                if v == a || v == b || v == c { continue }
+                if turn3(a, b, v) >= 0.0 && turn3(b, c, v) >= 0.0 && turn3(c, a, v) >= 0.0 {
+                    clear = false
+                    break
+                }
+            }
+            if clear {
+                ear = .Some(i)
+                break
+            }
+        }
+        // An outline that crosses itself may have no ear; give up on what is left of it.
+        let .Some(i) = ear else {
+            let .Some(f) = flat else { return out }
+            let _ = try ring.remove(f)
+            continue
+        }
+        for k in [ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]] { out.push(k) }
+        let _ = try ring.remove(i)
+    }
+    if ring.len() == 3 { for k in ring { out.push(k) } }
+    out
+}
+
+fn loop_area(p: Vec<math.Vec2>, ring: Vec<u32>) -> f32 {
+    let points: Vec<math.Vec2> = [p[i.to_u64()] for i in ring]
+    twice_area(points)
+}
+
+/// The outline and holes in one list, tidied, and how long each is.
+fn Shape.flatten(s: Shape) -> (Vec<math.Vec2>, Vec<u32>) {
+    let all: Vec<math.Vec2> = tidy(s.points, true)
+    let sizes: Vec<u32> = [all.len().to_u32()]
+    for h in s.holes {
+        let hole = tidy(h, false)
+        sizes.push(hole.len().to_u32())
+        for p in hole { all.push(p) }
+    }
+    (move all, move sizes)
+}
+
+/// `ShapeGeometry`: a flat shape facing +Z. Its texture coordinates are its own coordinates.
+pub fn Geometry.shape(shape: Shape) -> Geometry {
+    let (points, sizes) = shape.flatten()
+    Geometry {
+        vertices: [Vertex { position: p.extend(0.0), normal: math.Vec3.Z, uv: p } for p in points], indices: triangulate(points, sizes),
+    }
+}
+
+/// How `Geometry.extrude` gives an outline thickness.
+@derive(Copy, Eq)
+pub struct ExtrudeOptions {
+    pub depth: f32 = 1.0
+    pub steps: u32 = 1
+    /// Rounds the edges, which adds `bevel_thickness` to front and back and `bevel_size` all around.
+    pub bevel_enabled: bool = true
+    pub bevel_thickness: f32 = 0.2
+    pub bevel_size: f32 = 0.1
+    pub bevel_offset: f32 = 0.0
+    pub bevel_segments: u32 = 3
+}
+
+/// Which way, and how far, a corner moves when its two edges each move out by one.
+fn bevel_step(at: math.Vec2, before: math.Vec2, after: math.Vec2) -> math.Vec2 {
+    let p = at.sub(before)
+    let n = after.sub(at)
+    let across = p.x * n.y - p.y * n.x
+    if across.abs() > 1e-9 {
+        let pl = p.length()
+        let nl = n.length()
+        let from = math.Vec2.new(before.x - p.y / pl, before.y + p.x / pl)
+        let to = math.Vec2.new(after.x - n.y / nl, after.y + n.x / nl)
+        let reach = ((to.x - from.x) * n.y - (to.y - from.y) * n.x) / across
+        let step = from.add(p.scale(reach)).sub(at)
+        let size = step.length_sq()
+        // A sharp corner would fly off; it stops short.
+        return if size <= 2.0 { step } else { step.scale(1.0 / std.f32.sqrt(size / 2.0)) }
+    }
+    if p.dot(n) >= 0.0 { math.Vec2.new(-p.y, p.x).normalize_or_zero() } else { p.normalize_or_zero().scale(std.f32.sqrt(2.0)) }
+}
+
+/// `ExtrudeGeometry`: a shape pushed from Z = 0 to `depth`, with flat sides. Front and back use an object's
+/// material 0, the sides material 1.
+pub fn Geometry.extrude(shape: Shape, options: ExtrudeOptions = ExtrudeOptions {}) -> Geometry {
+    let (points, sizes) = shape.flatten()
+    let n = points.len()
+    let steps = std.num.max(options.steps, 1)
+    let bevels = if options.bevel_enabled { options.bevel_segments } else { 0 }
+    let out: Vec<math.Vec2> = []
+    let first: u64 = 0
+    for size in sizes {
+        let m = size.to_u64()
+        for i in 0..m { out.push(bevel_step(points[first + i], points[first + (i + m - 1) % m], points[first + (i + 1) % m])) }
+        first += m
+    }
+    // Rings of points from back to front.
+    let rings: Vec<(f32, f32)> = []
+    for b in 0..bevels {
+        let (s, c) = std.f32.sin_cos(b.to_f32() / bevels.to_f32() * std.f32.HALF_PI)
+        rings.push((options.bevel_size * s + options.bevel_offset, -options.bevel_thickness * c))
+    }
+    let full = if options.bevel_enabled { options.bevel_size + options.bevel_offset } else { 0.0 }
+    for s in 0..=steps { rings.push((full, options.depth * s.to_f32() / steps.to_f32())) }
+    for k in 0..bevels {
+        let (s, c) = std.f32.sin_cos((bevels - 1 - k).to_f32() / bevels.to_f32() * std.f32.HALF_PI)
+        rings.push((options.bevel_size * s + options.bevel_offset, options.depth + options.bevel_thickness * c))
+    }
+    let placed: Vec<math.Vec3> = []
+    for (size, z) in rings { for i in 0..n { placed.push(points[i].add(out[i].scale(size)).extend(z)) } }
+
+    let g = Geometry { vertices: [], indices: [] }
+    let edge: Vec<math.Vec2> = [placed[i].truncate() for i in 0..n]
+    let faces = triangulate(edge, sizes)
+    let last = ((rings.len() - 1) * n).to_u32()
+    for t in 0..faces.len() / 3 { g.add_flat([placed[faces[t * 3 + 2].to_u64()], placed[faces[t * 3 + 1].to_u64()], placed[faces[t * 3].to_u64()]], false) }
+    for t in 0..faces.len() / 3 {
+        g.add_flat([placed[(faces[t * 3] + last).to_u64()], placed[(faces[t * 3 + 1] + last).to_u64()], placed[(faces[t * 3 + 2] + last).to_u64()]], false)
+    }
+    let lids = g.indices.len().to_u32()
+    first = 0
+    for size in sizes {
+        let m = size.to_u64()
+        for i in 0..m {
+            let j = first + i
+            let k = first + (i + m - 1) % m
+            for r in 0..rings.len() - 1 {
+                let low = r * n
+                let high = low + n
+                g.add_flat([placed[j + low], placed[k + low], placed[k + high], placed[j + high]], true)
+            }
+        }
+        first += m
+    }
+    g.groups.push(GeometryGroup { start: 0, count: lids, material: 0 })
+    g.groups.push(GeometryGroup { start: lids, count: g.indices.len().to_u32() - lids, material: 1 })
+    g
+}
+
+/// Adds a flat triangle or square with points of its own. Textures run along `side` walls or across lids.
+fn Geometry.add_flat(mut g: Geometry, corners: Vec<math.Vec3>, side: bool) {
+    let base = g.vertices.len().to_u32()
+    let a = corners[0]
+    let wide = side && (a.y - corners[1].y).abs() < (a.x - corners[1].x).abs()
+    for t in 2..corners.len() {
+        // A square splits as three.js splits it, from its second corner.
+        let three = if corners.len() == 4 { if t == 2 { [0u64, 1u64, 3u64] } else { [1u64, 2u64, 3u64] } } else { [0u64, 1u64, 2u64] }
+        let normal = corners[three[1]].sub(corners[three[0]]).cross(corners[three[2]].sub(corners[three[0]])).normalize_or_zero()
+        for k in three {
+            let p = corners[k]
+            let uv = if !side { p.truncate() } else if wide { math.Vec2.new(p.x, 1.0 - p.z) } else { math.Vec2.new(p.y, 1.0 - p.z) }
+            g.vertices.push(Vertex { position: p, normal, uv })
+            g.indices.push(base + ((t - 2) * 3).to_u32() + if k == three[0] { 0 } else if k == three[1] { 1 } else { 2 })
+        }
+    }
+}
+
+/// `WireframeGeometry`: the sides of every triangle once each, for `LineMode.Segments`.
+pub fn Geometry.wireframe(g: Geometry) -> Geometry {
+    let seen: Set<u64> = Set.new()
+    let out = Geometry { vertices: g.vertices.clone(), indices: [], colors: g.colors.clone() }
+    for t in 0..g.indices.len() / 3 {
+        for k in 0..3u64 {
+            let a = g.indices[t * 3 + k]
+            let b = g.indices[t * 3 + (k + 1) % 3]
+            let low = std.num.min(a, b)
+            let high = std.num.max(a, b)
+            if seen.insert((low.to_u64() << 32) | high.to_u64()) {
+                out.indices.push(low)
+                out.indices.push(high)
+            }
+        }
+    }
+    out
+}
+
+/// `EdgesGeometry`: only the sides where the surface bends by more than `degrees`, or ends.
+pub fn Geometry.edges(g: Geometry, degrees: f32 = 1.0) -> Geometry {
+    let limit = std.f32.cos(degrees * std.f32.PI / 180.0)
+    let out = Geometry { vertices: [], indices: [] }
+    // By place, since corners that share one have points of their own.
+    let places: Map<(i64, i64, i64), u32> = Map.new()
+    let open: Map<(u32, u32), (math.Vec3, math.Vec3, math.Vec3)> = Map.new()
+    let order: Vec<(u32, u32)> = []
+    for t in 0..g.indices.len() / 3 {
+        let p = [g.vertices[g.indices[t * 3].to_u64()].position, g.vertices[g.indices[t * 3 + 1].to_u64()].position, g.vertices[g.indices[t * 3 + 2].to_u64()].position]
+        let id = [0u32, 0u32, 0u32]
+        for k in 0..3u64 {
+            let key = ((p[k].x * 10000.0).round().to_i32_sat().to_i64(), (p[k].y * 10000.0).round().to_i32_sat().to_i64(), (p[k].z * 10000.0).round().to_i32_sat().to_i64())
+            id[k] = places.lookup(key) ?? places.len().to_u32()
+            places.insert(key, id[k])
+        }
+        if id[0] == id[1] || id[1] == id[2] || id[0] == id[2] { continue }
+        let normal = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize_or_zero()
+        for k in 0..3u64 {
+            let j = (k + 1) % 3
+            if open.lookup((id[j], id[k])) is .Some((_, _, other)) {
+                if normal.dot(other) <= limit { out.add_edge(p[k], p[j]) }
+                let _ = open.remove((id[j], id[k]))
+            } else {
+                open.insert((id[k], id[j]), (p[k], p[j], normal))
+                order.push((id[k], id[j]))
+            }
+        }
+    }
+    for key in order {
+        if open.lookup(key) is .Some((a, b, _)) {
+            out.add_edge(a, b)
+            let _ = open.remove(key)
+        }
+    }
+    out
+}
+
+fn Geometry.add_edge(mut g: Geometry, a: math.Vec3, b: math.Vec3) {
+    for p in [a, b] {
+        g.indices.push(g.vertices.len().to_u32())
+        g.vertices.push(Vertex { position: p })
+    }
+}
+
+/// The smallest box, in its own space, that holds the shape.
+pub fn Geometry.bounds(g: Geometry) -> math.Aabb {
+    let b = math.Aabb.EMPTY
+    for v in g.vertices { b = b.expand(v.position) }
+    b
+}
+
+/// `geometry.center()`: moves the middle of its box to the origin.
+pub fn Geometry.center(mut g: Geometry) {
+    if g.vertices.len() == 0 { return }
+    let middle = g.bounds().center()
+    for i in 0..g.vertices.len() { g.vertices[i].position = g.vertices[i].position.sub(middle) }
+}

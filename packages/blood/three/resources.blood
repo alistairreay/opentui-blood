@@ -1,0 +1,159 @@
+/// Sharing pictures and shapes between sprites. Ported from `packages/three/src/SpriteResourceManager.ts`.
+namespace three
+
+/// What went wrong with loading something from a file.
+pub enum LoadError {
+    /// The file could not be read.
+    File { path: str, reason: str }
+    /// It was read, but is not what it should be.
+    Content { path: str, reason: str }
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    std.sys.Fs.read(path) catch { e => fail LoadError.File { path: path.clone(), reason: "${e.kind}" } }
+}
+
+/// `TextureUtils.fromFile`.
+pub fn Texture.from_file(path: str) -> Texture needs { std.sys.Fs } fails { LoadError } {
+    let bytes = read_file(path)?
+    Texture.decode(bytes) catch { e => fail LoadError.Content { path: path.clone(), reason: "$e" } }
+}
+
+/// A sprite sheet that came from a file.
+pub struct SpriteResource {
+    pub path: str
+    pub sheet: SpriteSheet
+    /// The whole picture's size in pixels.
+    pub width: u32
+    pub height: u32
+}
+
+/// `uvTileSize`: the share of the picture that one frame takes up.
+pub fn SpriteResource.uv_tile_size(r: SpriteResource) -> math.Vec2 { math.Vec2.new(1.0 / r.sheet.frames.to_f32(), 1.0) }
+
+/// Loads each picture once, however many sprites use it. Its textures belong to one scene: pass that scene to
+/// every call.
+pub struct SpriteResourceManager {
+    resources: Map<str, SpriteResource>
+    textures: Map<str, TextureId>
+}
+
+pub fn SpriteResourceManager.new() -> SpriteResourceManager { SpriteResourceManager { resources: Map.new(), textures: Map.new() } }
+
+/// The sheet in a file of `frames` pictures side by side, loading it if it is new.
+pub fn SpriteResourceManager.create_resource(mut m: SpriteResourceManager, mut scene: Scene, path: str, frames: u32 = 1) -> SpriteSheet needs { std.sys.Fs } fails { LoadError } {
+    let texture = match m.textures.lookup_str(path) {
+        .Some(id) => id,
+        .None => {
+            let loaded = Texture.from_file(path)?
+            let id = scene.add_texture(move loaded)
+            m.textures.insert(path.clone(), id)
+            id
+        },
+    }
+    m.get_or_create(scene, texture, path, frames)
+}
+
+/// `getOrCreateResource`: the same for a texture that the scene already has, under a name of your own.
+pub fn SpriteResourceManager.get_or_create(mut m: SpriteResourceManager, scene: Scene, texture: TextureId, name: str, frames: u32 = 1) -> SpriteSheet {
+    if m.resources.get_view_str(name) is .Some(r) { return r.sheet }
+    let sheet = scene.sprite_sheet(texture, frames)
+    let (width, height) = scene.texture_size(texture)
+    m.resources.insert(name.clone(), SpriteResource { path: name.clone(), sheet, width, height })
+    sheet
+}
+
+/// What is known about a picture that has been loaded.
+pub fn SpriteResourceManager.resource(m: SpriteResourceManager, name: str) -> Option<view SpriteResource> { m.resources.get_view_str(name) }
+
+/// Forgets every picture, so that the next use loads it again. Sprites that use them are not affected.
+pub fn SpriteResourceManager.clear_cache(mut m: SpriteResourceManager) {
+    m.resources.clear()
+    m.textures.clear()
+}
+
+/// A texture's size in pixels.
+pub fn Scene.texture_size(s: Scene, id: TextureId) -> (u32, u32) {
+    let t = s.textures.get_view(id.index.to_u64()) ?? return (0, 0)
+    (t.width, t.height)
+}
+
+/// Hands out the instances of one `Instanced` mesh. Free ones are not drawn.
+pub struct InstanceManager {
+    pub object: ObjectId
+    free: Vec<u32>
+    most: u32
+}
+
+const HIDDEN: math.Transform = math.Transform { x_axis: math.Vec3.ZERO, y_axis: math.Vec3.ZERO, z_axis: math.Vec3.ZERO, translation: math.Vec3.ZERO }
+
+pub fn InstanceManager.new(mut scene: Scene, geometry: GeometryId, material: Material, max_instances: u32, render_order: i32 = 0) -> InstanceManager {
+    let object = scene.add_instanced(geometry, material, Vec.filled(max_instances.to_u64(), Instance { transform: HIDDEN }))
+    scene.edit(object) { mut o => o.render_order = render_order }
+    InstanceManager { object, free: [max_instances - 1 - i for i in 0..max_instances], most: max_instances }
+}
+
+/// `acquireInstanceSlot`: an instance to place with `Scene.set_instance`, or `None` if all are taken.
+pub fn InstanceManager.acquire(mut m: InstanceManager) -> Option<u32> { try m.free.pop() }
+
+/// Hides an instance and frees it for the next `acquire`.
+pub fn InstanceManager.release(mut m: InstanceManager, mut scene: Scene, index: u32) {
+    if index >= m.most || m.free.contains(index) { return }
+    scene.set_instance(m.object, index.to_u64(), HIDDEN)
+    m.free.push(index)
+}
+
+pub fn InstanceManager.count(m: InstanceManager) -> u32 { m.most - m.free.len().to_u32() }
+pub fn InstanceManager.max_instances(m: InstanceManager) -> u32 { m.most }
+pub fn InstanceManager.has_free(m: InstanceManager) -> bool { m.free.len() > 0 }
+pub fn InstanceManager.dispose(mut m: InstanceManager, mut scene: Scene) {
+    scene.remove(m.object)
+    m.free.clear()
+    m.most = 0
+}
+
+/// Keeps instanced meshes that are not in use, by name, so that they need not be made anew.
+pub struct MeshPool { pools: Map<str, Vec<ObjectId>> }
+
+pub fn MeshPool.new() -> MeshPool { MeshPool { pools: Map.new() } }
+
+/// A mesh from the pool if it has one, else a new one, with `count` instances where the mesh itself is.
+pub fn MeshPool.acquire(mut p: MeshPool, mut scene: Scene, pool: str, geometry: GeometryId, material: Material, count: u32) -> ObjectId {
+    let waiting = p.pools.lookup_str(pool) ?? []
+    let taken: Option<ObjectId> = try waiting.pop()
+    if taken is .Some(id) {
+        p.pools.insert(pool.clone(), move waiting)
+        scene.edit(id) { mut o =>
+            o.material = material
+            o.instances = Vec.filled(count.to_u64(), Instance {})
+            o.visible = true
+        }
+        return id
+    }
+    scene.add_instanced(geometry, material, Vec.filled(count.to_u64(), Instance {}))
+}
+
+/// Hides a mesh and keeps it for the next `acquire`.
+pub fn MeshPool.release(mut p: MeshPool, mut scene: Scene, pool: str, mesh: ObjectId) {
+    scene.set_visible(mesh, false)
+    let waiting = p.pools.lookup_str(pool) ?? []
+    waiting.push(mesh)
+    p.pools.insert(pool.clone(), move waiting)
+}
+
+/// Makes `meshes` of them ahead of time.
+pub fn MeshPool.fill(mut p: MeshPool, mut scene: Scene, pool: str, geometry: GeometryId, material: Material, count: u32, meshes: u32) {
+    for _i in 0..meshes {
+        let id = scene.add_instanced(geometry, material, Vec.filled(count.to_u64(), Instance {}))
+        p.release(mut scene, pool, id)
+    }
+}
+
+/// How many meshes wait in a pool.
+pub fn MeshPool.waiting(p: MeshPool, pool: str) -> u64 { (p.pools.lookup_str(pool) ?? []).len() }
+
+/// Removes the waiting meshes of every pool from the scene.
+pub fn MeshPool.clear(mut p: MeshPool, mut scene: Scene) {
+    for name in p.pools.keys() { for id in p.pools.lookup_str(name) ?? [] { scene.remove(id) } }
+    p.pools.clear()
+}

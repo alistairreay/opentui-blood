@@ -1,0 +1,239 @@
+/// Sprites that burst into pieces which fall, bounce and pile up. Ported from `physics/` and
+/// `PhysicsExplodingSpriteEffect.ts` in `packages/three/src`.
+namespace three
+
+/// `PhysicsRigidBodyDesc`.
+@derive(Copy, Eq)
+pub struct RigidBodyOptions {
+    pub translation: math.Vec2 = math.Vec2.ZERO
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+}
+
+/// `PhysicsColliderDesc`: a box around the body's middle.
+@derive(Copy, Eq)
+pub struct ColliderOptions {
+    pub width: f32
+    pub height: f32
+    pub restitution: f32 = 0.0
+    pub friction: f32 = 0.5
+    pub density: f32 = 1.0
+}
+
+/// A body of a `PhysicsWorld`; what the numbers mean is the world's business.
+@derive(Copy, Eq, Show)
+pub struct RigidBodyId {
+    pub index: u32
+    pub generation: u32
+}
+
+/// What a physics engine must do for `PhysicsExplosionManager`. `physics2d.World` does; write an `impl` to use
+/// another one.
+pub trait PhysicsWorld {
+    fn create_rigid_body(mut world: Self, options: RigidBodyOptions) -> RigidBodyId
+    fn create_collider(mut world: Self, options: ColliderOptions, body: RigidBodyId)
+    fn remove_rigid_body(mut world: Self, body: RigidBodyId)
+    fn apply_body_impulse(mut world: Self, body: RigidBodyId, impulse: math.Vec2)
+    fn apply_body_torque_impulse(mut world: Self, body: RigidBodyId, impulse: f32)
+    fn body_translation(world: Self, body: RigidBodyId) -> math.Vec2
+    fn body_rotation(world: Self, body: RigidBodyId) -> f32
+}
+
+fn native(id: RigidBodyId) -> physics2d.BodyId { physics2d.BodyId.from_parts(id.index, id.generation) }
+
+impl PhysicsWorld for physics2d.World {
+    fn create_rigid_body(mut world: physics2d.World, options: RigidBodyOptions) -> RigidBodyId {
+        let id = world.create_body(physics2d.BodyOptions {
+            position: options.translation, linear_damping: options.linear_damping, angular_damping: options.angular_damping,
+        })
+        let (index, generation) = id.parts()
+        RigidBodyId { index, generation }
+    }
+    fn create_collider(mut world: physics2d.World, options: ColliderOptions, body: RigidBodyId) {
+        let surface = physics2d.Surface { density: options.density, friction: options.friction, restitution: options.restitution }
+        let _ = world.add_box(native(body), options.width, options.height, surface)
+    }
+    fn remove_rigid_body(mut world: physics2d.World, body: RigidBodyId) { world.destroy_body(native(body)) }
+    fn apply_body_impulse(mut world: physics2d.World, body: RigidBodyId, impulse: math.Vec2) { world.apply_impulse(native(body), impulse) }
+    fn apply_body_torque_impulse(mut world: physics2d.World, body: RigidBodyId, impulse: f32) { world.apply_torque_impulse(native(body), impulse) }
+    fn body_translation(world: physics2d.World, body: RigidBodyId) -> math.Vec2 { world.position(native(body)) }
+    fn body_rotation(world: physics2d.World, body: RigidBodyId) -> f32 { world.angle(native(body)) }
+}
+
+/// `DEFAULT_PHYSICS_EXPLOSION_PARAMETERS`.
+@derive(Copy, Eq)
+pub struct PhysicsExplosionOptions {
+    pub rows: u32 = 5
+    pub cols: u32 = 5
+    pub duration_ms: f64 = 3000.0
+    /// The kick each piece gets away from the middle, and how much that differs between them.
+    pub force: f32 = 25.0
+    pub force_variation: f32 = 0.4
+    pub torque_strength: f32 = 15.0
+    /// Fades the pieces at the end. The original has this, on by default, but never does it.
+    pub fade_out: bool = false
+    pub linear_damping: f32 = 0.8
+    pub angular_damping: f32 = 0.5
+    pub restitution: f32 = 0.3
+    pub friction: f32 = 0.7
+    pub density: f32 = 1.0
+    /// A material of your own, as in `SpriteDefinition`.
+    pub material: Option<Material> = .None
+}
+
+@derive(Copy)
+struct Shard {
+    body: RigidBodyId
+    uv_offset: math.Vec2
+    uv_repeat: math.Vec2
+    life: f32
+}
+
+struct PhysicsExplosion {
+    number: u64
+    options: PhysicsExplosionOptions
+    object: ObjectId
+    shards: Vec<Shard>
+    /// The size of a piece.
+    size: math.Vec2
+    elapsed_ms: f64
+    active: bool
+    sprite: TiledSprite
+}
+
+/// Breaks sprites into pieces that a physics world moves. Step that world yourself, then call `update`. Like
+/// `ExplosionManager`, it keeps a finished explosion's sprite until `restore` or `forget`.
+pub struct PhysicsExplosionManager {
+    explosions: Vec<PhysicsExplosion>
+    random: std.rand.Rng
+    last: u64
+}
+
+pub fn PhysicsExplosionManager.new(seed: u64 = 1) -> PhysicsExplosionManager {
+    PhysicsExplosionManager { explosions: [], random: std.rand.seeded(seed), last: 0 }
+}
+
+/// `createExplosionForSprite`: replaces a sprite with pieces of its current frame, each a body in `world`. Returns
+/// `None` if the sprite is gone. The pieces move in the plane Z = 0.
+pub fn PhysicsExplosionManager.explode<P: PhysicsWorld>(mut m: PhysicsExplosionManager, mut scene: Scene, mut animator: SpriteAnimator, mut world: P, id: SpriteId, options: PhysicsExplosionOptions = PhysicsExplosionOptions {}) -> Option<ExplosionId> {
+    let .Some(sprite) = animator.take(mut scene, id) else { return .None }
+    let current = sprite.current
+    let sheet = sprite.definition.animations[current].sheet
+    let frame = sprite.definition.animations[current].frame_offset + sprite.frame
+    let (uv_offset, uv_repeat) = sheet_part(sheet, frame, false, false)
+    let scale = math.Vec3.new(sprite.scale.y * sheet.aspect, sprite.scale.y, sprite.scale.z)
+    let place = math.Transform.from_scale_rotation_translation(scale, sprite.rotation, sprite.position)
+    let cols = std.num.max(options.cols, 1)
+    let rows = std.num.max(options.rows, 1)
+    let unit_size = math.Vec2.new(1.0 / cols.to_f32(), 1.0 / rows.to_f32())
+    let part = unit_size.mul(uv_repeat)
+    // The original gives the bodies the average of both scales, and 80% of the size that is seen.
+    let solid = (scale.x + scale.y) * 0.5 * 0.8
+    let shards: Vec<Shard> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            let cell = math.Vec2.new(col.to_f32(), row.to_f32())
+            let at = place.transform_point3(cell.add(math.Vec2.splat(0.5)).mul(unit_size).sub(math.Vec2.splat(0.5)).extend(0.0))
+            let body = world.create_rigid_body(RigidBodyOptions {
+                translation: at.truncate(), linear_damping: options.linear_damping, angular_damping: options.angular_damping,
+            })
+            world.create_collider(ColliderOptions {
+                width: unit_size.x * solid, height: unit_size.y * solid, restitution: options.restitution, friction: options.friction, density: options.density,
+            }, body)
+            let away = at.sub(sprite.position)
+            if away.length_sq() < 0.0001 { away = math.Vec3.new(between(mut m.random, -0.5, 0.5), between(mut m.random, -0.5, 0.5), 0.0) }
+            let half = options.force_variation * 0.5
+            let force = options.force * between(mut m.random, 1.0 - half, 1.0 + half)
+            let push = away.normalize_or_zero().scale(force)
+            world.apply_body_impulse(body, math.Vec2.new(push.x, push.y + force * 0.3))
+            world.apply_body_torque_impulse(body, between(mut m.random, -0.5, 0.5) * options.torque_strength)
+            shards.push(Shard { body, uv_offset: uv_offset.add(part.mul(cell)), uv_repeat: part, life: between(mut m.random, 0.8, 1.2) })
+        }
+    }
+    let material = options.material ?? Material { shading: Shading.Basic, transparent: true, alpha_test: 0.01, depth_write: false }
+    material.map = .Some(sheet.texture)
+    let object = scene.add(Object { kind: Kind.Quads, material, render_order: sprite.definition.render_order })
+    m.last += 1
+    let e = PhysicsExplosion {
+        number: m.last, options, object, shards: move shards, size: math.Vec2.new(scale.x, scale.y).mul(unit_size), elapsed_ms: 0.0, active: true,
+        sprite: move sprite,
+    }
+    e.sync(mut scene, world)
+    m.explosions.push(move e)
+    .Some(ExplosionId { number: m.last })
+}
+
+fn PhysicsExplosion.sync<P: PhysicsWorld>(e: PhysicsExplosion, mut scene: Scene, world: P) {
+    let .Some(i) = scene.slot(e.object) else { return }
+    scene.objects[i].quads.clear()
+    let share = (e.elapsed_ms / std.f64.max(e.options.duration_ms, 1.0)).to_f32()
+    for s in e.shards {
+        let (sin, cos) = std.f32.sin_cos(world.body_rotation(s.body))
+        scene.objects[i].quads.push(Quad {
+            center: world.body_translation(s.body).extend(0.0),
+            right: math.Vec3.new(cos, sin, 0.0).scale(e.size.x), up: math.Vec3.new(-sin, cos, 0.0).scale(e.size.y),
+            uv_offset: s.uv_offset, uv_repeat: s.uv_repeat, opacity: if e.options.fade_out { life_opacity(share / s.life, true) } else { 1.0 },
+        })
+    }
+}
+
+fn PhysicsExplosion.stop<P: PhysicsWorld>(mut e: PhysicsExplosion, mut scene: Scene, mut world: P) {
+    if !e.active { return }
+    e.active = false
+    scene.remove(e.object)
+    for s in e.shards { world.remove_rigid_body(s.body) }
+    e.shards.clear()
+}
+
+/// Shows the pieces where the world has moved them. One that has lasted its duration takes its pieces and
+/// their bodies away.
+pub fn PhysicsExplosionManager.update<P: PhysicsWorld>(mut m: PhysicsExplosionManager, mut scene: Scene, mut world: P, delta_ms: f64) {
+    for i in 0..m.explosions.len() {
+        if !m.explosions[i].active { continue }
+        m.explosions[i].elapsed_ms += delta_ms
+        if m.explosions[i].elapsed_ms >= m.explosions[i].options.duration_ms { m.explosions[i].stop(mut scene, mut world) } else { m.explosions[i].sync(mut scene, world) }
+    }
+}
+
+pub fn PhysicsExplosionManager.is_active(m: PhysicsExplosionManager, id: ExplosionId) -> bool {
+    for e in m.explosions { if e.number == id.number { return e.active } }
+    false
+}
+
+/// How many explosions still have pieces about.
+pub fn PhysicsExplosionManager.active_count(m: PhysicsExplosionManager) -> u64 {
+    let n: u64 = 0
+    for e in m.explosions { if e.active { n += 1 } }
+    n
+}
+
+fn PhysicsExplosionManager.take<P: PhysicsWorld>(mut m: PhysicsExplosionManager, mut scene: Scene, mut world: P, id: ExplosionId) -> Option<PhysicsExplosion> {
+    for i in 0..m.explosions.len() {
+        if m.explosions[i].number == id.number {
+            m.explosions[i].stop(mut scene, mut world)
+            return try m.explosions.remove(i)
+        }
+    }
+    .None
+}
+
+/// `restoreSprite`: ends an explosion and puts its sprite back where it was.
+pub fn PhysicsExplosionManager.restore<P: PhysicsWorld>(mut m: PhysicsExplosionManager, mut scene: Scene, mut animator: SpriteAnimator, mut world: P, id: ExplosionId) -> Option<SpriteId> {
+    let .Some(e) = m.take(mut scene, mut world, id) else { return .None }
+    let PhysicsExplosion { sprite, .. } = move e
+    let TiledSprite { definition, position, rotation, scale, .. } = move sprite
+    let made = animator.create_sprite(mut scene, move definition)
+    if made is .Some(new) { animator.set_transform(mut scene, new, position, rotation, scale) }
+    made
+}
+
+/// Drops an explosion and its sprite for good.
+pub fn PhysicsExplosionManager.forget<P: PhysicsWorld>(mut m: PhysicsExplosionManager, mut scene: Scene, mut world: P, id: ExplosionId) {
+    let _ = m.take(mut scene, mut world, id)
+}
+
+/// `disposeAll`.
+pub fn PhysicsExplosionManager.dispose_all<P: PhysicsWorld>(mut m: PhysicsExplosionManager, mut scene: Scene, mut world: P) {
+    for i in 0..m.explosions.len() { m.explosions[i].stop(mut scene, mut world) }
+    m.explosions.clear()
+}
