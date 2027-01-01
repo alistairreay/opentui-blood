@@ -1,0 +1,161 @@
+/// What the program, its libraries and its children write to standard output and standard error, in
+/// the console in place of across the screen (`OTUI_USE_CONSOLE`, `lib/output.capture.ts`).
+namespace opentui.console
+
+@derive(Copy, Eq, Show)
+pub enum OutputStream { Stdout, Stderr }
+
+/// A piece of output as it was written.
+pub struct CapturedOutput { pub stream: OutputStream, pub output: str }
+
+pub struct OutputOptions {
+    pub stdout: bool = true
+    /// A crash writes its report to standard error, where a program that dies cannot show it any more.
+    /// Leave this off to see crashes in the terminal.
+    pub stderr: bool = true
+}
+
+priv struct Source {
+    stream: OutputStream
+    pipe: Option<opentui.OutputPipe> = Option<opentui.OutputPipe>.None
+    /// Written, but not yet a whole line.
+    part: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Outputs {
+    sources: Vec<Source> = []
+    kept: Vec<CapturedOutput> = []
+}
+
+/// The most pieces kept for `claim`.
+priv const MAX_KEPT: u64 = 1000
+/// How often the pipes are read: often while the log is in view, and else so that they do not fill.
+priv const SHOWN_MS: u64 = 50
+priv const HIDDEN_MS: u64 = 250
+
+/// Starts catching output, unless `OTUI_USE_CONSOLE` is set to something other than `true`, `1`, `on`
+/// or `yes`. Give `output_fd` to `opentui.run`, and call `close` after it.
+pub fn Outputs.open(options: OutputOptions = OutputOptions {}) -> Outputs needs { opentui.CaptureSys, std.sys.Env } {
+    let o = Outputs {}
+    if !is_on(std.sys.Env.var("OTUI_USE_CONSOLE"), true) { return o }
+    if options.stdout { o.sources.push(Source { stream: .Stdout }) }
+    if options.stderr { o.sources.push(Source { stream: .Stderr }) }
+    o.resume()
+    o
+}
+
+/// The terminal, for `RunOptions.output_fd`.
+pub fn Outputs.output_fd(o: Outputs) -> i32 {
+    for s in o.sources { if s.stream == OutputStream.Stdout && s.pipe is .Some(p) { return p.tty } }
+    1
+}
+
+priv fn fd_of(stream: OutputStream) -> i32 { match stream { .Stdout => 1, .Stderr => 2 } }
+
+/// Catches output again after `pause`.
+pub fn Outputs.resume(mut o: Outputs) needs { opentui.CaptureSys } {
+    for s in mut o.sources { if s.pipe is .None { s.pipe = opentui.OutputPipe.open(fd_of(s.stream)) } }
+}
+
+priv fn Outputs.release(mut o: Outputs) needs { opentui.CaptureSys } {
+    for s in mut o.sources {
+        if s.pipe is .Some(p) { p.close() }
+        s.pipe = .None
+    }
+}
+
+/// Logs the lines written since the last call: standard output's as `Log`, standard error's as
+/// `Error`. A line that `std.dbg` wrote in a development build brings its file and line along.
+pub fn Outputs.drain(mut o: Outputs, mut console: Console) needs { opentui.CaptureSys, std.sys.Clock } { o.take_in(mut console, false) }
+
+priv fn Outputs.take_in(mut o: Outputs, mut console: Console, all: bool) needs { opentui.CaptureSys, std.sys.Clock } {
+    for s in mut o.sources {
+        let .Some(p) = s.pipe else { continue }
+        let before = s.part.len()
+        p.read(mut s.part)
+        let whole: u64 = s.part.len()
+        if !all { while whole > 0 && s.part.byte(whole - 1) != '\n' { whole -= 1 } }
+        if whole == 0 || (whole == before && !all) { continue }
+        let text = std.text.from_utf8_lossy(s.part.view_of()[0..whole])
+        s.part.consume(whole)
+        o.kept.push(CapturedOutput { stream: s.stream, output: text.clone() })
+        log_lines(mut console, s.stream, text)
+    }
+    if o.kept.len() > MAX_KEPT { drop_first(mut o.kept, o.kept.len() - MAX_KEPT) }
+}
+
+fn log_lines(mut console: Console, stream: OutputStream, text: str) needs { std.sys.Clock } {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let time = time_now()
+    for i in 0..lines.len() {
+        if i + 1 == lines.len() && lines[i].len() == 0 { break }
+        let line = without_escapes(lines[i])
+        if stream == OutputStream.Stderr && dbg_site(line) is .Some((site, rest)) {
+            console.add(.Debug, time, rest, site)
+        } else {
+            console.add(if stream == OutputStream.Stderr { Level.Error } else { Level.Log }, time, line, if stream == OutputStream.Stderr { "stderr" } else { "stdout" })
+        }
+    }
+}
+
+/// `std.dbg`'s `path/file.blood:12: value` as `file.blood:12` and the value.
+fn dbg_site(line: str) -> Option<(str, str)> {
+    let end = line.find(".blood:") ?? line.len()
+    if end == line.len() { return .None }
+    let at = end + 7
+    let digits = at
+    while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' { at += 1 }
+    if at == digits || !line[at..].starts_with(": ") || line[0..end].contains(" ") { return .None }
+    let from = end
+    while from > 0 && line.byte(from - 1) != '/' { from -= 1 }
+    .Some((line[from..at].clone(), line[at + 2..].clone()))
+}
+
+/// `text` without the colours and other escape sequences that programs put in.
+fn without_escapes(text: str) -> str {
+    if !text.contains("\x1b") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != 0x1b {
+            at += 1
+            continue
+        }
+        out.push(text[from..at])
+        at += 1
+        let kind: u8 = if at < text.len() { text.byte(at) } else { 0 }
+        if kind == '[' {
+            at += 1
+            while at < text.len() && (text.byte(at) < 0x40 || text.byte(at) > 0x7e) { at += 1 }
+            at = std.num.min(at + 1, text.len())
+        } else if kind == ']' || kind == 'P' || kind == '_' || kind == '^' {
+            while at < text.len() && text.byte(at) != 7 && text.byte(at) != 0x1b { at += 1 }
+            at = if at < text.len() && text.byte(at) == 0x1b { std.num.min(at + 2, text.len()) } else { std.num.min(at + 1, text.len()) }
+        } else if kind > 0 && kind < 0x80 {
+            at += 1
+        }
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        from = at
+    }
+    out.push(text[from..])
+    out
+}
+
+/// Keeps the log up to date. Call it with every event, before `Console.sync`. It lets go of the
+/// output while the app is suspended, so that the shell gets its terminal back.
+pub fn Outputs.handle(mut o: Outputs, mut console: Console, mut ui: opentui.Ui, ev: opentui.Event) needs { opentui.CaptureSys, std.sys.Clock } {
+    if o.sources.len() == 0 { return }
+    if ev is .Resumed { o.resume() }
+    o.drain(mut console)
+    if ev is .Suspended { o.release() } else { ui.wake_after(if console.is_visible() { SHOWN_MS } else { HIDDEN_MS }) }
+}
+
+/// Everything caught since the last call, as it was written, up to the newest 1000 pieces.
+pub fn Outputs.claim(mut o: Outputs) -> Vec<CapturedOutput> { std.mem.replace(mut o.kept, []) }
+
+/// Logs what is left, and gives the descriptors back. Call it after `opentui.run`.
+pub fn Outputs.close(mut o: Outputs, mut console: Console) needs { opentui.CaptureSys, std.sys.Clock } {
+    o.take_in(mut console, true)
+    o.release()
+}

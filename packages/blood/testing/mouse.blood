@@ -1,0 +1,44 @@
+/// The mouse as SGR reports (`mock-mouse.ts`).
+namespace opentui.testing
+
+@derive(Copy, Eq, Show)
+pub enum MouseButton { Left, Middle, Right, WheelUp, WheelDown, WheelLeft, WheelRight }
+
+@derive(Copy, Eq, Show)
+pub enum MouseAction { Down, Up, Move, Drag, Scroll }
+
+@derive(Copy, Eq, Show)
+pub enum ScrollDirection { Up, Down, Left, Right }
+
+/// Where the pretended pointer is and what it holds down.
+pub struct Pointer {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    /// In the order they were pressed.
+    pub pressed: Vec<MouseButton> = []
+}
+
+priv fn button_code(button: MouseButton) -> u32 {
+    match button { .Left => 0, .Middle => 1, .Right => 2, .WheelUp => 64, .WheelDown => 65, .WheelLeft => 66, .WheelRight => 67 }
+}
+
+/// The report for one thing the mouse does, at a cell counted from 0.
+pub fn mouse_bytes(action: MouseAction, x: i32, y: i32, button: MouseButton, modifiers: opentui.MouseModifiers = opentui.MouseModifiers {}) -> Vec<u8> {
+    let code = match action { .Move => 35u32, .Drag => button_code(button) | 32, _ => button_code(button) }
+    if modifiers.shift { code |= 4 }
+    if modifiers.alt { code |= 8 }
+    if modifiers.ctrl { code |= 16 }
+    to_bytes("\x1b[<$code;${x + 1};${y + 1}${if action == .Up { "m" } else { "M" }}")
+}
+
+/// Keeps track of what the report says.
+fn Pointer.follow(mut p: Pointer, action: MouseAction, x: i32, y: i32, button: MouseButton) {
+    p.x = x
+    p.y = y
+    if action == .Down && button_code(button) < 64 && !p.pressed.contains(button) { p.pressed.push(button) }
+    if action == .Up { p.pressed.retain { b => b != button } }
+}
+
+fn wheel(direction: ScrollDirection) -> MouseButton {
+    match direction { .Up => .WheelUp, .Down => .WheelDown, .Left => .WheelLeft, .Right => .WheelRight }
+}

@@ -1,0 +1,51 @@
+/// Terminals of any ability (`terminal-capabilities.ts`).
+namespace opentui.testing
+
+/// What the pretended terminal can do. The defaults are a terminal that can do nothing extra.
+pub struct Capabilities {
+    pub truecolor: bool = false
+    pub ansi256: bool = false
+    pub kitty_keyboard: bool = false
+    pub kitty_graphics: bool = false
+    pub sixel: bool = false
+    pub sgr_pixels: bool = false
+    pub color_scheme_updates: bool = false
+    pub explicit_width: bool = false
+    pub scaled_text: bool = false
+    pub focus_tracking: bool = false
+    pub sync: bool = false
+    pub bracketed_paste: bool = false
+    pub hyperlinks: bool = false
+    pub osc52: bool = false
+    pub notifications: bool = false
+    pub explicit_cursor_positioning: bool = false
+    pub remote: bool = false
+    pub program_status: bool = false
+    pub name: str = ""
+    pub version: str = ""
+}
+
+/// The same as `Ui.caps` has it.
+pub fn Capabilities.build(c: Capabilities) -> terminal.Caps {
+    let caps = terminal.caps_for(if c.ansi256 { "xterm-256color" } else { "xterm" }, if c.truecolor { "truecolor" } else { "" }, .None, .None)
+    caps.kitty_keyboard = c.kitty_keyboard
+    caps.kitty_graphics = c.kitty_graphics
+    caps.sixel = c.sixel
+    caps.sgr_pixels = c.sgr_pixels
+    caps.color_scheme_updates = c.color_scheme_updates
+    caps.explicit_width = c.explicit_width
+    caps.scaled_text = c.scaled_text
+    caps.focus_tracking = c.focus_tracking
+    caps.sync = c.sync
+    caps.bracketed_paste = c.bracketed_paste
+    caps.osc8 = c.hyperlinks
+    caps.osc52 = c.osc52
+    caps.notify = if c.notifications { .Osc9 } else { .None }
+    caps.explicit_cursor_pos = c.explicit_cursor_positioning
+    caps.remote = c.remote
+    caps.program_status = c.program_status
+    caps.term_name = c.name.clone()
+    caps.term_version = c.version.clone()
+    caps.from_xtversion = c.name.len() > 0
+    caps
+}

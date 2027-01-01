@@ -42,11 +42,14 @@ pub struct ConsoleOptions {
     pub copy_button_color: str = "#00a0ff"
     /// Shows where each line was logged, as far as `add` was told.
     pub start_in_debug_mode: bool = false
+    /// Shows the console when `report` logs an error.
+    pub open_on_error: bool = true
     pub max_stored_logs: u64 = 2000
     pub max_display_lines: u64 = 3000
     /// Added to the default bindings, or in place of one for the same key.
     pub key_bindings: Vec<ConsoleBinding> = []
-    /// Other names for keys, such as `("enter", "return")`.
+    /// Other names for keys, such as `("ok", "return")`, beside OpenTUI's own, which let a binding for
+    /// `enter` or `kp5` take `return` or `5`.
     pub key_aliases: Vec<(str, str)> = []
 }
 
@@ -63,7 +66,9 @@ priv fn default_bindings() -> Vec<ConsoleBinding> {
         ConsoleBinding { name: "+", action: .SizeIncrease },
         ConsoleBinding { name: "+", shift: true, action: .SizeIncrease },
         ConsoleBinding { name: "=", shift: true, action: .SizeIncrease },
+        ConsoleBinding { name: "kpplus", action: .SizeIncrease },
         ConsoleBinding { name: "-", action: .SizeDecrease },
+        ConsoleBinding { name: "kpminus", action: .SizeDecrease },
         ConsoleBinding { name: "s", ctrl: true, action: .SaveLogs },
         ConsoleBinding { name: "c", ctrl: true, shift: true, action: .CopySelection },
     ]
@@ -108,6 +113,22 @@ priv fn base_name(key: opentui.KeyEvent) -> Option<str> {
     .Some(std.text.ascii_lower_str(name))
 }
 
+/// OpenTUI's aliases: a binding for the first name takes the second one's key too.
+priv const ALIASES: [(str, str); 30] = [
+    ("enter", "return"), ("esc", "escape"), ("kp0", "0"), ("kp1", "1"), ("kp2", "2"), ("kp3", "3"), ("kp4", "4"), ("kp5", "5"),
+    ("kp6", "6"), ("kp7", "7"), ("kp8", "8"), ("kp9", "9"), ("kpdecimal", "."), ("kpdivide", "/"), ("kpmultiply", "*"),
+    ("kpminus", "-"), ("kpplus", "+"), ("kpenter", "enter"), ("kpequal", "="), ("kpseparator", ","), ("kpleft", "left"),
+    ("kpright", "right"), ("kpup", "up"), ("kpdown", "down"), ("kppageup", "pageup"), ("kppagedown", "pagedown"),
+    ("kphome", "home"), ("kpend", "end"), ("kpinsert", "insert"), ("kpdelete", "delete"),
+]
+
+/// Whether a binding for `bound` takes a key called `name`. An alias of the app's replaces OpenTUI's.
+priv fn aliased(aliases: [(str, str)], bound: str, name: str) -> bool {
+    for i in 0..aliases.len() { if aliases[aliases.len() - 1 - i].0 == bound { return aliases[aliases.len() - 1 - i].1 == name } }
+    for pair in ALIASES { if pair.0 == bound { return pair.1 == name } }
+    false
+}
+
 /// What `key` does. An exact binding comes before one through an alias.
 fn action_of(bindings: [ConsoleBinding], aliases: [(str, str)], key: opentui.KeyEvent) -> Option<ConsoleAction> {
     let names: Vec<str> = [key.name.clone()]
@@ -116,7 +137,10 @@ fn action_of(bindings: [ConsoleBinding], aliases: [(str, str)], key: opentui.Key
         for b in bindings {
             if b.ctrl != key.ctrl || b.shift != key.shift || b.meta != key.meta || b.super_key != key.super_key { continue }
             if b.name == name { return .Some(b.action) }
-            for pair in aliases { if pair.0 == b.name && pair.1 == name { return .Some(b.action) } }
+        }
+        for b in bindings {
+            if b.ctrl != key.ctrl || b.shift != key.shift || b.meta != key.meta || b.super_key != key.super_key { continue }
+            if aliased(aliases, b.name, name) { return .Some(b.action) }
         }
     }
     .None

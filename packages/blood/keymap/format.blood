@@ -14,7 +14,7 @@ pub struct FormatOptions {
     pub dedupe: bool = true
 }
 
-priv fn alias_or(aliases: [(str, str)], name: str, fallback: str) -> str {
+fn alias_or(aliases: [(str, str)], name: str, fallback: str) -> str {
     for (known, value) in aliases { if known == name { return value.clone() } }
     fallback.clone()
 }
@@ -33,9 +33,15 @@ priv fn format_part(part: Part, options: FormatOptions) -> str {
     std.text.join(names, "+")
 }
 
-pub fn format_key_sequence(parts: [Part], options: FormatOptions) -> str {
+pub fn format_key_sequence(parts: [Part], options: FormatOptions) -> str { format_key_sequence_with(parts, options) { _ => .None } }
+
+/// The same, where `display` may say how a token or pattern shows, before the options do.
+pub fn format_key_sequence_with(parts: [Part], options: FormatOptions, display: (Part) -> Option<str>) -> str {
     let out: Vec<str> = []
-    for p in parts { out.push(format_part(p, options)) }
+    for p in parts {
+        let own = if p.token.len() + p.pattern.len() > 0 { display(p) } else { Option<str>.None }
+        out.push(if own is .Some(text) { text.clone() } else { format_part(p, options) })
+    }
     std.text.join(out, options.separator)
 }
 
@@ -66,20 +72,75 @@ pub fn command_bindings(pairs: [(str, str)]) -> Vec<Binding> {
     out
 }
 
+/// Pairs of `command_bindings` that replaced an earlier one: the command, its key before and after.
+pub fn command_binding_overrides(pairs: [(str, str)]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for i in 0..pairs.len() {
+        let command: str = pairs[i].0.trim().clone()
+        let before = Option<str>.None
+        for k in 0..i { if pairs[k].0.trim() == command { before = .Some(pairs[k].1.clone()) } }
+        if before is .Some(key) { out.push((command, key, pairs[i].1.clone())) }
+    }
+    out
+}
+
 /// Bindings kept by command, as a config file has them: OpenTUI's `createBindingLookup`.
 pub struct BindingLookup {
     commands: Vec<str> = []
     bindings: Vec<Vec<Binding>> = []
+    command_map: Vec<(str, str)> = []
+    /// Named groups of commands, from `gather`.
+    groups: Vec<(str, Vec<str>)> = []
 }
 
 /// Reads `(command, keys)` pairs. `"none"` or no keys unbinds a command, and `command_map` renames
 /// config names to commands. A later pair for a command wins.
 pub fn BindingLookup.new(config: [(str, Vec<str>)], command_map: [(str, str)]) -> BindingLookup {
-    let out = BindingLookup {}
+    let out = BindingLookup { command_map: command_map.to_vec() }
+    out.read(key_config(config)) { _, b => b.clone() }
+    out
+}
+
+/// The same from whole bindings, whose `cmd` is filled in. `defaults` sees each one with its command and
+/// returns it with what it lacks.
+pub fn BindingLookup.from_bindings(
+    config: [(str, Vec<Binding>)], command_map: [(str, str)], defaults: (str, Binding) -> Binding,
+) -> BindingLookup {
+    let out = BindingLookup { command_map: command_map.to_vec() }
+    out.read(config, defaults)
+    out
+}
+
+priv fn key_config(config: [(str, Vec<str>)]) -> Vec<(str, Vec<Binding>)> {
+    let out: Vec<(str, Vec<Binding>)> = []
     for (name, keys) in config {
-        let command = alias_or(command_map, name, name)
         let bindings: Vec<Binding> = []
-        for key in keys { if key != "none" { bindings.push(Binding { key: key.clone(), cmd: command.clone() }) } }
+        for key in keys { if key != "none" { bindings.push(Binding { key: key.clone() }) } }
+        out.push((name.clone(), bindings))
+    }
+    out
+}
+
+/// Takes a new config in place of the old one, with the same `command_map`, and forgets the groups.
+pub fn BindingLookup.update(mut lookup: BindingLookup, config: [(str, Vec<str>)]) { lookup.read(key_config(config)) { _, b => b.clone() } }
+
+/// `update` with whole bindings.
+pub fn BindingLookup.update_bindings(mut lookup: BindingLookup, config: [(str, Vec<Binding>)], defaults: (str, Binding) -> Binding) {
+    lookup.read(config, defaults)
+}
+
+priv fn BindingLookup.read(mut out: BindingLookup, config: [(str, Vec<Binding>)], defaults: (str, Binding) -> Binding) {
+    out.commands = []
+    out.bindings = []
+    out.groups = []
+    for (name, given) in config {
+        let command = alias_or(out.command_map, name, name)
+        let bindings: Vec<Binding> = []
+        for b in given {
+            let own = b.clone()
+            own.cmd = command.clone()
+            bindings.push(defaults(command, own))
+        }
         let at = out.commands.len()
         for i in 0..out.commands.len() { if out.commands[i] == command { at = i } }
         if at < out.commands.len() {
@@ -94,8 +155,39 @@ pub fn BindingLookup.new(config: [(str, Vec<str>)], command_map: [(str, str)]) -
             out.bindings.push(bindings)
         }
     }
+}
+
+/// Names a group of commands, for `pick_from` and `omit_from`, and returns its bindings. A group keeps
+/// the commands it was first given until `invalidate` or an update.
+pub fn BindingLookup.gather(mut lookup: BindingLookup, name: str, commands: [str]) -> Vec<Binding> {
+    for (known, kept) in lookup.groups { if known == name { return lookup.pick(kept) } }
+    lookup.groups.push((name.clone(), commands.to_vec()))
+    lookup.pick(commands)
+}
+
+/// The bindings of some commands that are in the group.
+pub fn BindingLookup.pick_from(lookup: BindingLookup, name: str, commands: [str]) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for (known, kept) in lookup.groups {
+        if known != name { continue }
+        for c in commands { if kept.contains(c) { for b in lookup.get(c) { out.push(b.clone()) } } }
+    }
     out
 }
+
+/// The group's bindings but those of some commands.
+pub fn BindingLookup.omit_from(lookup: BindingLookup, name: str, commands: [str]) -> Vec<Binding> {
+    let without = commands.to_vec()
+    let out: Vec<Binding> = []
+    for (known, kept) in lookup.groups {
+        if known != name { continue }
+        for c in kept { if !without.contains(c) { for b in lookup.get(c) { out.push(b.clone()) } } }
+    }
+    out
+}
+
+/// Forgets one group; an empty name forgets all.
+pub fn BindingLookup.invalidate(mut lookup: BindingLookup, name: str = "") { lookup.groups.retain { g => name.len() > 0 && g.0 != name } }
 
 pub fn BindingLookup.has(lookup: BindingLookup, command: str) -> bool { lookup.commands.contains(command) }
 

@@ -1,0 +1,189 @@
+/// The hooks that `keymap.ts` gives the original with `plugins`, and the printing of its graph.
+namespace extras_parity
+
+struct Probe {
+    on: bool = false
+    /// Puts decisions between `g` and `gg` off.
+    defers: bool = false
+    /// What was heard of pending sequences.
+    told: Vec<str> = []
+    heard: str = "pending -"
+}
+
+priv fn is_deep(map: keymap.Keymap) -> bool { map.get_data("deep") is .Some(now) && now == "yes" }
+
+priv fn is_letter(key: opentui.KeyEvent) -> bool { key.name.len() == 1 && key.name.byte(0) >= 'a' && key.name.byte(0) <= 'z' && !key.ctrl }
+
+impl keymap.Plugin for Probe {
+    fn enabled(p: Probe, map: keymap.Keymap, name: str) -> bool { is_deep(map) }
+    fn parse(p: Probe, map: keymap.Keymap, mut c: keymap.ParserContext) -> () {
+        if !p.on || c.input.byte(c.index) != '[' { return }
+        let at = c.index + 1
+        while at < c.input.len() && ((c.input.byte(at) >= 'a' && c.input.byte(at) <= 'z') || (c.input.byte(at) >= '0' && c.input.byte(at) <= '9')) { at += 1 }
+        if at == c.index + 1 || at == c.input.len() || c.input.byte(at) != ']' { return }
+        let whole: str = c.input[c.index..at + 1].clone()
+        let name: str = c.input[c.index + 1..at].clone()
+        if (try keymap.key_part(.{ name }, whole)).ok() is .Some(part) { c.take([part.clone()], at + 1) }
+    }
+    fn expand(p: Probe, map: keymap.Keymap, mut c: keymap.ExpanderContext) -> () {
+        if !p.on || !c.input.starts_with("~") { return }
+        let rest: str = c.input[1..].clone()
+        if rest.len() == 0 {
+            c.reject("nothing to repeat")
+        } else if rest.starts_with("~") {
+            c.expand([keymap.Expansion { key: rest[1..].clone(), displays: .Some(["one"]) }])
+        } else {
+            c.expand([keymap.Expansion { key: rest.clone() }, keymap.Expansion { key: "$rest$rest" }])
+        }
+    }
+    fn layer_bindings(p: Probe, map: keymap.Keymap, mut c: keymap.LayerBindingsContext) -> () {
+        if p.on && c.layer.priority == 5 { c.bindings.retain { b => b.key != "x" } }
+    }
+    fn binding(p: Probe, map: keymap.Keymap, mut c: keymap.BindingContext) -> () {
+        if !p.on { return }
+        if c.binding.desc == "help_1" && c.sequence.len() == 1 {
+            let stroke = c.sequence[0].stroke.clone()
+            stroke.ctrl = true
+            if (try keymap.key_part(stroke)).ok() is .Some(part) { c.add(.{ binding: c.binding.clone(), sequence: [part.clone()] }) }
+        }
+        if c.binding.desc == "help_2" { c.skip_original() }
+        if c.binding.desc == "help_3" { c.reject("no threes") }
+    }
+    fn command(p: Probe, map: keymap.Keymap, mut c: keymap.CommandContext) -> () {
+        if !p.on { return }
+        if c.command.name == "undo" {
+            let more = c.command.clone()
+            more.name = "undo.all"
+            c.add(more)
+        }
+        if c.command.name == "redo" { c.skip_original() }
+        if c.command.name == "cut" { c.command.name = "cut.it" }
+    }
+    fn field(p: Probe, map: keymap.Keymap, kind: keymap.FieldKind, name: str, value: str, mut c: keymap.FieldContext) -> bool {
+        if name != "mark" { return false }
+        match value {
+            "bad" => c.reject("bad field"),
+            "deep" => c.require("deep", "yes"),
+            "cond" => c.active_when("deep"),
+            _ => c.attr("mark", value),
+        }
+        true
+    }
+    fn resolve(p: Probe, map: keymap.Keymap, mut c: keymap.ResolverContext) -> () {
+        if !p.on || !c.command.starts_with("app:") { return }
+        if c.command == "app:bad" {
+            c.reject("bad name")
+            return
+        }
+        c.input = "${c.command}!"
+        c.payload = [("via", ["app"])]
+        if c.get_command(map, c.command[4..].clone()) is .Some(found) { c.resolve(found) }
+    }
+    fn analyze(p: Probe, mut map: keymap.Keymap, c: keymap.AnalysisContext) -> () {
+        if !p.on { return }
+        let ends: u64 = 0
+        let goes: u64 = 0
+        for b in c.bindings {
+            if b.has_command_at_sequence { ends += 1 }
+            if b.has_continuations { goes += 1 }
+        }
+        let known = match c.resolution(mut map, p, "app:save") { .Resolved => "resolved", .Unresolved => "unresolved", .Error => "error" }
+        map.warn("seen-${c.layer.order}-${c.bindings.len()}-${c.source_bindings.len()}-$ends-$goes-$known", "")
+    }
+    fn match_key(p: Probe, map: keymap.Keymap, mut c: keymap.MatchContext) -> () {
+        let other = if c.key.name == "w" { "x" } else if c.key.name == "s" { "d" } else { "" }
+        if !p.on || other.len() == 0 { return }
+        let stroke = keymap.Stroke.from_event(c.key)
+        stroke.name = other
+        c.add(stroke)
+    }
+    fn take(p: Probe, map: keymap.Keymap, pattern: str, key: opentui.KeyEvent) -> Option<keymap.PatternValue> {
+        if !is_letter(key) { return .None }
+        .Some(.{ value: std.text.ascii_upper_str(key.name), display: "<${key.name}>" })
+    }
+    fn finalize(p: Probe, map: keymap.Keymap, pattern: str, values: [str]) -> Result<Vec<str>, str> {
+        for v in values { if v == "D" { return .Err("no D") } }
+        .Ok([std.text.join(values.to_vec(), "")])
+    }
+    fn disambiguates(p: Probe) -> bool { p.defers }
+    fn disambiguate(mut p: Probe, mut map: keymap.Keymap, mut c: keymap.DisambiguationContext) -> () {
+        let next: Vec<str> = []
+        for k in c.continuations { next.push(k.display.clone()) }
+        p.told.push("asked ${keymap.sequence_text(c.sequence, " ", true)} ${c.stroke.display} ${c.exact.len()} ${std.text.join(next, ",")}")
+        if c.exact.len() == 1 { c.defer(100) }
+    }
+    fn decide_later(mut p: Probe, mut map: keymap.Keymap, mut c: keymap.DeferredContext) -> () {
+        if c.step == 0 { c.sleep(200) } else if c.sequence.len() % 2 == 1 { c.run_exact() } else { c.clear() }
+    }
+    fn key(mut p: Probe, mut map: keymap.Keymap, mut input: keymap.KeyInput) -> () {
+        if !p.on || input.event == .Release { return }
+        if input.key.name == "f1" { input.consume() }
+        if input.key.name == "down" { map.set_data("deep", if is_deep(map) { "no" } else { "yes" }) }
+    }
+    fn pending_sequence(mut p: Probe, mut map: keymap.Keymap, sequence: [keymap.Part]) -> () {
+        if !p.on { return }
+        let text = keymap.sequence_text(sequence, " ", true)
+        p.told.push("pending ${if text.len() > 0 { text } else { "-" }}")
+    }
+}
+
+fn result_name(result: keymap.CommandResult) -> str {
+    match result {
+        .Ok => "ok", .NotFound => "not-found", .Inactive => "inactive", .Disabled => "disabled", .InvalidArgs => "invalid-args",
+        .Rejected => "rejected", .Error => "error",
+    }
+}
+
+priv fn joined(list: Vec<str>) -> str { if list.len() > 0 { std.text.join(list, ",") } else { "-" } }
+
+priv fn pairs(attrs: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for (name, value) in attrs { if name == "mark" || name == "desc" { out.push("$name=$value") } }
+    out.sort()
+    joined(out)
+}
+
+priv fn why(reasons: [keymap.InactiveReason]) -> str {
+    let out: Vec<str> = []
+    for r in reasons {
+        out.push(match r {
+            .Focus => "focus", .TargetDestroyed => "target-destroyed", .LayerDisabled => "layer-disabled", .BindingDisabled => "binding-disabled",
+            .CommandDisabled => "command-disabled", .CommandInactive => "command-inactive", .CommandUnresolved => "command-unresolved",
+            .Shadowed => "shadowed",
+        })
+    }
+    joined(out)
+}
+
+/// Prints the commands and the graph as they are for the focus in the script.
+fn print_graph(mut map: keymap.Extended<Probe>, ui: opentui.Ui, names: [opentui.NodeId], w: [str], mut log: Vec<str>) {
+    let focus = if w[1] == "*" { keymap.QueryFocus.Current } else if w[1] == "-" { keymap.QueryFocus.Nothing } else { keymap.QueryFocus.On(names[count(w[1])]) }
+    let visibility: keymap.Visibility = match w[2] { "active" => .Active, "registered" => .Registered, _ => .Reachable }
+    let found: Vec<str> = []
+    let commands = map.commands(ui, .{ visibility, focus }) { _ => true }
+    for c in commands { found.push(c.name.clone()) }
+    log.push("commands ${if found.len() > 0 { std.text.join(found, " ") } else { "-" }}")
+    let g = map.graph(ui, .{ focus })
+    let keys: Vec<str> = []
+    for k in g.active_keys { keys.push(k.display.clone()) }
+    log.push("graph ${node_name(names, g.focused)} ${shown(g.pending_sequence)} ${if keys.len() > 0 { std.text.join(keys, " ") } else { "-" }}")
+    for l in g.layers {
+        let mode: str = if l.target_mode is .Some(m) { if m == .Focus { "focus" } else { "focus-within" } } else { "-" }
+        log.push("${l.id} ${l.priority} ${node_name(names, l.target)} $mode ${pairs(l.attrs)} ${l.active} ${l.focus_active} ${l.enabled} ${why(l.inactive_reasons)} ${l.root_node} ${joined(l.bindings)} ${joined(l.commands)}")
+    }
+    for c in g.commands {
+        log.push("${c.id} ${c.layer} ${c.command.name} ${pairs(c.attrs)} ${node_name(names, c.target)} ${c.active} ${c.reachable} ${c.enabled} ${why(c.inactive_reasons)}")
+    }
+    for b in g.bindings {
+        let ids = b.commands.clone()
+        ids.sort()
+        let node: str = if b.node is .Some(id) { id.clone() } else { "-" }
+        log.push("${b.id} ${b.layer} ${b.source} $node ${joined(ids)} ${shown(b.binding.sequence)} ${pairs(b.binding.attrs)} ${pairs(b.binding.command_attrs)} ${b.active} ${b.reachable} ${b.enabled} ${b.command_resolved} ${b.shadowed} ${why(b.inactive_reasons)}")
+    }
+    for n in g.nodes {
+        let parent: str = if n.parent is .Some(id) { id.clone() } else { "-" }
+        let display: str = if n.display.len() > 0 { n.display.clone() } else { "-" }
+        let token: str = if n.token.len() > 0 { n.token.clone() } else { "-" }
+        log.push("${n.id} $parent ${joined(n.children)} ${joined(n.bindings)} ${joined(n.reachable_bindings)} ${n.depth} ${shown(n.sequence)} $display $token ${n.active} ${n.reachable} ${n.pending} ${n.pending_path}")
+    }
+}

@@ -1,0 +1,44 @@
+/// What is known of the machine and the terminal (`packages/keymap/src/opentui.ts`).
+namespace keymap
+
+@derive(Copy, Eq, Show)
+pub enum Platform { MacOs, Windows, Linux, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum Support { Supported, Unsupported, Unknown }
+
+/// What the terminal reports of each modifier key.
+@derive(Copy, Eq, Show)
+pub struct Modifiers {
+    pub ctrl: Support = Support.Supported
+    pub shift: Support = Support.Supported
+    pub meta: Support = Support.Supported
+    pub super_key: Support = Support.Unknown
+    pub hyper: Support = Support.Unknown
+}
+
+pub struct HostMetadata {
+    pub platform: Platform
+    /// What shortcuts go by: `"super"` on a Mac, `"ctrl"` elsewhere, empty where that is not known.
+    pub primary_modifier: str
+    pub modifiers: Modifiers
+}
+
+/// This machine and the terminal that `screen` runs on. Super and Hyper are only known to arrive under
+/// the Kitty keyboard protocol, which `Ui.caps` has after the first `Event.Capabilities`.
+pub fn host_metadata(screen: opentui.Ui) -> HostMetadata {
+    let platform: Platform = match std.os.target() { .Linux => .Linux, .MacOs => .MacOs, .Windows => .Windows, _ => .Unknown }
+    let kitty = screen.caps is .Some(caps) && caps.kitty_keyboard
+    let wide = if kitty { Support.Supported } else { Support.Unknown }
+    HostMetadata {
+        platform, primary_modifier: match platform { .MacOs => "super", .Unknown => "", _ => "ctrl" },
+        modifiers: Modifiers { super_key: wide, hyper: wide },
+    }
+}
+
+/// What `mod+` should stand for there, for `KeymapOptions.modifier`.
+pub fn HostMetadata.modifier(host: HostMetadata) -> str {
+    let usable = if host.primary_modifier == "super" { host.modifiers.super_key } else { host.modifiers.ctrl }
+    if host.primary_modifier.len() > 0 && usable != Support.Unsupported { return host.primary_modifier.clone() }
+    if host.modifiers.ctrl != Support.Unsupported { "ctrl" } else { "super" }
+}

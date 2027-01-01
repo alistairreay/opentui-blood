@@ -12,3 +12,5 @@ code.fit(mut ui)
 `fit` lays the screen out again only when the space around the code changed. It is a call because a frame buffer
 cannot measure itself during layout. Set `RunOptions.tick_ms` if the code must fit before the first key: `opentui.run`
 sends no `Resize` for the window's starting size.
+
+The React and Solid bindings of the original have no counterpart: an app or a `view` component keeps the `View`.

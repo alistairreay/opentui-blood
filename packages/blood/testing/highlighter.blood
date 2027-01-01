@@ -1,0 +1,96 @@
+/// A highlighter that answers when told to (`mock-tree-sitter-client.ts`).
+namespace opentui.testing
+
+/// A stretch of bytes and the name of its style, such as `"keyword"`.
+pub struct Highlight { pub start: u64, pub end: u64, pub group: str }
+
+/// What a highlighter found, or why it did not.
+pub struct HighlightResult {
+    pub highlights: Vec<Highlight> = []
+    pub warning: str = ""
+    pub error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct RequestId { raw: u64 }
+
+pub struct HighlightRequest {
+    pub id: RequestId
+    pub content: str
+    pub filetype: str
+    due: Option<u64>
+}
+
+pub struct MockHighlighter {
+    waiting: Vec<HighlightRequest> = []
+    answered: Vec<(u64, HighlightResult)> = []
+    result: HighlightResult = HighlightResult {}
+    /// Answers by itself after this long, as `advance_to` goes by.
+    auto_resolve_ms: Option<u64> = Option<u64>.None
+    now: u64 = 0
+    next: u64 = 1
+}
+
+/// A highlighter that waits for `resolve`, or answers itself after `auto_resolve_ms`.
+pub fn MockHighlighter.new(auto_resolve_ms: Option<u64> = .None) -> MockHighlighter { MockHighlighter { auto_resolve_ms } }
+
+/// Asks for highlights. The answer is there once the request is resolved.
+pub fn MockHighlighter.highlight(mut h: MockHighlighter, content: str, filetype: str) -> RequestId {
+    let id = RequestId { raw: h.next }
+    h.next += 1
+    let due = if h.auto_resolve_ms is .Some(ms) { Option<u64>.Some(h.now + ms) } else { Option<u64>.None }
+    h.waiting.push(HighlightRequest { id, content: content.clone(), filetype: filetype.clone(), due })
+    id
+}
+
+/// What the next answers will be.
+pub fn MockHighlighter.set_result(mut h: MockHighlighter, result: HighlightResult) { h.result = result.clone() }
+
+/// The requests that wait, oldest first.
+pub fn MockHighlighter.requests(h: MockHighlighter) -> Vec<HighlightRequest> { h.waiting.clone() }
+
+pub fn MockHighlighter.is_highlighting(h: MockHighlighter) -> bool { h.waiting.len() > 0 }
+
+/// Answers the request at `index`. Returns whether there is one.
+pub fn MockHighlighter.resolve(mut h: MockHighlighter, index: u64 = 0) -> bool {
+    if index >= h.waiting.len() { return false }
+    h.answered.push((h.waiting[index].id.raw, h.result.clone()))
+    let _ = (try h.waiting.remove(index))
+    true
+}
+
+pub fn MockHighlighter.resolve_all(mut h: MockHighlighter) { while h.resolve() {} }
+
+/// Moves on to `now_ms` and answers what is due.
+pub fn MockHighlighter.advance_to(mut h: MockHighlighter, now_ms: u64) {
+    h.now = now_ms
+    let i: u64 = 0
+    while i < h.waiting.len() { if h.waiting[i].due is .Some(due) && due <= now_ms { let _ = h.resolve(i) } else { i += 1 } }
+}
+
+/// The answer to a request, once.
+pub fn MockHighlighter.take(mut h: MockHighlighter, id: RequestId) -> Option<HighlightResult> {
+    for i in 0..h.answered.len() {
+        if h.answered[i].0 != id.raw { continue }
+        let out = h.answered[i].1.clone()
+        let _ = (try h.answered.remove(i))
+        return .Some(out)
+    }
+    .None
+}
+
+/// `content` as spans for a `text`, coloured by `theme`: pairs of a group and a colour.
+pub fn highlighted_spans(content: str, highlights: [Highlight], theme: [(str, str)]) -> Vec<opentui.Span> {
+    let out: Vec<opentui.Span> = []
+    let at: u64 = 0
+    for h in highlights {
+        if h.start < at || h.end > content.len() || h.end <= h.start { continue }
+        if h.start > at { out.push(opentui.Span { text: content[at..h.start].clone() }) }
+        let fg = ""
+        for (group, color) in theme { if group == h.group { fg = color.clone() } }
+        out.push(opentui.Span { text: content[h.start..h.end].clone(), fg })
+        at = h.end
+    }
+    if at < content.len() { out.push(opentui.Span { text: content[at..].clone() }) }
+    out
+}

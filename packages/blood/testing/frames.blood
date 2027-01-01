@@ -1,0 +1,122 @@
+/// What is on the screen, for tests to look at (`captureSpans`, `test-recorder.ts`).
+namespace opentui.testing
+
+/// Cells of a row that look alike.
+pub struct StyledSpan {
+    pub text: str
+    pub fg: opentui.Rgba
+    pub bg: opentui.Rgba
+    pub attributes: u16
+    /// In cells.
+    pub width: u32
+    pub link: str = ""
+}
+
+pub struct CapturedFrame {
+    pub cols: u32
+    pub rows: u32
+    /// Where the terminal's cursor is, while a text field shows one.
+    pub cursor: Option<(i32, i32)>
+    pub lines: Vec<Vec<StyledSpan>>
+}
+
+/// A buffer row by row, each cut where the look changes.
+pub fn span_lines(buffer: opentui.Buffer) -> Vec<Vec<StyledSpan>> {
+    let lines: Vec<Vec<StyledSpan>> = []
+    for y in 0..buffer.height {
+        let spans: Vec<StyledSpan> = []
+        for x in 0..buffer.width {
+            let cell = buffer.get(x, y)
+            // The second half of a wide character has no text of its own.
+            let text: str = if cell.ch == opentui.CH_CONT { "" } else { buffer.cell_text(cell) }
+            let link = buffer.link_of(cell)
+            let n = spans.len()
+            if n > 0 && spans[n - 1].fg == cell.fg && spans[n - 1].bg == cell.bg && spans[n - 1].attributes == cell.attrs && spans[n - 1].link == link {
+                spans[n - 1].text.push(text)
+                spans[n - 1].width += 1
+            } else {
+                spans.push(StyledSpan { text, fg: cell.fg, bg: cell.bg, attributes: cell.attrs, width: 1, link })
+            }
+        }
+        lines.push(spans)
+    }
+    lines
+}
+
+/// The whole text of a captured row.
+pub fn CapturedFrame.line_text(frame: CapturedFrame, row: u64) -> str {
+    let out = ""
+    for s in frame.lines[row] { out.push(s.text) }
+    out
+}
+
+/// The first span whose text contains `text`.
+pub fn CapturedFrame.find(frame: CapturedFrame, text: str) -> Option<StyledSpan> {
+    for line in frame.lines { for s in line { if s.text.contains(text) { return .Some(s.clone()) } } }
+    .None
+}
+
+/// Which cell data to record beside the text.
+@derive(Copy)
+pub struct RecordOptions {
+    pub fg: bool = false
+    pub bg: bool = false
+    pub attributes: bool = false
+}
+
+/// One frame, as the recorder kept it. The cell data goes row by row and is empty unless asked for.
+pub struct RecordedFrame {
+    pub frame: str
+    /// Milliseconds since the recording began.
+    pub timestamp: u64
+    pub number: u64
+    pub fg: Vec<opentui.Rgba> = []
+    pub bg: Vec<opentui.Rgba> = []
+    pub attributes: Vec<u16> = []
+}
+
+/// Keeps every frame that is drawn while it records.
+pub struct Recorder {
+    pub frames: Vec<RecordedFrame> = []
+    recording: bool = false
+    options: RecordOptions = RecordOptions {}
+    started: u64 = 0
+    next: u64 = 0
+}
+
+/// Starts over, unless it records already.
+pub fn Recorder.start(mut r: Recorder, now_ms: u64, options: RecordOptions = RecordOptions {}) {
+    if r.recording { return }
+    r.recording = true
+    r.options = options
+    r.started = now_ms
+    r.clear()
+}
+
+pub fn Recorder.stop(mut r: Recorder) { r.recording = false }
+
+pub fn Recorder.is_recording(r: Recorder) -> bool { r.recording }
+
+/// Forgets the frames, and counts from 0 again.
+pub fn Recorder.clear(mut r: Recorder) {
+    r.frames = []
+    r.next = 0
+}
+
+/// Keeps `buffer` as the next frame, if it records. `TestRenderer` does this for each frame.
+pub fn Recorder.capture(mut r: Recorder, buffer: opentui.Buffer, now_ms: u64) {
+    if !r.recording { return }
+    let next = RecordedFrame { frame: buffer.char_frame(), timestamp: now_ms.saturating_sub(r.started), number: r.next }
+    if r.options.fg || r.options.bg || r.options.attributes {
+        for y in 0..buffer.height {
+            for x in 0..buffer.width {
+                let cell = buffer.get(x, y)
+                if r.options.fg { next.fg.push(cell.fg) }
+                if r.options.bg { next.bg.push(cell.bg) }
+                if r.options.attributes { next.attributes.push(cell.attrs) }
+            }
+        }
+    }
+    r.next += 1
+    r.frames.push(next)
+}

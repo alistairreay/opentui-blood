@@ -91,3 +91,36 @@ test "ticks are held to the frame rate and skip idle time" {
     assert near(engine.value(dot, "x"), 100.0)
     assert (try engine.timeline(.{ frame_rate: .Some(0.0) })).is_err()
 }
+
+test "the engine says when it is next due, and sleeps while nothing plays" {
+    let engine = Engine.new()
+    let t = engine.target([("x", 0.0)])
+    let line = engine.timeline(.{ duration: 100.0, frame_rate: .Some(20.0), autoplay: false, on_state: true })?
+    let _ = engine.add(line, [t], [("x", 10.0)], .{ duration: 100.0 })
+    assert engine.due_in() is .None
+    engine.play(line)
+    assert engine.due_in() is .Some(a) && a == 1
+    // A long sleep before it played is not counted.
+    assert !engine.tick(9000) && engine.due_in() is .Some(b) && b == 50
+    assert engine.tick(9050) && engine.value(t, "x") == 5.0
+    assert engine.tick(9100) && engine.due_in() is .None
+    assert engine.take_events() == [Happened.TimelineState { timeline: line, playing: true }, Happened.TimelineState { timeline: line, playing: false }]
+}
+
+test "an unregistered timeline moves only by hand" {
+    let engine = Engine.new()
+    let t = engine.target([("x", 0.0)])
+    let line = engine.timeline(.{ duration: 100.0 })?
+    let _ = engine.add(line, [t], [("x", 10.0)], .{ duration: 100.0 })
+    engine.unregister(line)
+    engine.update(50.0)
+    assert engine.value(t, "x") == 0.0 && engine.fps() == 0.0
+    engine.update_timeline(line, 30.0)
+    assert engine.value(t, "x") == 3.0
+    engine.register(line)
+    engine.set_duration(line, 60.0)
+    engine.update(40.0)
+    assert engine.is_complete(line) && engine.current_time(line) == 60.0
+    let bad = try engine.set_frame_rate(line, .Some(0.0))
+    assert bad is .Err(_)
+}

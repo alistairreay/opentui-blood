@@ -84,9 +84,11 @@ Package {
 - `markdown/`: a Markdown renderable, whole or streaming, with highlighted code, tables and links.
 - `Ui.line_numbers`: a gutter of numbers and signs, with a colour behind any line, beside code, text or a textarea.
 - `diff_view/`: unified and split diffs. `scroll_bar/`: a scrollbar for content you scroll yourself.
-- `clipboard/`: this machine's clipboard too. `console/`: the log overlay.
+- `clipboard/`: this machine's clipboard too. `console/`: the log overlay, which can also catch
+  what is written to standard output and standard error.
 - `view/`: describe the screen from your state and only what changed is applied, as with the React bindings.
-- `keymap/`, `animation/`, `qrcode/`: the keymap package, timelines and easing, and QR codes.
+- `keymap/`, `animation/`, `qrcode/`: the keymap package with plugins of your own, timelines and easing, and QR codes.
+- `testing/`: runs an app with no terminal, with keys and the mouse as real bytes, waits, a clock and a frame recorder.
 - `images/`, `video/`, `audio/`: pictures (Kitty, Sixel or block characters), video with sound, and the audio engine. On
   the same machine Kitty pictures go through shared memory ([`images/`](images/README.md)).
 - `three/`: a software 3D renderer in place of three.js. `post/`: the post-processing filters.

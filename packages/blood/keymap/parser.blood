@@ -33,6 +33,15 @@ pub enum PatternMatch {
     Printable
     /// These key names.
     Names { names: Vec<str> }
+    /// Whatever `Plugin.take` takes for this pattern.
+    Custom
+}
+
+/// What a custom pattern took from a key.
+pub struct PatternValue {
+    pub value: str
+    /// How the pending sequence shows it; empty shows the value.
+    pub display: str = ""
 }
 
 /// A dynamic step such as `{count}`: it takes `min` to `max` keys and hands them to the command.
@@ -45,10 +54,27 @@ pub struct SequencePattern {
     pub payload_key: str = ""
     pub min: u64 = 1
     pub max: u64 = 1_000_000_000
+    /// Lets `Plugin.finalize` make the payload of the values taken.
+    pub finalize: bool = false
 }
 
-/// The key text a pattern takes from `key`, if it does.
-fn PatternMatch.take(want: PatternMatch, key: opentui.KeyEvent) -> Option<str> {
+/// The step that stands for a pattern in a binding.
+fn pattern_step(p: SequencePattern) -> Option<Part> {
+    let shown: str = if p.display.len() > 0 { p.display.clone() } else { "{${p.name}}" }
+    let part = (try part_of(Stroke { name: p.name.clone() }, shown)).ok() ?? { return .None }
+    part.matches = "text:pattern:${p.name}"
+    part.pattern = p.name.clone()
+    part.payload_key = if p.payload_key.len() > 0 { p.payload_key.clone() } else { p.name.clone() }
+    .Some(part)
+}
+
+/// The key text a pattern takes from `key`, if it does, and how it shows.
+fn PatternMatch.take(want: PatternMatch, key: opentui.KeyEvent) -> Option<(str, str)> {
+    let .Some(text) = want.take_plain(key) else { return .None }
+    .Some((text.clone(), text))
+}
+
+priv fn PatternMatch.take_plain(want: PatternMatch, key: opentui.KeyEvent) -> Option<str> {
     if key.ctrl || key.meta || key.super_key { return .None }
     let name: str = key.name.clone()
     let one: u8 = if name.len() == 1 { name.byte(0) } else { 0 }
@@ -57,6 +83,7 @@ fn PatternMatch.take(want: PatternMatch, key: opentui.KeyEvent) -> Option<str> {
         .Letters => one >= 'a' && one <= 'z',
         .Printable => key.text.len() > 0,
         .Names { names } => names.contains(name),
+        .Custom => false,
     }
     if !ok { return .None }
     match want {
@@ -69,12 +96,6 @@ struct Parsed {
     parts: Vec<Part> = []
     has_tokens: bool = false
     unknown: Vec<str> = []
-}
-
-/// A key text with the display of each step, when an expansion changed the text.
-struct Expansion {
-    key: str
-    displays: Option<Vec<str>> = Option<Vec<str>>.None
 }
 
 priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
@@ -197,65 +218,65 @@ priv fn parse_emacs(text: str) -> Option<Vec<Part>> fails { Invalid } {
     .Some(parts)
 }
 
+/// Reads all of `text` with the built-in parsers.
 fn parse_sequence(text: str, tokens: [Token], patterns: [SequencePattern], emacs: bool) -> Parsed fails { Invalid } {
     if text.len() == 0 { fail Invalid { message: "Invalid key sequence: sequence cannot be empty" } }
     let out = Parsed {}
-    if emacs && parse_emacs(text)? is .Some(parts) {
-        out.parts = parts.clone()
-        return out
-    }
-    if text.contains("+") && has_space(text) {
-        out.parts.push(parse_stroke(text, "key")?)
-        return out
-    }
     let at: u64 = 0
-    while at < text.len() {
-        let c = text.byte(at)
-        let close: str = if c == '<' { ">" } else if c == '{' { "}" } else { "" }
-        if close.len() > 0 && (text.find_from(close, at) catch { _ => text.len() }) < text.len() {
-            let end = text.find_from(close, at) catch { _ => text.len() }
-            let name = token_name(text[at + 1..end])?
-            out.has_tokens = true
-            let known = false
-            if c == '<' {
-                for t in tokens {
-                    if t.name != name { continue }
-                    let part = part_of(t.stroke, "<$name>")?
-                    part.token = name.clone()
-                    out.parts.push(part)
-                    known = true
-                }
-            } else {
-                for p in patterns {
-                    if p.name != name { continue }
-                    let part = part_of(Stroke { name: name.clone() }, if p.display.len() > 0 { p.display.clone() } else { "{$name}" })?
-                    part.matches = "text:pattern:$name"
-                    part.pattern = name.clone()
-                    part.payload_key = if p.payload_key.len() > 0 { p.payload_key.clone() } else { name.clone() }
-                    out.parts.push(part)
+    while at < text.len() { at = parse_step(text, at, tokens, patterns, emacs, mut out)? }
+    out
+}
+
+/// Reads one step at `at` and returns where the next one starts.
+fn parse_step(text: str, at: u64, tokens: [Token], patterns: [SequencePattern], emacs: bool, mut out: Parsed) -> u64 fails { Invalid } {
+    if at == 0 {
+        if emacs && parse_emacs(text)? is .Some(parts) {
+            for p in parts { out.parts.push(p.clone()) }
+            return text.len()
+        }
+        if text.contains("+") && has_space(text) {
+            out.parts.push(parse_stroke(text, "key")?)
+            return text.len()
+        }
+    }
+    let c = text.byte(at)
+    let close: str = if c == '<' { ">" } else if c == '{' { "}" } else { "" }
+    if close.len() > 0 && (text.find_from(close, at) catch { _ => text.len() }) < text.len() {
+        let end = text.find_from(close, at) catch { _ => text.len() }
+        let name = token_name(text[at + 1..end])?
+        out.has_tokens = true
+        let known = false
+        if c == '<' {
+            for t in tokens {
+                if t.name != name { continue }
+                let part = part_of(t.stroke, "<$name>")?
+                part.token = name.clone()
+                out.parts.push(part)
+                known = true
+            }
+        } else {
+            for p in patterns {
+                if p.name == name && pattern_step(p) is .Some(part) {
+                    out.parts.push(part.clone())
                     known = true
                 }
             }
-            if !known && !out.unknown.contains(name) { out.unknown.push(name) }
-            at = end + 1
-            continue
         }
-        if parse_modified(text, at)? is .Some((part, next)) {
-            out.parts.push(part.clone())
-            at = next
-            continue
-        }
-        let name = named_key_at(text, at)
-        if name.len() > 0 {
-            out.parts.push(part_of(Stroke { name: name.clone() }, name)?)
-            at += name.len()
-            continue
-        }
-        let c1 = char_at(text, at)
-        out.parts.push(parse_stroke(c1, "key")?)
-        at += c1.len()
+        if !known && !out.unknown.contains(name) { out.unknown.push(name) }
+        return end + 1
     }
-    out
+    if parse_modified(text, at)? is .Some((part, next)) {
+        out.parts.push(part.clone())
+        return next
+    }
+    let name = named_key_at(text, at)
+    if name.len() > 0 {
+        out.parts.push(part_of(Stroke { name: name.clone() }, name)?)
+        return at + name.len()
+    }
+    let one = char_at(text, at)
+    out.parts.push(parse_stroke(one, "key")?)
+    at + one.len()
 }
 
 /// Replaces `word` where it stands alone: after the start or one of `before`, and in front of the
@@ -302,27 +323,35 @@ struct ExpandOptions {
     aliases: Vec<(str, str)>
 }
 
-/// The key texts a binding's key stands for.
-fn expand_key(key: str, options: ExpandOptions) -> Vec<Expansion> fails { Invalid } {
+/// What one key text stands for, by the built-in expanders.
+fn expand_key(from: Expansion, options: ExpandOptions) -> Vec<Expansion> fails { Invalid } {
     let out: Vec<Expansion> = []
-    if options.comma && key.contains(",") {
-        for piece in key.split(",") {
+    if options.comma && from.key.contains(",") {
+        for piece in from.key.split(",") {
             let clean: str = piece.trim().clone()
             if clean.len() == 0 {
-                fail Invalid { message: "Invalid key sequence \"$key\": comma-separated bindings cannot contain empty entries" }
+                fail Invalid { message: "Invalid key sequence \"${from.key}\": comma-separated bindings cannot contain empty entries" }
             }
             out.push(Expansion { key: clean })
         }
+        // Displays that an earlier expander gave are cut up the same way.
+        if from.displays is .Some(given) {
+            let shown: Vec<str> = []
+            if given.len() == 1 { for piece in given[0].split(",") { shown.push(piece.trim().clone()) } } else { shown = given.clone() }
+            if shown.len() == out.len() && !shown.contains("") {
+                for i in 0..out.len() { out[i].displays = .Some(pieces(shown[i])) }
+            }
+        }
     } else {
-        out.push(Expansion { key: key.clone() })
+        out.push(from.clone())
     }
     for i in 0..out.len() {
         let text: str = out[i].key.clone()
         if options.modifier.len() > 0 {
             let next = replace_word(text, "mod", options.modifier, "+,", "", false)
             if next != text {
-                let shown: Vec<str> = if text.trim().contains(" ") { pieces(text) } else { [text.clone()] }
-                out[i].displays = .Some(shown)
+                let shown: Vec<str> = if !text.contains(",") && text.trim().contains(" ") { pieces(text) } else { [text.clone()] }
+                if out[i].displays is .None { out[i].displays = .Some(shown) }
                 text = next
             }
         }

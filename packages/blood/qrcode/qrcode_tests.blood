@@ -76,3 +76,17 @@ test "a view shrinks to its room and falls back to text" {
     view.set_content(mut screen, "other")?
     assert (try view.set_quiet_zone(mut screen, 3)).is_err()
 }
+
+test "the small helpers agree with the code" {
+    let code = Code.encode("HELLO", .Q, .{})?
+    let rows = code.matrix()
+    assert rows.len() == 21 && rows[0].len() == 21 && rows[0][0] && !rows[1][1]
+    let segments = [Segment.alphanumeric("HELLO")?]
+    assert segments_bits(segments, 1) == 4 + 9 + 28
+    assert structured_append_parity(segments) == 0x42
+    assert create_qr_svg("1")?.contains("width=\"232\"")
+    let screen = opentui.Ui.new(80, 40)
+    let view = View.new(mut screen, screen.root(), .{ content: "x", scale: 2 })?
+    view.set_scale(mut screen, 0)
+    assert view.options().scale == 1 && view.options().content == "x"
+}

@@ -1,5 +1,5 @@
 /// What apps build layers from (`packages/keymap/src/types.ts`). Commands are names: the app runs
-/// them in the closure it passes to `handle_key`, because Blood cannot store closures.
+/// them in the closure it passes to `handle_key`, because Blood cannot store closures that capture.
 namespace keymap
 
 @derive(Copy, Eq, Show)
@@ -26,6 +26,10 @@ pub struct Binding {
     pub attrs: Vec<(str, str)> = []
     /// Live only while `set_data` has set each name to its value.
     pub when: Vec<(str, str)> = []
+    /// Live only while `Plugin.enabled` says so for this name.
+    pub enabled_when: str = ""
+    /// Custom fields, which `Plugin.field` gives their meaning.
+    pub fields: Vec<(str, str)> = []
 }
 
 pub struct Command {
@@ -41,6 +45,14 @@ pub struct Command {
     /// Ex commands only: other names, and how many arguments (`"0"`, `"1"`, `"?"`, `"*"`, `"+"`).
     pub aliases: Vec<str> = []
     pub nargs: str = ""
+    /// Can be reached only while `Plugin.enabled` says so for this name.
+    pub enabled_when: str = ""
+    /// Custom fields; those without a registered meaning are only there for queries.
+    pub fields: Vec<(str, str)> = []
+    /// The layer a resolver got it from, plus one.
+    origin: u64 = 0
+    /// What `fields` came to.
+    compiled: CompiledFields = CompiledFields {}
     /// The key the focused text field handles for this command; see `textarea.blood`.
     edit_key: str = ""
 }
@@ -69,6 +81,10 @@ pub struct Layer {
     pub aliases: Vec<(str, str)> = []
     /// Replace this layer's bindings of the same commands.
     pub binding_overrides: Vec<Binding> = []
+    /// Active only while `Plugin.enabled` says so for this name.
+    pub enabled_when: str = ""
+    /// Custom fields, which `Plugin.field` gives their meaning.
+    pub fields: Vec<(str, str)> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -87,6 +103,13 @@ pub enum Disambiguation {
 }
 
 pub struct KeymapOptions {
+    /// Reads key strings. Without it only `Plugin.parse` does.
+    pub default_keys: bool = true
+    /// Matches keys by name and modifiers. Without it only `Plugin.match_key` matches any.
+    pub default_event_match: bool = true
+    /// Also matches by the key's place on the base layout, as OpenTUI's own fields do: Ctrl+ㅊ on a
+    /// Korean keyboard runs `ctrl+c`.
+    pub base_layout_fallback: bool = false
     /// `"j,down"` binds both keys.
     pub comma_bindings: bool = false
     /// What `mod+` stands for: `"ctrl"`, or `"super"` on a Mac. Empty leaves `mod` alone.
@@ -114,6 +137,8 @@ pub fn common_key_aliases() -> Vec<(str, str)> {
 
 /// A command to run, handed to the app's closure.
 pub struct Invocation {
+    /// A number of its own, for `Reply.Pending` and `settle`.
+    pub id: u64 = 0
     pub command: str
     /// The whole text the binding or caller asked for (`":write a.txt"`).
     pub input: str
@@ -126,6 +151,8 @@ pub struct Invocation {
     pub focused: Option<opentui.NodeId> = Option<opentui.NodeId>.None
     /// The key that ran it; `None` when code did.
     pub key: Option<opentui.KeyEvent> = Option<opentui.KeyEvent>.None
+    /// The command's title, help text and own metadata, as queries report them.
+    pub attrs: Vec<(str, str)> = []
 }
 
 /// What `{name}` took, joined: `"12"` for the keys 1 and 2.
@@ -144,6 +171,9 @@ pub fn Invocation.pattern_number(invocation: Invocation, name: str, fallback: u6
 /// How the app's closure answers.
 pub enum Reply {
     Handled
+    /// Started, and not done yet: a promise in the original. The key counts as handled; call `settle`
+    /// with the invocation's `id` once it is over.
+    Pending
     /// Not for me: the next command of the name, or the next binding, gets it.
     Rejected
     /// It went wrong. The key counts as handled and the reason becomes a diagnostic.
@@ -164,6 +194,9 @@ pub struct KeyResult {
     pub pending: Vec<Part>
     /// Whether the key should go no further.
     pub consumed: bool
+    /// Whether an intercept or a binding kept it from the focused renderable itself, which `consumed`
+    /// can also say for a managed text field.
+    pub prevented: bool = false
 }
 
 /// The answer for `opentui.run`'s handler.
@@ -190,9 +223,14 @@ pub enum DispatchPhase { SequenceStart, SequenceAdvance, SequenceClear, BindingE
 /// One step of dispatch, for debugging and key loggers.
 pub struct DispatchEvent {
     pub phase: DispatchPhase
+    pub event: BindingEvent = BindingEvent.Press
+    pub focused: Option<opentui.NodeId> = Option<opentui.NodeId>.None
     pub layer: Option<LayerId>
     pub sequence: Vec<Part>
     pub command: str
+    /// The binding and its place in the layer's, for the two binding phases.
+    pub binding: Option<ActiveBinding> = Option<ActiveBinding>.None
+    pub binding_index: u64 = 0
 }
 
 /// A binding as queries report it.
@@ -241,6 +279,16 @@ pub enum Visibility {
     Registered
 }
 
+/// Where a query is asked from.
+@derive(Copy, Eq, Show)
+pub enum QueryFocus {
+    /// Whatever has the focus.
+    Current
+    /// As if nothing had it.
+    Nothing
+    On { node: opentui.NodeId }
+}
+
 pub struct CommandQuery {
     pub visibility: Visibility = Visibility.Reachable
     /// Any of these; empty takes all.
@@ -251,6 +299,7 @@ pub struct CommandQuery {
     pub search_in: Vec<str> = []
     /// The most to return; 0 returns all.
     pub limit: u64 = 0
+    pub focus: QueryFocus = QueryFocus.Current
 }
 
 /// A command together with the bindings that run it.

@@ -411,6 +411,7 @@ pub fn KeyEvent.named(spec: str) -> KeyEvent {
     let shift = false
     let meta = false
     let super_key = false
+    let hyper = false
     let rest = spec.clone()
     loop {
         if rest.starts_with("ctrl+") {
@@ -425,11 +426,14 @@ pub fn KeyEvent.named(spec: str) -> KeyEvent {
         } else if rest.starts_with("super+") {
             super_key = true
             rest = rest[6..].clone()
+        } else if rest.starts_with("hyper+") {
+            hyper = true
+            rest = rest[6..].clone()
         } else {
             break
         }
     }
-    let printable = !ctrl && !meta && !super_key && rest.len() == rest.cluster_at(0).end
+    let printable = !ctrl && !meta && !super_key && !hyper && rest.len() == rest.cluster_at(0).end
     let text = if rest == "space" && !ctrl && !meta { " " } else if printable { rest.clone() } else { "" }
-    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, number: is_digit_name(rest), sequence: text.clone(), text }
+    KeyEvent { name: std.text.ascii_lower_str(rest), ctrl, shift, meta, super_key, hyper, number: is_digit_name(rest), sequence: text.clone(), text }
 }
