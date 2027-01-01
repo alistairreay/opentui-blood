@@ -1,6 +1,6 @@
 /// Internet radio with titles: `blood run radio.main -- http://station/stream [picture URL]`.
 ///
-/// Connections to `https:` go through Blood's own TLS, which is early pre-alpha and unaudited.
+/// Stations on your own network may be asked too. Connections to `https:` go through Blood's own TLS, which is early pre-alpha and unaudited.
 namespace radio
 
 struct App {
@@ -53,7 +53,7 @@ fn update(mut app: App, mut ui: opentui.Ui) needs { opentui.audio.Mixer, opentui
 pub fn main() -> u8 {
     provide {
         opentui.Live, opentui.audio.Mixer, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup,
-        http.Client.Reactor(http.ClientReactorConfig { allow_http: true }), http.Client.Redirects(http.RedirectConfig {}),
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig {}),
         opentui.fetch_http.Background,
     } {
         let args = std.os.args()
