@@ -1,0 +1,217 @@
+/// What lies along a line through a scene, such as the one under the mouse.
+namespace three
+
+/// Casts a ray from `origin` along `direction`, which must be one long.
+@derive(Copy, Eq)
+pub struct Raycaster {
+    pub origin: math.Vec3
+    pub direction: math.Vec3
+    pub near: f32 = 0.0
+    pub far: f32 = std.f32.INFINITY
+    /// How near a ray must pass to hit a line or a point, in world units.
+    pub line_threshold: f32 = 1.0
+    pub point_threshold: f32 = 1.0
+    /// The camera's turn, if it came from one: sprites need it, and are missed without.
+    pub camera: Option<math.Quat> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Hit {
+    pub object: ObjectId
+    pub distance: f32
+    pub point: math.Vec3
+    /// Which triangle, piece of a line, point or `Quad`.
+    pub face: u32
+    /// Which instance of an `Instanced` mesh.
+    pub instance: Option<u32>
+    pub uv: math.Vec2
+    /// The triangle's own normal, in the world.
+    pub normal: math.Vec3
+}
+
+/// The ray through a place on the picture: `(-1, -1)` is its bottom left and `(1, 1)` its top right.
+pub fn Raycaster.from_camera(camera: Camera, x: f32, y: f32) -> Raycaster {
+    let turn: Option<math.Quat> = .Some(camera.rotation)
+    match camera.projection {
+        .Perspective { fov, aspect } => {
+            let t = std.f32.tan(fov * std.f32.PI / 360.0) / camera.zoom
+            let direction = camera.rotation.mul_vec3(math.Vec3.new(x * t * aspect, y * t, -1.0)).normalize_or_zero()
+            Raycaster { origin: camera.position, direction, camera: turn }
+        },
+        .Orthographic { left, right, top, bottom } => {
+            let across = ((left + right) * 0.5) + x * (right - left) * 0.5 / camera.zoom
+            let up = ((top + bottom) * 0.5) + y * (top - bottom) * 0.5 / camera.zoom
+            Raycaster {
+                origin: camera.position.add(camera.rotation.mul_vec3(math.Vec3.new(across, up, 0.0))),
+                direction: camera.rotation.mul_vec3(math.Vec3.NEG_Z), camera: turn,
+            }
+        },
+    }
+}
+
+/// The ray under the middle of a cell of a picture `width` by `height` cells large, such as a `View` under the
+/// mouse, whose place is the event's less the view's.
+pub fn Raycaster.from_cell(camera: Camera, x: i32, y: i32, width: u32, height: u32) -> Raycaster {
+    let u = (x.to_f32() + 0.5) / std.num.max(width, 1).to_f32()
+    let v = (y.to_f32() + 0.5) / std.num.max(height, 1).to_f32()
+    Raycaster.from_camera(camera, u * 2.0 - 1.0, 1.0 - v * 2.0)
+}
+
+/// Where the ray meets a triangle: how far along, and the shares of `b` and `c`. `front` says from which side.
+fn Raycaster.meets(r: Raycaster, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> Option<(f32, f32, f32, bool)> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let p = r.direction.cross(e2)
+    let det = e1.dot(p)
+    if det == 0.0 { return .None }
+    let inv = 1.0 / det
+    let s = r.origin.sub(a)
+    let u = s.dot(p) * inv
+    if !(u >= 0.0 && u <= 1.0) { return .None }
+    let q = s.cross(e1)
+    let v = r.direction.dot(q) * inv
+    if !(v >= 0.0 && u + v <= 1.0) { return .None }
+    let t = e2.dot(q) * inv
+    if t < r.near || t > r.far { return .None }
+    .Some((t, u, v, det > 0.0))
+}
+
+fn seen_from(side: Side, front: bool) -> bool {
+    match side { .Front => front, .Back => !front, .Double => true }
+}
+
+fn Raycaster.triangle(r: Raycaster, mut hits: Vec<Hit>, side: Side, flipped: bool, a: Vertex, b: Vertex, c: Vertex, object: ObjectId, face: u32, instance: Option<u32>) {
+    let .Some((distance, u, v, front)) = r.meets(a.position, b.position, c.position) else { return }
+    if !seen_from(side, front != flipped) { return }
+    hits.push(Hit {
+        object, distance, point: r.origin.add(r.direction.scale(distance)), face, instance, uv: mix2(a.uv, b.uv, c.uv, 1.0 - u - v, u, v),
+        normal: b.position.sub(a.position).cross(c.position.sub(a.position)).normalize_or_zero().scale(if flipped { -1.0 } else { 1.0 }),
+    })
+}
+
+/// Whether the ray passes through the box around a shape, which is quick to rule out.
+fn Raycaster.near_shape(r: Raycaster, g: Geometry, world: math.Transform) -> bool {
+    let box = math.Aabb.EMPTY
+    for v in g.vertices { box = box.expand(world.transform_point3(v.position)) }
+    let pad = math.Vec3.splat(0.0001 + box.extents().length() * 0.0001)
+    math.Ray.new(r.origin, r.direction).intersect_aabb(math.Aabb.new(box.min.sub(pad), box.max.add(pad))).is_some()
+}
+
+fn Raycaster.shape(r: Raycaster, mut hits: Vec<Hit>, scene: Scene, geometry: GeometryId, i: u64, world: math.Transform, id: ObjectId, instance: Option<u32>) {
+    let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+    let turn = world.matrix3().determinant()
+    if turn == 0.0 || !r.near_shape(g, world) { return }
+    let o = scene.objects.get_view(i) ?? return
+    let points: Vec<Vertex> = [Vertex { position: world.transform_point3(v.position), uv: v.uv } for v in g.vertices]
+    let grouped = g.groups.len() > 0 && o.materials.len() > 0
+    for k in 0..(if grouped { g.groups.len() } else { 1 }) {
+        let m = if grouped { o.materials.get(g.groups[k].material.to_u64()) ?? continue } else { o.material }
+        let (first, last) = g.span(if grouped { k.to_u32() } else { WHOLE })
+        for t in first..last {
+            r.triangle(mut hits, m.side, turn < 0.0, points[g.indices[t * 3].to_u64()], points[g.indices[t * 3 + 1].to_u64()], points[g.indices[t * 3 + 2].to_u64()], id, t.to_u32(), instance)
+        }
+    }
+}
+
+fn Raycaster.quad(r: Raycaster, mut hits: Vec<Hit>, side: Side, center: math.Vec3, right: math.Vec3, up: math.Vec3, id: ObjectId, face: u32) {
+    let low = center.sub(right.scale(0.5)).sub(up.scale(0.5))
+    let a = Vertex { position: low }
+    let b = Vertex { position: low.add(right), uv: math.Vec2.X }
+    let c = Vertex { position: low.add(right).add(up), uv: math.Vec2.ONE }
+    let d = Vertex { position: low.add(up), uv: math.Vec2.Y }
+    let before = hits.len()
+    r.triangle(mut hits, side, false, a, b, c, id, face, .None)
+    if hits.len() == before { r.triangle(mut hits, side, false, a, c, d, id, face, .None) }
+}
+
+fn Raycaster.close_to(r: Raycaster, mut hits: Vec<Hit>, place: math.Vec3, limit: f32, id: ObjectId, face: u32) {
+    let along = std.f32.max(place.sub(r.origin).dot(r.direction), 0.0)
+    let point = r.origin.add(r.direction.scale(along))
+    if point.distance(place) > limit || along < r.near || along > r.far { return }
+    hits.push(Hit { object: id, distance: along, point, face, instance: .None, uv: math.Vec2.ZERO, normal: math.Vec3.ZERO })
+}
+
+/// The place on the line from `a` to `b` that is nearest to the ray.
+fn Raycaster.nearest_on(r: Raycaster, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let d = b.sub(a)
+    let w = a.sub(r.origin)
+    let dd = d.dot(d)
+    let dr = d.dot(r.direction)
+    let down = dd - dr * dr
+    let t = if down > 1e-9 { (dr * w.dot(r.direction) - w.dot(d)) / down } else { 0.0 }
+    a.add(d.scale(std.f32.clamp(t, 0.0, 1.0)))
+}
+
+fn Raycaster.object(r: Raycaster, mut hits: Vec<Hit>, scene: Scene, i: u64) {
+    let .Some(world) = scene.world_of(i) else { return }
+    let id = ObjectId { index: i.to_u32(), generation: scene.objects[i].generation }
+    let side = scene.objects[i].material.side
+    match scene.objects[i].kind {
+        .Mesh { geometry } => r.shape(mut hits, scene, geometry, i, world, id, .None),
+        .Instanced { geometry } => {
+            for k in 0..scene.objects[i].instances.len() {
+                r.shape(mut hits, scene, geometry, i, world.mul(scene.objects[i].instances[k].transform), id, .Some(k.to_u32()))
+            }
+        },
+        .Sprite { center, rotation, aspect } => {
+            let .Some(turn) = r.camera else { return }
+            let shape = world.matrix3()
+            let (s, c) = std.f32.sin_cos(rotation)
+            let x = turn.mul_vec3(math.Vec3.new(c, s, 0.0)).scale(shape.x_axis.length() * aspect)
+            let y = turn.mul_vec3(math.Vec3.new(-s, c, 0.0)).scale(shape.y_axis.length())
+            r.quad(mut hits, Side.Double, world.translation.add(x.scale(0.5 - center.x)).add(y.scale(0.5 - center.y)), x, y, id, 0)
+        },
+        .Quads => {
+            for k in 0..scene.objects[i].quads.len() {
+                let q = scene.objects[i].quads[k]
+                r.quad(mut hits, side, world.transform_point3(q.center), world.transform_vector3(q.right), world.transform_vector3(q.up), id, k.to_u32())
+            }
+        },
+        .Lines { geometry, mode } => {
+            let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+            let order: Vec<u32> = if g.indices.len() > 0 { g.indices.clone() } else { [k.to_u32() for k in 0..g.vertices.len()] }
+            let n = order.len()
+            if n < 2 { return }
+            let k: u64 = 0
+            while k + 1 < n || (mode == LineMode.Loop && k + 1 == n) {
+                let a = world.transform_point3(g.vertices[order[k].to_u64()].position)
+                let b = world.transform_point3(g.vertices[order[(k + 1) % n].to_u64()].position)
+                r.close_to(mut hits, r.nearest_on(a, b), r.line_threshold, id, k.to_u32())
+                k += if mode == LineMode.Segments { 2 } else { 1 }
+            }
+        },
+        .Points { geometry } => {
+            let g = scene.geometries.get_view(geometry.index.to_u64()) ?? return
+            for k in 0..g.vertices.len() { r.close_to(mut hits, world.transform_point3(g.vertices[k].position), r.point_threshold, id, k.to_u32()) }
+        },
+        _ => {},
+    }
+}
+
+fn by_distance(mut hits: Vec<Hit>) { hits.sort_by { (a: Hit, b: Hit) -> Ordering => if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else { .Equal } } }
+
+/// Everything the ray hits, nearest first. Hidden objects are passed over.
+pub fn Raycaster.intersect_scene(r: Raycaster, scene: Scene) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for i in 0..scene.objects.len() { r.object(mut hits, scene, i) }
+    by_distance(mut hits)
+    hits
+}
+
+/// What the ray hits of one object and everything under it, nearest first.
+pub fn Raycaster.intersect_object(r: Raycaster, scene: Scene, id: ObjectId) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let .Some(top) = scene.slot(id) else { return hits }
+    for i in 0..scene.objects.len() {
+        let at: Option<u32> = .Some(i.to_u32())
+        while at is .Some(k) {
+            if k.to_u64() == top {
+                r.object(mut hits, scene, i)
+                break
+            }
+            at = scene.objects[k.to_u64()].parent
+        }
+    }
+    by_distance(mut hits)
+    hits
+}

@@ -149,53 +149,11 @@ fn obj_number(words: Vec<str>, i: u64, line: u64) -> f32 fails { std.Malformed }
     v.to_f32()
 }
 
-/// Reads a Wavefront OBJ file's `v`, `vt`, `vn` and `f` lines as one shape; materials and groups
-/// are ignored. Faces without normals are flat. `at` in the error is the line number.
+/// Reads a Wavefront OBJ file's `v`, `vt`, `vn` and `f` lines as one shape, without its materials; for
+/// those see `ObjFile`. Faces without normals are flat. `at` in the error is the line number.
 pub fn Geometry.from_obj(text: str) -> Geometry fails { std.Malformed } {
-    let positions: Vec<math.Vec3> = []
-    let normals: Vec<math.Vec3> = []
-    let uvs: Vec<math.Vec2> = []
-    let g = Geometry { vertices: [], indices: [] }
-    let number: u64 = 0
-    for line in text.lines() {
-        number += 1
-        let words: Vec<str> = []
-        for w in line.replace("\t", " ").replace("\r", "").split(" ") {
-            if w.len() > 0 { words.push(w.clone()) }
-        }
-        if words.len() == 0 { continue }
-        let kind = words[0].clone()
-        if kind == "v" || kind == "vn" {
-            let p = math.Vec3.new(obj_number(words, 1, number)?, obj_number(words, 2, number)?, obj_number(words, 3, number)?)
-            if kind == "v" { positions.push(p) } else { normals.push(p) }
-        } else if kind == "vt" {
-            uvs.push(math.Vec2.new(obj_number(words, 1, number)?, if words.len() > 2 { obj_number(words, 2, number)? } else { 0.0 }))
-        } else if kind == "f" {
-            if words.len() < 4 { fail std.Malformed { at: number } }
-            let base = g.vertices.len().to_u32()
-            let bare = false
-            for i in 1..words.len() {
-                let parts = words[i].split("/")
-                let v = Vertex { position: positions[obj_index(parts[0], positions.len(), number)?] }
-                if parts.len() > 1 && parts[1].len() > 0 { v.uv = uvs[obj_index(parts[1], uvs.len(), number)?] }
-                if parts.len() > 2 && parts[2].len() > 0 {
-                    v.normal = normals[obj_index(parts[2], normals.len(), number)?].normalize_or_zero()
-                } else {
-                    bare = true
-                }
-                g.vertices.push(v)
-            }
-            let count = (words.len() - 1).to_u32()
-            for i in 1..count - 1 {
-                for k in [base, base + i, base + i + 1] { g.indices.push(k) }
-            }
-            if bare {
-                let at = base.to_u64()
-                let a = g.vertices[at].position
-                let n = g.vertices[at + 1].position.sub(a).cross(g.vertices[at + 2].position.sub(a)).normalize_or_zero()
-                for i in at..g.vertices.len() { g.vertices[i].normal = n }
-            }
-        }
-    }
+    let ObjFile { geometry, .. } = ObjFile.parse(text)?
+    let g = move geometry
+    g.groups.clear()
     g
 }

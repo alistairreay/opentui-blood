@@ -113,3 +113,17 @@ pub fn Camera.translate(mut c: Camera, by: math.Vec3) { c.position = c.position.
 pub fn Camera.rotate(mut c: Camera, axis: math.Vec3, angle: f32) {
     c.rotation = c.rotation.mul(math.Quat.from_axis_angle(axis, angle)).normalize_or_identity()
 }
+
+/// How wide a cell is for its height: as the terminal reports it, or else half.
+fn cell_shape(ui: opentui.Ui) -> f32 {
+    if ui.pixel_width == 0 || ui.pixel_height == 0 || ui.buffer.width == 0 || ui.buffer.height == 0 { return 0.5 }
+    (ui.pixel_width.to_f32() / ui.buffer.width.to_f32()) / (ui.pixel_height.to_f32() / ui.buffer.height.to_f32())
+}
+
+/// The environment variable `CELL_ASPECT_RATIO`. Despite its name it is, as in the original, the aspect ratio of the
+/// whole picture, not of a cell: see `View.aspect`.
+pub fn aspect_from_env() -> Option<f32> needs { std.sys.Env } {
+    let text = std.sys.Env.var_non_empty("CELL_ASPECT_RATIO") ?? return .None
+    let v = std.num.parse_f64(text) catch { _ => return .None }
+    if v > 0.0 { .Some(v.to_f32()) } else { .None }
+}

@@ -409,6 +409,10 @@ fn millis_text(ns: u64) -> str {
     "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
 }
 
+/// `aspectRatio`: how wide the picture is for its height on screen. `override`, such as `aspect_from_env` gives,
+/// wins.
+pub fn Renderer.aspect_ratio(r: Renderer, override: Option<f32> = .None) -> f32 { override ?? cell_aspect(r.width, r.height) }
+
 /// Writes how long the last frame took over the top left of `b`.
 pub fn Renderer.render_stats(r: Renderer, mut b: opentui.Buffer) {
     let mode = match r.super_sample { .None => "none", .Gpu => "gpu", .Cpu => "cpu" }
@@ -427,6 +431,8 @@ pub struct View {
     pub renderer: Renderer
     /// Keeps a perspective camera's aspect ratio that of the view.
     pub auto_aspect: bool = true
+    /// The aspect ratio to use in place of the view's own, such as `aspect_from_env` gives.
+    pub aspect: Option<f32> = .None
     pub show_stats: bool = false
 }
 
@@ -440,10 +446,11 @@ pub fn View.new(mut ui: opentui.Ui, parent: opentui.NodeId, layout: opentui.Layo
 /// before the view's first layout.
 pub fn View.draw(mut v: View, mut ui: opentui.Ui, scene: Scene, mut camera: Camera) {
     let node = v.node
+    let cell = cell_shape(ui)
     ui.draw(node) { mut pixels =>
         if pixels.width > 0 && pixels.height > 0 {
             v.renderer.set_size(pixels.width, pixels.height)
-            if v.auto_aspect { camera.set_aspect(cell_aspect(pixels.width, pixels.height)) }
+            if v.auto_aspect { camera.set_aspect(v.aspect ?? pixels.width.to_f32() * cell / pixels.height.to_f32()) }
             pixels.clear(if v.renderer.alpha { opentui.TRANSPARENT } else { v.renderer.background_color })
             v.renderer.draw_scene(scene, camera, mut pixels)
             if v.show_stats { v.renderer.render_stats(mut pixels) }
