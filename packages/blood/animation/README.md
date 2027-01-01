@@ -16,3 +16,13 @@ if engine.tick(elapsed_ms) {
 
 The original's callbacks are events here: set `on_start`, `on_update`, `on_loop` or `on_complete` to get them, and use
 `engine.call(timeline, "name", at)` for a callback at a time. `sync` plays one timeline inside another.
+
+With no steady `tick_ms`, let the engine say when it needs the next tick, as the original asks its renderer for frames only
+while something plays:
+
+```blood
+if engine.due_in() is .Some(ms) { ui.wake_after(ms) }
+```
+
+`unregister` and `update_timeline` move a timeline by hand, and `on_state` queues what the original tells state change
+listeners. One `Engine` belongs to one `Ui` by being kept beside it, so there is no `attach`.

@@ -67,6 +67,9 @@ pub fn View.version(view: View) -> u32 { view.code.version }
 /// Modules per side, without the quiet zone.
 pub fn View.module_count(view: View) -> u32 { view.code.size }
 
+/// What the view was made with and set to since.
+pub fn View.options(view: View) -> ViewOptions { view.options.clone() }
+
 /// Shows other content. On an error the old code stays.
 pub fn View.set_content(mut view: View, mut screen: opentui.Ui, content: str) fails { Error } {
     let code = Code.encode(content, view.options.error_correction_level, EncodeOptions {})?

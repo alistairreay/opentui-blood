@@ -70,3 +70,10 @@ pub fn Code.to_svg_string(code: Code, options: SvgOptions) -> str fails { Error 
     out.push_str("\" fill=\"${escape_xml(options.dark_color)}\"/></svg>")
     std.text.from_utf8_lossy(out.view_of())
 }
+
+/// The SVG of `text` in one step, at 8 units a module as in OpenTUI's `createQrSvg`.
+pub fn create_qr_svg(
+    text: str, level: ErrorCorrectionLevel = ErrorCorrectionLevel.M, border: u32 = 4, module_size: u32 = 8, options: EncodeOptions = EncodeOptions {},
+) -> str fails { Error } {
+    Code.encode(text, level, options)?.to_svg_string(.{ border, module_size })?
+}

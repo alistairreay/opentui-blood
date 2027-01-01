@@ -16,6 +16,7 @@ fn print_event(mut out: std.bytes.Bytes, event: animation.Happened) {
         .Call { name, .. } => "call $name",
         .TimelineComplete { timeline } => "tl-complete ${timeline.index}",
         .TimelinePause { timeline } => "tl-pause ${timeline.index}",
+        .TimelineState { timeline, playing } => "tl-state ${timeline.index} $playing",
     }
     out.push_str("$line\n")
 }

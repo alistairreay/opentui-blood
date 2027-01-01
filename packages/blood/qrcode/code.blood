@@ -173,6 +173,17 @@ pub fn Code.module(code: Code, x: u32, y: u32) -> bool {
     x < code.size && y < code.size && code.modules[code.slot(x, y)]
 }
 
+/// The code as rows of modules, `true` for dark.
+pub fn Code.matrix(code: Code) -> Vec<Vec<bool>> {
+    let rows: Vec<Vec<bool>> = []
+    for y in 0..code.size {
+        let row: Vec<bool> = []
+        for x in 0..code.size { row.push(code.module(x, y)) }
+        rows.push(row)
+    }
+    rows
+}
+
 priv fn Code.reserve(mut code: Code, x: u32, y: u32, dark: bool) {
     let i = code.slot(x, y)
     code.modules[i] = dark
@@ -340,7 +351,8 @@ priv fn Code.penalty(code: Code) -> i64 {
     out.to_i64() + ((away + total - 1) / total - 1) * 10
 }
 
-priv fn segments_bits(segments: [Segment], version: u32) -> u64 {
+/// The bits that `segments` take in a code of this version, headers included.
+pub fn segments_bits(segments: [Segment], version: u32) -> u64 {
     let out: u64 = 0
     for s in segments { out += s.total_bits(version) }
     out
@@ -530,15 +542,19 @@ pub fn Code.encode_gs1(payload: str, level: ErrorCorrectionLevel, options: Encod
     Code.from_segments(segments, level, plain)?
 }
 
+/// What `segments` add to the parity that linked codes share: the parity of the whole message is that of
+/// every part, combined with `^`.
+pub fn structured_append_parity(segments: [Segment]) -> u8 {
+    let parity: u8 = 0
+    for s in segments { for b in s.parity { parity ^= b } }
+    parity
+}
+
 /// Splits data over 2 to 16 linked codes.
 pub fn Code.encode_structured_append(parts: [Vec<Segment>], level: ErrorCorrectionLevel, options: EncodeOptions) -> Vec<Code> fails { Error } {
     if parts.len() < 2 || parts.len() > 16 { fail .OutOfRange { what: "structured append total" } }
     let parity: u8 = 0
-    for part in parts {
-        for s in part {
-            for b in s.parity { parity ^= b }
-        }
-    }
+    for part in parts { parity ^= structured_append_parity(part) }
     let out: Vec<Code> = []
     for i in 0..parts.len() {
         let own = options.clone()
