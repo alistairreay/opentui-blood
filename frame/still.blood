@@ -1,0 +1,58 @@
+/// Static art with a light running along it: something to show without the effect engine.
+namespace saver.frame
+
+pub struct Still {
+    priv lines: Vec<Vec<u32>>
+    priv steps: u64 = 0
+    priv grid: Grid
+}
+
+pub fn Still.new(art: str) -> Still {
+    let lines: Vec<Vec<u32>> = []
+    for line in art.lines() {
+        let chars: Vec<u32> = []
+        for c in line.chars() {
+            let code: u32 = c
+            chars.push(code)
+        }
+        lines.push(chars)
+    }
+    Still { lines, grid: Grid.blank(1, 1) }
+}
+
+impl Source for Still {
+    fn resize(mut source: Still, cols: u32, rows: u32) fails { Fault } {
+        source.steps = 0
+        source.grid = Grid.blank(cols, rows)
+    }
+
+    fn step(mut source: Still) fails { Fault } { source.steps += 1 }
+
+    fn grid(mut source: Still) -> view Grid {
+        source.paint()
+        source.grid
+    }
+
+    fn effect(source: Still) -> str { "still" }
+}
+
+/// Centres the art and lights every eighth column, moving one column each 4 steps.
+priv fn Still.paint(mut s: Still) {
+    let wide: u64 = 0
+    for line in s.lines { wide = std.num.max(wide, line.len()) }
+    let cols = s.grid.cols.to_i64()
+    let rows = s.grid.rows.to_i64()
+    let left = (cols - wide.to_i64()) / 2
+    let top = (rows - s.lines.len().to_i64()) / 2
+    for i in 0..s.lines.len() {
+        let y = top + i.to_i64()
+        if y < 0 || y >= rows { continue }
+        for j in 0..s.lines[i].len() {
+            let x = left + j.to_i64()
+            if x < 0 || x >= cols { continue }
+            let lit = (j + s.steps / 4) % 8 == 0
+            let fg = if lit { COLOUR_SET | 0xffffff } else { COLOUR_SET | 0x00d1ff }
+            s.grid.cells[(y * cols + x).to_u64()] = Cell { ch: s.lines[i][j], fg, bg: 0 }
+        }
+    }
+}

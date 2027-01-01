@@ -1,3 +1,78 @@
 namespace saver
 
-pub fn main() -> u8 { 0 }
+const NAME: str = "omarchy-launch-screensaver"
+
+/// Exits 0 when dismissed or not wanted, 1 when switched off or something failed, and 2 for a
+/// mistake on the command line.
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { saver.wayland.Sys } { run(std.os.args()) }
+}
+
+fn run(args: [str]) -> u8 needs { std.sys.Host, saver.wayland.Sys } {
+    let parsed = saver.options.parse(args) catch {
+        saver.options.Problem { message } => return complain(message, 2)
+    }
+    let .Some(options) = parsed else {
+        say(saver.options.HELP)
+        return 0
+    }
+    let art = saver.options.load_art(options) catch {
+        saver.options.Problem { message } => return complain(message, 1)
+    }
+    let source = animation(options, art)
+    if options.headless {
+        let cols: u32 = if options.cols > 0 { options.cols.to_u32() } else { 80 }
+        let rows: u32 = if options.rows > 0 { options.rows.to_u32() } else { 24 }
+        let dump = std.sys.Env.var_bytes("SSAVER_DUMP").is_some()
+        say(saver.headless.report(mut source, cols, rows, options.frames, dump) catch {
+            saver.frame.Fault { message } => return complain(message, 1)
+        })
+        return 0
+    }
+    if saver.launch.already_running() { return 0 }
+    let claim = saver.launch.claim()
+    if claim.is_taken() {
+        claim.release()
+        return 0
+    }
+    let code = start(options, mut source)
+    claim.release()
+    code
+}
+
+/// What to show. The effect engine takes this stand-in's place.
+fn animation(_options: saver.options.Options, art: str) -> saver.frame.Still { saver.frame.Still.new(art) }
+
+/// The checks that `force` skips, then the overlay.
+fn start<S: saver.frame.Source>(options: saver.options.Options, mut source: S) -> u8 needs { std.sys.Host, saver.wayland.Sys } {
+    if saver.launch.toggled_off() && !options.force { return 1 }
+    if saver.launch.session_locked() && !options.force { return 0 }
+    if std.sys.Env.var_bytes("WAYLAND_DISPLAY").is_none() && std.sys.Env.var_bytes("WAYLAND_SOCKET").is_none() {
+        return complain("no WAYLAND_DISPLAY (use --headless on this box)", 1)
+    }
+    saver.launch.quiet_walker()
+    // Before the cursor is hidden, so a signal at any point still brings it back.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return complain("installing signal handler", 1)
+    }
+    saver.launch.set_cursor_hidden(true)
+    let cols: u32 = if options.cols > 0 { options.cols.to_u32() } else { 0 }
+    let rows: u32 = if options.rows > 0 { options.rows.to_u32() } else { 0 }
+    let result: Result<(), saver.frame.Fault> = try saver.wayland.run(mut source, cols, rows, signals)
+    saver.launch.set_cursor_hidden(false)
+    // Closing the watcher gives signals their default action back, so take in the ones we
+    // have already obeyed.
+    while (std.sys.Signals.try_recv(signals) ?? .None).is_some() {}
+    std.sys.Signals.close(move signals) ?? ()
+    match result {
+        .Ok(_) => 0
+        .Err(fault) => complain("screensaver failed: ${fault.message}", 1)
+    }
+}
+
+fn complain(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$NAME: $message")
+    code
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }

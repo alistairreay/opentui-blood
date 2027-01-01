@@ -1,0 +1,246 @@
+/// The Wayland wire protocol over its Unix socket: requests out, events in, object ids.
+///
+/// Every argument is a 32-bit word except strings, which are their length and padded bytes,
+/// and descriptors, which travel beside the data.
+namespace saver.wayland
+
+/// An event as it arrived; `args` are its words.
+pub struct Event {
+    pub object: u32
+    pub opcode: u32
+    pub args: Vec<u32>
+}
+
+/// What an object id stands for, so an event can be told apart by its sender.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Not in use, or used up and waiting for the compositor to say it is free.
+    Gone
+    /// Sends nothing we act on.
+    Silent
+    Registry
+    Sync
+    Output
+    Seat
+    Keyboard
+    Pointer
+    Surface
+    LayerSurface
+    Buffer
+    /// The frame callback of this surface.
+    Frame(u32)
+}
+
+/// A descriptor to attach to the byte at `at` of the unsent data.
+@derive(Copy)
+priv struct Attachment {
+    at: u64
+    fd: i32
+}
+
+pub struct Connection {
+    pub fd: i32
+    priv unsent: Vec<u8> = []
+    priv attached: Vec<Attachment> = []
+    priv received: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv inbox: Vec<u8>
+    priv kinds: Vec<Kind>
+    priv free: Vec<u32> = []
+    priv scratch: Mapping
+}
+
+pub const DISPLAY: u32 = 1
+
+priv const SCRATCH_BODY: u64 = 4096 - 256
+
+/// Takes over a connected socket.
+pub fn Connection.new(fd: i32) -> Connection needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.fcntl(fd, F_SETFD, FD_CLOEXEC)?
+    let flags = Sys.fcntl(fd, F_GETFL, 0)?
+    let _ = Sys.fcntl(fd, F_SETFL, flags | O_NONBLOCK)?
+    Connection {
+        fd
+        inbox: Vec.filled(16384, 0)
+        // Id 0 is the null object and id 1 the display.
+        kinds: [.Gone, .Silent]
+        scratch: Mapping.scratch(4096)?
+    }
+}
+
+/// Connects to the compositor at the socket `path`.
+pub fn Connection.open(path: str) -> Connection needs { Sys } fails { std.os.Errno } {
+    let address: Vec<u8> = []
+    address.push_u16_le(AF_UNIX.to_u16())
+    for byte in std.bytes.of_str(path) { address.push(byte) }
+    address.push(0)
+    // struct sockaddr_un holds 108 bytes of path.
+    if address.len() > 110 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    let fd = Sys.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)?
+    try {
+        let _ = Sys.connect(fd, address, address.len().to_u32())?
+        Connection.new(fd)?
+    } catch {
+        std.os.Errno { code } => {
+            let _ = Sys.close(fd)
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Hangs up. The compositor drops everything this client made.
+pub fn Connection.close(mut c: Connection) needs { Sys } {
+    for a in c.attached { let _ = Sys.close(a.fd) }
+    c.attached.clear()
+    c.scratch.release()
+    let _ = Sys.close(c.fd)
+}
+
+/// A fresh object id. Ids must be handed out densely, so freed ones go first.
+pub fn Connection.create(mut c: Connection, kind: Kind) -> u32 {
+    if (try c.free.pop()).ok() is .Some(id) {
+        c.kinds[id.to_u64()] = kind
+        return id
+    }
+    c.kinds.push(kind)
+    (c.kinds.len() - 1).to_u32()
+}
+
+pub fn Connection.kind(c: Connection, id: u32) -> Kind { c.kinds.get_cloned(id.to_u64()) ?? .Gone }
+
+/// Ignores what `id` still sends. Its number is free again once the compositor confirms.
+pub fn Connection.forget(mut c: Connection, id: u32) { c.kinds[id.to_u64()] = .Gone }
+
+/// The compositor's word that `id` may be used again.
+pub fn Connection.reclaim(mut c: Connection, id: u32) {
+    if id.to_u64() < c.kinds.len() {
+        c.kinds[id.to_u64()] = .Gone
+        c.free.push(id)
+    }
+}
+
+/// Queues a request. `flush` sends it.
+pub fn Connection.request(mut c: Connection, object: u32, opcode: u32, args: [u32]) {
+    c.unsent.push_u32_le(object)
+    c.unsent.push_u32_le((args.len().to_u32() * 4 + 8) << 16 | opcode)
+    for arg in args { c.unsent.push_u32_le(arg) }
+}
+
+/// Queues a request that carries the descriptor `fd`, which is closed once sent.
+pub fn Connection.request_with_fd(mut c: Connection, object: u32, opcode: u32, args: [u32], fd: i32) {
+    c.attached.push(Attachment { at: c.unsent.len(), fd })
+    c.request(object, opcode, args)
+}
+
+/// Appends `text` to a request's words: its length with the closing NUL, then the bytes.
+pub fn push_text(mut args: Vec<u32>, text: str) {
+    let size = text.len() + 1
+    args.push(size.to_u32())
+    for word in 0..(size + 3) / 4 {
+        let value: u32 = 0
+        for i in 0..4 {
+            let at = word * 4 + i
+            if at < text.len() { value |= text.byte(at).to_u32() << (i.to_u32() * 8) }
+        }
+        args.push(value)
+    }
+}
+
+/// The string that starts at word `at` of an event, and the word after it.
+pub fn text_at(args: [u32], at: u64) -> (str, u64) {
+    let size = args[at].to_u64()
+    let bytes: Vec<u8> = []
+    for i in 0..size {
+        let byte = (args[at + 1 + i / 4] >> ((i % 4).to_u32() * 8)).to_u8()
+        if byte != 0 { bytes.push(byte) }
+    }
+    (std.text.from_utf8_lossy(bytes), at + 1 + (size + 3) / 4)
+}
+
+/// Whether requests are still queued because the socket was full.
+pub fn Connection.is_blocked(c: Connection) -> bool { !c.unsent.is_empty() }
+
+/// Sends what is queued, as far as the socket takes it now.
+pub fn Connection.flush(mut c: Connection) needs { Sys } fails { std.os.Errno } {
+    let sent: u64 = 0
+    let size = c.unsent.len()
+    let attached: u64 = 0
+    while sent < size {
+        let went: Option<u64> = try {
+            let count = c.attached.len()
+            if attached < count && c.attached[attached].at == sent {
+                // The descriptor goes with the first byte of its request.
+                let next = if attached + 1 < count { c.attached[attached + 1].at } else { size }
+                let end = std.num.min(next, sent + SCRATCH_BODY)
+                let fd = c.attached[attached].fd
+                let went = c.scratch.send_with_fd(c.fd, c.unsent.view_of()[sent..end], fd)?
+                let _ = Sys.close(fd)
+                attached += 1
+                .Some(went)
+            } else {
+                let end = if attached < count { c.attached[attached].at } else { size }
+                .Some(Sys.send(c.fd, c.unsent.view_of()[sent..end], MSG_NOSIGNAL)?.to_u64())
+            }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                .Some(0)
+            } else if code == std.os.EAGAIN {
+                .None
+            } else {
+                fail std.os.Errno { code }
+            }
+        }
+        let .Some(bytes) = went else { break }
+        sent += bytes
+    }
+    if sent == size {
+        c.unsent.clear()
+        c.attached.clear()
+        return
+    }
+    c.unsent = c.unsent.slice(sent, size)
+    let waiting: Vec<Attachment> = []
+    for i in attached..c.attached.len() {
+        let a = c.attached[i]
+        waiting.push(Attachment { at: a.at - sent, fd: a.fd })
+    }
+    c.attached = waiting
+}
+
+/// Takes in whatever has arrived. Answers false once the compositor has hung up.
+///
+/// The only descriptor a compositor sends us is the keymap, and the kernel closes it for us
+/// because plain `recv` leaves no room for it.
+pub fn Connection.receive(mut c: Connection) -> bool needs { Sys } fails { std.os.Errno } {
+    loop {
+        let got: Option<u64> = try { .Some(Sys.recv(c.fd, mut c.inbox, 0)?.to_u64()) } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                continue
+            } else if code == std.os.EAGAIN {
+                .None
+            } else {
+                fail std.os.Errno { code }
+            }
+        }
+        let .Some(count) = got else { return true }
+        if count == 0 { return false }
+        c.received.push_bytes(c.inbox.view_of()[0..count])
+    }
+}
+
+/// The next complete event, if one has arrived.
+pub fn Connection.next_event(mut c: Connection) -> Option<Event> {
+    if c.received.len() < 8 { return .None }
+    let data = c.received.view_of()
+    let object = word_at(data, 0)
+    let second = word_at(data, 4)
+    let size = (second >> 16).to_u64()
+    if size < 8 || data.len() < size { return .None }
+    let args: Vec<u32> = Vec.with_capacity(size / 4 - 2)
+    for i in 2..size / 4 { args.push(word_at(data, i * 4)) }
+    c.received.consume(size)
+    .Some(Event { object, opcode: second & 0xffff, args })
+}
+
+priv fn word_at(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24
+}

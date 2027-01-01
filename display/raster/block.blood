@@ -1,0 +1,61 @@
+/// Block elements, drawn as exact fractions of the cell the way terminals draw them: the
+/// font's own glyphs stop short of the line gap and leave a seam between rows.
+namespace saver.raster
+
+/// A rectangle in eighths of the cell.
+@derive(Copy, Eq, Show)
+pub struct Eighths {
+    pub left: u8
+    pub top: u8
+    pub right: u8
+    pub bottom: u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum Block {
+    /// One rectangle of foreground.
+    Bar(Eighths)
+    /// Quarters of the cell: 1 upper left, 2 upper right, 4 lower left, 8 lower right.
+    Quadrants(u64)
+    /// The whole cell, with this many quarters of the foreground over the background.
+    Shade(u32)
+}
+
+pub const QUADRANTS: [Eighths; 4] = [
+    Eighths { left: 0, top: 0, right: 4, bottom: 4 },
+    Eighths { left: 4, top: 0, right: 8, bottom: 4 },
+    Eighths { left: 0, top: 4, right: 4, bottom: 8 },
+    Eighths { left: 4, top: 4, right: 8, bottom: 8 },
+]
+
+/// How to draw `ch`, if it is a block element (U+2580 to U+259F).
+pub fn block_element(ch: u32) -> Option<Block> {
+    if ch < 0x2580 || ch > 0x259f { return .None }
+    let n = (ch - 0x2580).to_u8()
+    let block: Block = match n {
+        0x00 => bar(0, 0, 8, 4) // ▀
+        0x10 => bar(4, 0, 8, 8) // ▐
+        0x11 => .Shade(1) // ░
+        0x12 => .Shade(2) // ▒
+        0x13 => .Shade(3) // ▓
+        0x14 => bar(0, 0, 8, 1) // ▔
+        0x15 => bar(7, 0, 8, 8) // ▕
+        0x16 => .Quadrants(4) // ▖
+        0x17 => .Quadrants(8) // ▗
+        0x18 => .Quadrants(1) // ▘
+        0x19 => .Quadrants(1 + 4 + 8) // ▙
+        0x1a => .Quadrants(1 + 8) // ▚
+        0x1b => .Quadrants(1 + 2 + 4) // ▛
+        0x1c => .Quadrants(1 + 2 + 8) // ▜
+        0x1d => .Quadrants(2) // ▝
+        0x1e => .Quadrants(2 + 4) // ▞
+        0x1f => .Quadrants(2 + 4 + 8) // ▟
+        // ▁ to █ grow from the bottom, ▉ to ▏ shrink to the left.
+        _ => if n <= 8 { bar(0, 8 - n, 8, 8) } else { bar(0, 0, 16 - n, 8) }
+    }
+    .Some(block)
+}
+
+priv fn bar(left: u8, top: u8, right: u8, bottom: u8) -> Block {
+    .Bar(Eighths { left, top, right, bottom })
+}

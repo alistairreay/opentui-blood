@@ -1,0 +1,61 @@
+namespace saver.program_tests
+
+test "options take their value from either side of the equals sign" {
+    let .Some(o) = saver.options.parse(["force", "--effect=print", "--seed", "18446744073709551615", "--cols=+40", "--rows", "-1"])? else {
+        assert false
+        return
+    }
+    assert o.force && !o.headless
+    assert o.effect == .Some("print")
+    assert o.seed == .Some(std.u64.MAX)
+    assert o.cols == 40 && o.rows == -1
+    assert o.frames == 30
+    assert o.anchor_text == "c"
+}
+
+test "a later random flag undoes an effect, lists split on commas and spaces, frames stop at 0" {
+    let args: [str; 8] = ["--effect", "rain", "-R", "--include-effects=rain, ,beams", "--exclude-effects", "a\tb", "--frames=-5", "--no-eol"]
+    let .Some(o) = saver.options.parse(args)? else {
+        assert false
+        return
+    }
+    assert o.effect.is_none()
+    assert o.include_effects == ["rain", "beams"]
+    assert o.exclude_effects == ["a", "b"]
+    assert o.frames == 0
+}
+
+priv fn problem(args: [str]) -> str {
+    try {
+        let _ = saver.options.parse(args)?
+        ""
+    } catch {
+        saver.options.Problem { message } => message
+    }
+}
+
+test "help wins over what follows, and mistakes are named" {
+    assert saver.options.parse(["-h", "--nope"])?.is_none()
+    assert problem(["--not-an-option"]) == "unknown arg --not-an-option"
+    assert problem(["--nope=3"]) == "unknown arg --nope=3"
+    assert problem(["--seed"]) == "--seed needs a value"
+    assert problem(["-i"]) == "--input needs a value"
+    assert problem(["--seed=-1"]) == "--seed expects an integer, got '-1'"
+    assert problem(["--cols", "4000000000"]) == "--cols expects an integer, got '4000000000'"
+    assert problem(["--rows", "+-3"]) == "--rows expects an integer, got '+-3'"
+    assert problem(["--rows", ""]) == "--rows expects an integer, got ''"
+}
+
+test "the built-in art is assets/screensaver.txt" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        assert std.sys.Fs.read_text("assets/screensaver.txt")? == saver.options.DEFAULT_ART
+    }
+}
+
+test "a headless run counts what it drew" {
+    let source = saver.frame.Still.new("ab\n\n█ c")
+    let report = saver.headless.report(mut source, 5, 4, 3, true)?
+    assert report == "frames=3 cells=5x4 non_space=4 empty_rows=2 effect=still backend=blood\n ab  \n     \n █ c \n     \n"
+    let none = saver.headless.report(mut source, 5, 4, 0, false)?
+    assert none == "frames=0 cells=5x4 non_space=0 empty_rows=4 effect=still backend=blood\n"
+}

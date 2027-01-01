@@ -1,0 +1,120 @@
+/// Turns an outline into greyscale coverage, by the exact area each edge cuts from each pixel.
+///
+/// This follows fontdue (the original's rasteriser) step for step: the same bitmap box, the
+/// same sub-pixel offsets and the same rounding of coverage to a byte.
+namespace saver.raster
+
+/// A rasterised glyph. Pixel (`left`, `bottom`) is its lower left corner, from the pen
+/// position on the baseline, and `coverage` runs from the top row down.
+pub struct Glyph {
+    pub left: i32
+    pub bottom: i32
+    pub width: u32
+    pub height: u32
+    pub coverage: Vec<u8>
+}
+
+/// Draws `ch` at `pixels` per em. Curves are split as finely as `loaded` pixels per em needs.
+pub fn Font.rasterize(font: Font, ch: u32, pixels: f32, loaded: f32) -> Glyph {
+    cover(font.outline(font.glyph_index(ch), loaded), pixels / font.units_per_em.to_f32())
+}
+
+priv fn cover(edges: Vec<Edge>, scale: f32) -> Glyph {
+    if edges.is_empty() { return Glyph { left: 0, bottom: 0, width: 0, height: 0, coverage: [] } }
+    let low = edges[0].from
+    let high = low
+    for edge in edges {
+        for p in [edge.from, edge.to] {
+            low = Point { x: std.f32.min(low.x, p.x), y: std.f32.min(low.y, p.y) }
+            high = Point { x: std.f32.max(high.x, p.x), y: std.f32.max(high.y, p.y) }
+        }
+    }
+    let left = low.x * scale
+    let bottom = low.y * scale
+    let wide = (high.x - low.x) * scale
+    let tall = (high.y - low.y) * scale
+    let offset_x = positive_fract(left)
+    let offset_y = positive_fract(1.0 - fract(tall) - fract(bottom))
+    let width = std.f32.ceil(wide + offset_x).to_u32()
+    let height = std.f32.ceil(tall + offset_y).to_u32()
+    // Each cell holds how much the covered height changes there, so a running sum over the
+    // bitmap gives the coverage. The spare cells take what falls past the last pixel.
+    let size = width.to_u64() * height.to_u64()
+    let change: Vec<f32> = Vec.filled(size + 3, 0.0)
+    for edge in edges {
+        let from = Point {
+            x: (edge.from.x - low.x) * scale + offset_x
+            y: (high.y - edge.from.y) * scale + offset_y
+        }
+        let to = Point {
+            x: (edge.to.x - low.x) * scale + offset_x
+            y: (high.y - edge.to.y) * scale + offset_y
+        }
+        add_line(mut change, width.to_u64(), size, from, to)
+    }
+    let coverage: Vec<u8> = Vec.with_capacity(size)
+    let sum: f32 = 0.0
+    for i in 0..size {
+        sum += change[i]
+        coverage.push((sum.abs() * 255.9).to_u8())
+    }
+    Glyph {
+        left: std.f32.floor(left).to_i32()
+        bottom: std.f32.floor(bottom).to_i32()
+        width
+        height
+        coverage
+    }
+}
+
+/// Adds one edge, pixel row by pixel row and, in each, pixel by pixel.
+priv fn add_line(mut change: Vec<f32>, width: u64, size: u64, from: Point, to: Point) {
+    let sign: f32 = if from.y < to.y { 1.0 } else { -1.0 }
+    let (top, bottom) = if from.y < to.y { (from, to) } else { (to, from) }
+    let slope = (bottom.x - top.x) / (bottom.y - top.y)
+    let row = std.f32.floor(top.y)
+    let y = top.y
+    let x = top.x
+    while y < bottom.y {
+        let next_y = std.f32.min(row + 1.0, bottom.y)
+        let next_x = if next_y == bottom.y { bottom.x } else { top.x + (next_y - top.y) * slope }
+        add_row(mut change, width, size, row.to_u64(), x, next_x, (next_y - y) * sign)
+        x = next_x
+        y = next_y
+        row += 1.0
+    }
+}
+
+/// Spreads `height` of an edge that runs from `a` to `b` within one pixel row.
+priv fn add_row(mut change: Vec<f32>, width: u64, size: u64, row: u64, a: f32, b: f32, height: f32) {
+    let left = std.f32.max(std.f32.min(a, b), 0.0)
+    let right = std.f32.max(a, b)
+    let base = row * width
+    let column = std.f32.floor(left)
+    if right <= column + 1.0 {
+        add_cell(mut change, size, base + column.to_u64(), height, (left + right) * 0.5 - column)
+        return
+    }
+    let per_pixel = height / (right - left)
+    let x = left
+    while x < right {
+        let next = std.f32.min(column + 1.0, right)
+        add_cell(mut change, size, base + column.to_u64(), (next - x) * per_pixel, (x + next) * 0.5 - column)
+        x = next
+        column += 1.0
+    }
+}
+
+/// `middle` is how far into the pixel the edge crosses it on average.
+priv fn add_cell(mut change: Vec<f32>, size: u64, at: u64, height: f32, middle: f32) {
+    if at > size { return }
+    change[at] += height * (1.0 - middle)
+    change[at + 1] += height * middle
+}
+
+priv fn fract(x: f32) -> f32 { x - std.f32.trunc(x) }
+
+priv fn positive_fract(x: f32) -> f32 {
+    let f = fract(x)
+    if f < 0.0 { f + 1.0 } else { f }
+}

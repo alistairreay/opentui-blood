@@ -1,0 +1,34 @@
+/// What the display needs from whatever animates: the effect engine, or a stand-in.
+namespace saver.frame
+
+/// Why a source could not start or go on, ready to print.
+@derive(Eq, Show)
+pub struct Fault {
+    pub message: str
+}
+
+/// An endless animation on a grid the display sizes.
+///
+/// The display calls `resize` once before anything else and again only when the size
+/// changes, then `step` 120 times a second. It reads `grid` only when it is about to draw,
+/// which may be after several steps.
+pub trait Source {
+    /// Starts a new effect on a `cols` by `rows` grid (both at least 1). `grid` must have
+    /// that size afterwards; its cells may still be blank.
+    fn resize(mut source: Self, cols: u32, rows: u32) fails { Fault }
+    /// Advances one frame (1/120 s), going straight on to the next effect when one ends.
+    fn step(mut source: Self) fails { Fault }
+    /// The newest frame. Compose it here, not in `step`, if that is expensive.
+    fn grid(mut source: Self) -> view Grid from { source }
+    /// The running effect's name.
+    fn effect(source: Self) -> str
+}
+
+/// A grid of `cols * rows` blank cells in the default colours.
+pub fn Grid.blank(cols: u32, rows: u32) -> Grid {
+    Grid {
+        cols
+        rows
+        cells: Vec.filled(cols.to_u64() * rows.to_u64(), Cell { ch: ' ', fg: 0, bg: 0 })
+    }
+}
