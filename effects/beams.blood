@@ -1,16 +1,150 @@
-/// beams: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/beams.rs`)
+/// beams: beams of light race along the rows and columns of the whole canvas and leave the text
+/// dim behind them; then a diagonal wipe brightens it. (`effects/beams.rs`)
 namespace saver.effects
 
-pub const Beams.PORTED: bool = false
+const BEAMS_ROW_SYMBOLS: [u32; 3] = ['▂', '▁', '_']
 
-@derive(Copy)
-pub struct Beams {
-    placeholder: Placeholder = .{}
+const BEAMS_COLUMN_SYMBOLS: [u32; 4] = ['▌', '▍', '▎', '▏']
+
+const BEAMS_DELAY: i64 = 6
+
+/// Diagonals brightened per tick.
+const BEAMS_WIPE_SPEED: u64 = 3
+
+const BEAMS_ROW: u32 = 1000
+
+const BEAMS_COLUMN: u32 = 1001
+
+const BEAMS_BRIGHTEN: u32 = 1002
+
+pub const Beams.PORTED: bool = true
+
+/// One row or column of the canvas and the beam that runs along it.
+struct BeamsGroup {
+    characters: Vec<u64>
+    /// The scene its characters play: [[BEAMS_ROW]] or [[BEAMS_COLUMN]].
+    scene: u32
+    /// Characters per tick.
+    speed: f64
+    /// Characters owed so far.
+    counter: f64 = 0.0
+    /// How many characters the beam has reached.
+    reached: u64 = 0
 }
 
-pub fn Beams.new() -> Beams { Beams {} }
+@derive(Copy, Eq)
+enum BeamsPhase {
+    Beams
+    Wipe
+    Complete
+}
 
-pub fn Beams.build(mut x: Beams, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub struct Beams {
+    /// Every beam in the order of departure, and how many have left.
+    groups: Vec<BeamsGroup>
+    started: u64 = 0
+    /// The beams under way, as indices into `groups`.
+    running: Vec<u64>
+    diagonals: Vec<Vec<u64>>
+    wiped: u64 = 0
+    delay: i64 = 0
+    phase: BeamsPhase = .Beams
+}
 
-pub fn Beams.next_frame(mut x: Beams, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Beams.new() -> Beams { Beams { groups: [], running: [], diagonals: [] } }
+
+/// Draws a beam's speed and direction. `characters` run from the left or from the bottom.
+priv fn beams_group(mut ctx: saver.engine.Ctx, move characters: Vec<u64>, scene: u32, slowest: i64, fastest: i64) -> BeamsGroup {
+    let speed = ctx.rng.randint(slowest, fastest).to_f64() * 0.1
+    // `choice([True, False])`: the first one reverses.
+    if ctx.rng.choice_index(2) == 0 { characters.reverse() }
+    BeamsGroup { characters: move characters, scene, speed }
+}
+
+pub fn Beams.build(mut b: Beams, mut ctx: saver.engine.Ctx) {
+    b.diagonals = ctx.get_characters_grouped(.DiagonalTopLeftToBottomRight)
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    let glow = saver.engine.gradient([0x1ffffff, 0x100D1FF, 0x18A008A], [2, 6])
+    for row in move ctx.get_characters_grouped(.RowTopToBottom, inner_fill: true, outer_fill: true) {
+        b.groups.push(beams_group(mut ctx, move row, BEAMS_ROW, 15, 60))
+    }
+    for column in move ctx.get_characters_grouped(.ColumnLeftToRight, inner_fill: true, outer_fill: true) {
+        b.groups.push(beams_group(mut ctx, move column, BEAMS_COLUMN, 9, 15))
+    }
+    for id in ctx.collect(inner_fill: true, outer_fill: true) {
+        let symbol = ctx.chars[id].symbol
+        let colour: u32 = if ctx.chars[id].is_fill { 0x1000000 } else { finals.at(ctx.chars[id].home) }
+        let faded = saver.engine.adjust_brightness(colour, 0.3)
+        let fade = saver.engine.gradient([colour, faded], [10])
+        ctx.chars[id].new_scene(id: BEAMS_ROW)
+        ctx.chars[id].apply_gradient(BEAMS_ROW, BEAMS_ROW_SYMBOLS, 2, glow)
+        ctx.chars[id].apply_gradient(BEAMS_ROW, [symbol], 2, fade)
+        ctx.chars[id].new_scene(id: BEAMS_COLUMN)
+        ctx.chars[id].apply_gradient(BEAMS_COLUMN, BEAMS_COLUMN_SYMBOLS, 2, glow)
+        ctx.chars[id].apply_gradient(BEAMS_COLUMN, [symbol], 2, fade)
+        // Only the text is ever brightened.
+        if ctx.chars[id].is_fill { continue }
+        ctx.chars[id].new_scene(id: BEAMS_BRIGHTEN)
+        ctx.chars[id].apply_gradient(BEAMS_BRIGHTEN, [symbol], 4, saver.engine.gradient([faded, colour], [10]))
+    }
+    ctx.rng.shuffle(mut b.groups)
+}
+
+/// Moves a beam on by one tick.
+priv fn beams_advance(mut g: BeamsGroup, mut ctx: saver.engine.Ctx) {
+    g.counter += g.speed
+    let count = g.counter.to_i64()
+    if count <= 1 { return }
+    for _ in 0..count {
+        if g.reached == g.characters.len() { break }
+        let id = g.characters[g.reached]
+        g.reached += 1
+        g.counter -= 1.0
+        let playing = ctx.chars[id].active_scene
+        if playing == saver.engine.AUTO {
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        } else {
+            ctx.chars[id].reset_scene(playing)
+        }
+        ctx.activate_scene(id, g.scene)
+    }
+}
+
+pub fn Beams.next_frame(mut b: Beams, mut ctx: saver.engine.Ctx) -> bool {
+    match b.phase {
+        .Beams => {
+            if b.delay == 0 {
+                if b.started < b.groups.len() {
+                    for _ in 0..ctx.rng.randint(1, 5) {
+                        if b.started == b.groups.len() { break }
+                        b.running.push(b.started)
+                        b.started += 1
+                    }
+                }
+                b.delay = BEAMS_DELAY
+            } else {
+                b.delay -= 1
+            }
+            for i in b.running { beams_advance(mut b.groups[i], mut ctx) }
+            b.running.retain { i => b.groups[i].reached < b.groups[i].characters.len() }
+            if b.started == b.groups.len() && b.running.is_empty() && ctx.active.is_empty() { b.phase = .Wipe }
+        },
+        .Wipe => {
+            if b.wiped == b.diagonals.len() { b.phase = .Complete }
+            for _ in 0..BEAMS_WIPE_SPEED {
+                if b.wiped == b.diagonals.len() { break }
+                for id in b.diagonals[b.wiped] {
+                    ctx.activate_scene(id, BEAMS_BRIGHTEN)
+                    ctx.set_visible(id, true)
+                    ctx.active.insert(id)
+                }
+                b.wiped += 1
+            }
+        },
+        .Complete => if ctx.active.is_empty() { return false },
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

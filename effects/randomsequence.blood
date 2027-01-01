@@ -1,16 +1,41 @@
-/// randomsequence: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/random_sequence.rs`)
+/// randomsequence: the characters light up one after another in random order, each fading in from
+/// the background colour. (`effects/random_sequence.rs`)
 namespace saver.effects
 
-pub const RandomSequence.PORTED: bool = false
+/// The share of all characters that appears in each tick.
+const RANDOMSEQUENCE_SPEED: f64 = 0.007
 
-@derive(Copy)
+pub const RandomSequence.PORTED: bool = true
+
 pub struct RandomSequence {
-    placeholder: Placeholder = .{}
+    /// Characters still to appear; the last one is next.
+    pending: Vec<u64>
+    per_tick: i64 = 1
 }
 
-pub fn RandomSequence.new() -> RandomSequence { RandomSequence {} }
+pub fn RandomSequence.new() -> RandomSequence { RandomSequence { pending: [] } }
 
-pub fn RandomSequence.build(mut x: RandomSequence, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn RandomSequence.build(mut r: RandomSequence, mut ctx: saver.engine.Ctx) {
+    r.per_tick = saver.engine.max_of((RANDOMSEQUENCE_SPEED * ctx.input.len().to_f64()).to_i64(), 1)
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    r.pending = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in r.pending {
+        let symbol = ctx.chars[id].symbol
+        let scene = ctx.chars[id].new_scene()
+        ctx.chars[id].apply_gradient(scene, [symbol], 8, saver.engine.gradient([0x1000000, finals.at(ctx.chars[id].home)], [7]))
+        ctx.activate_scene(id, scene)
+    }
+    ctx.rng.shuffle(mut r.pending)
+}
 
-pub fn RandomSequence.next_frame(mut x: RandomSequence, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn RandomSequence.next_frame(mut r: RandomSequence, mut ctx: saver.engine.Ctx) -> bool {
+    if r.pending.is_empty() && ctx.active.is_empty() { return false }
+    for _ in 0..r.per_tick {
+        let .Ok(id) = (try r.pending.pop()) else { break }
+        ctx.set_visible(id, true)
+        ctx.active.insert(id)
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

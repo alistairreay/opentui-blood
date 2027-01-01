@@ -1,16 +1,282 @@
-/// rings: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/rings.rs`)
+/// rings: the characters gather on concentric rings that spin in turn with drifting apart, three
+/// times over, and then fly home. (`effects/rings.rs`)
 namespace saver.effects
 
-pub const Rings.PORTED: bool = false
+const RINGS_COLOURS: [u32; 3] = [0x1ab48ff, 0x1e7b2b2, 0x1fffebd]
 
-@derive(Copy)
-pub struct Rings {
-    placeholder: Placeholder = .{}
+const RINGS_SPIN_TICKS: i64 = 200
+
+const RINGS_DISPERSE_TICKS: i64 = 200
+
+const RINGS_START_TICKS: i64 = 100
+
+const RINGS_CYCLES: i64 = 3
+
+/// The path to the next cell of the ring. The original gives a character one path for every cell
+/// of its ring, which makes long lists to search; here one path moves on from cell to cell.
+const RINGS_STATION: u32 = 1000
+
+const RINGS_HOME: u32 = 1001
+
+const RINGS_EXTERNAL: u32 = 1002
+
+/// A path and a scene: drifting near the ring, in the final colour.
+const RINGS_DISPERSE: u32 = 1003
+
+/// The path from home to the first drift.
+const RINGS_LEAVE: u32 = 1005
+
+/// The scene for spinning, in the ring's colour.
+const RINGS_GRADIENT: u32 = 1004
+
+/// Callbacks: a character reached its station; a character left the canvas.
+const RINGS_ADVANCE: u32 = 0
+
+const RINGS_HIDE: u32 = 1
+
+pub const Rings.PORTED: bool = true
+
+struct RingsRing {
+    /// The cells of the ring in its direction of rotation.
+    coords: Vec<saver.engine.Coord>
+    colour: u32
+    speed: f64
+    characters: Vec<u64>
+    /// The path each of `characters` was on when the ring last stopped spinning: the one to its
+    /// station, or one back to the ring that it had not finished.
+    last_paths: Vec<u32>
 }
 
-pub fn Rings.new() -> Rings { Rings {} }
+@derive(Copy, Eq)
+enum RingsPhase {
+    Start
+    Disperse
+    Spin
+    Final
+    Complete
+}
 
-pub fn Rings.build(mut x: Rings, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub struct Rings {
+    rings: Vec<RingsRing>
+    /// The characters on rings, ring by ring, and how many are ready to leave home.
+    seated: Vec<u64>
+    prepared: u64 = 0
+    /// Characters that found no place on a ring; they wait outside the canvas.
+    outsiders: Vec<u64>
+    all: Vec<u64>
+    /// For each character id, the index of its station in its ring's `coords`.
+    stations: Vec<u64>
+    /// Distance between rings, and how far characters drift.
+    gap: i64 = 1
+    phase: RingsPhase = .Start
+    dispersed: bool = false
+    /// Ticks left in the phase.
+    left: i64 = RINGS_START_TICKS
+    cycles: i64 = RINGS_CYCLES
+}
 
-pub fn Rings.next_frame(mut x: Rings, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Rings.new() -> Rings { Rings { rings: [], seated: [], outsiders: [], all: [], stations: [] } }
+
+/// Gives a character of ring number `number` its scenes and its first station.
+priv fn rings_seat(mut ctx: saver.engine.Ctx, id: u64, ring: RingsRing, number: u64, station: u64, final_colour: u32) {
+    let symbol = ctx.chars[id].symbol
+    ctx.chars[id].new_scene(id: RINGS_GRADIENT)
+    ctx.chars[id].apply_gradient(RINGS_GRADIENT, [symbol], 3, saver.engine.gradient([final_colour, ring.colour], [8]))
+    ctx.chars[id].new_scene(id: RINGS_DISPERSE)
+    ctx.chars[id].apply_gradient(RINGS_DISPERSE, [symbol], 10, saver.engine.gradient([ring.colour, final_colour], [8]))
+    ctx.chars[id].new_path(id: RINGS_STATION, speed: ring.speed)
+    ctx.chars[id].path_to(RINGS_STATION, ring.coords[station])
+    ctx.chars[id].on(.PathComplete, RINGS_STATION, .Call(.{ id: RINGS_ADVANCE, arg: number.to_i64() }))
+}
+
+pub fn Rings.build(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    let canvas = ctx.canvas
+    r.gap = saver.engine.max_of(saver.engine.round_half_even(saver.engine.min_of(canvas.top, canvas.right).to_f64() * 0.1), 1)
+    let finals = over_text(ctx, saver.engine.gradient(RINGS_COLOURS, [12]), .Vertical)
+    r.all = ctx.get_characters(.TopToBottomLeftToRight)
+    for id in r.all {
+        let home = ctx.chars[id].home
+        ctx.chars[id].set_appearance(ctx.chars[id].symbol, finals.at(home))
+        ctx.chars[id].new_path(id: RINGS_HOME, speed: 0.8, ease: .Some(.OutQuad))
+        ctx.chars[id].path_to(RINGS_HOME, home)
+        ctx.set_visible(id, true)
+    }
+    let pending = r.all.clone()
+    ctx.rng.shuffle(mut pending)
+
+    let radius: i64 = 1
+    while radius < saver.engine.max_of(canvas.right, canvas.top) {
+        let coords = saver.engine.coords_on_circle(canvas.center, radius, 7 * radius, true)
+        // Stop at the first ring that is mostly off the canvas.
+        let inside: u64 = 0
+        for coord in coords { if canvas.contains(coord) { inside += 1 } }
+        if inside.to_f64() / coords.len().to_f64() < 0.25 { break }
+        let count = r.rings.len()
+        if count % 2 == 1 { coords.reverse() }
+        let speed = ctx.rng.uniform(0.25, 1.0)
+        r.rings.push(RingsRing { coords, colour: RINGS_COLOURS[count % 3], speed, characters: [], last_paths: [] })
+        radius += r.gap
+    }
+
+    r.stations = Vec.filled(ctx.chars.len(), 0)
+    let next: u64 = 0
+    for i in 0..r.rings.len() {
+        for station in 0..r.rings[i].coords.len() {
+            if next == pending.len() { break }
+            let id = pending[next]
+            next += 1
+            rings_seat(mut ctx, id, r.rings[i], i, station, finals.at(ctx.chars[id].home))
+            r.stations[id] = station
+            r.seated.push(id)
+            r.rings[i].characters.push(id)
+            r.rings[i].last_paths.push(RINGS_STATION)
+        }
+    }
+    for id in r.all {
+        if ctx.chars[id].has_path(RINGS_STATION) { continue }
+        let outside = canvas.random_coord_outside(mut ctx.rng)
+        ctx.chars[id].new_path(id: RINGS_EXTERNAL, speed: 0.8, ease: .Some(.OutSine))
+        ctx.chars[id].path_to(RINGS_EXTERNAL, outside)
+        ctx.chars[id].on(.PathComplete, RINGS_EXTERNAL, .Call(.{ id: RINGS_HIDE }))
+        r.outsiders.push(id)
+    }
+}
+
+/// Gives a character a new drift: a loop through five random cells around `origin`.
+priv fn rings_drift(mut ctx: saver.engine.Ctx, id: u64, origin: saver.engine.Coord, gap: i64) {
+    ctx.chars[id].remove_path(RINGS_DISPERSE)
+    ctx.chars[id].new_path(id: RINGS_DISPERSE, speed: 0.14, looping: true)
+    let side = 2 * gap + 1
+    for _ in 0..5 {
+        // An index into `coords_in_rect(origin, gap)`, which goes column by column.
+        let index = ctx.rng.randrange(0, side * side)
+        ctx.chars[id].path_to(RINGS_DISPERSE, at(origin.column - gap + index / side, origin.row - gap + index % side))
+    }
+}
+
+/// Lays out the way from home to the first drift for the next few characters, so that all are
+/// ready when the start phase ends. The original does all of them at that moment. Nothing else
+/// draws in the start phase and nothing here shows, so only the work is spread out.
+priv fn Rings.prepare_leaving(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    for _ in 0..r.seated.len() / RINGS_START_TICKS.to_u64() + 1 {
+        if r.prepared == r.seated.len() { return }
+        let id = r.seated[r.prepared]
+        r.prepared += 1
+        rings_drift(mut ctx, id, ctx.chars[id].waypoint(RINGS_STATION, 0), r.gap)
+        ctx.chars[id].new_path(id: RINGS_LEAVE, speed: 0.3, ease: .Some(.OutCubic))
+        ctx.chars[id].path_to(RINGS_LEAVE, ctx.chars[id].waypoint(RINGS_DISPERSE, 0))
+        ctx.chars[id].on(.PathComplete, RINGS_LEAVE, .ActivatePath(RINGS_DISPERSE))
+    }
+}
+
+/// The first time, the characters leave the text for the cells around their seats.
+priv fn Rings.leave_home(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    for i in 0..r.seated.len() {
+        let id = r.seated[i]
+        ctx.activate_scene_with(mut r, id, RINGS_DISPERSE)
+        ctx.activate_path_with(mut r, id, RINGS_LEAVE)
+        ctx.active.insert(id)
+    }
+    for i in 0..r.outsiders.len() {
+        let id = r.outsiders[i]
+        ctx.activate_path_with(mut r, id, RINGS_EXTERNAL)
+        ctx.active.insert(id)
+    }
+}
+
+/// Later times, they drift off from wherever they are on the ring.
+priv fn Rings.disperse(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    for i in 0..r.rings.len() {
+        for j in 0..r.rings[i].characters.len() {
+            let id = r.rings[i].characters[j]
+            r.rings[i].last_paths[j] = ctx.chars[id].active_path
+            rings_drift(mut ctx, id, ctx.chars[id].coord, r.gap)
+            ctx.activate_path_with(mut r, id, RINGS_DISPERSE)
+            ctx.activate_scene_with(mut r, id, RINGS_DISPERSE)
+        }
+    }
+}
+
+/// Sends the characters back to where they left the ring, and on around it.
+priv fn Rings.spin(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    for i in 0..r.rings.len() {
+        for j in 0..r.rings[i].characters.len() {
+            let id = r.rings[i].characters[j]
+            let last = r.rings[i].last_paths[j]
+            let path = ctx.chars[id].new_path(speed: 0.1)
+            ctx.chars[id].path_to(path, ctx.chars[id].waypoint(last, 0))
+            ctx.chars[id].on(.PathComplete, path, .ActivatePath(last))
+            ctx.activate_path_with(mut r, id, path)
+            ctx.activate_scene_with(mut r, id, RINGS_GRADIENT)
+        }
+    }
+}
+
+priv fn Rings.go_home(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    for i in 0..r.all.len() {
+        let id = r.all[i]
+        ctx.set_visible(id, true)
+        ctx.activate_path_with(mut r, id, RINGS_HOME)
+        ctx.active.insert(id)
+        if !ctx.chars[id].has_path(RINGS_EXTERNAL) { ctx.activate_scene_with(mut r, id, RINGS_DISPERSE) }
+    }
+}
+
+/// Sends a character that has reached its station on to the next one.
+priv fn Rings.advance(mut r: Rings, mut ctx: saver.engine.Ctx, id: u64, ring: u64) {
+    let station = (r.stations[id] + 1) % r.rings[ring].coords.len()
+    r.stations[id] = station
+    let slot = ctx.chars[id].path_slot(RINGS_STATION)
+    ctx.chars[id].paths[slot].waypoints[0].coord = r.rings[ring].coords[station]
+    // As good as a new path: no trace of the last distance.
+    ctx.chars[id].paths[slot].waypoints[0].distance = 0.0
+    ctx.chars[id].paths[slot].total_distance = 0.0
+    ctx.activate_path_with(mut r, id, RINGS_STATION)
+}
+
+impl saver.engine.Hooks for Rings {
+    fn on_callback(mut r: Rings, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        match callback.id {
+            RINGS_ADVANCE => r.advance(mut ctx, character, callback.arg.to_u64()),
+            _ => ctx.set_visible(character, false),
+        }
+    }
+}
+
+pub fn Rings.next_frame(mut r: Rings, mut ctx: saver.engine.Ctx) -> bool {
+    match r.phase {
+        .Start => if r.left == 0 {
+            r.phase = .Disperse
+            r.left = RINGS_DISPERSE_TICKS
+        } else {
+            r.left -= 1
+            r.prepare_leaving(mut ctx)
+        },
+        .Disperse => if !r.dispersed {
+            r.dispersed = true
+            r.leave_home(mut ctx)
+        } else if r.left == 0 {
+            r.phase = .Spin
+            r.cycles -= 1
+            r.left = RINGS_SPIN_TICKS
+            r.spin(mut ctx)
+        } else {
+            r.left -= 1
+        },
+        .Spin => if r.left != 0 {
+            r.left -= 1
+        } else if r.cycles == 0 {
+            r.phase = .Final
+            r.go_home(mut ctx)
+        } else {
+            r.phase = .Disperse
+            r.left = RINGS_DISPERSE_TICKS
+            r.disperse(mut ctx)
+        },
+        .Final => if ctx.active.is_empty() { r.phase = .Complete },
+        .Complete => return false,
+    }
+    ctx.update_with(mut r)
+    ctx.frame()
+    true
+}

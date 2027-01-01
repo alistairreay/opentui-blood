@@ -1,0 +1,62 @@
+/// The goldens use a canvas the size of the text. These check effects that use the whole canvas
+/// with small text centred in a larger one, as the screensaver shows it.
+namespace saver.effects
+
+const CANVAS_ART: str = "▄▀█ one\n  two  █\nthree"
+
+/// The world and an effect set up in it.
+priv fn canvas_stage(name: str, width: i64, height: i64) -> (saver.engine.Ctx, Stage) fails { saver.engine.Error } {
+    let ctx = saver.engine.Ctx.new(CANVAS_ART, width, height, .C, saver.engine.Rng.seeded(3), FRAME_RATE)?
+    let stage = Stage.empty()
+    for i in 0..EFFECT_COUNT { if NAMES[i] == name { stage.build(i, mut ctx) } }
+    (ctx, stage)
+}
+
+test "text ends at home on canvases of any size, also ones that cut it off" {
+    for name in ["beams", "blackhole", "fireworks", "randomsequence", "rings", "spray"] {
+        for size in [(1i64, 1i64), (2, 1), (1, 9), (4, 2), (41, 3), (60, 25)] {
+            let (ctx, stage) = canvas_stage(name, size.0, size.1)?
+            while stage.next_frame(mut ctx) { assert ctx.now < 60.0 }
+            for id in ctx.input {
+                assert ctx.chars[id].visible && ctx.chars[id].coord == ctx.chars[id].home
+                assert ctx.chars[id].visual.ch == ctx.chars[id].symbol && ctx.chars[id].visual.fg != 0
+            }
+        }
+    }
+}
+
+test "beams sweep every cell of the canvas" {
+    let (ctx, stage) = canvas_stage("beams", 40, 15)?
+    while stage.next_frame(mut ctx) {}
+    for id in ctx.collect(inner_fill: true, outer_fill: true) { assert ctx.chars[id].visible }
+}
+
+test "spray starts at the right edge of the canvas, not of the text" {
+    let (ctx, _) = canvas_stage("spray", 40, 15)?
+    for id in ctx.input { assert ctx.chars[id].coord == at(39, 7) }
+}
+
+test "the black hole and the rings sit at the centre of the canvas" {
+    let (ctx, stage) = canvas_stage("blackhole", 60, 25)?
+    let center = ctx.canvas.center
+    for id in ctx.input {
+        if ctx.chars[id].has_path(BLACKHOLE_FALL) {
+            assert ctx.chars[id].waypoint(BLACKHOLE_FALL, 0) == center
+        } else {
+            // A radius of 5, twice as wide.
+            let place = ctx.chars[id].waypoint(BLACKHOLE_FORM, 0)
+            assert (place.column - center.column).abs() <= 10 && (place.row - center.row).abs() <= 5
+        }
+    }
+    assert stage.next_frame(mut ctx)
+    let (ctx, stage) = canvas_stage("rings", 60, 25)?
+    // The first ring has a radius of 1 and is filled first.
+    let inner: u64 = 0
+    for id in ctx.input {
+        if !ctx.chars[id].has_path(RINGS_STATION) { continue }
+        let place = ctx.chars[id].waypoint(RINGS_STATION, 0)
+        if (place.column - center.column).abs() <= 2 && (place.row - center.row).abs() <= 1 { inner += 1 }
+    }
+    assert inner >= 4
+    assert stage.next_frame(mut ctx)
+}
