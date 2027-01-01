@@ -1,25 +1,21 @@
-/// A server on localhost that answers each connection from a script.
-namespace opentui.fetch_http
+/// A server on this machine that answers each connection from a script, for tests of code that loads URLs.
+namespace opentui.fetch_http.testing
 
 /// One connection's answer.
-struct Reply {
+pub struct Reply {
     /// Sent as they are, one after the other with a pause between.
-    parts: Vec<Vec<u8>>
-    pause_ms: u64 = 0
+    pub parts: Vec<Vec<u8>>
+    pub pause_ms: u64 = 0
     /// Keeps the connection open and silent at the end until the client goes.
-    hang: bool = false
+    pub hang: bool = false
 }
 
-fn reply(head: str, body: [u8]) -> Reply {
+/// An answer with its length. `head` is what follows `HTTP/1.1 `, and may hold more headers.
+pub fn reply(head: str, body: [u8]) -> Reply {
     Reply { parts: [std.bytes.of_str("HTTP/1.1 $head\r\nContent-Length: ${body.len()}\r\n\r\n"), body.to_vec()] }
 }
 
-/// An answer that ends when the connection does, or breaks off before `length`.
-fn open_reply(head: str, body: [u8]) -> Reply {
-    Reply { parts: [std.bytes.of_str("HTTP/1.1 $head\r\nConnection: close\r\n\r\n"), body.to_vec()] }
-}
-
-fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let got = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
         let n = std.sys.Net.recv(fd, mut got) ?? 0
@@ -29,7 +25,7 @@ fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
 }
 
 /// Answers one connection for each reply, then returns what was asked.
-fn serve(listener: std.os.Fd, replies: [Reply]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+pub fn serve(listener: std.os.Fd, replies: [Reply]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
     let asked: Vec<str> = []
     for r in replies {
         let fd = std.sys.Net.accept(listener) catch { _ => return asked }
@@ -47,8 +43,3 @@ fn serve(listener: std.os.Fd, replies: [Reply]) -> Vec<str> needs { std.sys.Net,
     }
     asked
 }
-
-layer Local = { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, Background }
-
-/// Lets `http.Client.Reactor` talk to this machine.
-fn to_localhost() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }

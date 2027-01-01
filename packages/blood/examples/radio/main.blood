@@ -1,0 +1,110 @@
+/// Internet radio with titles: `blood run radio.main -- http://station/stream [picture URL]`.
+///
+/// Connections to `https:` go through Blood's own TLS, which is early pre-alpha and unaudited.
+namespace radio
+
+struct App {
+    audio: opentui.audio.Audio
+    player: opentui.audio.StreamPlayer
+    images: opentui.images.Images
+    cover: opentui.NodeId
+    title: opentui.NodeId
+    state: opentui.NodeId
+    note: str = ""
+}
+
+fn build(mut ui: opentui.Ui, move audio: opentui.audio.Audio, url: str) -> App fails { opentui.audio.AudioError } {
+    let player = audio.play_stream_url(url, .{ reconnect: .Some(opentui.audio.Reconnect { retry_on_end: true }) })?
+    let images = opentui.images.Images.new()
+    let panel = ui.box(ui.root(), .{ border: true, border_style: .Rounded, title: "Radio", layout: .{ flex_grow: 1.0, padding_x: 1 } })
+    let cover = images.image(mut ui, panel, .{ layout: .{ flex_grow: 1.0 } })
+    let title = ui.text(panel, .{ content: url.clone(), fg: "#7aa2f7", attributes: opentui.BOLD, layout: .{ flex_shrink: 0.0 } })
+    let state = ui.text(panel, .{ content: "", layout: .{ height: opentui.cells(1), flex_shrink: 0.0 } })
+    let _ = ui.text(ui.root(), .{ content: "q quit", layout: .{ height: opentui.cells(1), flex_shrink: 0.0 } })
+    App { audio, player, images, cover, title, state }
+}
+
+/// Takes what came from the network since the last tick.
+fn update(mut app: App, mut ui: opentui.Ui) needs { opentui.audio.Mixer, opentui.fetch.Fetcher } {
+    for e in app.player.poll(app.audio) {
+        match e {
+            .Metadata { metadata } => {
+                let station = metadata.header("icy-name") ?? ""
+                let title = metadata.field("StreamTitle") ?? ""
+                if station != "" || title != "" { ui.set_text(app.title, "$station\n$title") }
+            },
+            .Reconnecting { attempt, error, .. } => app.note = "try $attempt after: ${error.message}",
+            .Failed { error } => app.note = error.message.clone(),
+            .Ready => app.note = "",
+            _ => {},
+        }
+    }
+    for e in app.images.poll_loads() {
+        if e is .Failed { error, .. } { app.note = "no picture: ${error.code()}" }
+    }
+    let s = app.player.stats(app.audio)
+    let name = match s.state {
+        .Initializing => "connecting", .Buffering => "buffering", .Playing => "playing", .Reconnecting => "reconnecting",
+        .Ended => "ended", .Errored => "failed", .Disposed => "closed",
+    }
+    ui.set_text(app.state, "$name  ${s.buffered_ms} ms ahead  ${app.note}")
+}
+
+pub fn main() -> u8 {
+    provide {
+        opentui.Live, opentui.audio.Mixer, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true }), http.Client.Redirects(http.RedirectConfig {}),
+        opentui.fetch_http.Background,
+    } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: radio <stream URL> [picture URL]")
+            return 2
+        }
+        let ui = opentui.Ui.new(80, 24)
+        let started = try {
+            let audio = opentui.audio.Audio.open(.{ auto_start: true })?
+            build(mut ui, move audio, args[0])?
+        }
+        let .Ok(app) = started else {
+            std.sys.Stdio.eprintln("radio: needs an http or https URL and a sound device")
+            return 1
+        }
+        if args.len() > 1 { app.images.set_source(app.cover, opentui.images.Source.of(args[1])) }
+        // The downloads run on tasks beside the event loop.
+        opentui.fetch_http.run() {
+            let _ = opentui.run(mut ui, .{ tick_ms: 50 }) { mut ui, ev =>
+                if ev is .Key(key) && key.name == "q" {
+                    app.images.close(mut ui)
+                    opentui.Action.Quit
+                } else {
+                    update(mut app, mut ui)
+                    app.images.sync(mut ui)
+                    opentui.Action.Continue
+                }
+            }
+        }
+        app.player.close(app.audio)
+        app.audio.close()
+        0
+    }
+}
+
+test "the station and its title show" {
+    provide { std.sys.Host, opentui.audio.Mixer, opentui.fetch.Scripted([
+        opentui.fetch.Script { steps: [
+            .Head { head: opentui.fetch.Head { status: 200, headers: [
+                opentui.fetch.Header { name: "icy-name", value: "Blood FM" }, opentui.fetch.Header { name: "icy-metaint", value: "2" },
+            ] } },
+            .Data { bytes: std.bytes.of_str("ab\u{2}StreamTitle='The Loop';\0\0\0\0\0\0\0\0\0") },
+        ] },
+    ]) } {
+        let ui = opentui.Ui.new(50, 10)
+        let app = build(mut ui, opentui.audio.Audio.open(.{})?, "http://radio/")?
+        update(mut app, mut ui)
+        let screen = ui.capture_char_frame()
+        assert screen.contains("Blood FM") && screen.contains("The Loop") && screen.contains("ms ahead")
+        app.player.close(app.audio)
+        app.audio.close()
+    }
+}

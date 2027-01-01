@@ -6,7 +6,7 @@
 Package {
     name: "opentui.audio"
     caps: []
-    test_caps: [.Clock, .Fs]
+    test_caps: [.Clock, .Env, .Fs]
     deps: [Dep { name: "opentui.fetch" }]
     ffi: Ffi {
         symbols: ["otb_audio_*"]

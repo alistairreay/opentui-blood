@@ -1,0 +1,165 @@
+/// Recording to a WAV file: OpenTUI's `AudioRecorder`. It writes to a file beside the one asked for, which takes its name
+/// only once it is whole.
+namespace opentui.audio
+
+@derive(Copy, Eq, Show)
+pub enum RecorderState { Recording, Stopping, Stopped, Errored, Disposed }
+
+@derive(Eq, Show)
+pub enum RecorderError {
+    Capture { error: AudioError }
+    /// The device went away.
+    StoppedByItself
+    /// `poll` was not called often enough, so sound is missing.
+    DroppedFrames { frames: u64 }
+    /// More than 4 GiB, which WAV cannot hold.
+    TooLarge
+    File { path: str, message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecorderStats {
+    pub state: RecorderState
+    pub frames_written: u64
+    pub bytes_written: u64
+    pub duration_ms: u64
+}
+
+pub struct Recorder {
+    pub path: str
+    pub sample_rate: u32
+    pub channels: u32
+    state: RecorderState = RecorderState.Recording
+    error: Option<RecorderError> = Option<RecorderError>.None
+    capture: CaptureStream
+    temporary: str
+    bytes: u64 = 0
+    asked_to_stop: bool = false
+}
+
+priv const HEADER: u64 = 44
+priv const MOST_BYTES: u64 = 4_294_967_295 - 36
+
+priv fn file_error(e: std.sys.IoError) -> RecorderError {
+    let std.sys.IoError { path, kind } = e
+    .File { path: path.clone(), message: kind.message() }
+}
+
+priv fn header(sample_rate: u32, channels: u32, bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEADER)
+    wav_header(mut out, sample_rate, channels, bytes.to_u32())
+    out
+}
+
+/// A new file beside `path`, named after it.
+priv fn open_beside(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slash: Option<u64> = try path.rfind("/")
+    let (folder, name) = if slash is .Some(i) { (path[0..i + 1].clone(), path[i + 1..path.len()].clone()) } else { ("", path.clone()) }
+    // Room for what is added, within the 255 bytes a name may have.
+    let keep = std.num.min(name.len(), 200)
+    while !name.is_char_boundary(keep) { keep -= 1 }
+    name = name[0..keep].clone()
+    let (process, n) = std.sys.Fs.temp_seed(name)
+    for i in 0..100u64 {
+        let made = "$folder.$name.$process.${n.wrapping_add(i)}.part"
+        match try std.sys.Fs.open(made, .CreateNew) {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                return made
+            },
+            .Err(e) => if !(e.kind is .Exists) { fail e },
+        }
+    }
+    fail std.sys.IoError { path: path.clone(), kind: .Exists }
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Records to `path` as 16-bit WAV, one or two channels. Call `Recorder.poll` on every event or tick, then `stop`.
+pub fn Audio.record_to_file(a: Audio, path: str, options: CaptureOptions = CaptureOptions {}) -> Recorder needs { Mixer, std.sys.Fs } fails { RecorderError } {
+    if path == "" || path.contains("\0") || options.channels > 2 { fail .Capture { error: .Invalid } }
+    let temporary = try { open_beside(path)? } catch { e => fail file_error(e) }
+    let blank = header(a.sample_rate, options.channels, 0)
+    if (try append(temporary, blank.view_of())) is .Err(e) {
+        let _ = try std.sys.Fs.remove(temporary)
+        fail file_error(e)
+    }
+    match try a.open_capture(options) {
+        .Ok(capture) => Recorder { path: path.clone(), sample_rate: a.sample_rate, channels: options.channels, capture, temporary },
+        .Err(error) => {
+            let _ = try std.sys.Fs.remove(temporary)
+            fail .Capture { error }
+        },
+    }
+}
+
+priv fn Recorder.abandon(mut r: Recorder, a: Audio, state: RecorderState, error: Option<RecorderError>) needs { Mixer, std.sys.Fs } {
+    r.capture.close(a)
+    let _ = try std.sys.Fs.remove(r.temporary)
+    r.state = state
+    r.error = error.clone()
+}
+
+priv fn Recorder.active(r: Recorder) -> bool { r.state is .Recording | .Stopping }
+
+/// Gives the finished file its name.
+priv fn Recorder.publish(r: Recorder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(r.temporary, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let whole = header(r.sample_rate, r.channels, r.bytes)
+    let at: u64 = 0
+    while at < HEADER { at += std.sys.Fs.write_at(fd, at, whole.view_of()[at..HEADER])? }
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(r.temporary, r.path)?
+}
+
+/// Writes what was recorded since the last call. Answers true once, when the recorder ended: see `state` and `error`.
+pub fn Recorder.poll(mut r: Recorder, a: Audio) -> bool needs { Mixer, std.sys.Fs } {
+    if !r.active() { return false }
+    let out = std.bytes.Bytes.new()
+    let ended = false
+    loop {
+        match r.capture.poll(a) {
+            .Pending => break,
+            .Chunk { samples } => push_samples(mut out, samples),
+            .Stopped => { ended = true; break },
+            .Failed { error } => { r.abandon(a, .Errored, .Some(.Capture { error })); return true },
+        }
+    }
+    let lost = r.capture.stats(a).frames_dropped
+    if lost > 0 { r.abandon(a, .Errored, .Some(.DroppedFrames { frames: lost })); return true }
+    if r.bytes + out.len() > MOST_BYTES { r.abandon(a, .Errored, .Some(.TooLarge)); return true }
+    if out.len() > 0 {
+        if (try append(r.temporary, out.view_of())) is .Err(e) { r.abandon(a, .Errored, .Some(file_error(e))); return true }
+        r.bytes += out.len()
+    }
+    if !ended { return false }
+    if !r.asked_to_stop { r.abandon(a, .Errored, .Some(.StoppedByItself)); return true }
+    if (try r.publish()) is .Err(e) { r.abandon(a, .Errored, .Some(file_error(e))); return true }
+    r.state = .Stopped
+    true
+}
+
+/// Ends the recording. The file is there once `poll` answers true.
+pub fn Recorder.stop(mut r: Recorder, a: Audio) needs { Mixer } {
+    if r.state != .Recording { return }
+    r.asked_to_stop = true
+    r.state = .Stopping
+    r.capture.stop(a)
+}
+
+/// Ends at once and leaves no file.
+pub fn Recorder.close(mut r: Recorder, a: Audio) needs { Mixer, std.sys.Fs } { if r.active() { r.abandon(a, .Disposed, .None) } }
+
+pub fn Recorder.state(r: Recorder) -> RecorderState { r.state }
+
+pub fn Recorder.error(r: Recorder) -> Option<RecorderError> { r.error.clone() }
+
+pub fn Recorder.stats(r: Recorder) -> RecorderStats {
+    let frames = r.bytes / (r.channels.to_u64() * 2)
+    RecorderStats { state: r.state, frames_written: frames, bytes_written: r.bytes, duration_ms: frames * 1000 / r.sample_rate.to_u64() }
+}

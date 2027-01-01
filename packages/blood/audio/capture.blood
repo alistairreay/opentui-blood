@@ -1,0 +1,115 @@
+/// Recording in chunks: OpenTUI's `AudioCaptureStream`.
+namespace opentui.audio
+
+@derive(Copy, Eq, Show)
+pub struct CaptureOptions {
+    pub channels: u32 = 1
+    /// Frames the recorder holds while nobody reads; 0 is one second.
+    pub capacity_frames: u32 = 0
+    /// Frames in each chunk.
+    pub chunk_frames: u32 = 2048
+    pub start: StartOptions = StartOptions { no_fixed_sized_callback: true }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureState {
+    Capturing
+    /// Recording has ended; what was recorded can still be read.
+    Stopping
+    /// Everything was read.
+    Stopped
+    Errored
+    Disposed
+}
+
+@derive(Eq, Show)
+pub enum CaptureStep {
+    /// Not enough for a chunk yet.
+    Pending
+    /// Interleaved samples. Only the last chunk may be short.
+    Chunk { samples: Vec<f32> }
+    /// The end. It comes once.
+    Stopped
+    Failed { error: AudioError }
+}
+
+/// Has the recorder until it ends. Until then `start_capture`, `read_capture` and the like fail with `.Busy`.
+pub struct CaptureStream {
+    pub options: CaptureOptions
+    pub sample_rate: u32
+    state: CaptureState = CaptureState.Capturing
+    last: CaptureStats
+    /// The start of the next chunk.
+    pending: Vec<f32> = []
+}
+
+/// Starts to record. Fails with `.Busy` when something records already.
+pub fn Audio.open_capture(a: Audio, options: CaptureOptions = CaptureOptions {}) -> CaptureStream needs { Mixer } fails { AudioError } {
+    let o = options
+    if o.capacity_frames == 0 { o.capacity_frames = a.sample_rate }
+    if o.channels == 0 || o.chunk_frames == 0 || o.chunk_frames > o.capacity_frames { fail .Invalid }
+    a.own_capture(true)?
+    let begun = try a.begin_capture(o.channels, o.capacity_frames, o.start)
+    if begun is .Err(e) {
+        let _ = try a.own_capture(false)
+        fail e
+    }
+    CaptureStream { options: o, sample_rate: a.sample_rate, last: a.capture_stats()? }
+}
+
+priv fn CaptureStream.leave(mut c: CaptureStream, a: Audio, state: CaptureState) needs { Mixer } {
+    if (try a.capture_stats()) is .Ok(s) { c.last = s }
+    let _ = try a.end_capture()
+    let _ = try a.own_capture(false)
+    c.pending = []
+    c.state = state
+}
+
+priv fn CaptureStream.active(c: CaptureStream) -> bool { c.state is .Capturing | .Stopping }
+
+/// The next chunk, if it is there. Call it until it answers `Pending`, on every event or tick.
+pub fn CaptureStream.poll(mut c: CaptureStream, a: Audio) -> CaptureStep needs { Mixer } {
+    if !c.active() { return .Pending }
+    // A device that went away ends the recording too. Look before reading, so that nothing comes after the last look.
+    if c.state == .Capturing && !a.is_capturing() { c.stop(a) }
+    let width = c.options.channels.to_u64()
+    let want = c.options.chunk_frames.to_u64() * width
+    let got = try a.read_captured(c.options.chunk_frames.to_u64() - c.pending.len() / width, c.options.channels)
+    match got {
+        .Err(error) => {
+            c.leave(a, .Errored)
+            return .Failed { error }
+        },
+        .Ok(samples) => {
+            let none = samples.len() == 0
+            for v in samples { c.pending.push(v) }
+            if c.pending.len() == want || (c.state == .Stopping && none && c.pending.len() > 0) {
+                return .Chunk { samples: std.mem.replace(mut c.pending, []) }
+            }
+            if c.state == .Stopping && c.pending.len() == 0 {
+                c.leave(a, .Stopped)
+                return .Stopped
+            }
+        },
+    }
+    // The end may leave a short chunk, which the next look takes.
+    if c.state == .Stopping { c.poll(a) } else { .Pending }
+}
+
+/// Ends the recording. What was recorded until now still comes from `poll`.
+pub fn CaptureStream.stop(mut c: CaptureStream, a: Audio) needs { Mixer } {
+    if c.state != .Capturing { return }
+    c.state = .Stopping
+    let _ = try a.end_capture()
+}
+
+/// Ends at once and drops what was not read.
+pub fn CaptureStream.close(mut c: CaptureStream, a: Audio) needs { Mixer } { if c.active() { c.leave(a, .Disposed) } }
+
+pub fn CaptureStream.state(c: CaptureStream) -> CaptureState { c.state }
+
+/// The recorder's numbers, up to the end of this recording.
+pub fn CaptureStream.stats(mut c: CaptureStream, a: Audio) -> CaptureStats needs { Mixer } {
+    if c.active() && (try a.capture_stats()) is .Ok(s) { c.last = s }
+    c.last
+}

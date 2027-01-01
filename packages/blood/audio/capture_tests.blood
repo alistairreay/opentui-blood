@@ -1,0 +1,98 @@
+namespace opentui.audio
+
+// Miniaudio's null device records silence by its clock.
+
+test "a capture stream has the recorder, gives whole chunks and then the rest" {
+    provide { std.sys.Host, Mixer } {
+        let a = Audio.open(.{ silent: true })?
+        let c = a.open_capture(.{ channels: 2, chunk_frames: 480 })?
+        assert c.state() == .Capturing && a.is_capturing()
+        assert (try a.start_capture()) == Result.Err(AudioError.Busy)
+        assert (try a.read_capture(1)) == Result.Err(AudioError.Busy)
+        assert (try a.stop_capture()) == Result.Err(AudioError.Busy)
+        assert (try a.open_capture()).is_err()
+        let frames: u64 = 0
+        let lasts: Vec<u64> = []
+        for round in 0..2000 {
+            if frames >= 4800 { c.stop(a) }
+            match c.poll(a) {
+                .Pending => std.sys.Clock.sleep(std.time.millis(1)),
+                .Chunk { samples } => { frames += samples.len() / 2; lasts.push(samples.len()) },
+                .Stopped => break,
+                .Failed { .. } => assert false,
+            }
+            assert round < 1999
+        }
+        assert c.state() == .Stopped && !a.is_capturing()
+        for i in 0..lasts.len() - 1 { assert lasts[i] == 960 }
+        let stats = c.stats(a)
+        assert stats.frames_received == frames && stats.frames_read == frames && stats.channels == 2
+        assert c.poll(a) == .Pending
+        // The recorder is free again, for one setting at a time.
+        a.start_capture(1, 4800)?
+        a.start_capture(1, 4800)?
+        assert (try a.start_capture(2, 4800)) == Result.Err(AudioError.Busy)
+        a.stop_capture()?
+        let gone = a.open_capture()?
+        gone.close(a)
+        assert gone.state() == .Disposed
+        assert a.take_events() == [AudioEvent.CaptureStarted, .CaptureStopped, .CaptureStarted, .CaptureStopped, .CaptureStarted, .CaptureStopped]
+        a.close()
+    }
+}
+
+test "recording to a file leaves a whole WAV, or nothing" {
+    provide { std.sys.Host, Mixer } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let path = dir.join("take one.wav")?
+        let a = Audio.open(.{ silent: true })?
+        let r = a.record_to_file(path)?
+        assert r.state() == .Recording && !std.sys.Fs.exists(path)?
+        for _ in 0..100 {
+            assert !r.poll(a)
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        r.stop(a)
+        assert r.state() == .Stopping
+        assert r.poll(a) && r.state() == .Stopped && !r.poll(a)
+        let file = std.sys.Fs.read(path)?
+        let stats = r.stats()
+        assert stats.frames_written > 4800 && file.len() == 44 + stats.bytes_written
+        let sound = a.load_sound(file)?
+        a.unload_sound(sound)?
+        // Given up: no file, and nothing beside it.
+        let other = a.record_to_file(dir.join("two.wav")?, .{ channels: 2 })?
+        other.close(a)
+        assert other.state() == .Disposed
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        // Too slow: the recorder overflows.
+        let slow = a.record_to_file(dir.join("three.wav")?, .{ capacity_frames: 480, chunk_frames: 48 })?
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert slow.poll(a) && slow.state() == .Errored && slow.error() is .Some(.DroppedFrames { .. })
+        assert (try a.record_to_file("/no/such/folder/x.wav")) is .Err(.File { .. })
+        assert std.sys.Fs.list(dir.path())?.len() == 1 && !a.is_capturing()
+        a.close()
+    }
+}
+
+test "what runs, and what happened" {
+    provide { Mixer } {
+        let a = Audio.open(.{ silent: true })?
+        assert !a.is_started() && !a.is_mixer_started() && !a.is_capturing()
+        a.start_mixer()?
+        assert !a.is_started() && a.is_mixer_started()
+        a.start(.{ period_ms: 5, periods: 3, no_clip: true, no_pre_silenced_output: true, alsa_no_mmap: true })?
+        assert a.is_started()
+        a.enable_tap(100)?
+        let _ = a.mix(50, 2)?
+        assert a.read_tap(10)?.len() == 20
+        a.disable_tap()?
+        assert a.read_tap(10)?.len() == 0
+        a.stop()?
+        assert !a.is_started() && !a.is_mixer_started()
+        assert a.take_events() == [AudioEvent.MixerStarted, .Started, .Stopped] && a.take_events() == []
+        a.close()
+        assert !a.is_mixer_started()
+    }
+}

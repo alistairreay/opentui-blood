@@ -1,5 +1,10 @@
 namespace opentui.fetch_http
 
+layer Local = { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, Background }
+
+/// Lets `http.Client.Reactor` talk to this machine.
+fn to_localhost() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }
+
 /// Polls until the request ends and answers the head's status, the body and the failure, if any.
 fn drain(t: opentui.fetch.Ticket) -> (u16, str, str) needs { opentui.fetch.Fetcher, std.sys.Clock } {
     let status: u16 = 0
@@ -22,7 +27,7 @@ test "a body arrives in steps, with its status and headers sent and read" {
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         scope {
-            let server = fork { serve(listener, [reply("200 OK", b"hello"), reply("404 Not Found", b"no")]) }
+            let server = fork { testing.serve(listener, [testing.reply("200 OK", b"hello"), testing.reply("404 Not Found", b"no")]) }
             run() {
                 let a = opentui.fetch.Fetcher.start(.{ url: "http://127.0.0.1:$port/a?b=1", headers: [opentui.fetch.Header { name: "Icy-MetaData", value: "1" }] })
                 let (status, body, why) = drain(a)
@@ -45,7 +50,7 @@ test "giving up ends a silent connection, and nobody listening is a failure" {
         let port = std.sys.Net.local_port(listener)?
         let begun = std.perf.now_ns()
         scope {
-            let server = fork { serve(listener, [Reply { parts: [b"HTTP/1.1 200 OK\r\n\r\nab"], hang: true }]) }
+            let server = fork { testing.serve(listener, [testing.Reply { parts: [b"HTTP/1.1 200 OK\r\n\r\nab"], hang: true }]) }
             run() {
                 let t = opentui.fetch.Fetcher.start(.{ url: "http://127.0.0.1:$port/" })
                 for _ in 0..2000 {
