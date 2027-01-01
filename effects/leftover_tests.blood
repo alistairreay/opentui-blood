@@ -1,0 +1,17 @@
+/// `Leftover` against plain removal from a list.
+namespace saver.effects
+
+test "a leftover gives what removing from a list gives" {
+    let rng = saver.engine.Rng.seeded(7)
+    for count in [0u64, 1, 127, 128, 129, 1000] {
+        let left = Leftover.new(count)
+        let plain: Vec<u64> = Vec.from_fn(count) { i => i }
+        while !plain.is_empty() {
+            assert left.len() == plain.len()
+            let index = rng.below(plain.len())
+            assert left.take(index) == plain[index]
+            let _ = plain.try_remove(index)
+        }
+        assert left.is_empty()
+    }
+}

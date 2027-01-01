@@ -1,16 +1,146 @@
-/// unstable: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/unstable.rs`)
+/// unstable: the characters stand in the wrong places, shake harder and harder while they redden,
+/// burst to the canvas edges and fly back to where they belong. (`effects/unstable.rs`)
 namespace saver.effects
 
-pub const Unstable.PORTED: bool = false
+const UNSTABLE_COLOUR: u32 = 0x1ff9200
 
-@derive(Copy)
-pub struct Unstable {
-    placeholder: Placeholder = .{}
+const UNSTABLE_RUMBLE_STEPS: i64 = 150
+
+const UNSTABLE_EXPLODE: u32 = 1000
+
+const UNSTABLE_REASSEMBLE: u32 = 1001
+
+const UNSTABLE_RUMBLE: u32 = 1002
+
+const UNSTABLE_SETTLE: u32 = 1003
+
+const UNSTABLE_OFFSETS: [i64; 3] = [-1, 0, 1]
+
+@derive(Copy, Eq)
+enum UnstablePhase {
+    Rumble
+    Explosion
+    Reassembly
 }
 
-pub fn Unstable.new() -> Unstable { Unstable {} }
+pub const Unstable.PORTED: bool = true
 
-pub fn Unstable.build(mut x: Unstable, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub struct Unstable {
+    ids: Vec<u64>
+    /// The wrong place of each character of `ids`.
+    jumbled: Vec<saver.engine.Coord>
+    phase: UnstablePhase = .Rumble
+    rumble_step: i64 = 0
+    /// Steps between two jolts, one fewer after each.
+    jolt_gap: i64 = 18
+    /// Ticks the characters rest at the edges.
+    hold: i64 = 30
+    /// The characters that tick, copied out of the active set.
+    moving: Vec<u64>
+}
 
-pub fn Unstable.next_frame(mut x: Unstable, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Unstable.new() -> Unstable { Unstable { ids: [], jumbled: [], moving: [] } }
+
+/// A cell on a random edge of the canvas.
+priv fn unstable_edge(mut ctx: saver.engine.Ctx) -> saver.engine.Coord {
+    let canvas = ctx.canvas
+    match ctx.rng.randint(0, 3) {
+        0 => at(canvas.left, canvas.random_row(mut ctx.rng)),
+        1 => at(canvas.right, canvas.random_row(mut ctx.rng)),
+        2 => at(canvas.random_column(mut ctx.rng), canvas.bottom),
+        _ => at(canvas.random_column(mut ctx.rng), canvas.top),
+    }
+}
+
+pub fn Unstable.build(mut u: Unstable, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    u.ids = ctx.get_characters(.TopToBottomLeftToRight)
+    // The characters whose places are not given away yet, as indices into `ids`.
+    let free = Leftover.new(u.ids.len())
+    for id in u.ids {
+        let edge = unstable_edge(mut ctx)
+        let pick = ctx.rng.randint(0, free.len().to_i64() - 1).to_u64()
+        let place = ctx.chars[u.ids[free.take(pick)]].home
+        u.jumbled.push(place)
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].coord = place
+        ctx.chars[id].new_path(id: UNSTABLE_EXPLODE, speed: 1.0, ease: .Some(.OutExpo))
+        ctx.chars[id].path_to(UNSTABLE_EXPLODE, edge)
+        ctx.chars[id].new_path(id: UNSTABLE_REASSEMBLE, speed: 1.0, ease: .Some(.OutExpo))
+        ctx.chars[id].path_to(UNSTABLE_REASSEMBLE, home)
+        let final_colour = finals.at(home)
+        ctx.chars[id].new_scene(id: UNSTABLE_RUMBLE)
+        ctx.chars[id].apply_gradient(UNSTABLE_RUMBLE, [symbol], 10, saver.engine.gradient([final_colour, UNSTABLE_COLOUR], [12]))
+        ctx.chars[id].new_scene(id: UNSTABLE_SETTLE)
+        ctx.chars[id].apply_gradient(UNSTABLE_SETTLE, [symbol], 3, saver.engine.gradient([UNSTABLE_COLOUR, final_colour], [12]))
+        ctx.activate_scene(id, UNSTABLE_RUMBLE)
+        ctx.set_visible(id, true)
+    }
+}
+
+/// One step of the rumble. On a jolt all characters are drawn one cell off.
+priv fn Unstable.rumble(mut u: Unstable, mut ctx: saver.engine.Ctx) {
+    let jolt = u.rumble_step > 30 && u.rumble_step % u.jolt_gap == 0
+    if jolt {
+        let rows = ctx.rng.choice(UNSTABLE_OFFSETS)
+        let columns = ctx.rng.choice(UNSTABLE_OFFSETS)
+        for id in u.ids {
+            let now = ctx.chars[id].coord
+            ctx.chars[id].coord = at(now.column + columns, now.row + rows)
+        }
+    }
+    for id in u.ids { ctx.animate(id) }
+    ctx.frame()
+    if jolt {
+        for i in 0..u.ids.len() { ctx.chars[u.ids[i]].coord = u.jumbled[i] }
+        u.jolt_gap = saver.engine.max_of(u.jolt_gap - 1, 1)
+    }
+    u.rumble_step += 1
+}
+
+/// Ticks the active characters and lets go of those that have reached the end of `path`, and with
+/// `settle` have also played their scene.
+priv fn Unstable.fly(mut u: Unstable, mut ctx: saver.engine.Ctx, path: u32, settle: bool) {
+    u.moving.clear()
+    ctx.active.copy_to(mut u.moving)
+    for id in u.moving { ctx.tick(id) }
+    for id in u.moving {
+        let arrived = ctx.chars[id].coord == ctx.chars[id].waypoint(path, 0)
+        if arrived && (!settle || ctx.chars[id].scene_is_complete()) { ctx.active.remove(id) }
+    }
+    ctx.frame()
+}
+
+pub fn Unstable.next_frame(mut u: Unstable, mut ctx: saver.engine.Ctx) -> bool {
+    if u.phase == .Rumble {
+        if u.rumble_step < UNSTABLE_RUMBLE_STEPS {
+            u.rumble(mut ctx)
+            return true
+        }
+        u.phase = .Explosion
+        for id in u.ids { ctx.activate_path(id, UNSTABLE_EXPLODE) }
+        ctx.active.clear()
+        ctx.active.extend(u.ids)
+    }
+    if u.phase == .Explosion {
+        if !ctx.active.is_empty() {
+            u.fly(mut ctx, UNSTABLE_EXPLODE, false)
+            return true
+        }
+        if u.hold != 0 {
+            u.hold -= 1
+            ctx.frame()
+            return true
+        }
+        u.phase = .Reassembly
+        for id in u.ids {
+            ctx.activate_scene(id, UNSTABLE_SETTLE)
+            ctx.active.insert(id)
+            ctx.activate_path(id, UNSTABLE_REASSEMBLE)
+        }
+    }
+    if ctx.active.is_empty() { return false }
+    u.fly(mut ctx, UNSTABLE_REASSEMBLE, true)
+    true
+}

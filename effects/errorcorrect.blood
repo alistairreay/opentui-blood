@@ -1,16 +1,111 @@
-/// errorcorrect: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/errorcorrect.rs`)
+/// errorcorrect: some pairs of characters have swapped places; pair by pair they flash red and
+/// slide back as green blocks. (`effects/errorcorrect.rs`)
 namespace saver.effects
 
-pub const ErrorCorrect.PORTED: bool = false
+const ERRORCORRECT_PAIRS: f64 = 0.1
 
-@derive(Copy)
+const ERRORCORRECT_DELAY: i64 = 6
+
+const ERRORCORRECT_WRONG: u32 = 0x1e74c3c
+
+const ERRORCORRECT_RIGHT: u32 = 0x145bf55
+
+const ERRORCORRECT_RISE: [u32; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+
+const ERRORCORRECT_SINK: [u32; 7] = ['▇', '▆', '▅', '▄', '▃', '▂', '▁']
+
+const ERRORCORRECT_ALARM: u32 = 1000
+
+const ERRORCORRECT_HOME: u32 = 1001
+
+pub const ErrorCorrect.PORTED: bool = true
+
 pub struct ErrorCorrect {
-    placeholder: Placeholder = .{}
+    /// The swapped characters, each next to its partner, and how many have been called up.
+    swapped: Vec<u64>
+    called: u64 = 0
+    delay: i64 = 0
 }
 
-pub fn ErrorCorrect.new() -> ErrorCorrect { ErrorCorrect {} }
+pub fn ErrorCorrect.new() -> ErrorCorrect { ErrorCorrect { swapped: [] } }
 
-pub fn ErrorCorrect.build(mut x: ErrorCorrect, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+/// Puts a character in `place` and prepares its way back.
+priv fn errorcorrect_swap(mut ctx: saver.engine.Ctx, id: u64, place: saver.engine.Coord, correcting: [u32], final_colour: u32) {
+    let home = ctx.chars[id].home
+    let symbol = ctx.chars[id].symbol
+    ctx.chars[id].coord = place
+    ctx.chars[id].new_path(id: ERRORCORRECT_HOME, speed: 0.9)
+    ctx.chars[id].path_to(ERRORCORRECT_HOME, home)
+    let rise = ctx.chars[id].new_scene()
+    for block in ERRORCORRECT_RISE { ctx.chars[id].add_frame(rise, block, 3, ERRORCORRECT_WRONG) }
+    let sink = ctx.chars[id].new_scene()
+    for block in ERRORCORRECT_SINK { ctx.chars[id].add_frame(sink, block, 3, ERRORCORRECT_RIGHT) }
+    let initial = ctx.chars[id].new_scene()
+    ctx.chars[id].add_frame(initial, symbol, 1, ERRORCORRECT_WRONG)
+    ctx.activate_scene(id, initial)
+    ctx.chars[id].new_scene(id: ERRORCORRECT_ALARM)
+    for _ in 0..10 {
+        ctx.chars[id].add_frame(ERRORCORRECT_ALARM, '▓', 3, ERRORCORRECT_WRONG)
+        ctx.chars[id].add_frame(ERRORCORRECT_ALARM, symbol, 3, 0x1ffffff)
+    }
+    let slide = ctx.chars[id].new_scene(sync: .Distance)
+    ctx.chars[id].apply_gradient(slide, ['█'], 3, correcting)
+    let settle = ctx.chars[id].new_scene()
+    ctx.chars[id].apply_gradient(settle, [symbol], 3, saver.engine.gradient([ERRORCORRECT_RIGHT, final_colour], [10]))
+    ctx.chars[id].on(.SceneComplete, ERRORCORRECT_ALARM, .ActivateScene(rise))
+    ctx.chars[id].on(.SceneComplete, rise, .ActivateScene(slide))
+    ctx.chars[id].on(.SceneComplete, rise, .ActivatePath(ERRORCORRECT_HOME))
+    ctx.chars[id].on(.PathActivated, ERRORCORRECT_HOME, .SetLayer(1))
+    ctx.chars[id].on(.PathComplete, ERRORCORRECT_HOME, .SetLayer(0))
+    ctx.chars[id].on(.PathComplete, ERRORCORRECT_HOME, .ActivateScene(sink))
+    ctx.chars[id].on(.SceneComplete, sink, .ActivateScene(settle))
+}
 
-pub fn ErrorCorrect.next_frame(mut x: ErrorCorrect, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// A random input character that no pair has yet.
+priv fn errorcorrect_take(mut ctx: saver.engine.Ctx, mut rest: Leftover) -> u64 {
+    let index = ctx.rng.randrange(0, rest.len().to_i64()).to_u64()
+    ctx.input[rest.take(index)]
+}
+
+pub fn ErrorCorrect.build(mut e: ErrorCorrect, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    for i in 0..ctx.input.len() {
+        let id = ctx.input[i]
+        let symbol = ctx.chars[id].symbol
+        let spawn = ctx.chars[id].new_scene()
+        ctx.chars[id].add_frame(spawn, symbol, 1, finals.at(ctx.chars[id].home))
+        ctx.activate_scene(id, spawn)
+        ctx.set_visible(id, true)
+    }
+    let correcting = saver.engine.gradient([ERRORCORRECT_WRONG, ERRORCORRECT_RIGHT], [10])
+    let rest = Leftover.new(ctx.input.len())
+    for _ in 0i64..(ERRORCORRECT_PAIRS * rest.len().to_f64()).to_i64() {
+        if rest.len() < 2 { break }
+        let one = errorcorrect_take(mut ctx, mut rest)
+        let other = errorcorrect_take(mut ctx, mut rest)
+        let one_home = ctx.chars[one].home
+        let other_home = ctx.chars[other].home
+        errorcorrect_swap(mut ctx, one, other_home, correcting, finals.at(one_home))
+        errorcorrect_swap(mut ctx, other, one_home, correcting, finals.at(other_home))
+        e.swapped.push(one)
+        e.swapped.push(other)
+    }
+}
+
+pub fn ErrorCorrect.next_frame(mut e: ErrorCorrect, mut ctx: saver.engine.Ctx) -> bool {
+    if e.called < e.swapped.len() && e.delay == 0 {
+        for _ in 0..2 {
+            let id = e.swapped[e.called]
+            e.called += 1
+            ctx.activate_scene(id, ERRORCORRECT_ALARM)
+            ctx.active.insert(id)
+        }
+        e.delay = ERRORCORRECT_DELAY
+    } else if e.delay != 0 {
+        e.delay -= 1
+    }
+    if ctx.active.is_empty() { return false }
+    ctx.update()
+    ctx.frame()
+    true
+}

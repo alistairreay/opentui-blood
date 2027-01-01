@@ -77,3 +77,13 @@ priv fn check_bezier(lines: [str], mut at: u64, start: Coord, controls: [Coord],
     check_line(lines, mut at, "bezier_len ${controls.len()}cp", show_bits(bezier_length(start, controls, end)))
     if controls.len() == 1 { assert curve_length(start, controls[0], end) == bezier_length(start, controls, end) }
 }
+
+test "line lengths are the C library's, also where that is not the nearest float" {
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 4, row: 5 }, true).to_bits() == 0x40211687a8ae14a3
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 35, row: 28 }, true).to_bits() == 0x404fe7f6f939a554
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 48, row: 15 }, true).to_bits() == 0x404b5aaa259099ac
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 86, row: 28 }, true).to_bits() == 0x40592cf649cb3472
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 8, row: 1 }, true).to_bits() == 0x401c000000000000
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 1, row: 6 }, true).to_bits() == 0x4024000000000000
+    assert line_length(.{ column: 1, row: 1 }, .{ column: 11, row: 4 }, true).to_bits() == 0x402752e50db3a3a2
+}
