@@ -1,0 +1,20 @@
+/// The cell frame shared by the effect engine and everything that draws it.
+namespace saver.frame
+
+/// One screen cell. `ch` is a Unicode code point (32 = space). `fg` / `bg` are
+/// `0x1RRGGBB` (bit 24 set) when a colour is given and `0` for the default.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub ch: u32
+    pub fg: u32
+    pub bg: u32
+}
+
+pub const COLOUR_SET: u32 = 0x1000000
+
+/// `rows * cols` cells, row 0 at the top of the screen.
+pub struct Grid {
+    pub cols: u32
+    pub rows: u32
+    pub cells: Vec<saver.frame.Cell>
+}

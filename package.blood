@@ -1,0 +1,5 @@
+Package {
+    name: "saver"
+    entry: "saver.main"
+    src: "."
+}
