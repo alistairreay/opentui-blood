@@ -1,0 +1,15 @@
+/// overflow: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/overflow.rs`)
+namespace saver.effects
+
+pub const Overflow.PORTED: bool = false
+
+pub struct Overflow {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Overflow.new() -> Overflow { Overflow {} }
+
+pub fn Overflow.build(mut x: Overflow, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Overflow.next_frame(mut x: Overflow, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

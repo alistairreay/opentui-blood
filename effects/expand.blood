@@ -1,0 +1,36 @@
+/// expand: all characters start on the canvas centre and spread out to their places, coloured by
+/// how far they have come. (`effects/expand.rs`)
+namespace saver.effects
+
+pub const Expand.PORTED: bool = true
+
+pub struct Expand {}
+
+pub fn Expand.new() -> Expand { Expand {} }
+
+pub fn Expand.build(mut e: Expand, mut ctx: saver.engine.Ctx) {
+    let spectrum = saver.engine.gradient(PURPLE_TO_WHITE, [12])
+    let finals = over_text(ctx, spectrum, .Vertical)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].coord = ctx.canvas.center
+        let path = ctx.chars[id].new_path(speed: 0.35, ease: .Some(.InOutQuart))
+        ctx.chars[id].path_to(path, home)
+        ctx.set_visible(id, true)
+        ctx.active.insert(id)
+        ctx.chars[id].on(.PathActivated, path, .SetLayer(1))
+        ctx.chars[id].on(.PathComplete, path, .SetLayer(0))
+        ctx.activate_path(id, path)
+        let scene = ctx.chars[id].new_scene(sync: .Distance)
+        ctx.chars[id].apply_gradient(scene, [symbol], 5, saver.engine.gradient([spectrum[0], finals.at(home)], [10]))
+        ctx.activate_scene(id, scene)
+    }
+}
+
+pub fn Expand.next_frame(mut e: Expand, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() { return false }
+    ctx.update()
+    ctx.frame()
+    true
+}

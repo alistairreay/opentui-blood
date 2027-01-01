@@ -1,0 +1,41 @@
+/// Shared by the effects.
+///
+/// An effect is a struct with three functions, which `registry.blood` calls:
+///
+/// - `X.new() -> X` gives the empty state,
+/// - `x.build(mut ctx)` sets the characters up, and
+/// - `x.next_frame(mut ctx) -> bool` runs one tick: it ends with `ctx.update()` and
+///   `ctx.frame()` and returns true, or returns false, changing nothing, once the effect is over.
+///
+/// `X.PORTED` says whether it is the real thing. See PORTING.md.
+namespace saver.effects
+
+/// A cell position.
+@inline
+pub fn at(column: i64, row: i64) -> saver.engine.Coord { .{ column, row } }
+
+/// The gradient nearly every effect ends in: `stops` stretched over the text box.
+pub fn over_text(ctx: saver.engine.Ctx, spectrum: [u32], direction: saver.engine.GradientDirection) -> saver.engine.ColourMap {
+    saver.engine.ColourMap.new(spectrum, ctx.canvas.text_bottom, ctx.canvas.text_top, ctx.canvas.text_left,
+        ctx.canvas.text_right, direction)
+}
+
+/// The default final gradient of many effects: purple, cyan, white.
+pub const PURPLE_TO_WHITE: [u32; 3] = [0x18A008A, 0x100D1FF, 0x1FFFFFF]
+
+/// What an effect that is not ported yet does: shows the plain text for two seconds.
+pub struct Placeholder {
+    left: i64 = 240
+}
+
+pub fn Placeholder.build(mut p: Placeholder, mut ctx: saver.engine.Ctx) {
+    for id in ctx.collect() { ctx.set_visible(id, true) }
+}
+
+pub fn Placeholder.next_frame(mut p: Placeholder, mut ctx: saver.engine.Ctx) -> bool {
+    if p.left == 0 { return false }
+    p.left -= 1
+    ctx.update()
+    ctx.frame()
+    true
+}

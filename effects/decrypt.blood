@@ -1,0 +1,15 @@
+/// decrypt: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/decrypt.rs`)
+namespace saver.effects
+
+pub const Decrypt.PORTED: bool = false
+
+pub struct Decrypt {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Decrypt.new() -> Decrypt { Decrypt {} }
+
+pub fn Decrypt.build(mut x: Decrypt, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Decrypt.next_frame(mut x: Decrypt, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

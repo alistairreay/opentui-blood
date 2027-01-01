@@ -1,0 +1,219 @@
+/// Random spanning trees over neighbouring characters (`utils/spanningtree`), grown one step at
+/// a time. All walk neighbours in the order north, east, south, west.
+namespace saver.engine
+
+/// `_link`: joins two characters both ways, keeping each list ascending.
+pub fn Ctx.link(mut ctx: Ctx, a: u64, b: u64) {
+    add_link(mut ctx.chars[a].links, b)
+    add_link(mut ctx.chars[b].links, a)
+}
+
+priv fn add_link(mut links: Vec<u64>, id: u64) {
+    if links.contains(id) { return }
+    links.push(id)
+    let i = links.len() - 1
+    while i > 0 && links[i - 1] > id {
+        links.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+/// The neighbours of `id` that have no links yet, optionally only those in the text box.
+pub fn Ctx.unlinked_neighbours(ctx: Ctx, id: u64, in_text: bool) -> Vec<u64> {
+    let around: [u64; 4] = [ctx.chars[id].north, ctx.chars[id].east, ctx.chars[id].south, ctx.chars[id].west]
+    let found: Vec<u64> = []
+    for other in around {
+        if other == NO_CHARACTER { continue }
+        if in_text && !ctx.canvas.in_text(ctx.chars[other].home) { continue }
+        if ctx.chars[other].links.is_empty() { found.push(other) }
+    }
+    found
+}
+
+/// The character at a random cell (two draws), of the text box or of the canvas.
+pub fn Ctx.random_character(mut ctx: Ctx, in_text: bool) -> u64 {
+    let canvas = ctx.canvas
+    ctx.home_grid[home_index(canvas, canvas.random_coord(mut ctx.rng, in_text))]
+}
+
+priv fn take_at(mut ids: Vec<u64>, index: u64) -> u64 {
+    let id = ids[index]
+    let _ = ids.try_remove(index)
+    id
+}
+
+/// Grows from a random edge character each step, without weights.
+pub struct PrimsSimple {
+    pub in_text: bool
+    /// Every character in the order it was reached, the start included.
+    pub order: Vec<u64>
+    /// Turns true on the step **after** the last edge is used up.
+    pub complete: bool = false
+    priv edges: Vec<u64>
+}
+
+/// Starts from a random character: two draws.
+pub fn PrimsSimple.new(mut ctx: Ctx, in_text: bool) -> PrimsSimple {
+    let start = ctx.random_character(in_text)
+    PrimsSimple { in_text, order: [start], edges: [start] }
+}
+
+pub fn PrimsSimple.step(mut t: PrimsSimple, mut ctx: Ctx) {
+    if t.edges.is_empty() {
+        t.complete = true
+        return
+    }
+    let current = take_at(mut t.edges, ctx.rng.below(t.edges.len()))
+    let free = ctx.unlinked_neighbours(current, t.in_text)
+    if free.is_empty() { return }
+    let next = take_at(mut free, ctx.rng.below(free.len()))
+    ctx.link(current, next)
+    t.order.push(next)
+    if !free.is_empty() { t.edges.push(current) }
+    if !ctx.unlinked_neighbours(next, t.in_text).is_empty() { t.edges.push(next) }
+}
+
+@derive(Copy)
+struct WeightedLink {
+    from: u64
+    to: u64
+}
+
+/// Grows along the lightest waiting link, with a random weight of 0 to 99 per character.
+pub struct PrimsWeighted {
+    pub in_text: bool
+    pub order: Vec<u64>
+    /// The character reached by the last step, or [[NO_CHARACTER]] once done.
+    pub last_linked: u64
+    pub complete: bool = false
+    priv weights: Vec<u64>
+    /// Waiting links by weight.
+    priv waiting: Vec<Vec<WeightedLink>>
+    priv waiting_count: u64 = 0
+}
+
+/// Starts from `start`, or with [[NO_CHARACTER]] from a random character (two draws), then draws
+/// one weight for every canvas cell, top row first.
+pub fn PrimsWeighted.new(mut ctx: Ctx, start: u64, in_text: bool) -> PrimsWeighted {
+    let first = if start == NO_CHARACTER { ctx.random_character(in_text) } else { start }
+    let weights: Vec<u64> = Vec.filled(ctx.chars.len(), 0)
+    let cells = ctx.get_characters(.TopToBottomLeftToRight, inner_fill: true, outer_fill: true)
+    for id in cells { weights[id] = ctx.rng.below(100) }
+    let tree = PrimsWeighted {
+        in_text,
+        order: [first],
+        last_linked: first,
+        weights: move weights,
+        waiting: Vec.from_fn(100) { _ => [] },
+    }
+    tree.add_links(ctx, first)
+    tree
+}
+
+priv fn PrimsWeighted.add_links(mut t: PrimsWeighted, ctx: Ctx, from: u64) {
+    for to in ctx.unlinked_neighbours(from, t.in_text) {
+        t.waiting[t.weights[to]].push(WeightedLink { from, to })
+        t.waiting_count += 1
+    }
+}
+
+pub fn PrimsWeighted.step(mut t: PrimsWeighted, mut ctx: Ctx) {
+    if t.waiting_count == 0 {
+        t.complete = true
+        t.last_linked = NO_CHARACTER
+        return
+    }
+    let weight: u64 = 0
+    while t.waiting_count > 0 {
+        while t.waiting[weight].is_empty() { weight += 1 }
+        let index = ctx.rng.below(t.waiting[weight].len())
+        let link = t.waiting[weight][index]
+        let _ = t.waiting[weight].try_remove(index)
+        t.waiting_count -= 1
+        if !ctx.chars[link.to].links.is_empty() { continue }
+        ctx.link(link.from, link.to)
+        t.last_linked = link.to
+        t.order.push(link.to)
+        t.add_links(ctx, link.to)
+        return
+    }
+    t.complete = true
+}
+
+/// Walks to random free neighbours and backs up at dead ends.
+pub struct RecursiveBacktracker {
+    pub in_text: bool
+    pub order: Vec<u64>
+    /// What the last step did: the character it reached, or the one it backed out of.
+    pub last_linked: u64
+    pub last_popped: u64 = NO_CHARACTER
+    pub complete: bool = false
+    priv current: u64
+    priv stack: Vec<u64>
+}
+
+/// Starts from a random character: two draws.
+pub fn RecursiveBacktracker.new(mut ctx: Ctx, in_text: bool) -> RecursiveBacktracker {
+    let start = ctx.random_character(in_text)
+    RecursiveBacktracker { in_text, order: [start], last_linked: start, current: start, stack: [start] }
+}
+
+pub fn RecursiveBacktracker.step(mut t: RecursiveBacktracker, mut ctx: Ctx) {
+    t.last_linked = NO_CHARACTER
+    t.last_popped = NO_CHARACTER
+    if t.stack.is_empty() {
+        t.complete = true
+        return
+    }
+    let free = ctx.unlinked_neighbours(t.current, t.in_text)
+    if free.is_empty() {
+        t.last_popped = t.stack[t.stack.len() - 1]
+        t.stack.truncate(t.stack.len() - 1)
+        if t.stack.len() > 0 { t.current = t.stack[t.stack.len() - 1] }
+        return
+    }
+    let next = ctx.rng.choice(free)
+    ctx.link(t.current, next)
+    t.order.push(next)
+    t.last_linked = next
+    t.stack.push(next)
+    t.current = next
+}
+
+/// Floods a finished tree along its links, one layer per step. Draws nothing once started.
+pub struct BreadthFirst {
+    pub start: u64
+    /// The characters reached by the last step; the start is never among them.
+    pub reached: Vec<u64> = []
+    /// All of them so far.
+    pub order: Vec<u64> = []
+    /// Turns true on the step **after** the last layer.
+    pub complete: bool = false
+    priv frontier: Vec<u64>
+    priv explored: Vec<bool>
+}
+
+/// Starts from `start`, or with [[NO_CHARACTER]] from a random character (two draws).
+pub fn BreadthFirst.new(mut ctx: Ctx, start: u64, in_text: bool) -> BreadthFirst {
+    let first = if start == NO_CHARACTER { ctx.random_character(in_text) } else { start }
+    let explored: Vec<bool> = Vec.filled(ctx.chars.len(), false)
+    explored[first] = true
+    BreadthFirst { start: first, frontier: [first], explored: move explored }
+}
+
+pub fn BreadthFirst.step(mut t: BreadthFirst, ctx: Ctx) {
+    t.reached.clear()
+    if t.frontier.is_empty() {
+        t.complete = true
+        return
+    }
+    for from in t.frontier {
+        for to in ctx.chars[from].links {
+            if t.explored[to] { continue }
+            t.explored[to] = true
+            t.reached.push(to)
+            t.order.push(to)
+        }
+    }
+    t.frontier = t.reached.clone()
+}

@@ -1,0 +1,15 @@
+/// colorshift: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/colorshift.rs`)
+namespace saver.effects
+
+pub const ColorShift.PORTED: bool = false
+
+pub struct ColorShift {
+    placeholder: Placeholder = .{}
+}
+
+pub fn ColorShift.new() -> ColorShift { ColorShift {} }
+
+pub fn ColorShift.build(mut x: ColorShift, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn ColorShift.next_frame(mut x: ColorShift, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

@@ -1,0 +1,499 @@
+/// The world an effect works in: canvas, characters, random generator, clock and the set of
+/// active characters, with every routine that can fire events (`engine/ctx.rs` in ttfx).
+///
+/// Events act at once, in the middle of whatever fired them, so nothing here may keep a value
+/// across a call to [[fire]] that the event could have changed.
+namespace saver.engine
+
+/// An effect that registers [[Action.Call]] events implements this and uses the `_with` form of
+/// every [[Ctx]] method that has one, passing itself. Other effects use the plain forms.
+pub trait Hooks {
+    fn on_callback(mut effect: Self, mut ctx: Ctx, character: u64, callback: Callback) -> ()
+}
+
+/// The hooks of an effect without callbacks. Traps if a callback fires after all.
+struct NoHooks {
+    fired: u64 = 0
+}
+
+impl Hooks for NoHooks {
+    fn on_callback(mut effect: NoHooks, mut ctx: Ctx, character: u64, callback: Callback) -> () {
+        // A callback fired through a method without `_with`.
+        assert false
+    }
+}
+
+/// An event that fired, kept only while `Ctx.tracing` is set (for tests).
+@derive(Copy, Eq, Show)
+pub struct Traced {
+    pub character: u64
+    pub event: Event
+    pub caller: u32
+}
+
+pub struct Ctx {
+    pub canvas: Canvas
+    /// Every character; an id is an index. Characters the parser threw away stay as unused slots.
+    pub chars: Vec<Character>
+    pub rng: Rng
+    /// The virtual clock in seconds: one tick is `1 / frame rate`. Advanced by [[Ctx.frame]].
+    pub now: f64 = 0.0
+    /// The characters that tick. An effect inserts them; [[Ctx.update]] drops the finished ones.
+    pub active: ActiveSet
+    /// Input characters that landed on the canvas, in parse order.
+    pub input: Vec<u64>
+    /// Fill characters inside and outside the text box, bottom row first.
+    pub inner_fill: Vec<u64> = []
+    pub outer_fill: Vec<u64> = []
+    /// Characters made by [[Ctx.add_character]].
+    pub added: Vec<u64> = []
+    pub tracing: bool = false
+    pub trace: Vec<Traced> = []
+    priv tick_seconds: f64
+    /// Ids by home cell, row by row from the bottom left.
+    priv home_grid: Vec<u64>
+    priv visible: Vec<u64> = []
+    priv scratch: Vec<u64> = []
+    /// The last frame: cells from the bottom left, and who won each (id + 1, or 0).
+    priv screen: Vec<saver.frame.Cell> = []
+    priv winners: Vec<u64> = []
+}
+
+priv const BLANK: saver.frame.Cell = .{ ch: 32, fg: 0, bg: 0 }
+
+/// Parses the art, places it on a `width` by `height` canvas and fills the rest with blanks.
+pub fn Ctx.new(art: str, width: i64, height: i64, anchor: Anchor, move rng: Rng, frame_rate: i64) -> Ctx fails { Error } {
+    let chars: Vec<Character> = []
+    let lines = read_art(if art.is_empty() { "No Input." } else { art }, mut chars)?
+    let canvas = Canvas.new(width, height)
+    let input: Vec<u64> = []
+    for row in 0..lines.len() {
+        for column in 0..lines[row].len() {
+            let id = lines[row][column]
+            chars[id].home = Coord.new(column.to_i64() + 1, (lines.len() - row).to_i64())
+            if !is_blank(chars[id]) { input.push(id) }
+        }
+    }
+    place_text(mut canvas, mut chars, mut input, anchor)?
+    let ctx = Ctx {
+        canvas,
+        chars: move chars,
+        rng: move rng,
+        active: ActiveSet.new(),
+        input: move input,
+        tick_seconds: 1.0 / frame_rate.to_f64(),
+        home_grid: Vec.filled((width * height).to_u64(), NO_CHARACTER),
+    }
+    ctx.make_fill()
+    ctx
+}
+
+/// `_anchor_text`: shifts the text, drops what falls off the canvas and measures the rest.
+priv fn place_text(mut canvas: Canvas, mut chars: Vec<Character>, mut input: Vec<u64>, anchor: Anchor) fails { Error } {
+    let width: i64 = 0
+    let height: i64 = 0
+    for id in input {
+        width = max_of(width, chars[id].home.column)
+        height = max_of(height, chars[id].home.row)
+    }
+    let columns: i64 = 0
+    let rows: i64 = 0
+    if width != canvas.right {
+        columns = match anchor {
+            .S | .N | .C => canvas.center.column - width / 2,
+            .Se | .E | .Ne => canvas.right - width,
+            _ => 0,
+        }
+    }
+    if height != canvas.top {
+        rows = match anchor {
+            .W | .E | .C => canvas.center.row - height / 2,
+            .Nw | .N | .Ne => canvas.top - height,
+            _ => 0,
+        }
+    }
+    for id in input {
+        let home = Coord.new(chars[id].home.column + columns, chars[id].home.row + rows)
+        chars[id].home = home
+        chars[id].coord = home
+    }
+    input.retain { id => canvas.contains(chars[id].home) }
+    if input.is_empty() { fail .NoText }
+    canvas.text_left = canvas.right
+    canvas.text_bottom = canvas.top
+    for id in input {
+        let home = chars[id].home
+        canvas.text_left = min_of(canvas.text_left, home.column)
+        canvas.text_right = max_of(canvas.text_right, home.column)
+        canvas.text_bottom = min_of(canvas.text_bottom, home.row)
+        canvas.text_top = max_of(canvas.text_top, home.row)
+    }
+    canvas.text_width = canvas.text_right - canvas.text_left + 1
+    canvas.text_height = canvas.text_top - canvas.text_bottom + 1
+    canvas.text_center = Coord.new(canvas.text_left + (canvas.text_right - canvas.text_left) / 2,
+        canvas.text_bottom + (canvas.text_top - canvas.text_bottom) / 2)
+}
+
+priv fn home_index(c: Canvas, at: Coord) -> u64 { ((at.row - 1) * c.right + at.column - 1).to_u64() }
+
+/// `_make_fill_characters`: a space for every cell the text leaves free, then the neighbour links.
+priv fn Ctx.make_fill(mut ctx: Ctx) {
+    let canvas = ctx.canvas
+    for id in ctx.input { ctx.home_grid[home_index(canvas, ctx.chars[id].home)] = id }
+    for row in 1..=canvas.top {
+        for column in 1..=canvas.right {
+            let at = Coord.new(column, row)
+            let index = home_index(canvas, at)
+            if ctx.home_grid[index] != NO_CHARACTER { continue }
+            let id = ctx.chars.len()
+            let c = Character.new(id, ' ', at)
+            c.is_fill = true
+            ctx.chars.push(c)
+            ctx.home_grid[index] = id
+            if canvas.in_text(at) { ctx.inner_fill.push(id) } else { ctx.outer_fill.push(id) }
+        }
+    }
+    for row in 1..=canvas.top {
+        for column in 1..=canvas.right {
+            let id = ctx.home_grid[home_index(canvas, Coord.new(column, row))]
+            ctx.chars[id].north = ctx.character_at(Coord.new(column, row + 1)) ?? NO_CHARACTER
+            ctx.chars[id].east = ctx.character_at(Coord.new(column + 1, row)) ?? NO_CHARACTER
+            ctx.chars[id].south = ctx.character_at(Coord.new(column, row - 1)) ?? NO_CHARACTER
+            ctx.chars[id].west = ctx.character_at(Coord.new(column - 1, row)) ?? NO_CHARACTER
+        }
+    }
+}
+
+/// `get_character_by_input_coord`: the input or fill character whose home is this cell.
+pub fn Ctx.character_at(ctx: Ctx, at: Coord) -> Option<u64> {
+    if ctx.canvas.contains(at) { .Some(ctx.home_grid[home_index(ctx.canvas, at)]) } else { .None }
+}
+
+/// `add_character`: a new, invisible character. It is in `added`, but not in the home grid and
+/// not a neighbour of anything.
+pub fn Ctx.add_character(mut ctx: Ctx, symbol: u32, at: Coord) -> u64 {
+    let id = ctx.chars.len()
+    ctx.chars.push(Character.new(id, symbol, at))
+    ctx.added.push(id)
+    id
+}
+
+/// `set_character_visibility`.
+pub fn Ctx.set_visible(mut ctx: Ctx, id: u64, visible: bool) {
+    if ctx.chars[id].visible == visible { return }
+    ctx.chars[id].visible = visible
+    if visible {
+        ctx.chars[id].visible_at = ctx.visible.len()
+        ctx.visible.push(id)
+    } else {
+        let hole = ctx.chars[id].visible_at
+        let last = ctx.visible[ctx.visible.len() - 1]
+        ctx.visible[hole] = last
+        ctx.chars[last].visible_at = hole
+        ctx.visible.truncate(ctx.visible.len() - 1)
+    }
+}
+
+// ---- events ----
+
+/// Runs the actions registered on character `id` for this event and caller, in registration
+/// order, re-reading the list each time because an action may extend it.
+priv fn fire<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, event: Event, caller: Caller) {
+    if ctx.tracing { ctx.trace.push(Traced { character: id, event, caller: caller.id }) }
+    if ctx.chars[id].subscribed & event_bit(event) == 0 { return }
+    let i: u64 = 0
+    while i < ctx.chars[id].events.len() {
+        let entry = ctx.chars[id].events[i]
+        i += 1
+        if entry.event != event || entry.caller != caller { continue }
+        match entry.action {
+            .ActivatePath(path) => ctx.activate_path_with(mut hooks, id, path),
+            .ActivateScene(scene) => ctx.activate_scene_with(mut hooks, id, scene),
+            .DeactivatePath(path) => ctx.chars[id].deactivate_path(path),
+            .DeactivateScene(scene) => ctx.chars[id].deactivate_scene(scene),
+            .ResetAppearance => {
+                let symbol = ctx.chars[id].symbol
+                ctx.chars[id].set_appearance(symbol)
+            },
+            .SetLayer(layer) => { ctx.chars[id].layer = layer },
+            .SetCoordinate(at) => { ctx.chars[id].coord = at },
+            .Call(callback) => hooks.on_callback(mut ctx, id, callback),
+        }
+    }
+}
+
+// ---- motion ----
+
+/// `activate_path`: starts a path from where the character stands now.
+pub fn Ctx.activate_path_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32) {
+    let slot = path_slot(ctx.chars[id], path)
+    let from = ctx.chars[id].coord
+    path_activate(mut ctx.chars[id].paths[slot], from)
+    ctx.chars[id].active_path = path
+    if ctx.chars[id].paths[slot].layer is .Some(layer) { ctx.chars[id].layer = layer }
+    fire(mut ctx, mut hooks, id, .PathActivated, Caller { id: path })
+}
+
+pub fn Ctx.activate_path(mut ctx: Ctx, id: u64, path: u32) {
+    let none = NoHooks {}
+    ctx.activate_path_with(mut none, id, path)
+}
+
+/// Marks a segment entered or left, firing the event the first time.
+priv fn cross<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32, segment: u64, event: Event) {
+    let slot = path_slot(ctx.chars[id], path)
+    let point = ctx.chars[id].paths[slot].waypoints[segment]
+    if event is .SegmentEntered {
+        if point.entered { return }
+        ctx.chars[id].paths[slot].waypoints[segment].entered = true
+    } else {
+        if point.exited { return }
+        ctx.chars[id].paths[slot].waypoints[segment].exited = true
+    }
+    if ctx.tracing || ctx.chars[id].subscribed & 3 != 0 { fire(mut ctx, mut hooks, id, event, waypoint_caller(point)) }
+}
+
+/// `Path.step`: one tick along the path. Returns where the character is now.
+priv fn step_path<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, path: u32) -> Coord {
+    let slot = path_slot(ctx.chars[id], path)
+    let count = ctx.chars[id].paths[slot].waypoints.len()
+    let max_steps = ctx.chars[id].paths[slot].max_steps
+    let total = ctx.chars[id].paths[slot].total_distance
+    if max_steps == 0 || ctx.chars[id].paths[slot].current_step >= max_steps || total == 0.0 {
+        return ctx.chars[id].paths[slot].waypoints[count - 1].coord
+    }
+    ctx.chars[id].paths[slot].current_step += 1
+    let ratio = ctx.chars[id].paths[slot].current_step.to_f64() / max_steps.to_f64()
+    let ease = ctx.chars[id].paths[slot].ease
+    let remaining = (if ease is .Some(e) { e.ease(ratio) } else { ratio }) * total
+    ctx.chars[id].paths[slot].last_distance = remaining
+
+    let segment: u64 = 0
+    loop {
+        slot = path_slot(ctx.chars[id], path)
+        count = ctx.chars[id].paths[slot].waypoints.len()
+        if segment >= count {
+            // Eased past the end: travel on beyond the last waypoint.
+            segment = count - 1
+            remaining += ctx.chars[id].paths[slot].waypoints[segment].distance
+            break
+        }
+        let distance = ctx.chars[id].paths[slot].waypoints[segment].distance
+        cross(mut ctx, mut hooks, id, path, segment, .SegmentEntered)
+        if remaining <= distance { break }
+        remaining -= distance
+        cross(mut ctx, mut hooks, id, path, segment, .SegmentExited)
+        segment += 1
+    }
+
+    slot = path_slot(ctx.chars[id], path)
+    let end = ctx.chars[id].paths[slot].waypoints[segment]
+    let start = if segment == 0 { ctx.chars[id].paths[slot].origin } else { ctx.chars[id].paths[slot].waypoints[segment - 1].coord }
+    let t = if end.distance == 0.0 { 0.0 } else { remaining / end.distance }
+    if ease is .None && t > 1.0 { t = 1.0 }
+    if end.curved { coord_on_curve(start, end.control, end.coord, t) } else { coord_on_line(start, end.coord, t) }
+}
+
+/// `Motion.move`: one tick of movement, then holding, looping or completing at the end.
+pub fn Ctx.move_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64) {
+    ctx.chars[id].previous_coord = ctx.chars[id].coord
+    if ctx.chars[id].active_path == AUTO || !ctx.chars[id].has_path(ctx.chars[id].active_path) { return }
+    let at = step_path(mut ctx, mut hooks, id, ctx.chars[id].active_path)
+    ctx.chars[id].coord = at
+
+    // Segment events may have switched paths. (With no path left the original crashes too.)
+    let path = ctx.chars[id].active_path
+    let slot = path_slot(ctx.chars[id], path)
+    if ctx.chars[id].paths[slot].current_step != ctx.chars[id].paths[slot].max_steps { return }
+    let hold = ctx.chars[id].paths[slot].hold
+    let left = ctx.chars[id].paths[slot].hold_remaining
+    if hold != 0 && left == hold {
+        fire(mut ctx, mut hooks, id, .PathHolding, Caller { id: path })
+        slot = path_slot(ctx.chars[id], path)
+        ctx.chars[id].paths[slot].hold_remaining -= 1
+        return
+    }
+    if left != 0 {
+        ctx.chars[id].paths[slot].hold_remaining -= 1
+        return
+    }
+    ctx.chars[id].active_path = AUTO
+    if ctx.chars[id].paths[slot].looping && ctx.chars[id].paths[slot].waypoints.len() > 1 {
+        ctx.activate_path_with(mut hooks, id, path)
+    } else {
+        fire(mut ctx, mut hooks, id, .PathComplete, Caller { id: path })
+    }
+}
+
+// ---- animation ----
+
+/// `activate_scene`: shows the scene's next frame. Does **not** rewind a partly played scene.
+pub fn Ctx.activate_scene_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64, scene: u32) {
+    let slot = scene_slot(ctx.chars[id], scene)
+    let head = ctx.chars[id].scenes[slot].head
+    ctx.chars[id].visual = ctx.chars[id].scenes[slot].frames[head].visual
+    ctx.chars[id].active_scene = scene
+    fire(mut ctx, mut hooks, id, .SceneActivated, Caller { id: scene })
+}
+
+pub fn Ctx.activate_scene(mut ctx: Ctx, id: u64, scene: u32) {
+    let none = NoHooks {}
+    ctx.activate_scene_with(mut none, id, scene)
+}
+
+/// `_step_synced_scene`: the frame that matches how far along its path the character is. With no
+/// active path, jumps to the last frame and finishes.
+priv fn synced_visual(mut c: Character, slot: u64) -> saver.frame.Cell {
+    let last = c.scenes[slot].frames.len() - 1
+    if c.active_path == AUTO {
+        c.scenes[slot].head = last + 1
+        return c.scenes[slot].frames[last].visual
+    }
+    let p = path_slot(c, c.active_path)
+    let ratio = if c.scenes[slot].sync is .Step {
+        max_of(c.paths[p].current_step, 1).to_f64() / max_of(c.paths[p].max_steps, 1).to_f64()
+    } else {
+        let whole = c.paths[p].total_distance
+        let total = std.f64.max(whole, 1.0)
+        let left = std.f64.max(whole - c.paths[p].last_distance, 1.0)
+        std.f64.max(total - left, 1.0) / total
+    }
+    let head = c.scenes[slot].head
+    let final = (last - head).to_i64()
+    let index = max_of(min_of(round_half_even(final.to_f64() * ratio), final), 0)
+    c.scenes[slot].frames[head + index.to_u64()].visual
+}
+
+/// `_step_eased_scene`.
+priv fn eased_visual(mut s: Scene, ease: Easing) -> saver.frame.Cell {
+    let total = s.total_ticks()
+    let final = max_of(total - 1, 0)
+    let eased = ease.ease(s.eased_step.to_f64() / total.to_f64())
+    let visual = scene_frame_at(s, max_of(min_of(round_half_even(eased * final.to_f64()), final), 0))
+    s.eased_step += 1
+    if s.eased_step == total {
+        if s.looping { s.eased_step = 0 } else { s.head = s.frames.len() }
+    }
+    visual
+}
+
+/// `step_animation`: one tick of the active scene. A looping scene counts as complete every tick.
+pub fn Ctx.animate_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64) {
+    let scene = ctx.chars[id].active_scene
+    if scene == AUTO { return }
+    let slot = scene_slot(ctx.chars[id], scene)
+    if ctx.chars[id].scenes[slot].is_spent() { return }
+    let synced = !(ctx.chars[id].scenes[slot].sync is .Off)
+    let ease = ctx.chars[id].scenes[slot].ease
+    let visual = if synced {
+        synced_visual(mut ctx.chars[id], slot)
+    } else if ease is .Some(e) {
+        eased_visual(mut ctx.chars[id].scenes[slot], e)
+    } else {
+        scene_next(mut ctx.chars[id].scenes[slot])
+    }
+    ctx.chars[id].visual = visual
+    if !ctx.chars[id].scenes[slot].looping {
+        if !ctx.chars[id].scenes[slot].is_spent() { return }
+        ctx.chars[id].scenes[slot].reset()
+        ctx.chars[id].active_scene = AUTO
+    }
+    fire(mut ctx, mut hooks, id, .SceneComplete, Caller { id: scene })
+}
+
+pub fn Ctx.animate(mut ctx: Ctx, id: u64) {
+    let none = NoHooks {}
+    ctx.animate_with(mut none, id)
+}
+
+// ---- ticking ----
+
+/// `character.tick()`: motion first, then animation.
+pub fn Ctx.tick_with<H: Hooks>(mut ctx: Ctx, mut hooks: H, id: u64) {
+    ctx.move_with(mut hooks, id)
+    ctx.animate_with(mut hooks, id)
+}
+
+pub fn Ctx.tick(mut ctx: Ctx, id: u64) {
+    let none = NoHooks {}
+    ctx.tick_with(mut none, id)
+}
+
+/// `update()`: ticks the characters that are active now, in ascending id, then drops those no
+/// longer active. Characters activated on the way wait for the next tick.
+pub fn Ctx.update_with<H: Hooks>(mut ctx: Ctx, mut hooks: H) {
+    let ids = std.mem.take(mut ctx.scratch)
+    ids.clear()
+    ctx.active.copy_to(mut ids)
+    for id in ids { ctx.tick_with(mut hooks, id) }
+    ids.clear()
+    ctx.active.copy_to(mut ids)
+    for id in ids {
+        if !ctx.chars[id].is_active() { ctx.active.remove(id) }
+    }
+    ctx.scratch = ids
+}
+
+pub fn Ctx.update(mut ctx: Ctx) {
+    let none = NoHooks {}
+    ctx.update_with(mut none)
+}
+
+// ---- drawing ----
+
+/// `frame()`: takes the picture of this tick and advances the clock. In each cell the visible
+/// character with the highest `(layer, id)` wins, blanks included.
+pub fn Ctx.frame(mut ctx: Ctx) {
+    ctx.now += ctx.tick_seconds
+    let canvas = ctx.canvas
+    let cells = ctx.home_grid.len()
+    if ctx.screen.len() != cells {
+        ctx.screen = Vec.filled(cells, BLANK)
+        ctx.winners = Vec.filled(cells, 0)
+    } else {
+        let screen = ctx.screen.view_of_mut()
+        screen.fill(BLANK)
+        let winners = ctx.winners.view_of_mut()
+        winners.fill(0)
+    }
+    for id in ctx.visible {
+        let at = ctx.chars[id].coord
+        if !canvas.contains(at) { continue }
+        let index = home_index(canvas, at)
+        let winner = ctx.winners[index]
+        if winner != 0 {
+            let other = ctx.chars[winner - 1].layer
+            let layer = ctx.chars[id].layer
+            if layer < other || (layer == other && id < winner - 1) { continue }
+        }
+        ctx.winners[index] = id + 1
+        ctx.screen[index] = ctx.chars[id].visual
+    }
+}
+
+/// Copies the last frame into the top left of `grid`, canvas top row first. Cells past the
+/// canvas are left alone. Returns whether anything changed.
+pub fn Ctx.draw(ctx: Ctx, mut grid: saver.frame.Grid) -> bool {
+    let width = ctx.canvas.right.to_u64()
+    let height = ctx.canvas.top.to_u64()
+    if ctx.screen.is_empty() { return false }
+    let changed = false
+    for y in 0..height {
+        if y >= grid.rows.to_u64() { break }
+        let from = (height - 1 - y) * width
+        let to = y * grid.cols.to_u64()
+        let x: u64 = 0
+        for column in 0..width {
+            let cell = ctx.screen[from + column]
+            // The original writes frames as text, where a control character takes no cell.
+            if cell.ch < 32 { continue }
+            if x >= grid.cols.to_u64() { break }
+            if grid.cells[to + x] != cell {
+                grid.cells[to + x] = cell
+                changed = true
+            }
+            x += 1
+        }
+    }
+    changed
+}

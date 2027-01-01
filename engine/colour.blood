@@ -1,0 +1,187 @@
+/// Colours and gradients.
+///
+/// A colour is a `u32` in the form the output grid uses: `0x1RRGGBB`, with bit 24 set. `0` means
+/// "no colour". Write literals with the leading 1, for example `0x18A008A` for `8A008A`.
+namespace saver.engine
+
+/// The colour with these channels (0 to 255 each).
+@inline
+pub fn rgb(red: i64, green: i64, blue: i64) -> u32 {
+    saver.frame.COLOUR_SET | (red.to_u32() << 16) | (green.to_u32() << 8) | blue.to_u32()
+}
+
+@inline
+pub fn red_of(colour: u32) -> i64 { ((colour >> 16) & 255).to_i64() }
+
+@inline
+pub fn green_of(colour: u32) -> i64 { ((colour >> 8) & 255).to_i64() }
+
+@inline
+pub fn blue_of(colour: u32) -> i64 { (colour & 255).to_i64() }
+
+priv const ANSI: [u32; 16] = [0x1000000, 0x1800000, 0x1008000, 0x1808000, 0x1000080, 0x1800080, 0x1008080, 0x1c0c0c0,
+    0x1808080, 0x1ff0000, 0x100ff00, 0x1ffff00, 0x10000ff, 0x1ff00ff, 0x100ffff, 0x1ffffff]
+
+/// The colour of an xterm-256 code.
+pub fn xterm(code: u64) -> u32 {
+    if code < 16 { return ANSI[code] }
+    if code >= 232 {
+        let grey = (8 + 10 * (code - 232)).to_i64()
+        return rgb(grey, grey, grey)
+    }
+    let n = code - 16
+    rgb(cube_level(n / 36), cube_level(n / 6 % 6), cube_level(n % 6))
+}
+
+priv fn cube_level(n: u64) -> i64 { if n == 0 { 0 } else { 55 + 40 * n.to_i64() } }
+
+priv fn clamp_channel(v: i64) -> i64 { max_of(0, min_of(255, v)) }
+
+/// `Gradient(*stops, steps=steps, loop=looped)`: the list of colours ("spectrum") from stop to
+/// stop.
+///
+/// Channel steps use floor division, and the exact end stop is appended to every pair, so the
+/// first pair gives `steps + 1` colours and later pairs `steps`. `steps` has one entry per pair;
+/// the last one repeats for the rest. A single stop is repeated `steps[0]` times.
+pub fn gradient(stops: [u32], steps: [i64], looped: bool = false) -> Vec<u32> {
+    assert stops.len() > 0 && steps.len() > 0
+    let spectrum: Vec<u32> = []
+    if stops.len() == 1 {
+        for _ in 0..steps[0] { spectrum.push(stops[0]) }
+        return spectrum
+    }
+    let pairs = if looped { stops.len() } else { stops.len() - 1 }
+    for pair in 0..pairs {
+        let count = steps[if pair < steps.len() { pair } else { steps.len() - 1 }]
+        assert count > 0
+        let start = stops[pair]
+        let end = stops[if pair + 1 < stops.len() { pair + 1 } else { 0 }]
+        let red_step = floor_div(red_of(end) - red_of(start), count)
+        let green_step = floor_div(green_of(end) - green_of(start), count)
+        let blue_step = floor_div(blue_of(end) - blue_of(start), count)
+        let first: i64 = if spectrum.is_empty() { 0 } else { 1 }
+        for i in first..count {
+            spectrum.push(rgb(clamp_channel(red_of(start) + red_step * i), clamp_channel(green_of(start) + green_step * i),
+                clamp_channel(blue_of(start) + blue_step * i)))
+        }
+        spectrum.push(end)
+    }
+    spectrum
+}
+
+/// The first colour `i` (from 1) with `fraction <= i / len`. `fraction` must lie in 0 to 1.
+pub fn colour_at(spectrum: [u32], fraction: f64) -> u32 {
+    assert 0.0 <= fraction && fraction <= 1.0
+    let len = spectrum.len()
+    let size = len.to_f64()
+    let index = (fraction * size).to_u64()
+    if index >= len { index = len - 1 }
+    while index > 0 && fraction <= index.to_f64() / size { index -= 1 }
+    while index + 1 < len && fraction > (index + 1).to_f64() / size { index += 1 }
+    spectrum[index]
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradientDirection {
+    Vertical
+    Horizontal
+    Radial
+    Diagonal
+}
+
+/// A gradient laid over a rectangle of cells (`build_coordinate_color_mapping`).
+pub struct ColourMap {
+    priv colours: Vec<u32>
+    priv bottom: i64
+    priv left: i64
+    priv width: i64
+    priv height: i64
+}
+
+/// Lays `spectrum` over rows `bottom..=top` and columns `left..=right`, which must all be at
+/// least 1. Diagonal runs from the bottom left; radial from the centre outwards.
+pub fn ColourMap.new(spectrum: [u32], bottom: i64, top: i64, left: i64, right: i64, direction: GradientDirection) -> ColourMap {
+    assert 1 <= bottom && bottom <= top && 1 <= left && left <= right
+    let width = right - left + 1
+    let height = top - bottom + 1
+    let colours: Vec<u32> = Vec.with_capacity((width * height).to_u64())
+    for row in 1..=height {
+        let row_colour: u32 = if direction is .Vertical { colour_at(spectrum, row.to_f64() / height.to_f64()) } else { 0 }
+        for column in 1..=width {
+            colours.push(match direction {
+                .Vertical => row_colour,
+                .Horizontal => colour_at(spectrum, column.to_f64() / width.to_f64()),
+                .Radial => colour_at(spectrum, distance_from_center(bottom, top, left, right, Coord.new(column + left - 1, row + bottom - 1))),
+                .Diagonal => colour_at(spectrum, (row * 2 + column).to_f64() / (height * 2 + width).to_f64()),
+            })
+        }
+    }
+    ColourMap { colours, bottom, left, width, height }
+}
+
+/// The colour at a cell, or `0` outside the rectangle.
+pub fn ColourMap.at(m: ColourMap, coord: Coord) -> u32 {
+    let column = coord.column - m.left
+    let row = coord.row - m.bottom
+    if column < 0 || column >= m.width || row < 0 || row >= m.height { return 0 }
+    m.colours[(row * m.width + column).to_u64()]
+}
+
+priv fn hue_channel(low: f64, high: f64, hue: f64) -> f64 {
+    let h = if hue < 0.0 { hue + 1.0 } else if hue > 1.0 { hue - 1.0 } else { hue }
+    if h < 1.0 / 6.0 { return low + (high - low) * 6.0 * h }
+    if h < 1.0 / 2.0 { return high }
+    if h < 2.0 / 3.0 { return low + (high - low) * (2.0 / 3.0 - h) * 6.0 }
+    low
+}
+
+/// Scales a colour's HSL lightness by `brightness`, clamped to white, rounding half to even.
+pub fn adjust_brightness(colour: u32, brightness: f64) -> u32 {
+    let red = red_of(colour).to_f64() / 255.0
+    let green = green_of(colour).to_f64() / 255.0
+    let blue = blue_of(colour).to_f64() / 255.0
+    let highest = std.f64.max(std.f64.max(red, green), blue)
+    let lowest = std.f64.min(std.f64.min(red, green), blue)
+    let lightness = (highest + lowest) / 2.0
+    let hue: f64 = 0.0
+    let saturation: f64 = 0.0
+    if highest != lowest {
+        let diff = highest - lowest
+        saturation = if lightness > 0.5 { diff / (2.0 - highest - lowest) } else { diff / (highest + lowest) }
+        hue = if highest == red {
+            (green - blue) / diff + (if green < blue { 6.0 } else { 0.0 })
+        } else if highest == green {
+            (blue - red) / diff + 2.0
+        } else {
+            (red - green) / diff + 4.0
+        }
+        hue = hue / 6.0
+    }
+    lightness = std.f64.max(std.f64.min(lightness * brightness, 1.0), 0.0)
+    if saturation == 0.0 {
+        let grey = round_half_even(lightness * 255.0)
+        return rgb(grey, grey, grey)
+    }
+    let high = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    }
+    let low = 2.0 * lightness - high
+    rgb(round_half_even(hue_channel(low, high, hue + 1.0 / 3.0) * 255.0), round_half_even(hue_channel(low, high, hue) * 255.0),
+        round_half_even(hue_channel(low, high, hue - 1.0 / 3.0) * 255.0))
+}
+
+/// Moves `colour` towards `target` by `factor` (0 to 1), truncating each channel.
+pub fn shift_towards(colour: u32, target: u32, factor: f64) -> u32 {
+    rgb(shift_channel(red_of(colour), red_of(target), factor), shift_channel(green_of(colour), green_of(target), factor),
+        shift_channel(blue_of(colour), blue_of(target), factor))
+}
+
+priv fn shift_channel(from: i64, to: i64, factor: f64) -> i64 {
+    let start = from.to_f64() / 255.0
+    ((start + (to.to_f64() / 255.0 - start) * factor) * 255.0).to_i64()
+}
+
+/// `random_color`: one `randint(0, 0xFFFFFF)`.
+pub fn Rng.colour(mut r: Rng) -> u32 { saver.frame.COLOUR_SET | r.randint(0, 0xFFFFFF).to_u32() }

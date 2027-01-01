@@ -1,0 +1,15 @@
+/// scattered: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/scattered.rs`)
+namespace saver.effects
+
+pub const Scattered.PORTED: bool = false
+
+pub struct Scattered {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Scattered.new() -> Scattered { Scattered {} }
+
+pub fn Scattered.build(mut x: Scattered, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Scattered.next_frame(mut x: Scattered, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

@@ -1,0 +1,15 @@
+/// spotlights: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/spotlights.rs`)
+namespace saver.effects
+
+pub const Spotlights.PORTED: bool = false
+
+pub struct Spotlights {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Spotlights.new() -> Spotlights { Spotlights {} }
+
+pub fn Spotlights.build(mut x: Spotlights, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Spotlights.next_frame(mut x: Spotlights, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

@@ -1,0 +1,15 @@
+/// swarm: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/swarm.rs`)
+namespace saver.effects
+
+pub const Swarm.PORTED: bool = false
+
+pub struct Swarm {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Swarm.new() -> Swarm { Swarm {} }
+
+pub fn Swarm.build(mut x: Swarm, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Swarm.next_frame(mut x: Swarm, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

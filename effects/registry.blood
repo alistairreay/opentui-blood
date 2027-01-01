@@ -1,0 +1,319 @@
+/// The 37 effects in ttfx's registry order, which seeded random selection depends on.
+///
+/// Every effect is wired up here already. Porting one means rewriting its own file; this file
+/// does not change.
+namespace saver.effects
+
+pub const EFFECT_COUNT: u64 = 37
+
+pub const NAMES: [str; 37] = [
+    "beams",
+    "binarypath",
+    "blackhole",
+    "bouncyballs",
+    "bubbles",
+    "burn",
+    "colorshift",
+    "crumble",
+    "decrypt",
+    "errorcorrect",
+    "expand",
+    "fireworks",
+    "highlight",
+    "laseretch",
+    "matrix",
+    "middleout",
+    "orbittingvolley",
+    "overflow",
+    "pour",
+    "print",
+    "rain",
+    "randomsequence",
+    "rings",
+    "scattered",
+    "slice",
+    "slide",
+    "smoke",
+    "spotlights",
+    "spray",
+    "swarm",
+    "sweep",
+    "synthgrid",
+    "thunderstorm",
+    "unstable",
+    "vhstape",
+    "waves",
+    "wipe",
+]
+
+/// The number of an effect, or `.None` for an unknown name.
+pub fn index_of(name: str) -> Option<u64> {
+    for i in 0..EFFECT_COUNT {
+        if NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether an effect is the real one, not a [[Placeholder]].
+pub fn is_ported(index: u64) -> bool {
+    match index {
+        0 => Beams.PORTED,
+        1 => BinaryPath.PORTED,
+        2 => Blackhole.PORTED,
+        3 => BouncyBalls.PORTED,
+        4 => Bubbles.PORTED,
+        5 => Burn.PORTED,
+        6 => ColorShift.PORTED,
+        7 => Crumble.PORTED,
+        8 => Decrypt.PORTED,
+        9 => ErrorCorrect.PORTED,
+        10 => Expand.PORTED,
+        11 => Fireworks.PORTED,
+        12 => Highlight.PORTED,
+        13 => LaserEtch.PORTED,
+        14 => Matrix.PORTED,
+        15 => Middleout.PORTED,
+        16 => OrbittingVolley.PORTED,
+        17 => Overflow.PORTED,
+        18 => Pour.PORTED,
+        19 => Print.PORTED,
+        20 => Rain.PORTED,
+        21 => RandomSequence.PORTED,
+        22 => Rings.PORTED,
+        23 => Scattered.PORTED,
+        24 => Slice.PORTED,
+        25 => Slide.PORTED,
+        26 => Smoke.PORTED,
+        27 => Spotlights.PORTED,
+        28 => Spray.PORTED,
+        29 => Swarm.PORTED,
+        30 => Sweep.PORTED,
+        31 => SynthGrid.PORTED,
+        32 => Thunderstorm.PORTED,
+        33 => Unstable.PORTED,
+        34 => VhsTape.PORTED,
+        35 => Waves.PORTED,
+        36 => Wipe.PORTED,
+        _ => false,
+    }
+}
+
+/// Room for one effect of every kind, of which `current` is running. (Blood has no trait objects,
+/// and a `match` cannot change an enum's payload in place.) Idle effects hold no heap memory.
+pub struct Stage {
+    pub current: u64
+    priv beams: Beams
+    priv binarypath: BinaryPath
+    priv blackhole: Blackhole
+    priv bouncyballs: BouncyBalls
+    priv bubbles: Bubbles
+    priv burn: Burn
+    priv colorshift: ColorShift
+    priv crumble: Crumble
+    priv decrypt: Decrypt
+    priv errorcorrect: ErrorCorrect
+    priv expand: Expand
+    priv fireworks: Fireworks
+    priv highlight: Highlight
+    priv laseretch: LaserEtch
+    priv matrix: Matrix
+    priv middleout: Middleout
+    priv orbittingvolley: OrbittingVolley
+    priv overflow: Overflow
+    priv pour: Pour
+    priv print: Print
+    priv rain: Rain
+    priv randomsequence: RandomSequence
+    priv rings: Rings
+    priv scattered: Scattered
+    priv slice: Slice
+    priv slide: Slide
+    priv smoke: Smoke
+    priv spotlights: Spotlights
+    priv spray: Spray
+    priv swarm: Swarm
+    priv sweep: Sweep
+    priv synthgrid: SynthGrid
+    priv thunderstorm: Thunderstorm
+    priv unstable: Unstable
+    priv vhstape: VhsTape
+    priv waves: Waves
+    priv wipe: Wipe
+}
+
+pub fn Stage.empty() -> Stage {
+    Stage {
+        current: 0,
+        beams: Beams.new(),
+        binarypath: BinaryPath.new(),
+        blackhole: Blackhole.new(),
+        bouncyballs: BouncyBalls.new(),
+        bubbles: Bubbles.new(),
+        burn: Burn.new(),
+        colorshift: ColorShift.new(),
+        crumble: Crumble.new(),
+        decrypt: Decrypt.new(),
+        errorcorrect: ErrorCorrect.new(),
+        expand: Expand.new(),
+        fireworks: Fireworks.new(),
+        highlight: Highlight.new(),
+        laseretch: LaserEtch.new(),
+        matrix: Matrix.new(),
+        middleout: Middleout.new(),
+        orbittingvolley: OrbittingVolley.new(),
+        overflow: Overflow.new(),
+        pour: Pour.new(),
+        print: Print.new(),
+        rain: Rain.new(),
+        randomsequence: RandomSequence.new(),
+        rings: Rings.new(),
+        scattered: Scattered.new(),
+        slice: Slice.new(),
+        slide: Slide.new(),
+        smoke: Smoke.new(),
+        spotlights: Spotlights.new(),
+        spray: Spray.new(),
+        swarm: Swarm.new(),
+        sweep: Sweep.new(),
+        synthgrid: SynthGrid.new(),
+        thunderstorm: Thunderstorm.new(),
+        unstable: Unstable.new(),
+        vhstape: VhsTape.new(),
+        waves: Waves.new(),
+        wipe: Wipe.new(),
+    }
+}
+
+/// Clears away the last effect and sets up effect `index` in a fresh `ctx`.
+pub fn Stage.build(mut s: Stage, index: u64, mut ctx: saver.engine.Ctx) {
+    assert index < EFFECT_COUNT
+    s.clear()
+    s.current = index
+    match index {
+        0 => s.beams.build(mut ctx),
+        1 => s.binarypath.build(mut ctx),
+        2 => s.blackhole.build(mut ctx),
+        3 => s.bouncyballs.build(mut ctx),
+        4 => s.bubbles.build(mut ctx),
+        5 => s.burn.build(mut ctx),
+        6 => s.colorshift.build(mut ctx),
+        7 => s.crumble.build(mut ctx),
+        8 => s.decrypt.build(mut ctx),
+        9 => s.errorcorrect.build(mut ctx),
+        10 => s.expand.build(mut ctx),
+        11 => s.fireworks.build(mut ctx),
+        12 => s.highlight.build(mut ctx),
+        13 => s.laseretch.build(mut ctx),
+        14 => s.matrix.build(mut ctx),
+        15 => s.middleout.build(mut ctx),
+        16 => s.orbittingvolley.build(mut ctx),
+        17 => s.overflow.build(mut ctx),
+        18 => s.pour.build(mut ctx),
+        19 => s.print.build(mut ctx),
+        20 => s.rain.build(mut ctx),
+        21 => s.randomsequence.build(mut ctx),
+        22 => s.rings.build(mut ctx),
+        23 => s.scattered.build(mut ctx),
+        24 => s.slice.build(mut ctx),
+        25 => s.slide.build(mut ctx),
+        26 => s.smoke.build(mut ctx),
+        27 => s.spotlights.build(mut ctx),
+        28 => s.spray.build(mut ctx),
+        29 => s.swarm.build(mut ctx),
+        30 => s.sweep.build(mut ctx),
+        31 => s.synthgrid.build(mut ctx),
+        32 => s.thunderstorm.build(mut ctx),
+        33 => s.unstable.build(mut ctx),
+        34 => s.vhstape.build(mut ctx),
+        35 => s.waves.build(mut ctx),
+        36 => s.wipe.build(mut ctx),
+        _ => (),
+    }
+}
+
+/// Runs one tick of the current effect; false once it is over.
+pub fn Stage.next_frame(mut s: Stage, mut ctx: saver.engine.Ctx) -> bool {
+    match s.current {
+        0 => s.beams.next_frame(mut ctx),
+        1 => s.binarypath.next_frame(mut ctx),
+        2 => s.blackhole.next_frame(mut ctx),
+        3 => s.bouncyballs.next_frame(mut ctx),
+        4 => s.bubbles.next_frame(mut ctx),
+        5 => s.burn.next_frame(mut ctx),
+        6 => s.colorshift.next_frame(mut ctx),
+        7 => s.crumble.next_frame(mut ctx),
+        8 => s.decrypt.next_frame(mut ctx),
+        9 => s.errorcorrect.next_frame(mut ctx),
+        10 => s.expand.next_frame(mut ctx),
+        11 => s.fireworks.next_frame(mut ctx),
+        12 => s.highlight.next_frame(mut ctx),
+        13 => s.laseretch.next_frame(mut ctx),
+        14 => s.matrix.next_frame(mut ctx),
+        15 => s.middleout.next_frame(mut ctx),
+        16 => s.orbittingvolley.next_frame(mut ctx),
+        17 => s.overflow.next_frame(mut ctx),
+        18 => s.pour.next_frame(mut ctx),
+        19 => s.print.next_frame(mut ctx),
+        20 => s.rain.next_frame(mut ctx),
+        21 => s.randomsequence.next_frame(mut ctx),
+        22 => s.rings.next_frame(mut ctx),
+        23 => s.scattered.next_frame(mut ctx),
+        24 => s.slice.next_frame(mut ctx),
+        25 => s.slide.next_frame(mut ctx),
+        26 => s.smoke.next_frame(mut ctx),
+        27 => s.spotlights.next_frame(mut ctx),
+        28 => s.spray.next_frame(mut ctx),
+        29 => s.swarm.next_frame(mut ctx),
+        30 => s.sweep.next_frame(mut ctx),
+        31 => s.synthgrid.next_frame(mut ctx),
+        32 => s.thunderstorm.next_frame(mut ctx),
+        33 => s.unstable.next_frame(mut ctx),
+        34 => s.vhstape.next_frame(mut ctx),
+        35 => s.waves.next_frame(mut ctx),
+        36 => s.wipe.next_frame(mut ctx),
+        _ => false,
+    }
+}
+
+priv fn Stage.clear(mut s: Stage) {
+    match s.current {
+        0 => { s.beams = Beams.new() },
+        1 => { s.binarypath = BinaryPath.new() },
+        2 => { s.blackhole = Blackhole.new() },
+        3 => { s.bouncyballs = BouncyBalls.new() },
+        4 => { s.bubbles = Bubbles.new() },
+        5 => { s.burn = Burn.new() },
+        6 => { s.colorshift = ColorShift.new() },
+        7 => { s.crumble = Crumble.new() },
+        8 => { s.decrypt = Decrypt.new() },
+        9 => { s.errorcorrect = ErrorCorrect.new() },
+        10 => { s.expand = Expand.new() },
+        11 => { s.fireworks = Fireworks.new() },
+        12 => { s.highlight = Highlight.new() },
+        13 => { s.laseretch = LaserEtch.new() },
+        14 => { s.matrix = Matrix.new() },
+        15 => { s.middleout = Middleout.new() },
+        16 => { s.orbittingvolley = OrbittingVolley.new() },
+        17 => { s.overflow = Overflow.new() },
+        18 => { s.pour = Pour.new() },
+        19 => { s.print = Print.new() },
+        20 => { s.rain = Rain.new() },
+        21 => { s.randomsequence = RandomSequence.new() },
+        22 => { s.rings = Rings.new() },
+        23 => { s.scattered = Scattered.new() },
+        24 => { s.slice = Slice.new() },
+        25 => { s.slide = Slide.new() },
+        26 => { s.smoke = Smoke.new() },
+        27 => { s.spotlights = Spotlights.new() },
+        28 => { s.spray = Spray.new() },
+        29 => { s.swarm = Swarm.new() },
+        30 => { s.sweep = Sweep.new() },
+        31 => { s.synthgrid = SynthGrid.new() },
+        32 => { s.thunderstorm = Thunderstorm.new() },
+        33 => { s.unstable = Unstable.new() },
+        34 => { s.vhstape = VhsTape.new() },
+        35 => { s.waves = Waves.new() },
+        36 => { s.wipe = Wipe.new() },
+        _ => (),
+    }
+}

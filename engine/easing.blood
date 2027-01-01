@@ -1,0 +1,240 @@
+/// Easing functions and the two counters built on them.
+namespace saver.engine
+
+/// How progress from 0 to 1 is reshaped. `.Bezier(x1, y1, x2, y2)` is a CSS-style cubic bezier.
+@derive(Copy, Eq)
+pub enum Easing {
+    Linear
+    InSine
+    OutSine
+    InOutSine
+    InQuad
+    OutQuad
+    InOutQuad
+    InCubic
+    OutCubic
+    InOutCubic
+    InQuart
+    OutQuart
+    InOutQuart
+    InQuint
+    OutQuint
+    InOutQuint
+    InExpo
+    OutExpo
+    InOutExpo
+    InCirc
+    OutCirc
+    InOutCirc
+    InBack
+    OutBack
+    InOutBack
+    InElastic
+    OutElastic
+    InOutElastic
+    InBounce
+    OutBounce
+    InOutBounce
+    Bezier(f64, f64, f64, f64)
+}
+
+priv const C1: f64 = 1.70158
+
+priv fn two_to(x: f64) -> f64 { std.f64.exp2(x) }
+
+priv fn in_out_pow(p: f64, n: u64, scale: f64) -> f64 {
+    if p < 0.5 { scale * pow_int(p, n) } else { 1.0 - pow_int(-2.0 * p + 2.0, n) / 2.0 }
+}
+
+/// The eased value of `p`. May leave 0 to 1 for the back and elastic curves.
+pub fn Easing.ease(e: Easing, p: f64) -> f64 {
+    let pi = std.f64.PI
+    match e {
+        .Linear => p,
+        .InSine => 1.0 - std.f64.cos((p * pi) / 2.0),
+        .OutSine => std.f64.sin((p * pi) / 2.0),
+        .InOutSine => -(std.f64.cos(pi * p) - 1.0) / 2.0,
+        .InQuad => pow2(p),
+        .OutQuad => 1.0 - (1.0 - p) * (1.0 - p),
+        .InOutQuad => in_out_pow(p, 2, 2.0),
+        .InCubic => pow_int(p, 3),
+        .OutCubic => 1.0 - pow_int(1.0 - p, 3),
+        .InOutCubic => in_out_pow(p, 3, 4.0),
+        .InQuart => pow_int(p, 4),
+        .OutQuart => 1.0 - pow_int(1.0 - p, 4),
+        .InOutQuart => in_out_pow(p, 4, 8.0),
+        .InQuint => pow_int(p, 5),
+        .OutQuint => 1.0 - pow_int(1.0 - p, 5),
+        .InOutQuint => in_out_pow(p, 5, 16.0),
+        .InExpo => if p == 0.0 { 0.0 } else { two_to(10.0 * p - 10.0) },
+        .OutExpo => if p == 1.0 { 1.0 } else { 1.0 - two_to(-10.0 * p) },
+        .InOutExpo => if p == 0.0 || p == 1.0 {
+            p
+        } else if p < 0.5 {
+            two_to(20.0 * p - 10.0) / 2.0
+        } else {
+            (2.0 - two_to(-20.0 * p + 10.0)) / 2.0
+        },
+        .InCirc => 1.0 - (1.0 - pow2(p)).sqrt(),
+        .OutCirc => (1.0 - pow2(p - 1.0)).sqrt(),
+        .InOutCirc => if p < 0.5 {
+            (1.0 - (1.0 - pow2(2.0 * p)).sqrt()) / 2.0
+        } else {
+            ((1.0 - pow2(-2.0 * p + 2.0)).sqrt() + 1.0) / 2.0
+        },
+        .InBack => {
+            let c3 = C1 + 1.0
+            c3 * pow_int(p, 3) - C1 * pow2(p)
+        },
+        .OutBack => {
+            let c3 = C1 + 1.0
+            1.0 + c3 * pow_int(p - 1.0, 3) + C1 * pow2(p - 1.0)
+        },
+        .InOutBack => {
+            let c2 = C1 * 1.525
+            if p < 0.5 {
+                (pow2(2.0 * p) * ((c2 + 1.0) * 2.0 * p - c2)) / 2.0
+            } else {
+                (pow2(2.0 * p - 2.0) * ((c2 + 1.0) * (p * 2.0 - 2.0) + c2) + 2.0) / 2.0
+            }
+        },
+        .InElastic => if p == 0.0 || p == 1.0 {
+            p
+        } else {
+            -(two_to(10.0 * p - 10.0)) * std.f64.sin((p * 10.0 - 10.75) * ((2.0 * pi) / 3.0))
+        },
+        .OutElastic => if p == 0.0 || p == 1.0 {
+            p
+        } else {
+            two_to(-10.0 * p) * std.f64.sin((p * 10.0 - 0.75) * ((2.0 * pi) / 3.0)) + 1.0
+        },
+        .InOutElastic => {
+            let c5 = (2.0 * pi) / 4.5
+            if p == 0.0 || p == 1.0 {
+                p
+            } else if p < 0.5 {
+                -(two_to(20.0 * p - 10.0) * std.f64.sin((20.0 * p - 11.125) * c5)) / 2.0
+            } else {
+                (two_to(-20.0 * p + 10.0) * std.f64.sin((20.0 * p - 11.125) * c5)) / 2.0 + 1.0
+            }
+        },
+        .InBounce => 1.0 - out_bounce(1.0 - p),
+        .OutBounce => out_bounce(p),
+        .InOutBounce => if p < 0.5 {
+            (1.0 - out_bounce(1.0 - 2.0 * p)) / 2.0
+        } else {
+            (1.0 + out_bounce(2.0 * p - 1.0)) / 2.0
+        },
+        .Bezier(x1, y1, x2, y2) => bezier_ease(x1, y1, x2, y2, p),
+    }
+}
+
+priv fn out_bounce(p: f64) -> f64 {
+    let n1: f64 = 7.5625
+    let d1: f64 = 2.75
+    if p < 1.0 / d1 {
+        n1 * pow2(p)
+    } else if p < 2.0 / d1 {
+        n1 * pow2(p - 1.5 / d1) + 0.75
+    } else if p < 2.5 / d1 {
+        n1 * pow2(p - 2.25 / d1) + 0.9375
+    } else {
+        n1 * pow2(p - 2.625 / d1) + 0.984375
+    }
+}
+
+priv fn bezier_axis(a: f64, b: f64, t: f64) -> f64 {
+    3.0 * a * pow2(1.0 - t) * t + 3.0 * b * (1.0 - t) * pow2(t) + pow_int(t, 3)
+}
+
+/// Up to twenty Newton steps on the x axis, with the original's stopping rules.
+priv fn bezier_ease(x1: f64, y1: f64, x2: f64, y2: f64, progress: f64) -> f64 {
+    if progress <= 0.0 { return 0.0 }
+    if progress >= 1.0 { return 1.0 }
+    let t = progress
+    for _ in 0..20 {
+        let dx = bezier_axis(x1, x2, t) - progress
+        if dx.abs() < 1e-5 { break }
+        let slope = 3.0 * pow2(1.0 - t) * x1 + 6.0 * (1.0 - t) * t * (x2 - x1) + 3.0 * pow2(t) * (1.0 - x2)
+        if slope.abs() < 1e-6 { break }
+        t -= dx / slope
+    }
+    bezier_axis(y1, y2, t)
+}
+
+/// Counts steps and eases the fraction done (`EasingTracker`).
+pub struct EasingTracker {
+    pub easing: Easing
+    pub total_steps: i64
+    pub clamp: bool
+    pub current_step: i64 = 0
+    pub progress_ratio: f64 = 0.0
+    pub step_delta: f64 = 0.0
+    pub eased_value: f64 = 0.0
+    priv last_eased_value: f64 = 0.0
+}
+
+pub fn EasingTracker.new(easing: Easing, total_steps: i64, clamp: bool) -> EasingTracker {
+    EasingTracker { easing, total_steps, clamp }
+}
+
+/// Takes one step and returns the eased value; stays put once complete.
+pub fn EasingTracker.step(mut t: EasingTracker) -> f64 {
+    if t.current_step < t.total_steps {
+        t.current_step += 1
+        t.progress_ratio = t.current_step.to_f64() / t.total_steps.to_f64()
+        t.eased_value = t.easing.ease(t.progress_ratio)
+        if t.clamp {
+            if !(t.eased_value < 1.0) { t.eased_value = 1.0 }
+            if !(t.eased_value > 0.0) { t.eased_value = 0.0 }
+        }
+        t.step_delta = t.eased_value - t.last_eased_value
+        t.last_eased_value = t.eased_value
+    }
+    t.eased_value
+}
+
+pub fn EasingTracker.reset(mut t: EasingTracker) {
+    t.current_step = 0
+    t.progress_ratio = 0.0
+    t.step_delta = 0.0
+    t.eased_value = 0.0
+    t.last_eased_value = 0.0
+}
+
+pub fn EasingTracker.is_complete(t: EasingTracker) -> bool { t.current_step >= t.total_steps }
+
+/// What a [[SequenceEaser]] step revealed or took back: indices `from..to` into the sequence.
+/// At most one of the two ranges is non-empty.
+@derive(Copy, Eq, Show)
+pub struct SequenceStep {
+    pub added_from: u64 = 0
+    pub added_to: u64 = 0
+    pub removed_from: u64 = 0
+    pub removed_to: u64 = 0
+}
+
+/// Reveals the first `int(eased * len)` items of a sequence, step by step. The sequence itself
+/// stays with the effect; this only hands out index ranges.
+pub struct SequenceEaser {
+    pub len: u64
+    pub tracker: EasingTracker
+}
+
+pub fn SequenceEaser.new(len: u64, easing: Easing, total_steps: i64) -> SequenceEaser {
+    SequenceEaser { len, tracker: EasingTracker.new(easing, total_steps, true) }
+}
+
+pub fn SequenceEaser.step(mut s: SequenceEaser) -> SequenceStep {
+    let before = (s.tracker.eased_value * s.len.to_f64()).to_u64()
+    let after = (s.tracker.step() * s.len.to_f64()).to_u64()
+    if after > before {
+        SequenceStep { added_from: before, added_to: after }
+    } else {
+        SequenceStep { removed_from: after, removed_to: before }
+    }
+}
+
+pub fn SequenceEaser.is_complete(s: SequenceEaser) -> bool { s.tracker.is_complete() }
+
+pub fn SequenceEaser.reset(mut s: SequenceEaser) { s.tracker.reset() }

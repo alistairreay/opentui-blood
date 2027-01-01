@@ -1,0 +1,293 @@
+/// Characters: one per input symbol, per blank canvas cell, and per symbol an effect adds.
+namespace saver.engine
+
+/// "Not a character": an absent neighbour.
+pub const NO_CHARACTER: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    SegmentEntered
+    SegmentExited
+    PathActivated
+    PathComplete
+    PathHolding
+    SceneActivated
+    SceneComplete
+}
+
+priv fn event_bit(e: Event) -> u32 {
+    match e {
+        .SegmentEntered => 1,
+        .SegmentExited => 2,
+        .PathActivated => 4,
+        .PathComplete => 8,
+        .PathHolding => 16,
+        .SceneActivated => 32,
+        .SceneComplete => 64,
+    }
+}
+
+/// An effect's own event action. The effect's [[Hooks]] gets it back when the event fires; `id`
+/// says which action it is and `arg` carries one number.
+@derive(Copy, Eq, Show)
+pub struct Callback {
+    pub id: u32
+    pub arg: i64 = 0
+}
+
+/// What happens when an event fires, always to the character it fired on.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    ActivatePath(u32)
+    ActivateScene(u32)
+    /// Clears the active path only if it is this one; [[AUTO]] clears any.
+    DeactivatePath(u32)
+    DeactivateScene(u32)
+    /// Shows the input symbol without colours.
+    ResetAppearance
+    SetLayer(i64)
+    SetCoordinate(Coord)
+    Call(Callback)
+}
+
+/// What an event is registered for: a path or scene by id, or a waypoint by all its fields.
+@derive(Copy, Eq, Show)
+struct Caller {
+    id: u32
+    coord: Coord = .{ column: 0, row: 0 }
+    control: Coord = .{ column: 0, row: 0 }
+    curved: bool = false
+}
+
+@derive(Copy, Eq)
+struct Registration {
+    event: Event
+    caller: Caller
+    action: Action
+}
+
+pub struct Character {
+    /// Position in `Ctx.chars`; also the order in which characters tick and overlap.
+    pub id: u64
+    /// The symbol from the input (`input_symbol`), a Unicode code point.
+    pub symbol: u32
+    /// Where the character belongs (`input_coord`).
+    pub home: Coord
+    /// Where it is now (`motion.current_coord`).
+    pub coord: Coord
+    pub previous_coord: Coord = .{ column: -1, row: -1 }
+    pub layer: i64 = 0
+    /// What it looks like now (`animation.current_character_visual`).
+    pub visual: saver.frame.Cell
+    /// Change it with [[Ctx.set_visible]].
+    pub visible: bool = false
+    /// Made to fill a blank canvas cell.
+    pub is_fill: bool = false
+    /// Colours the input gave it, `0` for none. Parsed but not used, like the original's
+    /// `existing_color_handling = ignore`.
+    pub input_fg: u32 = 0
+    pub input_bg: u32 = 0
+    pub scenes: Vec<Scene> = []
+    /// The id of the scene being played, or [[AUTO]].
+    pub active_scene: u32 = AUTO
+    pub paths: Vec<Path> = []
+    /// The id of the path being followed, or [[AUTO]].
+    pub active_path: u32 = AUTO
+    /// Spanning-tree links, ascending.
+    pub links: Vec<u64> = []
+    /// The characters in the cells above, right, below and left, or [[NO_CHARACTER]].
+    pub north: u64 = NO_CHARACTER
+    pub east: u64 = NO_CHARACTER
+    pub south: u64 = NO_CHARACTER
+    pub west: u64 = NO_CHARACTER
+    priv events: Vec<Registration> = []
+    priv subscribed: u32 = 0
+    priv visible_at: u64 = 0
+    /// Waiting in a [[ParticlePool]].
+    priv pooled: bool = false
+}
+
+pub fn Character.new(id: u64, symbol: u32, home: Coord) -> Character {
+    Character { id, symbol, home, coord: home, visual: .{ ch: symbol, fg: 0, bg: 0 } }
+}
+
+priv fn scene_slot(c: Character, id: u32) -> u64 {
+    for i in 0..c.scenes.len() {
+        if c.scenes[i].id == id { return i }
+    }
+    NO_CHARACTER // no such scene: the caller's index traps
+}
+
+priv fn path_slot(c: Character, id: u32) -> u64 {
+    for i in 0..c.paths.len() {
+        if c.paths[i].id == id { return i }
+    }
+    NO_CHARACTER // no such path: the caller's index traps
+}
+
+pub fn Character.has_scene(c: Character, id: u32) -> bool { c.scenes.any { s => s.id == id } }
+
+pub fn Character.has_path(c: Character, id: u32) -> bool { c.paths.any { p => p.id == id } }
+
+/// `animation.new_scene`: adds an empty scene and returns its id. Reusing an id replaces that
+/// scene.
+pub fn Character.new_scene(mut c: Character, o: SceneOptions = .{}) -> u32 {
+    let id = o.id
+    if id == AUTO {
+        id = c.scenes.len().to_u32()
+        while c.has_scene(id) { id += 1 }
+    }
+    let scene = Scene { id, looping: o.looping, sync: o.sync, ease: o.ease, frames: [] }
+    if c.has_scene(id) {
+        let slot = scene_slot(c, id)
+        c.scenes[slot] = scene
+    } else {
+        c.scenes.push(scene)
+    }
+    id
+}
+
+/// `scenes[id].add_frame`: see [[Scene.add_frame]].
+pub fn Character.add_frame(mut c: Character, scene: u32, symbol: u32, duration: i64, fg: u32 = 0, bg: u32 = 0) {
+    let slot = scene_slot(c, scene)
+    c.scenes[slot].add_frame(symbol, duration, fg, bg)
+}
+
+/// `scenes[id].apply_gradient_to_symbols`: see [[Scene.apply_gradient]].
+pub fn Character.apply_gradient(mut c: Character, scene: u32, symbols: [u32], duration: i64, fg: [u32], bg: [u32] = []) {
+    let slot = scene_slot(c, scene)
+    c.scenes[slot].apply_gradient(symbols, duration, fg, bg)
+}
+
+/// `scenes[id].reset_scene`.
+pub fn Character.reset_scene(mut c: Character, scene: u32) {
+    let slot = scene_slot(c, scene)
+    c.scenes[slot].reset()
+}
+
+/// `scenes.clear()`.
+pub fn Character.clear_scenes(mut c: Character) { c.scenes.clear() }
+
+/// `animation.set_appearance`: changes the look without a scene. Colour `0` means none.
+pub fn Character.set_appearance(mut c: Character, symbol: u32, fg: u32 = 0, bg: u32 = 0) {
+    c.visual = .{ ch: symbol, fg, bg }
+}
+
+/// `animation.active_scene_is_complete`: true with no active scene, and always for a looping one.
+pub fn Character.scene_is_complete(c: Character) -> bool {
+    if c.active_scene == AUTO { return true }
+    let s = scene_slot(c, c.active_scene)
+    c.scenes[s].looping || c.scenes[s].is_spent()
+}
+
+/// `animation.deactivate_scene`: [[AUTO]] clears any scene, an id only that one.
+pub fn Character.deactivate_scene(mut c: Character, scene: u32 = AUTO) {
+    if scene == AUTO || scene == c.active_scene { c.active_scene = AUTO }
+}
+
+/// `motion.new_path`: adds an empty path and returns its id. An id can be used once.
+pub fn Character.new_path(mut c: Character, o: PathOptions = .{}) -> u32 {
+    assert o.speed > 0.0
+    let id = o.id
+    if id == AUTO {
+        id = c.paths.len().to_u32()
+        while c.has_path(id) { id += 1 }
+    } else {
+        assert !c.has_path(id)
+    }
+    c.paths.push(Path {
+        id,
+        speed: o.speed,
+        ease: o.ease,
+        layer: o.layer,
+        hold: o.hold,
+        looping: o.looping,
+        waypoints: [],
+        hold_remaining: o.hold,
+    })
+    id
+}
+
+/// `paths[id].new_waypoint(coord)`: see [[Path.to]].
+pub fn Character.path_to(mut c: Character, path: u32, coord: Coord, id: u32 = AUTO) -> u32 {
+    let slot = path_slot(c, path)
+    c.paths[slot].to(coord, id)
+}
+
+/// `paths[id].new_waypoint(coord, bezier_control=control)`: see [[Path.curve_to]].
+pub fn Character.path_curve_to(mut c: Character, path: u32, coord: Coord, control: Coord, id: u32 = AUTO) -> u32 {
+    let slot = path_slot(c, path)
+    c.paths[slot].curve_to(coord, control, id)
+}
+
+/// `paths[id].waypoints[index].coord`.
+pub fn Character.waypoint(c: Character, path: u32, index: u64) -> Coord { c.paths[path_slot(c, path)].waypoints[index].coord }
+
+/// `paths.remove(id)`, which does nothing when there is no such path.
+pub fn Character.remove_path(mut c: Character, path: u32) { c.paths.retain { p => p.id != path } }
+
+/// `paths.clear()`.
+pub fn Character.clear_paths(mut c: Character) { c.paths.clear() }
+
+/// `motion.deactivate_path`: [[AUTO]] clears any path, an id only that one.
+pub fn Character.deactivate_path(mut c: Character, path: u32 = AUTO) {
+    if path == AUTO || path == c.active_path { c.active_path = AUTO }
+}
+
+/// `is_active`: following a path, or playing a scene that is neither looping nor complete.
+pub fn Character.is_active(c: Character) -> bool { c.active_path != AUTO || !c.scene_is_complete() }
+
+priv fn check_target(c: Character, action: Action) {
+    match action {
+        .ActivatePath(id) => assert c.has_path(id),
+        .DeactivatePath(id) => assert id == AUTO || c.has_path(id),
+        .ActivateScene(id) => assert c.has_scene(id),
+        .DeactivateScene(id) => assert id == AUTO || c.has_scene(id),
+        _ => (),
+    }
+}
+
+priv fn register(mut c: Character, event: Event, caller: Caller, action: Action) {
+    check_target(c, action)
+    let entry = Registration { event, caller, action }
+    assert !c.events.contains(entry)
+    c.events.push(entry)
+    c.subscribed |= event_bit(event)
+}
+
+/// `register_event` for a path or scene event: when `event` fires for the path or scene `caller`,
+/// `action` runs at once. Several actions for one event run in registration order. The caller and
+/// any path or scene the action names must exist already, and a registration can be made once.
+pub fn Character.on(mut c: Character, event: Event, caller: u32, action: Action) {
+    match event {
+        .PathActivated | .PathComplete | .PathHolding => assert c.has_path(caller),
+        .SceneActivated | .SceneComplete => assert c.has_scene(caller),
+        _ => assert false,
+    }
+    register(mut c, event, Caller { id: caller }, action)
+}
+
+priv fn waypoint_caller(w: Waypoint) -> Caller {
+    if w.curved { Caller { id: w.id, coord: w.coord, control: w.control, curved: true } } else { Caller { id: w.id, coord: w.coord } }
+}
+
+/// `register_event` for `.SegmentEntered` and `.SegmentExited`: fires for the segment that ends at
+/// waypoint number `index` of `path`.
+pub fn Character.on_segment(mut c: Character, event: Event, path: u32, index: u64, action: Action) {
+    assert event is .SegmentEntered | .SegmentExited
+    let caller = waypoint_caller(c.paths[path_slot(c, path)].waypoints[index])
+    register(mut c, event, caller, action)
+}
+
+/// `motion.chain_paths`: each path starts the next one when it completes.
+pub fn Character.chain_paths(mut c: Character, paths: [u32], looped: bool = false) {
+    if paths.len() < 2 { return }
+    for i in 1..paths.len() { c.on(.PathComplete, paths[i - 1], .ActivatePath(paths[i])) }
+    if looped { c.on(.PathComplete, paths[paths.len() - 1], .ActivatePath(paths[0])) }
+}
+
+/// `event_handler.clear()`.
+pub fn Character.clear_events(mut c: Character) {
+    c.events.clear()
+    c.subscribed = 0
+}

@@ -1,0 +1,15 @@
+/// orbittingvolley: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/orbittingvolley.rs`)
+namespace saver.effects
+
+pub const OrbittingVolley.PORTED: bool = false
+
+pub struct OrbittingVolley {
+    placeholder: Placeholder = .{}
+}
+
+pub fn OrbittingVolley.new() -> OrbittingVolley { OrbittingVolley {} }
+
+pub fn OrbittingVolley.build(mut x: OrbittingVolley, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn OrbittingVolley.next_frame(mut x: OrbittingVolley, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

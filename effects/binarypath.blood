@@ -1,0 +1,15 @@
+/// binarypath: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/binarypath.rs`)
+namespace saver.effects
+
+pub const BinaryPath.PORTED: bool = false
+
+pub struct BinaryPath {
+    placeholder: Placeholder = .{}
+}
+
+pub fn BinaryPath.new() -> BinaryPath { BinaryPath {} }
+
+pub fn BinaryPath.build(mut x: BinaryPath, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn BinaryPath.next_frame(mut x: BinaryPath, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

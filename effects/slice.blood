@@ -1,0 +1,41 @@
+/// slice: the text cut at its centre column, the left half dropping in from above and the right
+/// half rising from below. (`effects/slice.rs`)
+namespace saver.effects
+
+pub const Slice.PORTED: bool = true
+
+pub struct Slice {}
+
+pub fn Slice.new() -> Slice { Slice {} }
+
+/// Sends a character home from `origin`.
+priv fn slice_send(mut ctx: saver.engine.Ctx, id: u64, origin: saver.engine.Coord) {
+    let home = ctx.chars[id].home
+    ctx.chars[id].coord = origin
+    let path = ctx.chars[id].new_path(speed: 0.25, ease: .Some(.InOutExpo))
+    ctx.chars[id].path_to(path, home)
+    ctx.activate_path(id, path)
+    ctx.active.insert(id)
+    ctx.set_visible(id, true)
+}
+
+pub fn Slice.build(mut s: Slice, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Diagonal)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].set_appearance(symbol, finals.at(ctx.chars[id].home))
+    }
+    let canvas = ctx.canvas
+    for id in ctx.get_characters(.BottomToTopLeftToRight) {
+        let column = ctx.chars[id].home.column
+        let row = if column <= canvas.text_center.column { canvas.top + 1 } else { canvas.bottom - 1 }
+        slice_send(mut ctx, id, at(column, row))
+    }
+}
+
+pub fn Slice.next_frame(mut s: Slice, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() { return false }
+    ctx.update()
+    ctx.frame()
+    true
+}

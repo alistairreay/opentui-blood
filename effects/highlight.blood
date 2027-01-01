@@ -1,0 +1,49 @@
+/// highlight: the finished text, with one bright diagonal band crossing it from the bottom left.
+/// (`effects/highlight.rs`)
+namespace saver.effects
+
+const HIGHLIGHT: u32 = 1000
+
+const HIGHLIGHT_BRIGHTNESS: f64 = 1.75
+
+const HIGHLIGHT_WIDTH: i64 = 8
+
+pub const Highlight.PORTED: bool = true
+
+pub struct Highlight {
+    groups: Vec<Vec<u64>>
+    easer: saver.engine.SequenceEaser
+}
+
+pub fn Highlight.new() -> Highlight { Highlight { groups: [], easer: saver.engine.SequenceEaser.new(0, .InOutCirc, 100) } }
+
+pub fn Highlight.build(mut h: Highlight, mut ctx: saver.engine.Ctx) {
+    h.groups = ctx.get_characters_grouped(.DiagonalBottomLeftToTopRight)
+    h.easer.len = h.groups.len()
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        let base = finals.at(ctx.chars[id].home)
+        let bright = saver.engine.adjust_brightness(base, HIGHLIGHT_BRIGHTNESS)
+        ctx.chars[id].set_appearance(symbol, base)
+        ctx.chars[id].new_scene(id: HIGHLIGHT)
+        for colour in saver.engine.gradient([base, bright, bright, base], [3, HIGHLIGHT_WIDTH, 3]) {
+            ctx.chars[id].add_frame(HIGHLIGHT, symbol, 2, colour)
+        }
+        ctx.set_visible(id, true)
+    }
+}
+
+pub fn Highlight.next_frame(mut h: Highlight, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() && h.easer.is_complete() { return false }
+    let step = h.easer.step()
+    for group in step.added_from..step.added_to {
+        for id in h.groups[group] {
+            ctx.activate_scene(id, HIGHLIGHT)
+            ctx.active.insert(id)
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

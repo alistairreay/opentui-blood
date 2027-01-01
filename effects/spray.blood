@@ -1,0 +1,15 @@
+/// spray: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/spray.rs`)
+namespace saver.effects
+
+pub const Spray.PORTED: bool = false
+
+pub struct Spray {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Spray.new() -> Spray { Spray {} }
+
+pub fn Spray.build(mut x: Spray, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Spray.next_frame(mut x: Spray, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

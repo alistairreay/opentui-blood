@@ -1,0 +1,15 @@
+/// print: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/print_effect.rs`)
+namespace saver.effects
+
+pub const Print.PORTED: bool = false
+
+pub struct Print {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Print.new() -> Print { Print {} }
+
+pub fn Print.build(mut x: Print, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Print.next_frame(mut x: Print, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

@@ -1,0 +1,74 @@
+/// slide: rows slide in from past the left edge, top row first, one character per tick per row.
+/// (`effects/slide.rs`)
+namespace saver.effects
+
+const SLIDE_STOPS: [u32; 3] = [0x1833ab4, 0x1fd1d1d, 0x1fcb045]
+
+const SLIDE_PATH: u32 = 1000
+
+const SLIDE_GAP: i64 = 2
+
+pub const Slide.PORTED: bool = true
+
+/// A row and how many of its characters have set off.
+struct SlideRow {
+    ids: Vec<u64>
+    sent: u64 = 0
+}
+
+pub struct Slide {
+    rows: Vec<SlideRow>
+    /// Rows that have started.
+    started: u64 = 0
+    /// Characters that have not set off yet, in started rows.
+    waiting: u64 = 0
+    gap: i64 = 0
+}
+
+pub fn Slide.new() -> Slide { Slide { rows: [] } }
+
+pub fn Slide.build(mut s: Slide, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(SLIDE_STOPS, [12]), .Vertical)
+    for group in ctx.get_characters_grouped(.RowTopToBottom) {
+        let ids = group.clone()
+        ids.reverse()
+        for id in group {
+            let home = ctx.chars[id].home
+            let symbol = ctx.chars[id].symbol
+            ctx.chars[id].new_path(id: SLIDE_PATH, speed: 0.8, ease: .Some(.InOutQuad))
+            ctx.chars[id].path_to(SLIDE_PATH, home)
+            ctx.chars[id].coord = at(ctx.canvas.left - 1, home.row)
+            let scene = ctx.chars[id].new_scene()
+            ctx.chars[id].apply_gradient(scene, [symbol], 6, saver.engine.gradient([SLIDE_STOPS[0], finals.at(home)], [10]))
+            ctx.activate_scene(id, scene)
+        }
+        s.rows.push(SlideRow { ids })
+    }
+}
+
+pub fn Slide.next_frame(mut s: Slide, mut ctx: saver.engine.Ctx) -> bool {
+    let pending = s.started < s.rows.len()
+    if !pending && ctx.active.is_empty() && s.waiting == 0 { return false }
+    if pending {
+        if s.gap == SLIDE_GAP {
+            s.waiting += s.rows[s.started].ids.len()
+            s.started += 1
+            s.gap = 0
+        } else {
+            s.gap += 1
+        }
+    }
+    for i in 0..s.started {
+        let sent = s.rows[i].sent
+        if sent == s.rows[i].ids.len() { continue }
+        let id = s.rows[i].ids[sent]
+        s.rows[i].sent += 1
+        s.waiting -= 1
+        ctx.set_visible(id, true)
+        ctx.activate_path(id, SLIDE_PATH)
+        ctx.active.insert(id)
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

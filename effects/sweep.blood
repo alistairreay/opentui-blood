@@ -1,0 +1,15 @@
+/// sweep: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/sweep.rs`)
+namespace saver.effects
+
+pub const Sweep.PORTED: bool = false
+
+pub struct Sweep {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Sweep.new() -> Sweep { Sweep {} }
+
+pub fn Sweep.build(mut x: Sweep, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Sweep.next_frame(mut x: Sweep, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

@@ -1,0 +1,65 @@
+/// pour: characters fall from the top row, bottom text row first, each row from the other side.
+/// (`effects/pour.rs`)
+namespace saver.effects
+
+const POUR_SPEED: u64 = 2
+
+const POUR_GAP: i64 = 1
+
+pub const Pour.PORTED: bool = true
+
+pub struct Pour {
+    groups: Vec<Vec<u64>>
+    /// The group being poured and how much of it is gone.
+    group: u64 = 0
+    poured: u64 = 0
+    gap: i64 = 0
+}
+
+pub fn Pour.new() -> Pour { Pour { groups: [] } }
+
+pub fn Pour.build(mut p: Pour, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(PURPLE_TO_WHITE, [12]), .Vertical)
+    p.groups = ctx.get_characters_grouped(.RowBottomToTop)
+    for i in 0..p.groups.len() {
+        for id in p.groups[i] {
+            let home = ctx.chars[id].home
+            let symbol = ctx.chars[id].symbol
+            ctx.chars[id].coord = at(home.column, ctx.canvas.top)
+            let speed = ctx.rng.uniform(0.4, 0.6)
+            let path = ctx.chars[id].new_path(speed: speed, ease: .Some(.InQuad))
+            ctx.chars[id].path_to(path, home)
+            ctx.activate_path(id, path)
+            let scene = ctx.chars[id].new_scene()
+            ctx.chars[id].apply_gradient(scene, [symbol], 6, saver.engine.gradient([0x1FFFFFF, finals.at(home)], [12]))
+            ctx.activate_scene(id, scene)
+        }
+        if i % 2 == 1 { p.groups[i].reverse() }
+    }
+}
+
+pub fn Pour.next_frame(mut p: Pour, mut ctx: saver.engine.Ctx) -> bool {
+    if p.group < p.groups.len() && p.poured == p.groups[p.group].len() {
+        p.group += 1
+        p.poured = 0
+    }
+    let pouring = p.group < p.groups.len()
+    if !pouring && ctx.active.is_empty() { return false }
+    if pouring {
+        if p.gap == 0 {
+            for _ in 0..POUR_SPEED {
+                if p.poured == p.groups[p.group].len() { break }
+                let id = p.groups[p.group][p.poured]
+                p.poured += 1
+                ctx.set_visible(id, true)
+                ctx.active.insert(id)
+            }
+            p.gap = POUR_GAP
+        } else {
+            p.gap -= 1
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

@@ -1,0 +1,15 @@
+/// middleout: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/middleout.rs`)
+namespace saver.effects
+
+pub const Middleout.PORTED: bool = false
+
+pub struct Middleout {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Middleout.new() -> Middleout { Middleout {} }
+
+pub fn Middleout.build(mut x: Middleout, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Middleout.next_frame(mut x: Middleout, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

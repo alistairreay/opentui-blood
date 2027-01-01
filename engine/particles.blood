@@ -1,0 +1,122 @@
+/// Reusable characters for smoke, sparks and rain (`engine/effect_support/particles.py`).
+///
+/// The original passes closures for setting up a new particle and for aiming an emitted one.
+/// Here both are plain code after the call: [[ParticlePool.emit]] says whether the particle is
+/// new, and the effect sets it up and aims it. To give a particle back on an event, register an
+/// [[Action.Call]] and call [[ParticlePool.reclaim]] from `on_callback`.
+namespace saver.engine
+
+/// What to undo on a particle before it is used again. The defaults are the original's.
+@derive(Copy, Eq)
+pub struct ParticleReset {
+    pub clear_paths: bool = true
+    pub clear_scenes: bool = false
+    pub clear_events: bool = false
+    pub deactivate_path: bool = true
+    pub deactivate_scene: bool = true
+    pub reset_appearance: bool = false
+}
+
+pub struct EmitOptions {
+    /// Overrides the symbol; 0 keeps a reused particle's and picks a random one for a new one.
+    pub symbol: u32 = 0
+    pub visible: bool = true
+    pub reset: ParticleReset = .{}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Emitted {
+    pub id: u64
+    /// Just created: it still needs its scenes, layer and lasting events.
+    pub fresh: bool
+}
+
+pub struct ParticlePool {
+    pub symbols: Vec<u32>
+    /// The most particles it may own; `.None` for no limit.
+    pub max_size: Option<u64>
+    /// Where new particles are created.
+    pub coord: Coord
+    /// Every particle it owns, in creation order.
+    pub particles: Vec<u64>
+    /// Free particles; the last one in is the first one out.
+    priv available: Vec<u64>
+}
+
+pub fn ParticlePool.new(move symbols: Vec<u32>, max_size: Option<u64> = .None) -> ParticlePool {
+    assert !symbols.is_empty()
+    ParticlePool { symbols: move symbols, max_size, coord: .{ column: 0, row: 0 }, particles: [], available: [] }
+}
+
+/// Creates one free particle with a random symbol (one `choice` draw) and returns it, to be set up
+/// by the caller. Call it in a loop for the original's `initial_count`.
+pub fn ParticlePool.preallocate(mut pool: ParticlePool, mut ctx: Ctx) -> u64 {
+    let id = pool.create(mut ctx, 0)
+    ctx.chars[id].pooled = true
+    pool.available.push(id)
+    id
+}
+
+pub fn ParticlePool.len(pool: ParticlePool) -> u64 { pool.particles.len() }
+
+priv fn ParticlePool.create(mut pool: ParticlePool, mut ctx: Ctx, symbol: u32) -> u64 {
+    let id = ctx.add_character(if symbol == 0 { ctx.rng.choice(pool.symbols) } else { symbol }, pool.coord)
+    pool.particles.push(id)
+    id
+}
+
+priv fn reset_particle(mut c: Character, reset: ParticleReset) {
+    if reset.deactivate_path { c.deactivate_path() }
+    if reset.deactivate_scene { c.deactivate_scene() }
+    if reset.clear_paths { c.clear_paths() }
+    if reset.clear_scenes { c.clear_scenes() }
+    if reset.clear_events { c.clear_events() }
+    if reset.reset_appearance { c.set_appearance(c.symbol) }
+}
+
+/// Takes a free particle, or creates one; `.None` when the pool is at its limit. It is reset,
+/// moved to `origin`, shown and made active. The caller then sets it up if `fresh`, and aims it.
+pub fn ParticlePool.emit(mut pool: ParticlePool, mut ctx: Ctx, origin: Coord, o: EmitOptions = .{}) -> Option<Emitted> {
+    let emitted = Emitted { id: 0, fresh: pool.available.is_empty() }
+    if !emitted.fresh {
+        let id = pool.available[pool.available.len() - 1]
+        pool.available.truncate(pool.available.len() - 1)
+        ctx.chars[id].pooled = false
+        reset_particle(mut ctx.chars[id], o.reset)
+        if o.symbol != 0 {
+            ctx.chars[id].symbol = o.symbol
+            ctx.chars[id].set_appearance(o.symbol)
+        }
+        emitted.id = id
+    } else {
+        if pool.max_size is .Some(limit) && pool.particles.len() >= limit { return .None }
+        emitted.id = pool.create(mut ctx, o.symbol)
+    }
+    ctx.chars[emitted.id].coord = origin
+    ctx.set_visible(emitted.id, o.visible)
+    ctx.active.insert(emitted.id)
+    .Some(emitted)
+}
+
+/// Gives a particle back. Giving back a free one changes nothing more.
+pub fn ParticlePool.reclaim(mut pool: ParticlePool, mut ctx: Ctx, id: u64, hide: bool = true, deactivate: bool = true) {
+    if hide { ctx.set_visible(id, false) }
+    if deactivate {
+        ctx.chars[id].deactivate_path()
+        ctx.chars[id].deactivate_scene()
+    }
+    ctx.active.remove(id)
+    if !ctx.chars[id].pooled {
+        ctx.chars[id].pooled = true
+        pool.available.push(id)
+    }
+}
+
+/// Adopts characters made elsewhere as free particles, without resetting them.
+pub fn ParticlePool.adopt(mut pool: ParticlePool, mut ctx: Ctx, ids: [u64]) {
+    for id in ids {
+        ctx.chars[id].pooled = true
+        pool.particles.push(id)
+        pool.available.push(id)
+    }
+}

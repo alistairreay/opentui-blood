@@ -1,0 +1,97 @@
+/// The drawing area and where the text sits in it (`Canvas` in `engine/terminal.py`).
+namespace saver.engine
+
+/// Compass points for placing one rectangle in another.
+@derive(Copy, Eq, Show)
+pub enum Anchor {
+    N
+    Ne
+    E
+    Se
+    S
+    Sw
+    W
+    Nw
+    C
+}
+
+/// Reads `n`, `ne`, ... `nw` or `c`.
+pub fn Anchor.parse(s: str) -> Option<Anchor> {
+    match s {
+        "n" => .Some(.N),
+        "ne" => .Some(.Ne),
+        "e" => .Some(.E),
+        "se" => .Some(.Se),
+        "s" => .Some(.S),
+        "sw" => .Some(.Sw),
+        "w" => .Some(.W),
+        "nw" => .Some(.Nw),
+        "c" => .Some(.C),
+        _ => .None,
+    }
+}
+
+/// Rows run from `bottom` (always 1) up to `top`, columns from `left` (always 1) to `right`. The
+/// `text_` fields bound the input characters that landed on the canvas.
+@derive(Copy, Eq, Show)
+pub struct Canvas {
+    pub top: i64
+    pub right: i64
+    pub bottom: i64 = 1
+    pub left: i64 = 1
+    pub center: Coord
+    pub text_left: i64 = 0
+    pub text_right: i64 = 0
+    pub text_top: i64 = 0
+    pub text_bottom: i64 = 0
+    pub text_width: i64 = 0
+    pub text_height: i64 = 0
+    pub text_center: Coord = .{ column: 0, row: 0 }
+}
+
+priv fn middle_of(size: i64) -> i64 {
+    let half = max_of(size / 2, 1)
+    if size % 2 != 0 && size > 1 { half + 1 } else { half }
+}
+
+pub fn Canvas.new(width: i64, height: i64) -> Canvas {
+    assert width > 0 && height > 0
+    Canvas { top: height, right: width, center: .{ column: middle_of(width), row: middle_of(height) } }
+}
+
+@inline
+pub fn Canvas.contains(c: Canvas, at: Coord) -> bool {
+    c.left <= at.column && at.column <= c.right && c.bottom <= at.row && at.row <= c.top
+}
+
+@inline
+pub fn Canvas.in_text(c: Canvas, at: Coord) -> bool {
+    c.text_left <= at.column && at.column <= c.text_right && c.text_bottom <= at.row && at.row <= c.text_top
+}
+
+/// `random_column`: one draw, over the canvas or only the text's columns.
+pub fn Canvas.random_column(c: Canvas, mut rng: Rng, in_text: bool = false) -> i64 {
+    if in_text { rng.randint(c.text_left, c.text_right) } else { rng.randint(c.left, c.right) }
+}
+
+/// `random_row`: one draw, over the canvas or only the text's rows.
+pub fn Canvas.random_row(c: Canvas, mut rng: Rng, in_text: bool = false) -> i64 {
+    if in_text { rng.randint(c.text_bottom, c.text_top) } else { rng.randint(c.bottom, c.top) }
+}
+
+/// `random_coord()`: a cell of the canvas or of the text box, column drawn first.
+pub fn Canvas.random_coord(c: Canvas, mut rng: Rng, in_text: bool = false) -> Coord {
+    let column = c.random_column(mut rng, in_text)
+    Coord.new(column, c.random_row(mut rng, in_text))
+}
+
+/// `random_coord(outside_scope=True)`: a cell just past an edge. Draws a column above, a column
+/// below, a row on the left and a row on the right, then picks one of the four.
+pub fn Canvas.random_coord_outside(c: Canvas, mut rng: Rng) -> Coord {
+    let above = Coord.new(c.random_column(mut rng), c.top + 1)
+    let below = Coord.new(c.random_column(mut rng), c.bottom - 1)
+    let left = Coord.new(c.left - 1, c.random_row(mut rng))
+    let right = Coord.new(c.right + 1, c.random_row(mut rng))
+    let picks: [Coord; 4] = [above, below, left, right]
+    rng.choice(picks)
+}

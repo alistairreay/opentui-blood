@@ -1,0 +1,157 @@
+/// Checks effects against ttfx, byte for byte.
+///
+/// ttfx publishes the SHA-256 of its whole output for every effect at three terminal sizes
+/// (`docs/benchmarks/2026-09-21.csv`, copied to `tests/fixtures/stream_hashes.txt`), made with
+/// seed 1 from the text that `golden_input` rebuilds. This runs our port under the same
+/// conditions, writes the same byte stream and compares length and hash.
+///
+///     blood run --release saver.tools.golden.main -- 100x30 wipe slide
+///
+/// The first argument is the size (100x30, 200x50 or 400x100), the rest are effects; none means
+/// every ported one. Exit code 1 when anything differs.
+namespace saver.tools.golden
+
+/// The input of ttfx's benchmark (`tools/tests/bench_compare.py`).
+pub fn golden_input(columns: u64, rows: u64) -> str {
+    let text = ""
+    for i in 0..rows - 4 {
+        if i > 0 { text.push("\n") }
+        let number = ""
+        std.text.push_u64_pad_start(mut number, i, 3, std.text.Char('0'))
+        let line = "benchmark line $number — the quick brown fox jumps over the lazy dog"
+        let width: u64 = 0
+        while width < columns - 10 {
+            for c in line.chars() {
+                if width == columns - 10 { break }
+                text.push_char(c)
+                width += 1
+            }
+        }
+    }
+    text
+}
+
+priv fn push_colour(mut out: std.bytes.Bytes, kind: str, colour: u32) {
+    out.push_str("\x1b[")
+    out.push_str(kind)
+    out.push_str(";2;")
+    out.push_u64(saver.engine.red_of(colour).to_u64())
+    out.push_str(";")
+    out.push_u64(saver.engine.green_of(colour).to_u64())
+    out.push_str(";")
+    out.push_u64(saver.engine.blue_of(colour).to_u64())
+    out.push_str("m")
+}
+
+/// Appends a frame the way ttfx prints it.
+pub fn push_frame(mut out: std.bytes.Bytes, grid: saver.frame.Grid) {
+    let cols = grid.cols.to_u64()
+    for i in 0..grid.cells.len() {
+        if i > 0 && i % cols == 0 { out.push_str("\n") }
+        let cell = grid.cells[i]
+        if cell.fg != 0 { push_colour(mut out, "38", cell.fg) }
+        if cell.bg != 0 { push_colour(mut out, "48", cell.bg) }
+        if cell.ch < 128 { out.push_byte(cell.ch.to_u8()) } else { out.push_str(std.text.from_scalar(cell.ch)) }
+        if cell.fg != 0 || cell.bg != 0 { out.push_str("\x1b[0m") }
+    }
+}
+
+/// What one run produced.
+pub struct Outcome {
+    pub frames: u64
+    pub bytes: u64
+    pub hash: str
+}
+
+/// Runs an effect to its end with ttfx's benchmark settings and hashes the output. The canvas is
+/// the size of the text, the clock runs at 60 frames a second.
+pub fn run(index: u64, columns: u64, rows: u64) -> Outcome fails { saver.engine.Error } {
+    let width = columns - 10
+    let height = rows - 4
+    let ctx = saver.engine.Ctx.new(golden_input(columns, rows), width.to_i64(), height.to_i64(), .Sw, saver.engine.Rng.seeded(1), 60)?
+    let stage = saver.effects.Stage.empty()
+    stage.build(index, mut ctx)
+    let grid = saver.frame.Grid {
+        cols: width.to_u32()
+        rows: height.to_u32()
+        cells: Vec.filled(width * height, .{ ch: 32, fg: 0, bg: 0 })
+    }
+    let hasher = std.crypto.Sha256.new()
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1b[?25l")
+    for _ in 0..height {
+        for _ in 0..width { out.push_str(" ") }
+        out.push_str("\n")
+    }
+    out.push_str("\x1b7")
+    let outcome = Outcome { frames: 0, bytes: 0, hash: "" }
+    while stage.next_frame(mut ctx) {
+        ctx.draw(mut grid)
+        out.push_str("\x1b8\x1b7\x1b[")
+        out.push_u64(height)
+        out.push_str("A")
+        push_frame(mut out, grid)
+        outcome.frames += 1
+        outcome.bytes += out.len()
+        hasher.update(out.view_of())
+        out.clear()
+    }
+    out.push_str("\x1b[?25h\n")
+    outcome.bytes += out.len()
+    hasher.update(out.view_of())
+    outcome.hash = std.enc.hex_str(hasher.finish())
+    outcome
+}
+
+/// What ttfx produced: length and hash.
+pub struct Expected {
+    pub bytes: u64
+    pub hash: str
+}
+
+/// Finds an effect in the text of `stream_hashes.txt`.
+pub fn expected(table: str, size: str, name: str) -> Option<Expected> {
+    for line in table.lines() {
+        let fields = line.split(" ")
+        if fields.len() == 4 && fields[0] == size && fields[1] == name {
+            return .Some(Expected { bytes: std.num.parse_u64(fields[2]) ?? 0, hash: fields[3].clone() })
+        }
+    }
+    .None
+}
+
+/// Runs one effect and says in a line how it compares; true when it is identical.
+priv fn report(table: str, size: str, columns: u64, rows: u64, index: u64) -> bool needs { std.sys.Stdio } fails { saver.engine.Error, std.sys.IoError } {
+    let name = saver.effects.NAMES[index]
+    let .Some(want) = expected(table, size, name) else {
+        std.sys.Stdio.write_out("$name $size: no reference\n")?
+        return false
+    }
+    let started = std.perf.now_ns()
+    let got = run(index, columns, rows)?
+    let micros = (std.perf.now_ns() - started) / 1000
+    let same = got.bytes == want.bytes && got.hash == want.hash
+    let verdict = if same { "identical" } else { "DIFFERENT, want ${want.bytes} bytes" }
+    std.sys.Stdio.write_out("$name $size: ${got.frames} frames, ${got.bytes} bytes, ${micros / 1000} ms: $verdict\n")?
+    same
+}
+
+pub fn main() -> u8 fails { saver.engine.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let size = if args.len() > 0 { args[0].clone() } else { "100x30" }
+        let (columns, rows): (u64, u64) = match size {
+            "200x50" => (200, 50),
+            "400x100" => (400, 100),
+            _ => (100, 30),
+        }
+        let table = std.sys.Fs.read_text("tests/fixtures/stream_hashes.txt")?
+        let good = true
+        for index in 0..saver.effects.EFFECT_COUNT {
+            let name = saver.effects.NAMES[index]
+            let chosen = if args.len() > 1 { args.contains(name) } else { saver.effects.is_ported(index) }
+            if chosen && !report(table, size, columns, rows, index)? { good = false }
+        }
+        if good { 0 } else { 1 }
+    }
+}

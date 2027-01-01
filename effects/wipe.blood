@@ -1,0 +1,51 @@
+/// wipe: a diagonal reveal from the top left, each character fading from the gradient's first
+/// colour to its own. (`effects/wipe.rs`)
+namespace saver.effects
+
+const WIPE_STOPS: [u32; 3] = [0x1833ab4, 0x1fd1d1d, 0x1fcb045]
+
+const WIPE: u32 = 1000
+
+pub const Wipe.PORTED: bool = true
+
+pub struct Wipe {
+    groups: Vec<Vec<u64>>
+    easer: saver.engine.SequenceEaser
+}
+
+pub fn Wipe.new() -> Wipe { Wipe { groups: [], easer: saver.engine.SequenceEaser.new(0, .InOutCirc, 100) } }
+
+pub fn Wipe.build(mut w: Wipe, mut ctx: saver.engine.Ctx) {
+    w.groups = ctx.get_characters_grouped(.DiagonalTopLeftToBottomRight)
+    w.easer.len = w.groups.len()
+    let spectrum = saver.engine.gradient(WIPE_STOPS, [12])
+    let finals = over_text(ctx, spectrum, .Vertical)
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        let fade = saver.engine.gradient([spectrum[0], finals.at(ctx.chars[id].home)], [12])
+        ctx.chars[id].new_scene(id: WIPE)
+        ctx.chars[id].apply_gradient(WIPE, [symbol], 3, fade)
+    }
+}
+
+pub fn Wipe.next_frame(mut w: Wipe, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() && w.easer.is_complete() { return false }
+    let step = w.easer.step()
+    for group in step.added_from..step.added_to {
+        for id in w.groups[group] {
+            ctx.activate_scene(id, WIPE)
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        }
+    }
+    for group in step.removed_from..step.removed_to {
+        for id in w.groups[group] {
+            ctx.chars[id].deactivate_scene()
+            ctx.chars[id].reset_scene(WIPE)
+            ctx.set_visible(id, false)
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

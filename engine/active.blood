@@ -1,0 +1,67 @@
+/// The set of characters that tick each step.
+namespace saver.engine
+
+/// A set of character ids that is always walked in ascending order.
+pub struct ActiveSet {
+    priv words: Vec<u64>
+    priv count: u64
+}
+
+pub fn ActiveSet.new() -> ActiveSet { ActiveSet { words: [], count: 0 } }
+
+pub fn ActiveSet.len(s: ActiveSet) -> u64 { s.count }
+
+pub fn ActiveSet.is_empty(s: ActiveSet) -> bool { s.count == 0 }
+
+pub fn ActiveSet.contains(s: ActiveSet, id: u64) -> bool {
+    let word = id >> 6
+    word < s.words.len() && (s.words[word] >> (id & 63)) & 1 == 1
+}
+
+/// Adds `id`; false when it was there already.
+pub fn ActiveSet.insert(mut s: ActiveSet, id: u64) -> bool {
+    let word = id >> 6
+    while s.words.len() <= word { s.words.push(0) }
+    let bit: u64 = 1 << (id & 63)
+    if s.words[word] & bit != 0 { return false }
+    s.words[word] |= bit
+    s.count += 1
+    true
+}
+
+/// Adds every id of a list.
+pub fn ActiveSet.extend(mut s: ActiveSet, ids: [u64]) {
+    for id in ids { s.insert(id) }
+}
+
+/// Removes `id`; false when it was not there.
+pub fn ActiveSet.remove(mut s: ActiveSet, id: u64) -> bool {
+    if !s.contains(id) { return false }
+    let bit: u64 = 1 << (id & 63)
+    s.words[id >> 6] ^= bit
+    s.count -= 1
+    true
+}
+
+pub fn ActiveSet.clear(mut s: ActiveSet) {
+    s.words.clear()
+    s.count = 0
+}
+
+/// Appends the ids to `out` in ascending order.
+pub fn ActiveSet.copy_to(s: ActiveSet, mut out: Vec<u64>) {
+    for i in 0..s.words.len() {
+        let rest = s.words[i]
+        while rest != 0 {
+            out.push((i << 6) + rest.trailing_zeros())
+            rest &= rest - 1
+        }
+    }
+}
+
+/// The ids in ascending order.
+pub fn ActiveSet.ids(s: ActiveSet) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(s.count)
+    s.copy_to(mut out)
+    out
+}

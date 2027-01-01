@@ -1,0 +1,15 @@
+/// matrix: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/matrix.rs`)
+namespace saver.effects
+
+pub const Matrix.PORTED: bool = false
+
+pub struct Matrix {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Matrix.new() -> Matrix { Matrix {} }
+
+pub fn Matrix.build(mut x: Matrix, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Matrix.next_frame(mut x: Matrix, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

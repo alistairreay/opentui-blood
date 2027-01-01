@@ -1,0 +1,175 @@
+/// Cells on the canvas and the geometry the effects use.
+///
+/// Coordinates are 1-based, columns grow to the right and rows grow **upwards** (row 1 is the
+/// bottom of the screen). All rounding is half to even; circles and path lengths treat a cell as
+/// twice as tall as it is wide.
+namespace saver.engine
+
+/// A cell position. May lie outside the canvas.
+@derive(Copy, Eq, Show, Hash)
+pub struct Coord {
+    pub column: i64
+    pub row: i64
+}
+
+@inline
+pub fn Coord.new(column: i64, row: i64) -> Coord { Coord { column, row } }
+
+/// Points on a circle (twice as wide as tall), anticlockwise from the right. `limit` is the number
+/// of sample angles, `0` for `round(2 * pi * radius)`; `unique` drops repeats.
+pub fn coords_on_circle(origin: Coord, radius: i64, limit: i64, unique: bool) -> Vec<Coord> {
+    let points: Vec<Coord> = []
+    if radius == 0 { return points }
+    let count = if limit == 0 { round_half_even(2.0 * std.f64.PI * radius.to_f64()) } else { limit }
+    let seen: Set<Coord> = Set.new()
+    let angle_step = 2.0 * std.f64.PI / count.to_f64()
+    for i in 0..count {
+        let angle = angle_step * i.to_f64()
+        let x = origin.column.to_f64() + radius.to_f64() * std.f64.cos(angle)
+        let x_diff = x - origin.column.to_f64()
+        x += x_diff
+        let y = origin.row.to_f64() + radius.to_f64() * std.f64.sin(angle)
+        let point = Coord.new(round_half_even(x), round_half_even(y))
+        if !unique || seen.insert(point) { points.push(point) }
+    }
+    points
+}
+
+/// Every cell of a filled ellipse `2 * diameter` wide and `diameter` tall, column by column from
+/// the left, each bottom to top. (The name follows the original; `diameter` acts as a radius.)
+pub fn coords_in_circle(center: Coord, diameter: i64) -> Vec<Coord> {
+    let coords: Vec<Coord> = []
+    if diameter == 0 { return coords }
+    let a_squared = pow2(diameter.to_f64())
+    let b_squared = pow2(diameter.to_f64() / 2.0)
+    for x in (center.column - diameter)..=(center.column + diameter) {
+        let x_component = pow2((x - center.column).to_f64()) / a_squared
+        let reach = (b_squared * (1.0 - x_component)).sqrt().to_i64()
+        for y in (center.row - reach)..=(center.row + reach) { coords.push(Coord.new(x, y)) }
+    }
+    coords
+}
+
+/// The `(2 * distance + 1)` square around `origin`, column by column; empty for distance 0.
+pub fn coords_in_rect(origin: Coord, distance: i64) -> Vec<Coord> {
+    let coords: Vec<Coord> = []
+    if distance == 0 { return coords }
+    for column in (origin.column - distance)..=(origin.column + distance) {
+        for row in (origin.row - distance)..=(origin.row + distance) { coords.push(Coord.new(column, row)) }
+    }
+    coords
+}
+
+/// The outline of a rectangle, column by column; empty when either half size is 0.
+pub fn coords_on_rect(origin: Coord, half_width: i64, half_height: i64) -> Vec<Coord> {
+    let coords: Vec<Coord> = []
+    if half_width == 0 || half_height == 0 { return coords }
+    let left = origin.column - half_width
+    let right = origin.column + half_width
+    for column in left..=right {
+        if column == left || column == right {
+            for row in (origin.row - half_height)..=(origin.row + half_height) { coords.push(Coord.new(column, row)) }
+        } else {
+            coords.push(Coord.new(column, origin.row - half_height))
+            coords.push(Coord.new(column, origin.row + half_height))
+        }
+    }
+    coords
+}
+
+/// The cell `offset` beyond `target` on the ray from `origin` (rows **not** doubled).
+pub fn extrapolate_along_ray(origin: Coord, target: Coord, offset: f64) -> Coord {
+    let base = line_length(origin, target, false)
+    let total = base + offset
+    if total == 0.0 || origin == target { return target }
+    coord_on_line(origin, target, total / base)
+}
+
+@inline
+priv fn mix(a: f64, b: f64, t: f64) -> f64 { (1.0 - t) * a + t * b }
+
+/// The cell at fraction `t` of a straight line. `t` may lie outside 0 to 1.
+@inline
+pub fn coord_on_line(start: Coord, end: Coord, t: f64) -> Coord {
+    Coord.new(round_half_even(mix(start.column.to_f64(), end.column.to_f64(), t)),
+        round_half_even(mix(start.row.to_f64(), end.row.to_f64(), t)))
+}
+
+/// The cell at fraction `t` of a quadratic bezier curve: the only degree the effects use.
+pub fn coord_on_curve(start: Coord, control: Coord, end: Coord, t: f64) -> Coord {
+    let (cx, cy) = (control.column.to_f64(), control.row.to_f64())
+    let x = mix(mix(start.column.to_f64(), cx, t), mix(cx, end.column.to_f64(), t), t)
+    let y = mix(mix(start.row.to_f64(), cy, t), mix(cy, end.row.to_f64(), t), t)
+    Coord.new(round_half_even(x), round_half_even(y))
+}
+
+/// The cell at fraction `t` of a bezier curve with any number of control points (De Casteljau).
+pub fn coord_on_bezier(start: Coord, controls: [Coord], end: Coord, t: f64) -> Coord {
+    let xs: Vec<f64> = [start.column.to_f64()]
+    let ys: Vec<f64> = [start.row.to_f64()]
+    for c in controls {
+        xs.push(c.column.to_f64())
+        ys.push(c.row.to_f64())
+    }
+    xs.push(end.column.to_f64())
+    ys.push(end.row.to_f64())
+    let remaining = xs.len()
+    while remaining > 1 {
+        remaining -= 1
+        for i in 0..remaining {
+            xs[i] = mix(xs[i], xs[i + 1], t)
+            ys[i] = mix(ys[i], ys[i + 1], t)
+        }
+    }
+    Coord.new(round_half_even(xs[0]), round_half_even(ys[0]))
+}
+
+/// The length of a quadratic curve as the original measures it: ten samples that stop at
+/// `t = 0.9`, so the last stretch is missing. It sets path speeds: do not fix.
+pub fn curve_length(start: Coord, control: Coord, end: Coord) -> f64 {
+    let length: f64 = 0.0
+    let previous = start
+    for i in 1i64..10 {
+        let coord = coord_on_curve(start, control, end, i.to_f64() / 10.0)
+        length += line_length(previous, coord, true)
+        previous = coord
+    }
+    length
+}
+
+/// [[curve_length]] for any number of control points.
+pub fn bezier_length(start: Coord, controls: [Coord], end: Coord) -> f64 {
+    let length: f64 = 0.0
+    let previous = start
+    for i in 1i64..10 {
+        let coord = coord_on_bezier(start, controls, end, i.to_f64() / 10.0)
+        length += line_length(previous, coord, true)
+        previous = coord
+    }
+    length
+}
+
+/// The distance between two cells, with the row difference doubled when `double_rows`.
+@inline
+pub fn line_length(a: Coord, b: Coord, double_rows: bool) -> f64 {
+    let dx = (b.column - a.column).to_f64()
+    let dy = (b.row - a.row).to_f64()
+    let dy = if double_rows { 2.0 * dy } else { dy }
+    // Whole numbers far below 2^26, so the sum is exact and the root is rounded once.
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// How far `coord` is from the centre of a rectangle, as a fraction of the centre-to-corner
+/// distance, rows doubled. `coord` must lie in the rectangle.
+pub fn distance_from_center(bottom: i64, top: i64, left: i64, right: i64, coord: Coord) -> f64 {
+    let y_offset = bottom - 1
+    let x_offset = left - 1
+    let width = right - x_offset
+    let height = top - y_offset
+    let column = coord.column - x_offset
+    let row = coord.row - y_offset
+    assert 1 <= column && column <= width && 1 <= row && row <= height
+    let max_distance = (pow2(width.to_f64()) + pow2((height * 2).to_f64())).sqrt()
+    let distance = (pow2(column.to_f64() - width.to_f64() / 2.0) + pow2((row.to_f64() - height.to_f64() / 2.0) * 2.0)).sqrt()
+    distance / (max_distance / 2.0)
+}

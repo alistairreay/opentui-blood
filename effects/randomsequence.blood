@@ -1,0 +1,15 @@
+/// randomsequence: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/random_sequence.rs`)
+namespace saver.effects
+
+pub const RandomSequence.PORTED: bool = false
+
+pub struct RandomSequence {
+    placeholder: Placeholder = .{}
+}
+
+pub fn RandomSequence.new() -> RandomSequence { RandomSequence {} }
+
+pub fn RandomSequence.build(mut x: RandomSequence, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn RandomSequence.next_frame(mut x: RandomSequence, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

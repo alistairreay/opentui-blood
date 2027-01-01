@@ -1,0 +1,92 @@
+/// The random generator: xoshiro256++ with the helper shapes of Python's `random` module.
+///
+/// Which helper draws how many times is part of the parity contract with ttfx
+/// (`ttfx/src/utils/rng.rs`): the same seed and the same sequence of calls give the same values.
+namespace saver.engine
+
+pub struct Rng {
+    priv s0: u64
+    priv s1: u64
+    priv s2: u64
+    priv s3: u64
+}
+
+/// One step of SplitMix64: the next state and its output.
+@overflow(wrap)
+pub fn split_mix(state: u64) -> (u64, u64) {
+    let next = state + 0x9E37_79B9_7F4A_7C15
+    let z = next
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    (next, z ^ (z >> 31))
+}
+
+/// A generator whose state is the seed expanded by SplitMix64.
+pub fn Rng.seeded(seed: u64) -> Rng {
+    let (a, s0) = split_mix(seed)
+    let (b, s1) = split_mix(a)
+    let (c, s2) = split_mix(b)
+    let (_, s3) = split_mix(c)
+    Rng { s0, s1, s2, s3 }
+}
+
+/// The raw 64-bit output.
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let result = (r.s0 + r.s3).rotate_left(23) + r.s0
+    let t = r.s1 << 17
+    r.s2 ^= r.s0
+    r.s3 ^= r.s1
+    r.s1 ^= r.s2
+    r.s0 ^= r.s3
+    r.s2 ^= t
+    r.s3 = r.s3.rotate_left(45)
+    result
+}
+
+/// `random.random()`: a fraction in `[0, 1)` with 53 random bits. One draw.
+pub fn Rng.random(mut r: Rng) -> f64 {
+    (r.next_u64() >> 11).to_f64() * (1.0 / 9_007_199_254_740_992.0)
+}
+
+/// A uniform whole number in `[0, n)` by masked rejection: one draw or more, also for `n == 1`.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    assert n > 0
+    let bits = 64 - (n - 1).leading_zeros()
+    let shift = 64 - (if bits == 0 { 1 } else { bits })
+    loop {
+        let value = r.next_u64() >> shift
+        if value < n { return value }
+    }
+}
+
+/// `random.randint(a, b)`: both ends included.
+pub fn Rng.randint(mut r: Rng, a: i64, b: i64) -> i64 {
+    assert a <= b
+    a + r.below((b - a + 1).to_u64()).to_i64()
+}
+
+/// `random.randrange(a, b)`: `b` excluded.
+pub fn Rng.randrange(mut r: Rng, a: i64, b: i64) -> i64 {
+    assert a < b
+    a + r.below((b - a).to_u64()).to_i64()
+}
+
+/// `random.choice` as an index into a sequence of `len` items.
+pub fn Rng.choice_index(mut r: Rng, len: u64) -> u64 { r.below(len) }
+
+/// `random.choice(xs)` for copyable items.
+pub fn Rng.choice<T: std.Copy>(mut r: Rng, xs: [T]) -> T { xs[r.below(xs.len())] }
+
+/// `random.uniform(a, b)`. One draw.
+pub fn Rng.uniform(mut r: Rng, a: f64, b: f64) -> f64 { a + (b - a) * r.random() }
+
+/// `random.shuffle(xs)`: Fisher-Yates from the top, in place.
+pub fn Rng.shuffle<T>(mut r: Rng, mut xs: Vec<T>) {
+    let i = xs.len()
+    while i > 1 {
+        i -= 1
+        let j = r.below(i + 1)
+        if i != j { xs.swap(i, j) }
+    }
+}

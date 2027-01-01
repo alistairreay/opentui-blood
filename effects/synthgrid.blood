@@ -1,0 +1,15 @@
+/// synthgrid: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/synthgrid.rs`)
+namespace saver.effects
+
+pub const SynthGrid.PORTED: bool = false
+
+pub struct SynthGrid {
+    placeholder: Placeholder = .{}
+}
+
+pub fn SynthGrid.new() -> SynthGrid { SynthGrid {} }
+
+pub fn SynthGrid.build(mut x: SynthGrid, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn SynthGrid.next_frame(mut x: SynthGrid, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

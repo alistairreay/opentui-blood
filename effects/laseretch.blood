@@ -1,0 +1,15 @@
+/// laseretch: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/laseretch.rs`)
+namespace saver.effects
+
+pub const LaserEtch.PORTED: bool = false
+
+pub struct LaserEtch {
+    placeholder: Placeholder = .{}
+}
+
+pub fn LaserEtch.new() -> LaserEtch { LaserEtch {} }
+
+pub fn LaserEtch.build(mut x: LaserEtch, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn LaserEtch.next_frame(mut x: LaserEtch, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

@@ -1,0 +1,15 @@
+/// bubbles: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/bubbles.rs`)
+namespace saver.effects
+
+pub const Bubbles.PORTED: bool = false
+
+pub struct Bubbles {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Bubbles.new() -> Bubbles { Bubbles {} }
+
+pub fn Bubbles.build(mut x: Bubbles, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Bubbles.next_frame(mut x: Bubbles, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

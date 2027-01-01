@@ -1,0 +1,15 @@
+/// rain: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/rain.rs`)
+namespace saver.effects
+
+pub const Rain.PORTED: bool = false
+
+pub struct Rain {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Rain.new() -> Rain { Rain {} }
+
+pub fn Rain.build(mut x: Rain, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Rain.next_frame(mut x: Rain, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

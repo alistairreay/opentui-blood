@@ -1,0 +1,15 @@
+/// fireworks: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/fireworks.rs`)
+namespace saver.effects
+
+pub const Fireworks.PORTED: bool = false
+
+pub struct Fireworks {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Fireworks.new() -> Fireworks { Fireworks {} }
+
+pub fn Fireworks.build(mut x: Fireworks, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Fireworks.next_frame(mut x: Fireworks, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

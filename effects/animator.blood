@@ -1,0 +1,147 @@
+/// The endless animation: picks effects, runs them one after another and fills the grid
+/// (`src/engine.rs` of omarchy-screensaver).
+namespace saver.effects
+
+/// How to choose and place effects. Empty lists and names mean "no restriction".
+pub struct Settings {
+    /// Fixes the random generator. Every effect then restarts from this seed, so a random choice
+    /// keeps picking the same one, as the original does.
+    pub seed: Option<u64> = .None
+    /// Where randomness comes from without a seed: pass a fresh random number (for example from
+    /// `std.sys.Random`), or every run will look the same.
+    pub entropy: u64
+    /// Always this effect; empty or `random` picks at random.
+    pub effect: str = ""
+    /// Pick only from these, if any are given.
+    pub include: Vec<str> = []
+    /// Never pick these.
+    pub exclude: Vec<str> = []
+    /// The canvas size in cells; 0 uses the grid's.
+    pub canvas_width: u32 = 0
+    pub canvas_height: u32 = 0
+    /// `n`, `ne`, ... `nw` or `c`; anything else counts as `c`. Accepted for compatibility: the
+    /// original ignores the terminal's size, so this never moves anything.
+    pub anchor_canvas: str = "c"
+    /// Where the text sits on the canvas, in the same letters.
+    pub anchor_text: str = "c"
+}
+
+pub enum AnimatorError {
+    UnknownEffect { name: str }
+    /// The include and exclude lists leave no effect.
+    NoEffects
+    /// The art cannot be shown.
+    Input { error: saver.engine.Error }
+}
+
+/// The error in words, for the user.
+pub fn AnimatorError.message(e: AnimatorError) -> str {
+    match e {
+        .UnknownEffect { name } => "unknown effect '$name'",
+        .NoEffects => "no effects left after include/exclude",
+        .Input { error } => match error {
+            .UnsupportedSequence { sequence } => "unsupported escape sequence in the art: $sequence",
+            .InvalidColour { code } => "invalid colour code in the art: $code",
+            .NoText => "the art is blank or lies outside the canvas",
+        },
+    }
+}
+
+/// Ticks, and grids shown, per second.
+pub const FRAME_RATE: i64 = 120
+
+pub struct Animator {
+    priv art: str
+    priv settings: Settings
+    priv cols: u32
+    priv rows: u32
+    priv ctx: saver.engine.Ctx
+    priv stage: Stage
+    /// The generator seeds are drawn from when no seed is set.
+    priv entropy: u64
+}
+
+/// Picks and sets up the first effect on a `cols` by `rows` grid (0 counts as 1).
+pub fn Animator.new(move art: str, cols: u32, rows: u32, move settings: Settings) -> Animator fails { AnimatorError } {
+    let entropy = settings.entropy
+    let stage = Stage.empty()
+    let cols = if cols == 0 { 1 } else { cols }
+    let rows = if rows == 0 { 1 } else { rows }
+    let ctx = start_effect(art, settings, cols, rows, mut entropy, mut stage)?
+    Animator { art: move art, settings: move settings, cols, rows, ctx: move ctx, stage: move stage, entropy }
+}
+
+/// `pick_effect`: the named effect, or one draw over the allowed ones in registry order.
+priv fn pick_effect(settings: Settings, mut rng: saver.engine.Rng) -> u64 fails { AnimatorError } {
+    if settings.effect != "" && settings.effect != "random" {
+        return index_of(settings.effect) ?? fail .UnknownEffect { name: settings.effect.clone() }
+    }
+    for name in settings.include { if index_of(name) is .None { fail .UnknownEffect { name: name.clone() } } }
+    for name in settings.exclude { if index_of(name) is .None { fail .UnknownEffect { name: name.clone() } } }
+    let allowed: Vec<u64> = []
+    for i in 0..EFFECT_COUNT {
+        let name = NAMES[i]
+        if !settings.include.is_empty() && !settings.include.contains(name) { continue }
+        if !settings.exclude.contains(name) { allowed.push(i) }
+    }
+    if allowed.is_empty() { fail .NoEffects }
+    allowed[rng.choice_index(allowed.len())]
+}
+
+/// `build_effect`: the choice comes first, then the same generator goes on into the effect.
+priv fn start_effect(art: str, settings: Settings, cols: u32, rows: u32, mut entropy: u64, mut stage: Stage) -> saver.engine.Ctx fails { AnimatorError } {
+    let seed = match settings.seed {
+        .Some(seed) => seed,
+        .None => {
+            let (next, drawn) = saver.engine.split_mix(entropy)
+            entropy = next
+            drawn
+        },
+    }
+    let rng = saver.engine.Rng.seeded(seed)
+    let index = pick_effect(settings, mut rng)?
+    let width = if settings.canvas_width > 0 { settings.canvas_width } else { cols }
+    let height = if settings.canvas_height > 0 { settings.canvas_height } else { rows }
+    let anchor = saver.engine.Anchor.parse(settings.anchor_text) ?? .C
+    let ctx = saver.engine.Ctx.new(art, width.to_i64(), height.to_i64(), anchor, move rng, FRAME_RATE) catch {
+        error => fail .Input { error },
+    }
+    stage.build(index, mut ctx)
+    ctx
+}
+
+/// Advances one tick (1/120 s), going straight on to a new effect when one ends. Draw the result
+/// with [[Animator.draw]].
+pub fn Animator.advance(mut a: Animator) fails { AnimatorError } {
+    if a.stage.next_frame(mut a.ctx) { return }
+    a.restart()?
+    // A fresh effect always has a first frame.
+    assert a.stage.next_frame(mut a.ctx)
+}
+
+/// Writes the newest frame into `grid`, which must have the animator's size. Returns whether any
+/// cell changed.
+pub fn Animator.draw(a: Animator, mut grid: saver.frame.Grid) -> bool { a.ctx.draw(mut grid) }
+
+/// One tick and its picture: [[Animator.advance]], then [[Animator.draw]].
+pub fn Animator.step(mut a: Animator, mut grid: saver.frame.Grid) -> bool fails { AnimatorError } {
+    a.advance()?
+    a.draw(mut grid)
+}
+
+/// Starts a new effect at a new size; does nothing when the size is the same.
+pub fn Animator.resize(mut a: Animator, cols: u32, rows: u32) fails { AnimatorError } {
+    let cols = if cols == 0 { 1 } else { cols }
+    let rows = if rows == 0 { 1 } else { rows }
+    if cols == a.cols && rows == a.rows { return }
+    a.cols = cols
+    a.rows = rows
+    a.restart()?
+}
+
+priv fn Animator.restart(mut a: Animator) fails { AnimatorError } {
+    a.ctx = start_effect(a.art, a.settings, a.cols, a.rows, mut a.entropy, mut a.stage)?
+}
+
+/// The name of the running effect.
+pub fn Animator.effect_name(a: Animator) -> str { NAMES[a.stage.current] }

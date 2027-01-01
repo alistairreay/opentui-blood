@@ -1,0 +1,147 @@
+/// Scenes: the short animations a character plays (`engine/animation.py`).
+///
+/// Scenes and paths are named by `u32` ids instead of strings. Leave the id out to get the
+/// original's automatic one (the count so far, probing upwards: 0, 1, 2, ...); give named scenes
+/// constants of 1000 and up so the two can never meet.
+namespace saver.engine
+
+/// "No id given", and "none" wherever an optional id is stored.
+pub const AUTO: u32 = 0xffff_ffff
+
+/// Ties a scene to the progress of the character's active path instead of to time.
+@derive(Copy, Eq, Show)
+pub enum Sync {
+    Off
+    Step
+    Distance
+}
+
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub visual: saver.frame.Cell
+    pub duration: i64
+    /// The tick after this frame's last one, counted from the start of the scene.
+    pub end: i64
+}
+
+pub struct SceneOptions {
+    pub id: u32 = AUTO
+    pub looping: bool = false
+    pub sync: Sync = .Off
+    pub ease: Option<Easing> = .None
+}
+
+pub struct Scene {
+    pub id: u32
+    pub looping: bool
+    pub sync: Sync
+    pub ease: Option<Easing>
+    pub frames: Vec<Frame>
+    /// Frames before `head` have been played.
+    pub head: u64 = 0
+    /// Ticks spent in the frame at `head`.
+    pub ticks: i64 = 0
+    /// Ticks played of an eased scene.
+    pub eased_step: i64 = 0
+}
+
+/// Ticks in one run of the scene.
+pub fn Scene.total_ticks(s: Scene) -> i64 { if s.frames.is_empty() { 0 } else { s.frames[s.frames.len() - 1].end } }
+
+/// Whether no frame is left to play.
+@inline
+pub fn Scene.is_spent(s: Scene) -> bool { s.head >= s.frames.len() }
+
+/// `add_frame`: shows `symbol` for `duration` ticks (at least 1). Colour `0` means none.
+pub fn Scene.add_frame(mut s: Scene, symbol: u32, duration: i64, fg: u32 = 0, bg: u32 = 0) {
+    assert duration >= 1
+    let end = s.total_ticks() + duration
+    s.frames.push(Frame { visual: .{ ch: symbol, fg, bg }, duration, end })
+}
+
+/// `reset_scene`: back to the first frame.
+pub fn Scene.reset(mut s: Scene) {
+    s.head = 0
+    s.ticks = 0
+    s.eased_step = 0
+}
+
+/// `get_next_visual`: the frame to show this tick, then the clock moves on.
+priv fn scene_next(mut s: Scene) -> saver.frame.Cell {
+    let visual = s.frames[s.head].visual
+    s.ticks += 1
+    if s.ticks == s.frames[s.head].duration {
+        s.ticks = 0
+        s.head += 1
+        if s.looping && s.head == s.frames.len() { s.head = 0 }
+    }
+    visual
+}
+
+/// The frame showing at tick `tick` of the whole scene.
+priv fn scene_frame_at(s: Scene, tick: i64) -> saver.frame.Cell {
+    let low: u64 = 0
+    let high = s.frames.len() - 1
+    while low < high {
+        let middle = (low + high) / 2
+        if tick < s.frames[middle].end { high = middle } else { low = middle + 1 }
+    }
+    s.frames[low].visual
+}
+
+/// Walks a longer list against a shorter one: every short item is used `long / short` times, and
+/// the earliest ones once more until the remainder is used up (`cyclic_distribution`).
+struct Spread {
+    repeat: u64
+    overflow: u64
+    overflow_used: bool = false
+    index: u64 = 0
+    used: u64 = 0
+}
+
+priv fn spread_over(long: u64, short: u64) -> Spread { Spread { repeat: long / short, overflow: long % short } }
+
+/// The index into the shorter list for the next item of the longer one.
+priv fn spread_next(mut s: Spread) -> u64 {
+    if s.used >= s.repeat {
+        if s.overflow > 0 && !s.overflow_used {
+            s.overflow_used = true
+            s.overflow -= 1
+        } else {
+            s.index += 1
+            s.used = 0
+            s.overflow_used = false
+        }
+    }
+    s.used += 1
+    s.index
+}
+
+/// `apply_gradient_to_symbols`: adds one frame of `duration` ticks per colour or per symbol,
+/// whichever list is longer, stretching the shorter one. `fg` and `bg` are spectra from
+/// [[gradient]]; either may be empty, not both.
+pub fn Scene.apply_gradient(mut s: Scene, symbols: [u32], duration: i64, fg: [u32], bg: [u32] = []) {
+    let fg_len = fg.len()
+    let bg_len = bg.len()
+    let colours = if fg_len > bg_len { fg_len } else { bg_len }
+    assert colours > 0 && symbols.len() > 0
+    let both = fg_len > 0 && bg_len > 0
+    let fg_spread = spread_over(colours, if both { fg_len } else { colours })
+    let bg_spread = spread_over(colours, if both { bg_len } else { colours })
+    let pairs: Vec<(u32, u32)> = Vec.with_capacity(colours)
+    for _ in 0..colours {
+        let f = spread_next(mut fg_spread)
+        let b = spread_next(mut bg_spread)
+        pairs.push((if fg_len > 0 { fg[f] } else { 0 }, if bg_len > 0 { bg[b] } else { 0 }))
+    }
+    if symbols.len() >= colours {
+        let spread = spread_over(symbols.len(), colours)
+        for symbol in symbols {
+            let (f, b) = pairs[spread_next(mut spread)]
+            s.add_frame(symbol, duration, f, b)
+        }
+    } else {
+        let spread = spread_over(colours, symbols.len())
+        for pair in pairs { s.add_frame(symbols[spread_next(mut spread)], duration, pair.0, pair.1) }
+    }
+}

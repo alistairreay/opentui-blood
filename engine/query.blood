@@ -1,0 +1,126 @@
+/// Asking for characters in an order or in groups (`get_characters`, `get_characters_grouped`).
+namespace saver.engine
+
+/// Which kinds of characters a query covers. The default is the input characters only.
+@derive(Copy, Eq)
+pub struct Pool {
+    pub input: bool = true
+    pub inner_fill: bool = false
+    pub outer_fill: bool = false
+    pub added: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum CharacterSort {
+    Random
+    TopToBottomLeftToRight
+    BottomToTopRightToLeft
+    BottomToTopLeftToRight
+    TopToBottomRightToLeft
+    OutsideRowToMiddle
+    MiddleRowToOutside
+}
+
+@derive(Copy, Eq, Show)
+pub enum CharacterGroup {
+    ColumnLeftToRight
+    ColumnRightToLeft
+    RowTopToBottom
+    RowBottomToTop
+    DiagonalBottomLeftToTopRight
+    DiagonalTopRightToBottomLeft
+    DiagonalTopLeftToBottomRight
+    DiagonalBottomRightToTopLeft
+    CenterToOutside
+    OutsideToCenter
+}
+
+/// The characters of a pool in creation order: input, inner fill, outer fill, added.
+pub fn Ctx.collect(ctx: Ctx, pool: Pool = .{}) -> Vec<u64> {
+    let all: Vec<u64> = []
+    if pool.input { all.append_copy(ctx.input) }
+    if pool.inner_fill { all.append_copy(ctx.inner_fill) }
+    if pool.outer_fill { all.append_copy(ctx.outer_fill) }
+    if pool.added { all.append_copy(ctx.added) }
+    all
+}
+
+/// Sorts by home cell, rows downwards or upwards, each left to right. Characters that share a
+/// cell stay in id order, which is the order [[Ctx.collect]] gives them.
+priv fn sort_by_home(ctx: Ctx, mut ids: Vec<u64>, downwards: bool) {
+    for id in mut ids {
+        let home = ctx.chars[id].home
+        let row = if downwards { -home.row } else { home.row }
+        // 20 bits each for row and column, shifted to stay positive, then 24 for the id.
+        id |= ((row + 524_288).to_u64() << 44) | ((home.column + 524_288).to_u64() << 24)
+    }
+    ids.sort_unstable()
+    for id in mut ids { id &= 0xff_ffff }
+}
+
+/// `get_characters`: the pool in the given order. `.Random` shuffles with the engine's generator;
+/// the other orders draw nothing.
+pub fn Ctx.get_characters(mut ctx: Ctx, sort: CharacterSort, pool: Pool = .{}) -> Vec<u64> {
+    let all = ctx.collect(pool)
+    match sort {
+        .BottomToTopLeftToRight | .TopToBottomRightToLeft => sort_by_home(ctx, mut all, false),
+        _ => sort_by_home(ctx, mut all, true),
+    }
+    match sort {
+        .Random => ctx.rng.shuffle(mut all),
+        .BottomToTopRightToLeft | .TopToBottomRightToLeft => all.reverse(),
+        .OutsideRowToMiddle | .MiddleRowToOutside => {
+            // First, last, second, second to last, ...
+            let mixed: Vec<u64> = Vec.with_capacity(all.len())
+            for i in 0..all.len() { mixed.push(if i % 2 == 0 { all[i / 2] } else { all[all.len() - 1 - i / 2] }) }
+            if sort is .MiddleRowToOutside { mixed.reverse() }
+            all = mixed
+        },
+        _ => (),
+    }
+    all
+}
+
+priv fn group_key(canvas: Canvas, home: Coord, group: CharacterGroup) -> i64 {
+    match group {
+        .ColumnLeftToRight | .ColumnRightToLeft => home.column,
+        .RowTopToBottom | .RowBottomToTop => home.row,
+        .DiagonalBottomLeftToTopRight | .DiagonalTopRightToBottomLeft => home.row + home.column,
+        .DiagonalTopLeftToBottomRight | .DiagonalBottomRightToTopLeft => home.column - home.row,
+        .CenterToOutside | .OutsideToCenter => abs_of(home.column - canvas.text_center.column) + abs_of(home.row - canvas.text_center.row),
+    }
+}
+
+/// `get_characters_grouped`: the pool split into rows, columns, diagonals or rings around the
+/// text centre. Empty groups are left out, and so are characters outside the canvas's range of
+/// rows, columns or diagonals. Inside a group: bottom row first, left to right.
+pub fn Ctx.get_characters_grouped(ctx: Ctx, group: CharacterGroup, pool: Pool = .{}) -> Vec<Vec<u64>> {
+    let all = ctx.collect(pool)
+    sort_by_home(ctx, mut all, false)
+    let canvas = ctx.canvas
+    let first: i64 = 0
+    let last: i64 = 0
+    match group {
+        .ColumnLeftToRight | .ColumnRightToLeft => { last = canvas.right },
+        .RowTopToBottom | .RowBottomToTop => { last = canvas.top },
+        .DiagonalBottomLeftToTopRight | .DiagonalTopRightToBottomLeft => { last = canvas.top + canvas.right },
+        .DiagonalTopLeftToBottomRight | .DiagonalBottomRightToTopLeft => {
+            first = canvas.left - canvas.top
+            last = canvas.right - canvas.bottom
+        },
+        .CenterToOutside | .OutsideToCenter => {
+            for id in all { last = max_of(last, group_key(canvas, ctx.chars[id].home, group)) }
+        },
+    }
+    let buckets: Vec<Vec<u64>> = Vec.from_fn((last - first + 1).to_u64()) { _ => [] }
+    for id in all {
+        let key = group_key(canvas, ctx.chars[id].home, group)
+        if first <= key && key <= last { buckets[(key - first).to_u64()].push(id) }
+    }
+    buckets.retain { bucket => !bucket.is_empty() }
+    match group {
+        .ColumnRightToLeft | .RowTopToBottom | .DiagonalTopRightToBottomLeft | .DiagonalBottomRightToTopLeft | .OutsideToCenter => buckets.reverse(),
+        _ => (),
+    }
+    buckets
+}

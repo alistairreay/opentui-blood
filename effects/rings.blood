@@ -1,0 +1,15 @@
+/// rings: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/rings.rs`)
+namespace saver.effects
+
+pub const Rings.PORTED: bool = false
+
+pub struct Rings {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Rings.new() -> Rings { Rings {} }
+
+pub fn Rings.build(mut x: Rings, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Rings.next_frame(mut x: Rings, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

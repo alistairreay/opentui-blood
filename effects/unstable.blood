@@ -1,0 +1,15 @@
+/// unstable: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/unstable.rs`)
+namespace saver.effects
+
+pub const Unstable.PORTED: bool = false
+
+pub struct Unstable {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Unstable.new() -> Unstable { Unstable {} }
+
+pub fn Unstable.build(mut x: Unstable, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Unstable.next_frame(mut x: Unstable, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

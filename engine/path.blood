@@ -1,0 +1,98 @@
+/// Motion paths (`engine/motion.py`). Stepping, which can fire events, is in `ctx.blood`.
+namespace saver.engine
+
+/// A point on a path, and the segment that ends there.
+@derive(Copy, Eq)
+pub struct Waypoint {
+    pub id: u32
+    pub coord: Coord
+    /// The bezier control point of the segment ending here, when `curved`.
+    pub control: Coord
+    pub curved: bool
+    /// Length of the segment ending here. The first waypoint's segment starts where the character
+    /// stood when the path was activated.
+    pub distance: f64
+    priv entered: bool
+    priv exited: bool
+}
+
+pub struct PathOptions {
+    pub id: u32 = AUTO
+    /// Cells per tick. Must be above 0.
+    pub speed: f64 = 1.0
+    pub ease: Option<Easing> = .None
+    /// The layer the character moves to when the path is activated.
+    pub layer: Option<i64> = .None
+    /// Ticks to wait at the end before the path completes.
+    pub hold: i64 = 0
+    pub looping: bool = false
+}
+
+pub struct Path {
+    pub id: u32
+    pub speed: f64
+    pub ease: Option<Easing>
+    pub layer: Option<i64>
+    pub hold: i64
+    pub looping: bool
+    pub waypoints: Vec<Waypoint>
+    pub total_distance: f64 = 0.0
+    pub current_step: i64 = 0
+    pub max_steps: i64 = 0
+    pub hold_remaining: i64
+    pub last_distance: f64 = 0.0
+    /// Where the character stood at the last activation; meaningless before the first.
+    pub origin: Coord = .{ column: 0, row: 0 }
+    priv activated: bool = false
+}
+
+/// The path length between two cells as the original measures it.
+priv fn segment_length(from: Coord, to: Waypoint) -> f64 {
+    if to.curved { curve_length(from, to.control, to.coord) } else { line_length(from, to.coord, true) }
+}
+
+priv fn path_add(mut p: Path, coord: Coord, control: Coord, curved: bool, id: u32) -> u32 {
+    let name = id
+    if name == AUTO {
+        name = p.waypoints.len().to_u32()
+        while p.waypoints.any({ w => w.id == name }) { name += 1 }
+    } else {
+        assert !p.waypoints.any({ w => w.id == name })
+    }
+    let point = Waypoint { id: name, coord, control, curved, distance: 0.0, entered: false, exited: false }
+    let count = p.waypoints.len()
+    if count > 0 {
+        point.distance = segment_length(p.waypoints[count - 1].coord, point)
+        p.total_distance += point.distance
+        p.max_steps = round_half_even(p.total_distance / p.speed)
+    }
+    p.waypoints.push(point)
+    name
+}
+
+/// `new_waypoint`: extends the path with a straight segment to `coord`. Returns the waypoint's id.
+pub fn Path.to(mut p: Path, coord: Coord, id: u32 = AUTO) -> u32 { path_add(mut p, coord, coord, false, id) }
+
+/// `new_waypoint` with a bezier control point.
+pub fn Path.curve_to(mut p: Path, coord: Coord, control: Coord, id: u32 = AUTO) -> u32 {
+    path_add(mut p, coord, control, true, id)
+}
+
+/// The state half of `activate_path`: replaces the segment from the previous starting cell with
+/// one from `from`, and rewinds the path.
+priv fn path_activate(mut p: Path, from: Coord) {
+    assert !p.waypoints.is_empty()
+    let distance = segment_length(from, p.waypoints[0])
+    p.total_distance += distance
+    if p.activated { p.total_distance -= p.waypoints[0].distance }
+    p.waypoints[0].distance = distance
+    p.activated = true
+    p.origin = from
+    p.current_step = 0
+    p.hold_remaining = p.hold
+    p.max_steps = round_half_even(p.total_distance / p.speed)
+    for w in mut p.waypoints {
+        w.entered = false
+        w.exited = false
+    }
+}

@@ -1,0 +1,15 @@
+/// errorcorrect: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/errorcorrect.rs`)
+namespace saver.effects
+
+pub const ErrorCorrect.PORTED: bool = false
+
+pub struct ErrorCorrect {
+    placeholder: Placeholder = .{}
+}
+
+pub fn ErrorCorrect.new() -> ErrorCorrect { ErrorCorrect {} }
+
+pub fn ErrorCorrect.build(mut x: ErrorCorrect, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn ErrorCorrect.next_frame(mut x: ErrorCorrect, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

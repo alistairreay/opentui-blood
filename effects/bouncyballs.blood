@@ -1,0 +1,15 @@
+/// bouncyballs: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/bouncyballs.rs`)
+namespace saver.effects
+
+pub const BouncyBalls.PORTED: bool = false
+
+pub struct BouncyBalls {
+    placeholder: Placeholder = .{}
+}
+
+pub fn BouncyBalls.new() -> BouncyBalls { BouncyBalls {} }
+
+pub fn BouncyBalls.build(mut x: BouncyBalls, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn BouncyBalls.next_frame(mut x: BouncyBalls, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

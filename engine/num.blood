@@ -1,0 +1,50 @@
+/// Numeric helpers that keep Python's semantics where Blood's differ. Every place the original
+/// writes `round()`, `//`, `%` or `**` goes through this file.
+namespace saver.engine
+
+/// Python's `round()`: half to even.
+@inline
+pub fn round_half_even(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+
+/// Python's `//` on integers: rounds towards minus infinity.
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Python's `%` on integers: the result takes the sign of the divisor.
+pub fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+}
+
+/// `x ** 2`, correctly rounded.
+@inline
+pub fn pow2(x: f64) -> f64 { x * x }
+
+/// `x ** n` for a small whole `n`, rounded once at the end. The original calls the C library's
+/// `pow`, whose error is under 0.52 units in the last place, so a single final rounding
+/// reproduces it (see `engine/easing_tests.blood`, which compares bit patterns).
+pub fn pow_int(x: f64, n: u64) -> f64 {
+    let hi = x
+    let lo: f64 = 0.0
+    for _ in 1..n {
+        let product = hi * x
+        let error = std.f64.fma(hi, x, -product) + lo * x
+        hi = product + error
+        lo = (product - hi) + error
+    }
+    hi
+}
+
+/// The larger of two whole numbers.
+@inline
+pub fn max_of(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// The smaller of two whole numbers.
+@inline
+pub fn min_of(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+/// `|a|`.
+@inline
+pub fn abs_of(a: i64) -> i64 { if a < 0 { -a } else { a } }

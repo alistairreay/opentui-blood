@@ -1,0 +1,15 @@
+/// waves: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/waves.rs`)
+namespace saver.effects
+
+pub const Waves.PORTED: bool = false
+
+pub struct Waves {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Waves.new() -> Waves { Waves {} }
+
+pub fn Waves.build(mut x: Waves, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Waves.next_frame(mut x: Waves, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

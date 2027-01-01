@@ -1,0 +1,15 @@
+/// smoke: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/smoke.rs`)
+namespace saver.effects
+
+pub const Smoke.PORTED: bool = false
+
+pub struct Smoke {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Smoke.new() -> Smoke { Smoke {} }
+
+pub fn Smoke.build(mut x: Smoke, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Smoke.next_frame(mut x: Smoke, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

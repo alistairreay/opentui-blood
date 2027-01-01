@@ -1,0 +1,15 @@
+/// burn: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/burn.rs`)
+namespace saver.effects
+
+pub const Burn.PORTED: bool = false
+
+pub struct Burn {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Burn.new() -> Burn { Burn {} }
+
+pub fn Burn.build(mut x: Burn, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Burn.next_frame(mut x: Burn, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

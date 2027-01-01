@@ -1,0 +1,15 @@
+/// thunderstorm: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/thunderstorm.rs`)
+namespace saver.effects
+
+pub const Thunderstorm.PORTED: bool = false
+
+pub struct Thunderstorm {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Thunderstorm.new() -> Thunderstorm { Thunderstorm {} }
+
+pub fn Thunderstorm.build(mut x: Thunderstorm, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Thunderstorm.next_frame(mut x: Thunderstorm, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }

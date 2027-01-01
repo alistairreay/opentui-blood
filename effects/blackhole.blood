@@ -1,0 +1,15 @@
+/// blackhole: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
+/// namespace line. (`effects/blackhole.rs`)
+namespace saver.effects
+
+pub const Blackhole.PORTED: bool = false
+
+pub struct Blackhole {
+    placeholder: Placeholder = .{}
+}
+
+pub fn Blackhole.new() -> Blackhole { Blackhole {} }
+
+pub fn Blackhole.build(mut x: Blackhole, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+
+pub fn Blackhole.next_frame(mut x: Blackhole, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
