@@ -9,6 +9,12 @@ struct GrammarCase { content: str, parts: Vec<u64>, edits: Vec<EditScript> }
 @derive(std.Json)
 struct GrammarScript { outer: str, injections: str, inner: str, cases: Vec<GrammarCase> }
 
+@derive(std.Json)
+struct SourceCase { filetype: str, content: str }
+
+@derive(std.Json)
+struct SourceScript { cases: Vec<SourceCase> }
+
 priv fn ranges(all: [opentui.tree_sitter.HighlightRange]) -> str {
     let out: Vec<str> = []
     for h in all { out.push("${h.group}[${h.start_col}..${h.end_col}]") }
@@ -77,6 +83,18 @@ priv fn replay_grammar(script: str, library: str, runtime: str, mut out: std.byt
     c.close()
 }
 
+priv fn replay_grammars(script: str, data: str, runtime: str, mut out: std.bytes.Bytes) needs { opentui.tree_sitter.TreeSitterSys, std.sys.Fs } fails { std.json.Bad } {
+    let s = std.json.decode<SourceScript>(script)?
+    let c = opentui.tree_sitter.TreeSitterClient.new(.{ data_path: data.clone(), runtime: runtime.clone() })
+    if !c.has_runtime() { out.push_str("no runtime: ${c.runtime_error()}\n") }
+    for i in 0..s.cases.len() {
+        let got = c.highlight_once(s.cases[i].content.clone(), s.cases[i].filetype.clone())
+        out.push_str("## $i ${s.cases[i].filetype} ${got.error}\n")
+        list_highlights(got.highlights, mut out)
+    }
+    c.close()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.Unsafe, opentui.tree_sitter.Live } {
         let args = std.os.args()
@@ -86,6 +104,10 @@ pub fn main() -> u8 {
         let done = try {
             match args[0] {
                 "styled" => replay_styled(script, mut out)?,
+                "grammars" => {
+                    if args.len() < 3 { return 2 }
+                    replay_grammars(script, args[2], if args.len() > 3 { args[3] } else { "" }, mut out)?
+                },
                 "grammar" => {
                     if args.len() < 3 { return 2 }
                     replay_grammar(script, args[2], if args.len() > 3 { args[3] } else { "" }, mut out)?

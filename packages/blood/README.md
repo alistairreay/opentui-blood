@@ -182,7 +182,7 @@ Package {
   the smallest part that is drawn again.
 - three.js itself: `three/` draws on the CPU and leaves out environment maps, morph targets and a few other parts
   ([its README](three/README.md) lists them).
-- The original's built-in grammars: `tree_sitter/` opens grammars you build, and downloads none, so there is no `updateAssets`.
+- The original's built-in grammars are not in the repository: `tree_sitter/get_grammars.sh` downloads and builds them. There is no `updateAssets`.
 - What only JavaScript needs: the runtime plugins for Bun, the bundler helpers, the handles of the native library, and option
   names parsed from strings (`parseAlign` and its like), which are enums here.
 - The keymap's HTML host, which needs a browser.

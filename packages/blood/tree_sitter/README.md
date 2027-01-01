@@ -17,19 +17,27 @@ provide { std.Unsafe, opentui.Live, opentui.tree_sitter.Live } {
 
 ## Getting grammars
 
-The package comes with no grammar and downloads none. It needs two things on the machine:
+The package comes with no grammar, and the program downloads none. It needs two things on the machine:
 
-- Tree-sitter itself: `libtree-sitter.so` (Debian and Ubuntu: `libtree-sitter0`), or a path in `ClientOptions.runtime`.
-  Ubuntu 24.04's is 0.20, which reads grammars of ABI 13 and 14. Grammars made since 2025 are often ABI 15 and need
-  Tree-sitter 0.25 or later; the client says so in `take_events`.
-- A grammar's C sources, which `build_grammar.sh` turns into a library and puts in the data folder with its queries:
+- Tree-sitter itself: `libtree-sitter.so` or `.dylib` (macOS: `brew install tree-sitter`), or a path in
+  `ClientOptions.runtime`. The original's JavaScript and Markdown grammars are ABI 15 and need Tree-sitter 0.25 or
+  later. Ubuntu 24.04's `libtree-sitter0` is 0.20, which reads only ABI 13 and 14; the client says so in `take_events`.
+- The grammars. For those the original uses, with its queries:
+
+```bash
+tree_sitter/get_grammars.sh                                          # needs git and a C compiler
+```
+
+It downloads them from GitHub at the versions below, checks each against a fixed commit, and builds them into the data
+folder. For any other grammar, `build_grammar.sh` turns its C sources into a library and puts it there with its queries:
 
 ```bash
 tree_sitter/build_grammar.sh path/to/tree-sitter-javascript            # needs a C compiler
 tree_sitter/build_grammar.sh -q my-highlights.scm path/to/grammar zig  # with another query, under another name
 ```
 
-The client knows these by itself once they are in the data folder (the original ships them built for WebAssembly):
+The client knows these by itself once they are in the data folder (the original ships them built for WebAssembly).
+They are MIT licensed:
 
 | File type                      | Grammar the original uses                                           |
 | ------------------------------ | ------------------------------------------------------------------- |
@@ -70,6 +78,6 @@ client.add_filetype_parser(.{
 - Offsets count bytes of UTF-8. The original counts UTF-16 units.
 - After an edit the original looks for changed highlights in half the range it should, and can leave lines stale.
 - In code with syntax errors a few highlights differ, as Tree-sitter weighs errors by bytes and the original's texts are
-  UTF-16.
+  UTF-16. That includes Markdown that stops at a fence's opening line, which is highlighted from the newline on.
 
 `syntax_parity/` compares the two. The tests here build the small grammar in `fixtures/demo` with `cc`.

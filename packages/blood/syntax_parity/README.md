@@ -20,3 +20,11 @@ twice, as `.wasm` and as the library `tree_sitter/build_grammar.sh` makes. The h
   seed, all in broken source (see `../tree_sitter/README.md`). The events after edits differ in 14 to 24 of about 180,
   because the original asks for half the changed range; with that copied, at least 235 of 240 texts match throughout.
 - The same with Tree-sitter 0.20.8 and with 0.25.10.
+
+`grammars.ts` compares the client with the original's on the grammars both really use: `main.blood`'s `grammars` mode
+reads the libraries `tree_sitter/get_grammars.sh` builds. 1 January 2027, Tree-sitter 0.25.10, JavaScript, TypeScript,
+TSX, Zig and Markdown:
+
+- 4 seeds of 250 pieces cut from the repository: 37 differ. 35 hold syntax errors, and the other 2 are Markdown that
+  stops at a fence's opening line.
+- 67 whole files: 1 differs, in a Markdown file with a fenced snippet that is not valid TypeScript.

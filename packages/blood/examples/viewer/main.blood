@@ -1,5 +1,5 @@
 /// Shows a file in the colours of its Tree-sitter grammar, if the data folder has one, and of Blood's lexer if not.
-/// `tree_sitter/build_grammar.sh` puts grammars in the data folder.
+/// `tree_sitter/get_grammars.sh` puts the original's grammars in the data folder, and `build_grammar.sh` any other.
 namespace viewer
 
 priv fn build(mut ui: opentui.Ui, path: str, filetype: str, content: str) -> opentui.NodeId {
