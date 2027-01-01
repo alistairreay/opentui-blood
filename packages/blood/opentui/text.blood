@@ -138,7 +138,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_sp
             continue
         }
         if mode == WrapMode.Char {
-            if used + widths[i] > width && (i > start || (i == 0 && first > 0)) {
+            if used + widths[i] > width && used > 0 {
                 out.push((start, i))
                 start = i
                 used = 0
@@ -155,7 +155,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_sp
                 used = 0
                 continue
             }
-            if used + widths[i] > width && (i > start || (i == 0 && first > 0)) {
+            if used + widths[i] > width && used > 0 {
                 out.push((start, i))
                 start = i
                 used = 0
@@ -184,7 +184,7 @@ pub fn wrap_rows(widths: [i32], kinds: [u8], width: i32, mode: WrapMode, keep_sp
             continue
         }
         while i < end {
-            if used + widths[i] > width && (i > start || (i == 0 && first > 0)) {
+            if used + widths[i] > width && used > 0 {
                 out.push((start, i))
                 start = i
                 used = 0

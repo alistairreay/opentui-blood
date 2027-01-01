@@ -1,0 +1,47 @@
+/// See README.md.
+namespace core_parity
+
+fn number(text: str) -> i32 { ((std.num.parse_i64(text)) ?? 0).to_i32() }
+
+fn unescape(text: str) -> str { text.replace("\\p", "|").replace("\\n", "\n").replace("\\t", "\t") }
+
+fn wrap_mode(text: str) -> opentui.WrapMode { match text { "word" => .Word, "char" => .Char, _ => .None } }
+
+/// `kind|mode|truncate|width|height|content`: one text or textarea that fills the screen.
+fn wrapped(w: [str]) -> str {
+    let view = opentui.Ui.new(number(w[3]).to_u32(), number(w[4]).to_u32())
+    let layout = opentui.Layout { width: opentui.percent(100.0), height: opentui.percent(100.0) }
+    let content = unescape(w[5])
+    if w[0] == "text" {
+        // Two spans, cut at a place the script gives, wrap as one text.
+        let cut = number(w[6]).to_u64()
+        let _ = view.text(view.root(), .{
+            spans: [opentui.Span { text: content[0..cut].clone() }, opentui.Span { text: content[cut..content.len()].clone(), attrs: opentui.BOLD }],
+            wrap_mode: wrap_mode(w[1]), truncate: w[2] == "1", layout,
+        })
+    } else {
+        let _ = view.textarea(view.root(), .{ initial_value: content, wrap_mode: wrap_mode(w[1]), layout })
+    }
+    view.capture_char_frame()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 { return 2 }
+        let script = std.sys.Fs.read_text(args[0]) catch { _ => return 3 }
+        let out = std.bytes.Bytes.new()
+        for line in script.split("\n") {
+            if line.len() == 0 { continue }
+            let w = line.split("|")
+            let got = match w[0] {
+                "text" | "area" => wrapped(w),
+                _ => "?",
+            }
+            out.push_str(got.replace("\n", "/"))
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 4 }
+        0
+    }
+}

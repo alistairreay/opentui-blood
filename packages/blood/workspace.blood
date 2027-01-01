@@ -19,6 +19,7 @@ Workspace {
         "clipboard",
         "console",
         "parity",
+        "core_parity",
         "bench",
         "bench3d",
         "bench_images",

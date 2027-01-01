@@ -1,0 +1,8 @@
+/// Replays the random cases that `cases.ts` made with the original, and prints what this port makes of them.
+Package {
+    name: "core_parity"
+    caps: [.Env, .Fs, .Stdio]
+    entry: "core_parity.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "opentui", caps: [.Env], allow_ffi: true }]
+}

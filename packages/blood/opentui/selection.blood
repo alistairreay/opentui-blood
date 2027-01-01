@@ -234,6 +234,7 @@ priv fn map_runs(runs: [Run], lines: [Line], width: i32, align: TextAlign, trunc
             let rest = text_width(tail)
             row.cut = .Some((kept, line.width - rest))
             row.width = kept + 3 + rest
+            row.pad = align_offset(align, width, row.width)
         }
         m.rows.push(row)
     }

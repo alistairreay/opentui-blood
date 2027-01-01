@@ -636,19 +636,21 @@ priv fn paint_text(mut b: Buffer, r: Rect, mut s: TextState, chosen: Option<High
         if s.truncate && s.cache.lines[row].width > r.w {
             if r.w > 3 {
                 let (head, tail) = truncated(s.cache.lines[row], r.w)
+                let kept = text_width(head)
+                // What is left is narrower than the box when a wide character did not fit.
+                let left = r.x + align_offset(s.align, r.w, kept + 3 + text_width(tail))
                 if chosen is .Some(h) {
                     let start = s.cache.lines[row].offset
-                    let kept = text_width(head)
                     let resume = s.cache.lines[row].width - text_width(tail)
                     let dots = h
                     if start + kept >= h.start && start + kept < h.end { dots.end = start + kept + 3 } else { dots.end = 0 }
-                    let x = r.x + draw_selected(mut b, r.x, y, head, s.fg, s.bg, s.attrs, start, h)
+                    let x = left + draw_selected(mut b, left, y, head, s.fg, s.bg, s.attrs, start, h)
                     x += draw_selected(mut b, x, y, "...", s.fg, s.bg, s.attrs, start + kept, dots)
                     let _ = draw_selected(mut b, x, y, tail, s.fg, s.bg, s.attrs, start + resume, h)
                 } else {
                     head.push("...")
                     head.push(tail)
-                    let _ = b.draw_text(r.x, y, head, s.fg, s.bg, s.attrs)
+                    let _ = b.draw_text(left, y, head, s.fg, s.bg, s.attrs)
                 }
             }
             continue

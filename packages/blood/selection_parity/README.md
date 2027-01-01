@@ -22,7 +22,5 @@ Where they differ:
 - Extending a selection with Shift while a text field's cursor is out of view: the original takes the cursor's place on
   screen, so it can select text in the neighbouring renderables, or miss part of the field. The port stays inside the field.
 - Twice in those runs, typing over a selection scrolled a text field one row further than the original does.
-- About half of the 38 differ before anything is selected: flexbox sizes of some nested rows, and truncation at a wide
-  character or tab.
-- The scripts leave out double spaces and runs of CJK characters, which `opentui` wraps differently from the original, and
-  see-through text colours for a selected ASCII font.
+- Flexbox sizes of some nested rows.
+- The scripts leave out see-through text colours for a selected ASCII font.

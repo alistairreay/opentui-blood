@@ -18,7 +18,7 @@ const below = (n: number) => Math.floor(random() * n)
 const pick = <T>(list: readonly T[]) => list[below(list.length)]
 const chance = (p: number) => random() < p
 
-const WORDS = ["alpha", "beta", "a", "src/lib.ts", "x=1;", "(call)", "漢", "カ", "café", "👍", "$PATH", "'q'", "supercalifragilistic", "end."]
+const WORDS = ["alpha", "beta", "a", "src/lib.ts", "x=1;", "(call)", "漢", "カ", "café", "👍", "$PATH", "'q'", "supercalifragilistic", "end.", "漢字漢字", "日本語のテキスト", "a  b", "  "]
 const COLORS = ["", "", "#3366ff", "#ff000080", "#101010"]
 
 const words = (n: number, breaks: boolean) => {
