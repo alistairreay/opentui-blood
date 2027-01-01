@@ -23,6 +23,9 @@ const RINGS_EXTERNAL: u32 = 1002
 /// A path and a scene: drifting near the ring, in the final colour.
 const RINGS_DISPERSE: u32 = 1003
 
+/// The path from home to the first drift.
+const RINGS_LEAVE: u32 = 1005
+
 /// The scene for spinning, in the ring's colour.
 const RINGS_GRADIENT: u32 = 1004
 
@@ -55,6 +58,9 @@ enum RingsPhase {
 
 pub struct Rings {
     rings: Vec<RingsRing>
+    /// The characters on rings, ring by ring, and how many are ready to leave home.
+    seated: Vec<u64>
+    prepared: u64 = 0
     /// Characters that found no place on a ring; they wait outside the canvas.
     outsiders: Vec<u64>
     all: Vec<u64>
@@ -69,7 +75,7 @@ pub struct Rings {
     cycles: i64 = RINGS_CYCLES
 }
 
-pub fn Rings.new() -> Rings { Rings { rings: [], outsiders: [], all: [], stations: [] } }
+pub fn Rings.new() -> Rings { Rings { rings: [], seated: [], outsiders: [], all: [], stations: [] } }
 
 /// Gives a character of ring number `number` its scenes and its first station.
 priv fn rings_seat(mut ctx: saver.engine.Ctx, id: u64, ring: RingsRing, number: u64, station: u64, final_colour: u32) {
@@ -121,6 +127,7 @@ pub fn Rings.build(mut r: Rings, mut ctx: saver.engine.Ctx) {
             next += 1
             rings_seat(mut ctx, id, r.rings[i], i, station, finals.at(ctx.chars[id].home))
             r.stations[id] = station
+            r.seated.push(id)
             r.rings[i].characters.push(id)
             r.rings[i].last_paths.push(RINGS_STATION)
         }
@@ -147,19 +154,28 @@ priv fn rings_drift(mut ctx: saver.engine.Ctx, id: u64, origin: saver.engine.Coo
     }
 }
 
+/// Lays out the way from home to the first drift for the next few characters, so that all are
+/// ready when the start phase ends. The original does all of them at that moment. Nothing else
+/// draws in the start phase and nothing here shows, so only the work is spread out.
+priv fn Rings.prepare_leaving(mut r: Rings, mut ctx: saver.engine.Ctx) {
+    for _ in 0..r.seated.len() / RINGS_START_TICKS.to_u64() + 1 {
+        if r.prepared == r.seated.len() { return }
+        let id = r.seated[r.prepared]
+        r.prepared += 1
+        rings_drift(mut ctx, id, ctx.chars[id].waypoint(RINGS_STATION, 0), r.gap)
+        ctx.chars[id].new_path(id: RINGS_LEAVE, speed: 0.3, ease: .Some(.OutCubic))
+        ctx.chars[id].path_to(RINGS_LEAVE, ctx.chars[id].waypoint(RINGS_DISPERSE, 0))
+        ctx.chars[id].on(.PathComplete, RINGS_LEAVE, .ActivatePath(RINGS_DISPERSE))
+    }
+}
+
 /// The first time, the characters leave the text for the cells around their seats.
 priv fn Rings.leave_home(mut r: Rings, mut ctx: saver.engine.Ctx) {
-    for i in 0..r.rings.len() {
-        for j in 0..r.rings[i].characters.len() {
-            let id = r.rings[i].characters[j]
-            rings_drift(mut ctx, id, ctx.chars[id].waypoint(RINGS_STATION, 0), r.gap)
-            let path = ctx.chars[id].new_path(speed: 0.3, ease: .Some(.OutCubic))
-            ctx.chars[id].path_to(path, ctx.chars[id].waypoint(RINGS_DISPERSE, 0))
-            ctx.chars[id].on(.PathComplete, path, .ActivatePath(RINGS_DISPERSE))
-            ctx.activate_scene_with(mut r, id, RINGS_DISPERSE)
-            ctx.activate_path_with(mut r, id, path)
-            ctx.active.insert(id)
-        }
+    for i in 0..r.seated.len() {
+        let id = r.seated[i]
+        ctx.activate_scene_with(mut r, id, RINGS_DISPERSE)
+        ctx.activate_path_with(mut r, id, RINGS_LEAVE)
+        ctx.active.insert(id)
     }
     for i in 0..r.outsiders.len() {
         let id = r.outsiders[i]
@@ -234,6 +250,7 @@ pub fn Rings.next_frame(mut r: Rings, mut ctx: saver.engine.Ctx) -> bool {
             r.left = RINGS_DISPERSE_TICKS
         } else {
             r.left -= 1
+            r.prepare_leaving(mut ctx)
         },
         .Disperse => if !r.dispersed {
             r.dispersed = true
