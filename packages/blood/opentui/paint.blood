@@ -681,7 +681,7 @@ priv fn paint_code(mut b: Buffer, r: Rect, mut s: CodeState, chosen: Option<High
         let from = x - s.cache.lines[row].offset
         for piece in s.cache.lines[row].pieces {
             let k = piece.run
-            let bg = if s.runs[k].bg.a == 0 { s.bg } else { s.runs[k].bg }
+            let bg = if s.runs[k].bg.a != 0 { s.runs[k].bg } else if s.more.text_bg.a != 0 { s.more.text_bg } else { s.bg }
             let link = b.link_slot(s.runs[k].link)
             x += if chosen is .Some(h) {
                 draw_selected(mut b, x, top + row.to_i32(), piece.text, s.runs[k].fg, bg, s.runs[k].attrs, x - from, h, link)

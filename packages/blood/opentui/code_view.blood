@@ -116,6 +116,7 @@ struct CodeExtras {
     align: TextAlign = TextAlign.Left
     tab_mark: str = ""
     tab_color: Option<Rgba> = Option<Rgba>.None
+    text_bg: Rgba = TRANSPARENT
     marks: Vec<(i64, LineHighlight)> = []
     /// Goes up with every text, so that a late answer for an old one is known.
     version: u64 = 0
@@ -142,7 +143,7 @@ fn new_code_state(o: CodeOptions, hooks: CodeHooks) -> CodeState {
             style: o.syntax_style.clone(), attributes: o.attributes, conceal: o.conceal, draw_unstyled: o.draw_unstyled_text,
             streaming: o.streaming, initial: o.initial_styled_text.clone(), base: o.base_highlight.clone(),
             highlighter: o.highlighter,
-            align: o.text_align, tab_mark: o.tab_indicator.clone(), tab_color: color_opt(o.tab_indicator_color),
+            align: o.text_align, tab_mark: o.tab_indicator.clone(), tab_color: color_opt(o.tab_indicator_color), text_bg: color_or(o.bg, TRANSPARENT),
         },
     }
     let _ = s.restart(hooks)

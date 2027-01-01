@@ -82,9 +82,11 @@ priv struct Buffer {
     tree: u64 = 0
 }
 
-/// Code that grows while it is shown.
-priv struct Copy {
-    node: opentui.NodeId
+/// A text that grows, and its tree.
+priv struct Growing {
+    key: u64
+    /// The code that shows it, when `sync` reads it.
+    node: Option<opentui.NodeId> = Option<opentui.NodeId>.None
     content: str
     filetype: str
     loaded: u64
@@ -101,7 +103,7 @@ pub struct TreeSitterClient {
     /// File types that do not load, so that they are not tried for every text.
     failed: Vec<str> = []
     buffers: Vec<Buffer> = []
-    copies: Vec<Copy> = []
+    growing: Vec<Growing> = []
     events: Vec<ClientEvent> = []
     stats: PerformanceStats = PerformanceStats {}
 }
@@ -480,24 +482,24 @@ pub fn TreeSitterClient.create_buffer(mut c: TreeSitterClient, id: u32, content:
     let at = found ?? 0
     c.buffers.push(Buffer { state: BufferState { id, version, content: content.clone(), filetype: filetype.clone(), has_parser: true }, loaded: at, tree })
     c.events.push(ClientEvent.BufferInitialized { buffer: id, has_parser: true })
-    c.highlight_buffer(c.buffers.len() - 1)
+    c.highlight_buffer(c.buffers.len() - 1, true)
     true
 }
 
 /// Reads the whole of a buffer's tree, and tells its highlights.
-priv fn TreeSitterClient.highlight_buffer(mut c: TreeSitterClient, i: u64) needs { TreeSitterSys, std.sys.Fs } {
+priv fn TreeSitterClient.highlight_buffer(mut c: TreeSitterClient, i: u64, first: bool) needs { TreeSitterSys, std.sys.Fs } {
     let .Some(r) = c.runtime else { return }
     let found: Vec<Found> = []
     let at = c.buffers[i].loaded
     let tree = c.buffers[i].tree
     let content: str = c.buffers[i].state.content.clone()
     let _ = c.read_tree(r, at, tree, content, true, mut found)
-    c.tell(i, found)
+    c.tell(i, found, first)
 }
 
-priv fn TreeSitterClient.tell(mut c: TreeSitterClient, i: u64, found: [Found]) {
+priv fn TreeSitterClient.tell(mut c: TreeSitterClient, i: u64, found: [Found], always: bool) {
     let lines = by_line(found)
-    if lines.len() == 0 { return }
+    if lines.len() == 0 && !always { return }
     c.events.push(ClientEvent.Highlights { buffer: c.buffers[i].state.id, version: c.buffers[i].state.version, lines })
 }
 
@@ -578,7 +580,7 @@ pub fn TreeSitterClient.update_buffer(mut c: TreeSitterClient, id: u32, edits: [
     }
     let _ = c.injections(r, at, tree, content, true, mut found)
     note_time(mut c.stats.query_times, mut c.stats.average_query_time, std.sys.Clock.now() - asked)
-    c.tell(i, found)
+    c.tell(i, found, false)
 }
 
 priv fn note_time(mut times: Vec<f64>, mut average: f64, nanoseconds: u64) {
@@ -605,7 +607,7 @@ pub fn TreeSitterClient.reset_buffer(mut c: TreeSitterClient, id: u32, version: 
     c.buffers[i].tree = tree
     c.buffers[i].state.content = content.clone()
     c.buffers[i].state.version = version
-    c.highlight_buffer(i)
+    c.highlight_buffer(i, false)
 }
 
 /// Forgets a buffer. Returns whether it was there.
@@ -639,7 +641,7 @@ priv fn TreeSitterClient.sweep(mut c: TreeSitterClient) needs { TreeSitterSys } 
         if !c.loaded[i].retired || c.loaded[i].parser == 0 { continue }
         let used = false
         for b in c.buffers { if b.loaded == i { used = true } }
-        for k in c.copies { if k.loaded == i { used = true } }
+        for k in c.growing { if k.loaded == i { used = true } }
         if !used { r.unload(mut c.loaded[i]) }
     }
 }
@@ -670,9 +672,9 @@ pub fn TreeSitterClient.clear_cache(mut c: TreeSitterClient) needs { TreeSitterS
 pub fn TreeSitterClient.close(mut c: TreeSitterClient) needs { TreeSitterSys } {
     let .Some(r) = c.runtime else { return }
     for b in c.buffers { TreeSitterSys.drop(r.tree_delete, b.tree) }
-    for k in c.copies { TreeSitterSys.drop(r.tree_delete, k.tree) }
+    for k in c.growing { TreeSitterSys.drop(r.tree_delete, k.tree) }
     c.buffers.clear()
-    c.copies.clear()
+    c.growing.clear()
     for l in mut c.loaded { r.unload(mut l) }
     c.loaded.clear()
     c.runtime = .None
@@ -688,59 +690,64 @@ pub fn TreeSitterClient.connect(c: TreeSitterClient, mut ui: opentui.Ui, number:
 pub fn TreeSitterClient.sync(mut c: TreeSitterClient, mut ui: opentui.Ui, number: u32 = 0) needs { TreeSitterSys, std.sys.Fs } {
     if !ui.has_highlight_requests() { return }
     for request in ui.take_highlight_requests(number) {
-        let found = if request.streaming { c.highlight_copy(request) } else {
-            c.drop_copies([request.node])
+        let key = (request.node.index.to_u64() << 32) | request.node.generation.to_u64()
+        let found = if request.streaming { c.grow(key, .Some(request.node), request.content, request.filetype) } else {
+            c.forget_growing(key)
             c.highlight_once(request.content, request.filetype)
         }
         let _ = ui.answer_highlight(request.node, request.version, .{ highlights: found.highlights.clone(), has_parser: found.has_parser, error: found.error.clone() })
     }
-    let gone: Vec<opentui.NodeId> = []
-    for k in c.copies { if !ui.exists(k.node) { gone.push(k.node) } }
-    c.drop_copies(gone)
+    let gone: Vec<u64> = []
+    for g in c.growing { if g.node is .Some(node) && !ui.exists(node) { gone.push(g.key) } }
+    for key in gone { c.forget_growing(key) }
 }
 
-priv fn TreeSitterClient.drop_copies(mut c: TreeSitterClient, nodes: Vec<opentui.NodeId>) needs { TreeSitterSys } {
+/// The highlights of a text that grows at its end, such as an answer that streams in: its tree is kept under `key`, so
+/// that only what is new is parsed. `forget_growing` ends it.
+pub fn TreeSitterClient.highlight_growing(mut c: TreeSitterClient, key: u64, content: str, filetype: str) -> Highlighted needs { TreeSitterSys, std.sys.Fs } {
+    c.grow(key, .None, content, filetype)
+}
+
+/// Frees what `highlight_growing` kept.
+pub fn TreeSitterClient.forget_growing(mut c: TreeSitterClient, key: u64) needs { TreeSitterSys } {
     let .Some(r) = c.runtime else { return }
-    if nodes.len() == 0 { return }
-    let i: u64 = 0
-    while i < c.copies.len() {
-        if nodes.contains(c.copies[i].node) {
-            TreeSitterSys.drop(r.tree_delete, c.copies[i].tree)
-            let _ = try c.copies.remove(i)
-        } else { i += 1 }
+    for k in 0..c.growing.len() {
+        if c.growing[k].key != key { continue }
+        TreeSitterSys.drop(r.tree_delete, c.growing[k].tree)
+        let _ = try c.growing.remove(k)
+        return
     }
 }
 
-/// Highlights text that is still coming: its tree is kept, so that only what came is parsed.
-priv fn TreeSitterClient.highlight_copy(mut c: TreeSitterClient, request: opentui.HighlightRequest) -> Highlighted needs { TreeSitterSys, std.sys.Fs } {
+priv fn TreeSitterClient.grow(mut c: TreeSitterClient, key: u64, node: Option<opentui.NodeId>, content: str, filetype: str) -> Highlighted needs { TreeSitterSys, std.sys.Fs } {
     let .Some(r) = c.runtime else { return Highlighted { has_parser: false, warning: c.trouble.clone() } }
-    let .Some(at) = c.resolve(request.filetype) else { return Highlighted { has_parser: false, warning: no_parser(request.filetype) } }
+    let .Some(at) = c.resolve(filetype) else { return Highlighted { has_parser: false, warning: no_parser(filetype) } }
     let k: u64 = 0
-    while k < c.copies.len() && c.copies[k].node != request.node { k += 1 }
-    if k < c.copies.len() && (c.copies[k].loaded != at || c.copies[k].filetype != request.filetype || !request.content.starts_with(c.copies[k].content)) {
-        TreeSitterSys.drop(r.tree_delete, c.copies[k].tree)
-        let _ = try c.copies.remove(k)
-        k = c.copies.len()
+    while k < c.growing.len() && c.growing[k].key != key { k += 1 }
+    if k < c.growing.len() && (c.growing[k].loaded != at || c.growing[k].filetype != filetype || !content.starts_with(c.growing[k].content)) {
+        TreeSitterSys.drop(r.tree_delete, c.growing[k].tree)
+        let _ = try c.growing.remove(k)
+        k = c.growing.len()
     }
-    if k == c.copies.len() {
-        let tree = r.parse(c.loaded[at].parser, 0, request.content)
+    if k == c.growing.len() {
+        let tree = r.parse(c.loaded[at].parser, 0, content)
         if tree == 0 { return Highlighted { has_parser: false, error: "Failed to parse content" } }
-        c.copies.push(Copy { node: request.node, content: request.content.clone(), filetype: request.filetype.clone(), loaded: at, tree })
-    } else if c.copies[k].content.len() < request.content.len() {
-        let from = c.copies[k].content.len()
-        let start = point_at(request.content, from)
-        let old = c.copies[k].tree
+        c.growing.push(Growing { key, node, content: content.clone(), filetype: filetype.clone(), loaded: at, tree })
+    } else if c.growing[k].content.len() < content.len() {
+        let from = c.growing[k].content.len()
+        let start = point_at(content, from)
+        let old = c.growing[k].tree
         TreeSitterSys.edit(r.tree_edit, old, Edit {
-            start_index: from.to_u32(), old_end_index: from.to_u32(), new_end_index: request.content.len().to_u32(),
-            start_position: start, old_end_position: start, new_end_position: point_at(request.content, request.content.len()),
+            start_index: from.to_u32(), old_end_index: from.to_u32(), new_end_index: content.len().to_u32(),
+            start_position: start, old_end_position: start, new_end_position: point_at(content, content.len()),
         })
-        let tree = r.parse(c.loaded[at].parser, old, request.content)
+        let tree = r.parse(c.loaded[at].parser, old, content)
         if tree == 0 { return Highlighted { has_parser: false, error: "Failed to parse content" } }
         TreeSitterSys.drop(r.tree_delete, old)
-        c.copies[k].tree = tree
-        c.copies[k].content = request.content.clone()
+        c.growing[k].tree = tree
+        c.growing[k].content = content.clone()
     }
-    if needs_line_end(request.filetype, request.content) { return c.highlight_once(request.content, request.filetype) }
-    let tree = c.copies[k].tree
-    Highlighted { highlights: c.simple_highlights(r, at, tree, request.content) }
+    if needs_line_end(filetype, content) { return c.highlight_once(content, filetype) }
+    let tree = c.growing[k].tree
+    Highlighted { highlights: c.simple_highlights(r, at, tree, content) }
 }

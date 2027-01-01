@@ -323,6 +323,9 @@ pub struct CodeOptions {
     pub line_numbers: bool = false
     /// The colour of text that is no particular token.
     pub fg: str = ""
+    /// Behind the text alone, as the original's `bg`.
+    pub bg: str = ""
+    /// Behind the whole box.
     pub background_color: str = ""
     /// How tokens look. Those left out look like plain text; empty takes `syntax_style`, or OpenTUI's dark
     /// theme. It is for Blood's lexer alone.

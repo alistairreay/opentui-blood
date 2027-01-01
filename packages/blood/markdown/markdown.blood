@@ -282,7 +282,7 @@ priv fn Markdown.create(mut m: Markdown, mut ui: opentui.Ui, index: u64) {
             let known = syntax.lang_from_name(filetype) != syntax.Lang.Plain
             node = ui.code(parent, .{
                 filetype, wrap_mode: .Word, fg: first_color([if known { m.options.syntax_style.fg_of("default") } else { "" }, fg, "#ffffff"]),
-                background_color: m.options.bg.clone(), theme: m.theme.clone(), layout: .{ width: FULL, flex_shrink: 0.0 },
+                bg: m.options.bg.clone(), theme: m.theme.clone(), layout: .{ width: FULL, flex_shrink: 0.0 },
             })
         },
         .Rule => {

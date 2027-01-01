@@ -1,0 +1,76 @@
+namespace syntax_parity
+
+@derive(std.Json)
+struct ScopeScript { name: str, fg: str, bg: str, attributes: u64, without: u64 }
+
+@derive(std.Json)
+struct HighlightScript { start: u64, end: u64, group: str, conceal: str, conceals: bool, lines: bool, lang: str, injection: bool, contains: bool }
+
+@derive(std.Json)
+struct StyledCase {
+    name: str, content: str, filetype: str, conceal: bool, base: str, links: bool, width: u64, wrap: str, gutter: bool, highlights: Vec<HighlightScript>
+}
+
+@derive(std.Json)
+struct StyledScript { scopes: Vec<ScopeScript>, cases: Vec<StyledCase> }
+
+priv fn color(c: opentui.Rgba) -> str { std.enc.hex_str([c.r, c.g, c.b, c.a]) }
+
+priv fn list(chunks: [opentui.TextChunk], mut out: std.bytes.Bytes) {
+    for c in chunks {
+        let fg = if c.fg is .Some(v) { color(v) } else { "none" }
+        let bg = if c.bg is .Some(v) { color(v) } else { "none" }
+        out.push_str("${std.json.encode(c.text)} $fg $bg ${c.attributes} ${c.link}\n")
+    }
+    if chunks.len() == 0 { out.push_str("\n") }
+}
+
+/// Every cell of the screen, as `markdown_parity/dump.ts` prints the original's.
+priv fn dump(ui: opentui.Ui, mut out: std.bytes.Bytes) {
+    for y in 0..ui.height() {
+        for x in 0..ui.width() {
+            let cell = ui.buffer.get(x, y)
+            if cell.ch == opentui.CH_CONT { continue }
+            let fg = if cell.ch == ' ' && (cell.attrs & (8 | 32 | 128)) == 0 { "-" } else if cell.fg.a == 0 { "none" } else { color(cell.fg) }
+            if x > 0 { out.push_byte('\t') }
+            out.push_str("${ui.buffer.cell_text(cell)}|$fg|${if cell.bg.a == 0 { "none" } else { color(cell.bg) }}|${cell.attrs & 0xff}")
+        }
+        out.push_str("\n")
+    }
+}
+
+fn replay_styled(script: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let s = std.json.decode<StyledScript>(script)?
+    let style = opentui.SyntaxStyle.new()
+    for scope in s.scopes { style.set(scope.name, .{ fg: scope.fg.clone(), bg: scope.bg.clone(), attributes: scope.attributes.to_u16(), without: scope.without.to_u16() }) }
+    for c in s.cases {
+        let highlights: Vec<opentui.CodeHighlight> = []
+        for h in c.highlights {
+            highlights.push(opentui.CodeHighlight { start: h.start, end: h.end, group: h.group.clone(), meta: .{
+                is_injection: h.injection, injection_lang: h.lang.clone(), contains_injection: h.contains,
+                conceal: if h.conceals { .Some(h.conceal.clone()) } else { .None }, conceal_lines: h.lines,
+            } })
+        }
+        let styled = opentui.tree_sitter_to_text_chunks(c.content, highlights, style, c.conceal, c.base)
+        out.push_str("## ${c.name} chunks\n")
+        list(styled.chunks, mut out)
+        out.push_str("## ${c.name} links\n")
+        list(opentui.detect_links(styled.chunks.clone(), c.content, highlights, styled.ranges, .Some(style.clone())), mut out)
+        out.push_str("## ${c.name} found links\n")
+        list(opentui.detect_links([opentui.TextChunk { text: c.content.clone() }], c.content, highlights), mut out)
+
+        let ui = opentui.Ui.new(c.width.to_u32(), 24)
+        ui.connect_highlighter()
+        let wide = opentui.Layout { width: opentui.percent(100.0) }
+        let parent = if c.gutter { ui.line_numbers(ui.root(), .{ layout: wide }) } else { ui.root() }
+        let code = ui.code(parent, .{
+            content: c.content.clone(), filetype: c.filetype.clone(), syntax_style: .Some(style.clone()), conceal: c.conceal, base_highlight: c.base.clone(),
+            fg: "#cccccc", bg: "#101010", wrap_mode: if c.wrap == "Word" { .Word } else if c.wrap == "Char" { .Char } else { .None }, layout: wide,
+            on_chunks: if c.links { .Some(opentui.link_chunks) } else { .None },
+        })
+        for r in ui.take_highlight_requests() { let _ = ui.answer_highlight(code, r.version, .{ highlights: highlights.clone() }) }
+        ui.render()
+        out.push_str("## ${c.name} frame\n")
+        dump(ui, mut out)
+    }
+}
