@@ -244,8 +244,13 @@ priv fn TestRenderer.set_now(mut t: TestRenderer, now: u64) {
 
 /// When something is set to happen without input.
 priv fn TestRenderer.next_due(t: TestRenderer) -> Option<u64> {
-    if t.next_tick is .Some(a) { return .Some(if t.wake is .Some(b) { std.num.min(a, b) } else { a }) }
-    t.wake
+    let due = t.next_tick
+    if t.wake is .Some(b) && (due is .None || (due is .Some(a) && b < a)) { due = .Some(b) }
+    if t.ui.next_steady_frame_ms() is .Some(ms) {
+        let f = std.num.max(std.f64.ceil(ms).to_u64(), t.now)
+        if due is .None || (due is .Some(a) && f < a) { due = .Some(f) }
+    }
+    due
 }
 
 /// Lets time pass: the app gets its ticks, and a frame is drawn after each.
@@ -257,9 +262,17 @@ pub fn TestRenderer.advance(mut t: TestRenderer, ms: u64, on: (mut opentui.Ui, o
 
 priv fn TestRenderer.tick_at(mut t: TestRenderer, due: u64, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
     t.set_now(std.num.max(due, t.now))
-    if t.wake is .Some(at) && at <= t.now { t.wake = .None }
-    if t.next_tick is .Some(at) && at <= t.now { t.next_tick = .Some(t.now + t.options.tick_ms) }
-    if on(mut t.ui, opentui.Event.Tick(t.now)) == opentui.Action.Quit { t.quit = true }
+    let tick = false
+    if t.wake is .Some(at) && at <= t.now {
+        t.wake = .None
+        tick = true
+    }
+    if t.next_tick is .Some(at) && at <= t.now {
+        t.next_tick = .Some(t.now + t.options.tick_ms)
+        tick = true
+    }
+    // A frame of a running loop, or for an animation tick, comes without the app's own tick.
+    if tick && on(mut t.ui, opentui.Event.Tick(t.now)) == opentui.Action.Quit { t.quit = true }
     t.deliver(on)
     t.render(on)
 }
@@ -267,7 +280,10 @@ priv fn TestRenderer.tick_at(mut t: TestRenderer, due: u64, on: (mut opentui.Ui,
 /// Draws one frame, as `opentui.run` does after each event. The recorder keeps it if it is on.
 pub fn TestRenderer.render(mut t: TestRenderer, on: (mut opentui.Ui, opentui.Event) -> opentui.Action) {
     t.deliver(on)
+    let delta = t.ui.begin_frame()
+    t.deliver(on)
     t.ui.render()
+    t.ui.finish_frame(delta)
     if t.options.frame_events && on(mut t.ui, opentui.Event.Frame(t.now)) == opentui.Action.Quit { t.quit = true }
     t.note_wake()
     t.ui.paint_debug_overlay()
@@ -281,8 +297,10 @@ pub fn TestRenderer.render(mut t: TestRenderer, on: (mut opentui.Ui, opentui.Eve
     } else {
         t.last_bytes = t.ui.present_frame(mut t.screen, t.frames)
     }
+    t.ui.frame_sent()
     let _ = t.ui.take_raw()
     t.recorder.capture(t.ui.buffer, t.now)
+    t.ui.tell_idle()
 }
 
 /// Records the rows on their way to the scrollback and sends them off.

@@ -4,6 +4,15 @@ namespace opentui.console
 @derive(Copy, Eq, Show)
 pub enum Level { Log, Info, Warn, Error, Debug }
 
+/// Whether there is a console at all: OpenTUI's `consoleMode`.
+@derive(Copy, Eq, Show)
+pub enum ConsoleMode {
+    /// It can be shown, and `Outputs` catches what is written past the app.
+    Overlay
+    /// It stays hidden, though it keeps its log, and `Outputs` lets the output go to the terminal.
+    Disabled
+}
+
 /// The edge of the screen the console sits at.
 @derive(Copy, Eq, Show)
 pub enum Position { Top, Bottom, Left, Right }

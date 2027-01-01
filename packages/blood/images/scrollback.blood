@@ -1,0 +1,105 @@
+/// Pictures among the rows that go to the scrollback above a footer, where they stay with the text for good.
+/// Ported from `prepareSnapshotImages` in `packages/native/src/renderer.zig`.
+namespace opentui.images
+
+/// Ids for pictures in the scrollback, which are never freed: past those that `Images` uses.
+priv const HISTORY_ID_BASE: u32 = 0x4f55_0000
+
+/// Whether the terminal can be given this picture with the rows `from..to`: all of it is among them, fits on
+/// the screen above the footer and has nothing over it.
+priv fn goes_up(ui: opentui.Ui, view: opentui.Ui, s: Slot, plan: Plan, from: i32, to: i32, columns: i32) -> bool {
+    let origin = ui.rect_of(s.node)
+    let at = opentui.Rect { x: origin.x + plan.at.x, y: origin.y + plan.at.y, w: plan.at.w, h: plan.at.h }
+    if at.x < 0 || at.x + at.w > columns || at.y < from || at.y + at.h > to || at.h.to_i64() > view.rows_above().to_i64() { return false }
+    let runs = visible_runs(ui, s.node, s.mark)
+    runs.len() == 1 && runs[0] == at
+}
+
+/// Sends the rows `from..to` of a surface above the footer like `ScrollbackSurface.commit_rows`, with the
+/// pictures that these `Images` show in it: as the terminal's own where it has them, and as blocks where that
+/// cannot be. Draws the surface first. Returns false, sending nothing, where `commit_rows` does.
+pub fn Images.commit_rows(
+    mut images: Images, mut surface: opentui.ScrollbackSurface, mut view: opentui.Ui, from: u32, to: u32, options: opentui.ScrollbackOptions = opentui.ScrollbackOptions {},
+) -> bool {
+    surface.render(view)
+    // A cell is as large there as in the app.
+    surface.ui.pixel_width = if view.width() > 0 { (view.pixel_width.to_u64() * surface.ui.width().to_u64() / view.width().to_u64()).to_u32() } else { 0 }
+    surface.ui.pixel_height = if view.height() > 0 { (view.pixel_height.to_u64() * surface.ui.height().to_u64() / view.height().to_u64()).to_u32() } else { 0 }
+    surface.ui.caps = view.caps.clone()
+    let columns = (if options.row_columns == 0 { surface.width } else { std.num.min(options.row_columns, surface.width) }).to_i32()
+    let mid_line = !options.start_on_new_line && view.tail_column() > 0
+    let plans: Vec<Option<Plan>> = []
+    for s in mut images.slots {
+        let plan = if surface.ui.exists(s.node) { make_plan(surface.ui, s) } else { Option<Plan>.None }
+        paint(mut surface.ui, s, plan)
+        plans.push(plan)
+    }
+    surface.render(view)
+    let blocks = false
+    for i in 0..images.slots.len() {
+        let .Some(plan) = plans[i] else { continue }
+        if plan.protocol == Protocol.Blocks { continue }
+        if !mid_line && goes_up(surface.ui, view, images.slots[i], plan, from.to_i32(), to.to_i32(), columns) { continue }
+        plan.protocol = Protocol.Blocks
+        plan.opacity = images.slots[i].opacity
+        plans[i] = .Some(plan)
+        paint(mut surface.ui, images.slots[i], plans[i])
+        blocks = true
+    }
+    if blocks { surface.render(view) }
+    if !surface.commit_rows(mut view, from, to, options) { return false }
+    if from == to { return true }
+    for i in 0..images.slots.len() {
+        let .Some(plan) = plans[i] else { continue }
+        if plan.protocol == Protocol.Blocks { continue }
+        let s = images.slots[i]
+        let .Some(picture) = s.picture else { continue }
+        let origin = surface.ui.rect_of(s.node)
+        let cells = opentui.Rect { x: origin.x + plan.at.x, y: origin.y + plan.at.y - from.to_i32(), w: plan.at.w, h: plan.at.h }
+        view.attach_picture(opentui.RowPicture { cells, sequence: if plan.protocol == Protocol.Kitty {
+            kitty_at_cursor(picture, plan, HISTORY_ID_BASE + view.next_scrollback_picture())
+        } else {
+            sixel_at_cursor(surface.ui, s, picture, plan, origin)
+        } })
+    }
+    true
+}
+
+/// The whole of a picture in the escape codes, since nothing is left to send it again from, and its place.
+priv fn kitty_at_cursor(p: Picture, plan: Plan, id: u32) -> str {
+    let shown = plan.pixel_width.to_u64() * plan.pixel_height.to_u64()
+    let copy = shown > 0 && plan.part.width.to_u64() * plan.part.height.to_u64() >= shown * 4
+    let picture = if copy { p.scaled(plan.part, plan.pixel_width, plan.pixel_height) ?? p.clone() } else { p.clone() }
+    fade_picture(mut picture, plan.opacity)
+    let part = if copy { Region { left: 0, top: 0, width: picture.width, height: picture.height } } else { plan.part }
+    let out = ""
+    kitty_transmit(mut out, picture, id)
+    let place = ""
+    kitty_place(mut place, id, 1, opentui.Rect { x: 0, y: 0, w: plan.at.w, h: plan.at.h }, part, 1)
+    // Without the move to a place on the screen.
+    out.push(place["\u{1b}[1;1H".len()..])
+    out
+}
+
+priv fn sixel_at_cursor(ui: opentui.Ui, s: Slot, p: Picture, plan: Plan, origin: opentui.Rect) -> str {
+    let shown = p.scaled(plan.part, plan.pixel_width, plan.pixel_height) ?? return ""
+    let spot = opentui.Rect { x: origin.x + plan.at.x, y: origin.y + plan.at.y, w: plan.at.w, h: plan.at.h }
+    if plan.opacity < 255 { fade_onto(ui, mut shown, plan, spot) }
+    sixel(shown, ui.caps is .Some(caps) && caps.mux is .Tmux)
+}
+
+/// Mixes a faded picture with the cells' background, as Sixel has no half-clear pixels.
+priv fn fade_onto(ui: opentui.Ui, mut p: Picture, plan: Plan, spot: opentui.Rect) {
+    for y in 0..p.height {
+        let cy = spot.y + (y.to_u64() * spot.h.to_u64() / p.height.to_u64()).to_i32()
+        for x in 0..p.width {
+            let bg = ui.buffer.get((spot.x + (x.to_u64() * spot.w.to_u64() / p.width.to_u64()).to_i32()).to_u32(), cy.to_u32()).bg
+            let under: [u32; 3] = [bg.r.to_u32(), bg.g.to_u32(), bg.b.to_u32()]
+            let i = (y.to_u64() * p.width.to_u64() + x.to_u64()) * 4
+            for c in 0..3u64 {
+                let below = (under[c] * bg.a.to_u32() + 127) / 255
+                p.pixels[i + c] = ((p.pixels[i + c].to_u32() * plan.opacity + below * (255 - plan.opacity) + 127) / 255).to_u8()
+            }
+        }
+    }
+}

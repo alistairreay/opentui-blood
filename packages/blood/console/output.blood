@@ -54,12 +54,34 @@ priv fn fd_of(stream: OutputStream) -> i32 { match stream { .Stdout => 1, .Stder
 
 /// Catches output again after `pause`.
 pub fn Outputs.resume(mut o: Outputs) needs { opentui.CaptureSys } {
-    for s in mut o.sources { if s.pipe is .None { s.pipe = opentui.OutputPipe.open(fd_of(s.stream)) } }
+    for s in mut o.sources {
+        if s.pipe is .Some(p) {
+            let same = p
+            let _ = same.resume()
+            s.pipe = .Some(same)
+        } else {
+            s.pipe = opentui.OutputPipe.open(fd_of(s.stream))
+        }
+    }
+}
+
+/// Lets output go where it went before; the descriptor that `opentui.run` writes on stays.
+priv fn Outputs.pause(mut o: Outputs) needs { opentui.CaptureSys } {
+    for s in mut o.sources {
+        if s.pipe is .Some(p) {
+            let same = p
+            same.pause()
+            s.pipe = .Some(same)
+        }
+    }
 }
 
 priv fn Outputs.release(mut o: Outputs) needs { opentui.CaptureSys } {
     for s in mut o.sources {
-        if s.pipe is .Some(p) { p.close() }
+        if s.pipe is .Some(p) {
+            let last = p
+            last.close()
+        }
         s.pipe = .None
     }
 }
@@ -146,9 +168,24 @@ fn without_escapes(text: str) -> str {
 /// output while the app is suspended, so that the shell gets its terminal back.
 pub fn Outputs.handle(mut o: Outputs, mut console: Console, mut ui: opentui.Ui, ev: opentui.Event) needs { opentui.CaptureSys, std.sys.Clock } {
     if o.sources.len() == 0 { return }
-    if ev is .Resumed { o.resume() }
+    if ev is .Resumed && console.mode() == ConsoleMode.Overlay { o.resume() }
     o.drain(mut console)
-    if ev is .Suspended { o.release() } else { ui.wake_after(if console.is_visible() { SHOWN_MS } else { HIDDEN_MS }) }
+    // `OTUI_DUMP_CAPTURES` has `run` print the log once the app is off the screen.
+    if ev is .Destroy { ui.keep_for_dump("Console", console.logs()) }
+    if ev is .Suspended { o.pause() } else if console.mode() == ConsoleMode.Overlay { ui.wake_after(if console.is_visible() { SHOWN_MS } else { HIDDEN_MS }) }
+}
+
+/// Changes the console's mode, and with it where output goes: to the log, or with `Disabled` to wherever it
+/// went before. What `opentui.run` draws is not affected.
+pub fn Outputs.set_mode(mut o: Outputs, mut console: Console, mode: ConsoleMode) needs { opentui.CaptureSys, std.sys.Clock } {
+    if mode == console.mode() { return }
+    console.set_mode(mode)
+    if mode == ConsoleMode.Overlay {
+        o.resume()
+    } else {
+        o.take_in(mut console, true)
+        o.pause()
+    }
 }
 
 /// Everything caught since the last call, as it was written, up to the newest 1000 pieces.

@@ -1,0 +1,10 @@
+Package {
+    name: "footer_pictures"
+    caps: [.Env, .Fs]
+    entry: "footer_pictures.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "opentui", caps: [.Env], allow_ffi: true },
+        Dep { name: "opentui.images", caps: [.Env], allow_ffi: true },
+    ]
+}

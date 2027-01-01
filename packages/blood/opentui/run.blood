@@ -306,10 +306,7 @@ priv fn stay(mut view: Ui, options: RunOptions, mut state: Loop, on: (mut Ui, Ev
                 }
             }
         }
-        if view.sched.tell_idle && !place.link.busy() && view.is_idle() {
-            view.sched.tell_idle = false
-            view.events.push(Event.Idle)
-        }
+        if !place.link.busy() { view.tell_idle() }
         let memory_due = view.watch_memory()
         if view.events.len() > 0 && view.drain(on) == Action.Quit { break }
 
@@ -505,6 +502,7 @@ priv fn Ui.show_frame(mut view: Ui, mut p: Place, options: RunOptions, state: Lo
         view.present_into(mut p.screen.grid)
         view.shown_revision = 0
         view.encode_split(mut p.screen, p.revision, mut split_out)
+        view.tell_moved()
         bytes = split_out.len()
     } else {
         bytes = view.present_frame(mut p.screen, p.revision)
@@ -525,6 +523,7 @@ priv fn Ui.show_frame(mut view: Ui, mut p: Place, options: RunOptions, state: Lo
         view.send_resume(pid, now)
     }
     let extra = view.take_raw_local()
+    if p.split { extra = lower(extra, view.split.offset) }
     if extra.len() > 0 {
         let raw: [u8] = extra
         if !p.link.send(mut p.host, raw) { return .Gone }
@@ -549,6 +548,7 @@ priv fn Place.leave(mut p: Place, mut view: Ui, options: RunOptions)
         view.send_resume(pid, now)
     }
     let queued = view.take_raw_local()
+    if p.split { queued = lower(queued, view.split.offset) }
     rest.push_str(queued)
     if p.split && p.host.is_tty() {
         view.flush_print()

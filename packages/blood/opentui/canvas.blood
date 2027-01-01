@@ -20,6 +20,9 @@ pub struct FrameBufferOptions {
     pub height: u32 = 0
     /// Mouse events on it only reach the app: they neither move the focus nor touch the selection.
     pub overlay: bool = false
+    /// Blends what was drawn with what is under the node. Off, as `OptimizedBuffer` is at first, its cells
+    /// take the place of those, see-through ones too.
+    pub respect_alpha: bool = true
 }
 
 pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) -> NodeId {
@@ -28,6 +31,7 @@ pub fn Ui.frame_buffer(mut ui: Ui, parent: NodeId, options: FrameBufferOptions) 
     if options.width > 0 && layout.width == Size.Auto { layout.width = cells(options.width.to_i32()) }
     if options.height > 0 && layout.height == Size.Auto { layout.height = cells(options.height.to_i32()) }
     let pixels = Buffer.new(options.width, options.height)
+    pixels.respect_alpha = options.respect_alpha
     ui.attach(parent, Node {
         name: options.id.clone(), visible: options.visible, opacity: options.opacity, z_index: options.z_index,
         buffered: options.buffered, focusable: options.focusable, layout, parent: 0, overlay: options.overlay,
@@ -87,6 +91,7 @@ priv fn fit_canvas(mut pixels: Buffer, width: i32, height: i32) {
     if w == pixels.width && h == pixels.height { return }
     let next = Buffer.new(w, h)
     next.backdrop = pixels.backdrop
+    next.respect_alpha = pixels.respect_alpha
     let cols = std.num.min(w, pixels.width)
     let rows = std.num.min(h, pixels.height)
     for y in 0..rows {

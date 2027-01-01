@@ -188,7 +188,8 @@ fn Shell.step<S: std.Storable + ?Discard, H: std.Storable>(mut c: Shell<S>, mut 
     if c.session.written.len() > 0 { c.raw.push_str(std.mem.replace(mut c.session.written, "")) }
     if c.raw.len() > RAW_LIMIT { return .Gone }
     // While a frame is still on its way, later ones wait and merge into the next.
-    if c.dirty && c.out.len() == 0 && (LibSsh.get_status(c.ssh) & STATUS_WRITE_PENDING) == 0 {
+    let steady = c.view.next_steady_frame_ms() is .Some(ms) && ms <= now.to_f64() / 1_000_000.0
+    if (c.dirty || steady) && c.out.len() == 0 && (LibSsh.get_status(c.ssh) & STATUS_WRITE_PENDING) == 0 {
         c.dirty = false
         c.revision += 1
         let n = c.view.frame(mut c.screen, c.revision)
@@ -205,7 +206,13 @@ fn Shell.step<S: std.Storable + ?Discard, H: std.Storable>(mut c: Shell<S>, mut 
 fn Shell.due<S: std.Storable + ?Discard>(c: Shell<S>, tick_ns: u64) -> u64 {
     // Any past time is due now.
     if c.more { return 1 }
-    c.screen.wait_deadline(if tick_ns > 0 { c.next_tick } else { 0 })
+    let wake = if tick_ns > 0 { c.next_tick } else { 0 }
+    // A running loop or an animation tick, unless a frame is still on its way.
+    if c.out.len() == 0 && c.view.next_steady_frame_ms() is .Some(ms) {
+        let frame = std.num.max((ms * 1_000_000.0).to_u64() + 1, 1)
+        if wake == 0 || frame < wake { wake = frame }
+    }
+    c.screen.wait_deadline(wake)
 }
 
 /// Gives the client's terminal back and closes the channel once the last of it is sent.

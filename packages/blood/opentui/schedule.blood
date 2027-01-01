@@ -341,7 +341,7 @@ pub fn Ui.finish_frame(mut ui: Ui, delta_ms: f64) {
 
 /// Notes what was drawn over the painted frame, now that it is on its way: by itself that asks for no
 /// other frame, but the next one starts from a clean buffer.
-fn Ui.frame_sent(mut ui: Ui) {
+pub fn Ui.frame_sent(mut ui: Ui) {
     if ui.buffer.scribbled {
         ui.buffer.scribbled = false
         ui.sched.overdrawn = true
@@ -379,6 +379,25 @@ pub fn Ui.next_frame_ms(ui: Ui) -> Option<f64> {
         due = std.f64.min(due, (t.next * 1000.0 + late) / t.fps)
     }
     .Some(std.f64.max(due, soonest))
+}
+
+/// The same while the loop runs or something ticks, and `None` otherwise: a frame that comes by time alone.
+pub fn Ui.next_steady_frame_ms(ui: Ui) -> Option<f64> {
+    if ui.sched.tickers.len() == 0 && !ui.is_running() { return .None }
+    let quiet = !ui.is_running()
+    if quiet {
+        let any = false
+        for t in ui.sched.tickers { if ui.ticks(t) { any = true } }
+        if !any { return .None }
+    }
+    ui.next_frame_ms()
+}
+
+/// Queues the `Event.Idle` that `notify_idle` asked for, if its time has come.
+pub fn Ui.tell_idle(mut ui: Ui) {
+    if !ui.sched.tell_idle || !ui.is_idle() { return }
+    ui.sched.tell_idle = false
+    ui.events.push(Event.Idle)
 }
 
 /// Whether a tick's node, if it has one, shows.

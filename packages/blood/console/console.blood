@@ -37,6 +37,7 @@ pub struct Console {
     options: ConsoleOptions
     bindings: Vec<ConsoleBinding>
     debug: bool
+    mode: ConsoleMode = ConsoleMode.Overlay
     visible: bool = false
     focused: bool = false
     /// What was logged while hidden and not shown yet, then what was.
@@ -297,9 +298,17 @@ pub fn Console.clear(mut c: Console) {
     c.dirty = true
 }
 
-/// Shows the console with everything logged so far, and gives it the keys.
+pub fn Console.mode(c: Console) -> ConsoleMode { c.mode }
+
+/// Turns the console off or on again while the app runs.
+pub fn Console.set_mode(mut c: Console, mode: ConsoleMode) {
+    c.mode = mode
+    if mode == ConsoleMode.Disabled && c.visible { c.hide() }
+}
+
+/// Shows the console with everything logged so far, and gives it the keys, unless its mode is `Disabled`.
 pub fn Console.show(mut c: Console) {
-    if c.visible { return }
+    if c.visible || c.mode == ConsoleMode.Disabled { return }
     c.visible = true
     for e in move std.mem.replace(mut c.waiting, []) {
         c.append_rows(e)

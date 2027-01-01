@@ -225,6 +225,10 @@ pub fn Ui.sync_caps(mut view: Ui, screen: terminal.Screen) -> bool {
 fn Ui.set_pixels(mut view: Ui, size: terminal.Winsize) {
     view.pixel_width = size.ws_xpixel.to_u32()
     view.pixel_height = size.ws_ypixel.to_u32()
+    // A footer has its share of them.
+    if view.split.takes_output() && size.ws_row > 0 {
+        view.pixel_height = (size.ws_ypixel.to_u64() * view.height().to_u64() / size.ws_row.to_u64()).to_u32()
+    }
 }
 
 /// Asks whether the terminal draws Kitty graphics; `terminal` asks everything else.

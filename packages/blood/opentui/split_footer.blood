@@ -42,6 +42,15 @@ struct SplitCommit {
     columns: u32
     new_line: bool
     trailing: bool
+    pictures: Vec<RowPicture> = []
+}
+
+/// A picture that goes to the scrollback with the last rows sent there. See `Ui.attach_picture`.
+pub struct RowPicture {
+    /// The cells it covers, from the top left of those rows.
+    pub cells: Rect
+    /// Draws it with its corner at the cursor, and may leave the cursor anywhere.
+    pub sequence: str
 }
 
 struct SplitFooter {
@@ -66,6 +75,13 @@ struct SplitFooter {
     redraw: bool = false
     /// The whole screen is wiped first, and the scrollback too for `true`.
     wipe: Option<bool> = Option<bool>.None
+    /// Something in the footer is drawn by the terminal itself, which may move it when the rows above
+    /// scroll; whether that happened in this frame, and how often it has.
+    graphics: bool = false
+    moved: bool = false
+    moves: u32 = 0
+    /// How many pictures went to the scrollback, each under an id of its own there.
+    pictures: u32 = 0
     /// Where a cursor report put the cursor, one-based.
     cursor_row: Option<u32> = Option<u32>.None
 }
@@ -160,6 +176,16 @@ priv fn write_rows(mut out: std.bytes.Bytes, commit: SplitCommit, look: terminal
         if link != 0 { terminal.write_link_close(mut out) }
         out.push_str("\x1b[0m")
         pen.pen_known = false
+        for p in commit.pictures {
+            // Once its last row is there, all of its cells are on the screen.
+            if p.cells.y + p.cells.h - 1 != y.to_i32() { continue }
+            out.push_str("\x1b7")
+            if p.cells.h > 1 { out.push_str("\x1b[${p.cells.h - 1}A") }
+            out.push_str("\r")
+            if p.cells.x > 0 { out.push_str("\x1b[${p.cells.x}C") }
+            out.push_str(p.sequence)
+            out.push_str("\x1b8")
+        }
         if y + 1 < rows.height || ends_last { out.push_str("\r\n\x1b[K") }
     }
 }
@@ -198,7 +224,8 @@ priv fn SplitFooter.append(mut s: SplitFooter, commit: SplitCommit, look: termin
     write_rows(mut out, commit, look, ends_last)
     if bounded { out.push_str(if pinned < 2 && pinned + s.height > 1 { "\x1bD\x1b[r" } else { "\x1b[r" }) }
     s.offset = after
-    before != after || (bounded && pinned < 2)
+    if bounded && s.graphics { s.moved = true }
+    before != after || (bounded && (pinned < 2 || s.graphics))
 }
 
 /// Everything that goes before the footer's own cells in this frame.
@@ -211,6 +238,7 @@ fn SplitFooter.write_above(mut s: SplitFooter, look: terminal.Look, mut out: std
         s.log.reset(0)
         s.offset = 0
         s.redraw = true
+        s.moved = true
     }
     if s.scrub is .Some(row) {
         move_to_row(mut out, row)
@@ -220,6 +248,7 @@ fn SplitFooter.write_above(mut s: SplitFooter, look: terminal.Look, mut out: std
     let offset = s.offset
     s.fit(mut out)
     for commit in std.mem.replace(mut s.queue, []) { if s.append(commit, look, mut out) { s.redraw = true } }
+    if s.offset != offset { s.moved = true }
     if s.offset != offset || s.redraw {
         // Kept for a program that dies: its cleanup returns to here.
         move_to_row(mut out, std.num.max(s.offset, 1))
@@ -402,6 +431,10 @@ pub fn Ui.print(mut ui: Ui, text: str) -> bool {
 }
 
 pub struct ScrollbackOptions {
+    /// The size of what `write_to_scrollback` draws: 0 for the terminal's width, which is the most, and for
+    /// the content's height.
+    pub width: u32 = 0
+    pub height: u32 = 0
     /// Cells of each row that count; 0 for all.
     pub row_columns: u32 = 0
     /// Ends a row that was left open before these.
@@ -421,6 +454,10 @@ pub struct ScrollbackSurface {
     /// What the last output takes of the first text's first line.
     first_line: i32 = 0
     rendered: bool = false
+    /// The terminal's width when it was drawn, and a size that the app set.
+    drawn_for: u32 = 0
+    fixed_width: u32 = 0
+    fixed_height: u32 = 0
 }
 
 /// A surface as wide as the footer. With `start_on_new_line` off, its first commit goes on where the
@@ -444,7 +481,9 @@ priv const HEIGHT_PASSES: u32 = 4
 
 /// Draws the surface at the terminal's width and as high as its content.
 pub fn ScrollbackSurface.render(mut s: ScrollbackSurface, view: Ui) {
-    let width = view.split.cols
+    let width = if s.fixed_width > 0 { std.num.min(s.fixed_width, view.split.cols) } else { view.split.cols }
+    s.drawn_for = view.split.cols
+    if s.fixed_height > 0 { s.height = s.fixed_height }
     let layout = s.ui.layout_of(s.root)
     layout.width = cells(width.to_i32())
     s.ui.set_layout(s.root, layout)
@@ -454,11 +493,27 @@ pub fn ScrollbackSurface.render(mut s: ScrollbackSurface, view: Ui) {
     for pass in 0..=HEIGHT_PASSES {
         s.ui.resize(width, s.height)
         s.ui.render()
+        if s.fixed_height > 0 { break }
         let measured = std.num.max(s.ui.rect_of(s.root).h, 1).to_u32()
         if pass == HEIGHT_PASSES || measured == s.height { break }
         s.height = measured
     }
     let _ = s.ui.take_events()
+}
+
+/// Draws the surface until nothing it shows is still on its way, such as a picture that loads: `waiting`
+/// moves that along and says whether there is more to wait for. Returns false when that takes longer than
+/// `timeout_ms`. Nothing else in the app goes on meanwhile; an app with much to load renders and commits
+/// from its own events instead.
+pub fn ScrollbackSurface.settle(mut s: ScrollbackSurface, view: Ui, timeout_ms: u64, waiting: (mut Ui) -> bool) -> bool needs { MediaSys } {
+    let due = std.perf.now_ns() + timeout_ms * 1_000_000
+    s.render(view)
+    while waiting(mut s.ui) {
+        if std.perf.now_ns() >= due { return false }
+        let _ = MediaSys.usleep(5000)
+    }
+    s.render(view)
+    true
 }
 
 /// Leaves room on the first line of the text that was made first.
@@ -488,7 +543,7 @@ priv fn Ui.indent_first_text(mut ui: Ui, columns: i32) {
 /// outside `ScreenMode.SplitFooter`, before a `render` at this width, or for rows it does not have.
 pub fn ScrollbackSurface.commit_rows(mut s: ScrollbackSurface, mut view: Ui, from: u32, to: u32, options: ScrollbackOptions) -> bool {
     view.touch()
-    if !view.split.takes_output() || !s.rendered || s.width != view.split.cols || from > to || to > s.height { return false }
+    if !view.split.takes_output() || !s.rendered || s.drawn_for != view.split.cols || from > to || to > s.height { return false }
     if from == to { return true }
     view.flush_print()
     let rows = Buffer.new(s.width, to - from)
@@ -522,10 +577,73 @@ pub fn Ui.write_to_scrollback(mut ui: Ui, options: ScrollbackOptions, build: (mu
     ui.touch()
     if !ui.split.takes_output() { return false }
     let s = ui.scrollback_surface(options.start_on_new_line)
+    s.fixed_width = options.width
+    s.fixed_height = options.height
     build(mut s.ui, s.root)
     s.render(ui)
     let to = s.height
     s.commit_rows(mut ui, 0, to, options)
+}
+
+/// Adds a picture to the rows that the last `commit_rows` or `write_to_scrollback` queued. Its cells in them
+/// should be blanks that count, such as no-break spaces.
+pub fn Ui.attach_picture(mut ui: Ui, picture: RowPicture) {
+    let n = ui.split.queue.len()
+    if n > 0 { ui.split.queue[n - 1].pictures.push(RowPicture { cells: picture.cells, sequence: picture.sequence.clone() }) }
+}
+
+/// The most rows that show above the footer at once.
+pub fn Ui.rows_above(ui: Ui) -> u32 { if ui.split.takes_output() { ui.split.rows - ui.split.wanted() } else { 0 } }
+
+/// Counts the pictures that went to the scrollback, for the id of the next, from 1.
+pub fn Ui.next_scrollback_picture(mut ui: Ui) -> u32 {
+    ui.split.pictures += 1
+    ui.split.pictures
+}
+
+/// Says whether the app has pictures on the screen that the terminal draws, which have to be put in place
+/// again when the footer moves: `Event.Graphics` comes then, and `graphics_moves` has gone up.
+pub fn Ui.note_graphics(mut ui: Ui, shown: bool) { ui.split.graphics = shown }
+
+pub fn Ui.graphics_moves(ui: Ui) -> u32 { ui.split.moves }
+
+/// After a frame: tells the app if its pictures are not where it put them.
+fn Ui.tell_moved(mut ui: Ui) {
+    if !ui.split.moved { return }
+    ui.split.moved = false
+    ui.split.moves += 1
+    if ui.split.graphics { ui.events.push(Event.Graphics) }
+}
+
+/// What an app wrote with `write_raw`, with the places it goes to moved down by the `rows` above it.
+fn lower(raw: str, rows: u32) -> str {
+    if rows == 0 || !raw.contains("\x1b[") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 2 < raw.len() {
+        if raw.byte(at) != 0x1b || raw.byte(at + 1) != '[' {
+            at += 1
+            continue
+        }
+        let k = at + 2
+        let row: u32 = 0
+        while k < raw.len() && raw.byte(k) >= '0' && raw.byte(k) <= '9' && row < 100_000 {
+            row = row * 10 + (raw.byte(k) - '0').to_u32()
+            k += 1
+        }
+        let rest = k
+        if k < raw.len() && raw.byte(k) == ';' { k += 1 }
+        while k < raw.len() && raw.byte(k) >= '0' && raw.byte(k) <= '9' { k += 1 }
+        if k < raw.len() && raw.byte(k) == 'H' {
+            out.push_str(raw[from..at + 2])
+            out.push_str("${std.num.max(row, 1) + rows}")
+            from = rest
+        }
+        at = k
+    }
+    out.push_str(raw[from..raw.len()])
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Wipes the screen, and with `clear_saved_lines` the scrollback too, and starts again with the footer at

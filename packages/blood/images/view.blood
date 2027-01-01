@@ -94,6 +94,8 @@ pub struct Images {
     height: u32 = 0
     /// Requests nobody waits for any more; `poll_loads` gives them up.
     orphans: Vec<opentui.fetch.Ticket> = []
+    /// `Ui.graphics_moves` when the pictures were last put in place.
+    moves: u32 = 0
 }
 
 /// Both draw nothing in one column; Sixel swaps them to make the terminal clear the cells.
@@ -612,6 +614,16 @@ pub fn Images.sync(mut images: Images, mut ui: opentui.Ui) {
     let resized = images.width != ui.width() || images.height != ui.height()
     images.width = ui.width()
     images.height = ui.height()
+    if images.moves != ui.graphics_moves() {
+        // The footer they are in is somewhere else, and its cells have been drawn again.
+        images.moves = ui.graphics_moves()
+        for s in mut images.slots {
+            if s.plan is .Some(q) && q.protocol != Protocol.Blocks {
+                s.plan = .None
+                s.runs = []
+            }
+        }
+    }
     let plans: Vec<Option<Plan>> = []
     let painted = false
     for s in mut images.slots {
@@ -620,6 +632,9 @@ pub fn Images.sync(mut images: Images, mut ui: opentui.Ui) {
         plans.push(plan)
     }
     if painted { ui.render() }
+    let native = false
+    for p in plans { if p is .Some(q) && q.protocol != Protocol.Blocks { native = true } }
+    ui.note_graphics(native)
     let k: u64 = 0
     let started = false
     for s in mut images.slots {

@@ -414,7 +414,7 @@ priv fn Ui.paint_other(mut ui: Ui, r: Rect, w: Widget, focused: bool) {
         .Lines(s) => ui.paint_line_colors(r, s),
         .Gutter(owner) => ui.paint_gutter(r, owner),
         .Canvas(s) => {
-            paint_canvas(mut ui.buffer, r, s.pixels)
+            if s.pixels.respect_alpha { paint_canvas(mut ui.buffer, r, s.pixels) } else { ui.buffer.draw_frame_buffer(r.x, r.y, s.pixels) }
             if focused && s.cursor is .Some((cx, cy)) && r.contains(r.x + cx, r.y + cy) && ui.buffer.scissor().contains(r.x + cx, r.y + cy) {
                 ui.cursor = .Some((r.x + cx, r.y + cy))
             }

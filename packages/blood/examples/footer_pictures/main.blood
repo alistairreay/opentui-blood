@@ -1,0 +1,156 @@
+/// A live picture in a footer, and pictures that go to the scrollback above it, where they scroll away with the
+/// text (`split-footer-image-demo.ts`): `blood run footer_pictures.main -- photo.png other.jpg`.
+namespace footer_pictures
+
+priv const TALL: u32 = 12
+priv const LEAST: u32 = 7
+priv const MOST: u32 = 18
+
+priv const PROTOCOLS: [opentui.images.Protocol; 4] = [.Auto, .Kitty, .Sixel, .Blocks]
+priv const FITS: [opentui.images.Fit; 3] = [.Fit, .Cover, .Fill]
+
+struct App {
+    images: opentui.images.Images = opentui.images.Images.new()
+    image: opentui.NodeId
+    status: opentui.NodeId
+    files: Vec<str>
+    file: u64 = 0
+    protocol: u64 = 0
+    fit: u64 = 0
+    texts: u32 = 0
+    pictures: u32 = 0
+    last: str = "Ready"
+}
+
+fn build(mut ui: opentui.Ui, files: Vec<str>) -> App {
+    let shell = ui.box(ui.root(), .{
+        border_top: true, border_color: "#2C6075", background_color: "#0D1B26",
+        layout: .{ flex_grow: 1.0, flex_direction: .Column, padding_x: 1 },
+    })
+    let _ = ui.text(shell, .{ content: "SPLIT FOOTER / LIVE IMAGE", fg: "#F4FBFF", attributes: opentui.BOLD, layout: .{ height: .Cells(2.0), flex_shrink: 0.0 } })
+    let body = ui.box(shell, .{ background_color: "#0D1B26", layout: .{ flex_grow: 1.0, flex_shrink: 1.0, flex_direction: .Row, gap: 2 } })
+    let panel = ui.box(body, .{
+        border: true, border_color: "#56D6C9", title: "LIVE PLACEMENT", background_color: "#102938",
+        layout: .{ width: .Cells(28.0), min_width: .Cells(12.0), flex_shrink: 1.0, padding: 1 },
+    })
+    let images = opentui.images.Images.new()
+    let image = images.image(mut ui, panel, .{ layout: .{ flex_grow: 1.0 } })
+    let status = ui.text(body, .{ fg: "#D6E8F0", bg: "#0D1B26", layout: .{ flex_grow: 1.0, flex_shrink: 1.0 } })
+    App { images: move images, image, status, files: files.clone() }
+}
+
+priv fn App.name(app: App) -> str { if app.files.len() == 0 { "no file" } else { std.path.file_name(app.files[app.file]) ?? "a file" } }
+
+priv fn App.show(mut app: App, mut ui: opentui.Ui) {
+    let terminal = if ui.caps is .Some(c) { "${c.kind}" } else { "detecting" }
+    ui.set_text(app.status, std.text.join([
+        "${app.name()}  ${PROTOCOLS[app.protocol]}  ${FITS[app.fit]}",
+        "footer ${ui.footer_height()} / ${ui.external_output_mode()} / $terminal / text ${app.texts} image ${app.pictures}",
+        "A bare image  C composed image  W text snapshot  I source  P protocol  F fit  [ ] height  M output mode  Q quit",
+        app.last.clone(),
+    ], "\n"))
+}
+
+priv fn App.load(mut app: App) needs { std.sys.Fs } {
+    if app.files.len() == 0 {
+        app.last = "Give it a picture file"
+        return
+    }
+    app.last = try {
+        app.images.load(app.image, app.files[app.file])?
+        "${app.name()} loaded into the live footer"
+    } catch { e => "${app.name()}: $e" }
+}
+
+/// Sends the picture up by itself or in a card.
+priv fn App.send(mut app: App, mut ui: opentui.Ui, composed: bool) needs { std.sys.Fs } {
+    if app.files.len() == 0 { return }
+    let surface = ui.scrollback_surface()
+    let width = std.num.min(if composed { 34u32 } else { 30u32 }, surface.width)
+    let size = opentui.Layout { width: .Cells(width.to_f64()), height: .Cells(if composed { 10.0 } else { 8.0 }) }
+    let images = opentui.images.Images.new()
+    let protocol = PROTOCOLS[app.protocol]
+    let fit = FITS[app.fit]
+    let node = if composed {
+        size.padding = 1
+        let card = surface.ui.box(surface.root, .{ border: true, border_color: "#56D6C9", title: "${app.name()} / $protocol", background_color: "#102938", layout: size })
+        images.image(mut surface.ui, card, .{ protocol, fit, layout: .{ flex_grow: 1.0 } })
+    } else {
+        images.image(mut surface.ui, surface.root, .{ protocol, fit, layout: size })
+    }
+    app.last = try {
+        images.load(node, app.files[app.file])?
+        surface.render(ui)
+        let to = surface.height
+        if images.commit_rows(mut surface, mut ui, 0, to, .{ row_columns: width }) {
+            app.pictures += 1
+            "Image ${app.pictures} went to the scrollback"
+        } else {
+            "Nothing was sent"
+        }
+    } catch { e => "${app.name()}: $e" }
+}
+
+fn App.on(mut app: App, mut ui: opentui.Ui, ev: opentui.Event) -> opentui.Action needs { std.sys.Fs } {
+    if ev is .Key(key) {
+        match key.name {
+            "q" => {
+                app.images.close(mut ui)
+                return .Quit
+            },
+            "i" => {
+                if app.files.len() > 0 { app.file = (app.file + 1) % app.files.len() }
+                app.load()
+            },
+            "p" => {
+                app.protocol = (app.protocol + 1) % 4
+                app.images.set_protocol(app.image, PROTOCOLS[app.protocol])
+                app.last = "Requested ${PROTOCOLS[app.protocol]}"
+            },
+            "f" => {
+                app.fit = (app.fit + 1) % 3
+                app.images.set_fit(app.image, FITS[app.fit])
+                app.last = "${FITS[app.fit]}"
+            },
+            "[" => ui.set_footer_height(std.num.max(ui.footer_height(), LEAST + 1) - 1),
+            "]" => ui.set_footer_height(std.num.min(ui.footer_height() + 1, MOST)),
+            "m" => ui.set_external_output_mode(if ui.external_output_mode() == .CaptureStdout { .Passthrough } else { .CaptureStdout }),
+            "w" => {
+                app.texts += 1
+                let text = "IMAGE EVENT ${app.texts}  ${app.name()}\nThe footer is drawn again in one go with this."
+                let _ = ui.write_to_scrollback(.{ height: 2 }) { mut ui, root =>
+                    let _ = ui.text(root, .{ content: text.clone(), fg: "#56D6C9", bg: "#071018", attributes: opentui.BOLD })
+                }
+                app.last = "Text ${app.texts} went to the scrollback; the image stays live"
+            },
+            "a" => app.send(mut ui, false),
+            "c" => app.send(mut ui, true),
+            _ => return .Continue,
+        }
+    }
+    app.show(mut ui)
+    app.images.sync(mut ui)
+    .Continue
+}
+
+pub fn main() -> u8 {
+    let ui = opentui.Ui.new(80, TALL)
+    let status = provide { opentui.Live } {
+        let files: Vec<str> = std.os.args()
+        if files.len() == 0 { files = ["../examples/src/assets/image-demo.png", "../examples/src/assets/dragon.jpg"] }
+        let app = build(mut ui, files)
+        app.load()
+        app.show(mut ui)
+        app.images.sync(mut ui)
+        opentui.run(mut ui, .{ screen_mode: .SplitFooter, footer_height: TALL, mouse: false }) { mut ui, ev => app.on(mut ui, ev) }
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "pictures go above the footer as blocks where the terminal has nothing better" {
+    let ui = opentui.Ui.new(80, TALL)
+    let app = build(mut ui, [])
+    app.show(mut ui)
+    ui.render()
+    assert ui.capture_char_frame().contains("LIVE PLACEMENT") && ui.capture_char_frame().contains("no file")
+}
