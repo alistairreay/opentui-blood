@@ -155,6 +155,8 @@ pub fn Ui.mouse(mut ui: Ui, kind: MouseKind, button: u8, x: i32, y: i32, modifie
     let overlay = under is .Some(id) && ui.nodes[id.index.to_u64()].overlay
     let selects = !overlay && captured is .None && ui.select_with_mouse(kind, button, x, y, modifiers.ctrl, under)
     if selects {
+        // Should the app drop the selection on this press, the drag is still the pressed node's.
+        if press { ui.pointer.pressed = under }
         if under is .Some(id) && !(press && modifiers.ctrl) {
             base.target = id
             base.is_dragging = !press

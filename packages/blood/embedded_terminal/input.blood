@@ -217,7 +217,7 @@ pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev
         .Mouse { node, kind, button, x, y, modifiers } => {
             t.follow_selection(mut view)
             let mods = vt.KeyMods { shift: modifiers.shift, alt: modifiers.alt, ctrl: modifiers.ctrl }
-            t.mouse(view, node, kind, button, x, y, mods)
+            t.mouse(mut view, node, kind, button, x, y, mods)
         },
         .Resize { .. } => view.render(),
         .Tick(now) => t.scroll_under_drag(mut view, now),
@@ -226,7 +226,7 @@ pub fn EmbeddedTerminal.handle(mut t: EmbeddedTerminal, mut view: opentui.Ui, ev
     .Continue
 }
 
-priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: opentui.NodeId, kind: opentui.MouseKind, button: u8, x: i32, y: i32, mods: vt.KeyMods) {
+priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, mut view: opentui.Ui, node: opentui.NodeId, kind: opentui.MouseKind, button: u8, x: i32, y: i32, mods: vt.KeyMods) {
     let over = node == t.node
     if !over && t.held is .None { return }
     let rect = view.rect_of(t.node)
@@ -265,6 +265,8 @@ priv fn EmbeddedTerminal.mouse(mut t: EmbeddedTerminal, view: opentui.Ui, node: 
     let pressed = held_button(if kind == opentui.MouseKind.Press { button } else { t.held ?? button })
     if action is .Press {
         t.held = .Some(button)
+        // The program has the mouse, so this drag is its own and not a selection.
+        view.clear_selection()
     }
     if action is .Release { t.held = .None }
     if action is .Move {

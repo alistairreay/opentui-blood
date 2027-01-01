@@ -61,7 +61,8 @@ test "the mouse clicks, drags and scrolls, and remembers" {
         if ev is .Mouse { kind, button, x, y, .. } { log.push("$kind $button $x,$y; ") }
         .Continue
     }
-    assert log == "MouseKind.Press 0 3,1; MouseKind.Release 0 3,1; MouseKind.Press 0 3,1; MouseKind.Release 0 3,1; "
+    // As in OpenTUI, the frame after the first press notices what the pointer is over.
+    assert log == "MouseKind.Press 0 3,1; MouseKind.Over 0 3,1; MouseKind.Release 0 3,1; MouseKind.Press 0 3,1; MouseKind.Release 0 3,1; "
     assert t.now() == 30
     t.drag((0, 0), (10, 2), .{ button: .Right, modifiers: .{ alt: true } }) { _, ev =>
         if ev is .Mouse { kind, button, x, y, modifiers, .. } && modifiers.alt { seen.push("$kind $button $x,$y") }
