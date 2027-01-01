@@ -1,16 +1,236 @@
-/// synthgrid: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/synthgrid.rs`)
+/// synthgrid: a grid of lines grows over the canvas, the text comes up block by block out of
+/// coloured noise, and the grid withdraws. (`effects/synthgrid.rs`)
 namespace saver.effects
 
-pub const SynthGrid.PORTED: bool = false
+const SYNTHGRID_STOPS: [u32; 2] = [0x1CC00CC, 0x1ffffff]
 
-@derive(Copy)
-pub struct SynthGrid {
-    placeholder: Placeholder = .{}
+const SYNTHGRID_NOISE: [u32; 3] = ['░', '▒', '▓']
+
+/// The share of the blocks that may be resolving at once.
+const SYNTHGRID_ACTIVE: f64 = 0.1
+
+/// Callback: a character of block `arg` is finished.
+const SYNTHGRID_DONE: u32 = 0
+
+pub const SynthGrid.PORTED: bool = true
+
+@derive(Copy, Eq)
+enum SynthGridPhase {
+    Expand
+    AddBlocks
+    Collapse
+    Complete
 }
 
-pub fn SynthGrid.new() -> SynthGrid { SynthGrid {} }
+/// A grid line; its first `shown` characters are visible.
+struct SynthGridLine {
+    ids: Vec<u64>
+    /// Characters it grows or shrinks by in a tick.
+    pace: u64
+    shown: u64 = 0
+}
 
-pub fn SynthGrid.build(mut x: SynthGrid, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+struct SynthGridBlock {
+    number: u64
+    ids: Vec<u64>
+}
 
-pub fn SynthGrid.next_frame(mut x: SynthGrid, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub struct SynthGrid {
+    lines: Vec<SynthGridLine>
+    /// The blocks in the order they appear, and how many have.
+    blocks: Vec<SynthGridBlock>
+    begun: u64 = 0
+    /// Unfinished characters by block number.
+    unfinished: Vec<i64>
+    /// Blocks with unfinished characters, counted at the end of a tick.
+    busy: u64 = 0
+    phase: SynthGridPhase = .Expand
+}
+
+pub fn SynthGrid.new() -> SynthGrid { SynthGrid { lines: [], blocks: [], unfinished: [] } }
+
+/// `find_even_gap`: the spacing nearest a fifth of `size` that divides it with at most 1 left.
+priv fn synthgrid_gap(size: i64) -> i64 {
+    let inner = size - 2
+    if inner <= 0 { return 0 }
+    let target = inner / 5
+    let best: i64 = 0
+    let gap = inner
+    while gap > 4 {
+        if inner % gap <= 1 && (best == 0 || saver.engine.abs_of(gap - target) < saver.engine.abs_of(best - target)) {
+            best = gap
+        }
+        gap -= 1
+    }
+    if best == 0 { 4 } else { best }
+}
+
+/// Adds a grid line over the cells from `from` to `to`, hidden for now.
+priv fn SynthGrid.add_line(mut s: SynthGrid, mut ctx: saver.engine.Ctx, colours: saver.engine.ColourMap, from: saver.engine.Coord, to: saver.engine.Coord, across: bool) {
+    let symbol: u32 = if across { '─' } else { '│' }
+    let ids: Vec<u64> = []
+    for row in from.row..=to.row {
+        for column in from.column..=to.column {
+            let id = ctx.add_character(symbol, at(0, 0))
+            let scene = ctx.chars[id].new_scene()
+            ctx.chars[id].add_frame(scene, symbol, 1, colours.at(at(column, row)))
+            ctx.activate_scene(id, scene)
+            ctx.chars[id].layer = 2
+            ctx.chars[id].coord = at(column, row)
+            ids.push(id)
+        }
+    }
+    s.lines.push(SynthGridLine { ids, pace: if across { 3 } else { 1 } })
+}
+
+priv fn SynthGrid.add_row(mut s: SynthGrid, mut ctx: saver.engine.Ctx, colours: saver.engine.ColourMap, row: i64) {
+    let from = at(ctx.canvas.left, row)
+    let to = at(ctx.canvas.right, row)
+    s.add_line(mut ctx, colours, from, to, true)
+}
+
+/// A column line stops one short of the top row.
+priv fn SynthGrid.add_column(mut s: SynthGrid, mut ctx: saver.engine.Ctx, colours: saver.engine.ColourMap, column: i64) {
+    let from = at(column, ctx.canvas.bottom)
+    let to = at(column, ctx.canvas.top - 1)
+    s.add_line(mut ctx, colours, from, to, false)
+}
+
+/// Draws the grid and returns where its blocks end: the rows and the columns, each past the last
+/// cell of a block.
+priv fn SynthGrid.add_grid(mut s: SynthGrid, mut ctx: saver.engine.Ctx) -> (Vec<i64>, Vec<i64>) {
+    let right = ctx.canvas.right
+    let top = ctx.canvas.top
+    let colours = saver.engine.ColourMap.new(saver.engine.gradient(SYNTHGRID_STOPS, [12]), 1, top, 1, right, .Diagonal)
+    s.add_row(mut ctx, colours, ctx.canvas.bottom)
+    s.add_row(mut ctx, colours, top)
+    s.add_column(mut ctx, colours, ctx.canvas.left)
+    s.add_column(mut ctx, colours, right)
+    let row_gap: i64 = 0
+    let column_gap: i64 = 0
+    if top > 2 * right {
+        row_gap = synthgrid_gap(top) + 1
+        column_gap = row_gap * 2
+    } else {
+        column_gap = synthgrid_gap(right) + 1
+        row_gap = column_gap / 2
+    }
+    let rows: Vec<i64> = []
+    let row = ctx.canvas.bottom + row_gap
+    while top - row >= 2 {
+        rows.push(row)
+        s.add_row(mut ctx, colours, row)
+        row += saver.engine.max_of(row_gap, 1)
+    }
+    let columns: Vec<i64> = []
+    let column = ctx.canvas.left + column_gap
+    while right - column >= 2 {
+        columns.push(column)
+        s.add_column(mut ctx, colours, column)
+        column += saver.engine.max_of(column_gap, 1)
+    }
+    rows.push(top + 1)
+    columns.push(right + 1)
+    (rows, columns)
+}
+
+pub fn SynthGrid.build(mut s: SynthGrid, mut ctx: saver.engine.Ctx) {
+    let spectrum = saver.engine.gradient(PURPLE_TO_WHITE, [12])
+    let finals = over_text(ctx, spectrum, .Vertical)
+    let (rows, columns) = s.add_grid(mut ctx)
+    let bottom: i64 = 1
+    for row_end in rows {
+        let left: i64 = 1
+        for column_end in columns {
+            let ids: Vec<u64> = []
+            for row in bottom..row_end {
+                for column in left..column_end {
+                    if ctx.character_at(at(column, row)) is .Some(id) { ids.push(id) }
+                }
+            }
+            if !ids.is_empty() { s.blocks.push(SynthGridBlock { number: s.blocks.len(), ids }) }
+            left = column_end
+        }
+        bottom = row_end
+    }
+    s.unfinished = Vec.filled(s.blocks.len(), 0)
+    for block in s.blocks {
+        for id in block.ids {
+            let symbol = ctx.chars[id].symbol
+            let noise = ctx.chars[id].new_scene()
+            for _ in 0..ctx.rng.randint(15, 30) {
+                let shade = ctx.rng.choice(SYNTHGRID_NOISE)
+                let colour = ctx.rng.choice(spectrum)
+                ctx.chars[id].add_frame(noise, shade, 2, colour)
+            }
+            ctx.chars[id].add_frame(noise, symbol, 1, if symbol == ' ' { 0 } else { finals.at(ctx.chars[id].home) })
+            ctx.activate_scene(id, noise)
+            ctx.chars[id].on(.SceneComplete, noise, .Call(.{ id: SYNTHGRID_DONE, arg: block.number.to_i64() }))
+        }
+    }
+    ctx.rng.shuffle(mut s.blocks)
+}
+
+impl saver.engine.Hooks for SynthGrid {
+    fn on_callback(mut s: SynthGrid, mut ctx: saver.engine.Ctx, character: u64, callback: saver.engine.Callback) -> () {
+        s.unfinished[callback.arg.to_u64()] -= 1
+    }
+}
+
+/// Grows the lines by a tick, or moves on when all are full.
+priv fn SynthGrid.expand(mut s: SynthGrid, mut ctx: saver.engine.Ctx) {
+    let full = true
+    for line in mut s.lines {
+        for _ in 0..line.pace {
+            if line.shown == line.ids.len() { break }
+            full = false
+            ctx.set_visible(line.ids[line.shown], true)
+            line.shown += 1
+        }
+    }
+    if full { s.phase = .AddBlocks }
+}
+
+/// Shrinks the lines by a tick, or moves on when all are gone.
+priv fn SynthGrid.collapse(mut s: SynthGrid, mut ctx: saver.engine.Ctx) {
+    let gone = true
+    for line in mut s.lines {
+        for _ in 0..line.pace {
+            if line.shown == 0 { break }
+            gone = false
+            line.shown -= 1
+            ctx.set_visible(line.ids[line.shown], false)
+        }
+    }
+    if gone { s.phase = .Complete }
+}
+
+/// Starts a block when few enough are busy; moves on once all are finished.
+priv fn SynthGrid.add_block(mut s: SynthGrid, mut ctx: saver.engine.Ctx) {
+    if s.begun < s.blocks.len() && s.busy.to_f64() < s.blocks.len().to_f64() * SYNTHGRID_ACTIVE {
+        let number = s.blocks[s.begun].number
+        for id in s.blocks[s.begun].ids {
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+            s.unfinished[number] += 1
+        }
+        s.begun += 1
+    }
+    if s.begun == s.blocks.len() && ctx.active.is_empty() && s.busy == 0 { s.phase = .Collapse }
+}
+
+pub fn SynthGrid.next_frame(mut s: SynthGrid, mut ctx: saver.engine.Ctx) -> bool {
+    match s.phase {
+        .Expand => s.expand(mut ctx),
+        .AddBlocks => s.add_block(mut ctx),
+        .Collapse => s.collapse(mut ctx),
+        .Complete => return false,
+    }
+    ctx.update_with(mut s)
+    s.busy = 0
+    for left in s.unfinished {
+        if left != 0 { s.busy += 1 }
+    }
+    ctx.frame()
+    true
+}

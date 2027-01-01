@@ -1,16 +1,73 @@
-/// sweep: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/sweep.rs`)
+/// sweep: shades of grey uncover the text from right to left, then a second sweep back colours it.
+/// Blank cells shimmer too. (`effects/sweep.rs`)
 namespace saver.effects
 
-pub const Sweep.PORTED: bool = false
+const SWEEP_SYMBOLS: [u32; 4] = ['█', '▓', '▒', '░']
 
-@derive(Copy)
+const SWEEP_GREYS: [u32; 5] = [0x1A0A0A0, 0x1808080, 0x1404040, 0x1202020, 0x1101010]
+
+const SWEEP_FIRST: u32 = 1000
+
+const SWEEP_SECOND: u32 = 1001
+
+pub const Sweep.PORTED: bool = true
+
 pub struct Sweep {
-    placeholder: Placeholder = .{}
+    /// The columns of the running sweep, and those of the second one until it starts.
+    groups: Vec<Vec<u64>>
+    later: Vec<Vec<u64>>
+    easer: saver.engine.SequenceEaser
+    first: bool = true
+    complete: bool = false
 }
 
-pub fn Sweep.new() -> Sweep { Sweep {} }
+pub fn Sweep.new() -> Sweep { Sweep { groups: [], later: [], easer: saver.engine.SequenceEaser.new(0, .InOutCirc, 100) } }
 
-pub fn Sweep.build(mut x: Sweep, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Sweep.build(mut s: Sweep, mut ctx: saver.engine.Ctx) {
+    let spectrum = saver.engine.gradient(PURPLE_TO_WHITE, [8])
+    let finals = over_text(ctx, spectrum, .Vertical)
+    for id in ctx.get_characters(.TopToBottomLeftToRight, inner_fill: true, outer_fill: true) {
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].new_scene(id: SWEEP_FIRST)
+        for block in SWEEP_SYMBOLS {
+            let grey = ctx.rng.choice(SWEEP_GREYS)
+            ctx.chars[id].add_frame(SWEEP_FIRST, block, 5, grey)
+        }
+        ctx.chars[id].add_frame(SWEEP_FIRST, symbol, 1, 0x1808080)
+        ctx.chars[id].new_scene(id: SWEEP_SECOND)
+        for block in SWEEP_SYMBOLS {
+            let colour = ctx.rng.choice(spectrum)
+            ctx.chars[id].add_frame(SWEEP_SECOND, block, 5, colour)
+        }
+        let final = if ctx.chars[id].is_fill { 0x1000000 } else { finals.at(ctx.chars[id].home) }
+        ctx.chars[id].add_frame(SWEEP_SECOND, symbol, 1, final)
+    }
+    s.groups = ctx.get_characters_grouped(.ColumnRightToLeft, inner_fill: true, outer_fill: true)
+    s.later = ctx.get_characters_grouped(.ColumnLeftToRight, inner_fill: true, outer_fill: true)
+    s.easer.len = s.groups.len()
+}
 
-pub fn Sweep.next_frame(mut x: Sweep, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Sweep.next_frame(mut s: Sweep, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() && s.complete { return false }
+    let step = s.easer.step()
+    for group in step.added_from..step.added_to {
+        for id in s.groups[group] {
+            if s.first { ctx.set_visible(id, true) }
+            ctx.activate_scene(id, if s.first { SWEEP_FIRST } else { SWEEP_SECOND })
+            ctx.active.insert(id)
+        }
+    }
+    if s.easer.is_complete() {
+        if s.first {
+            s.groups = std.mem.take(mut s.later)
+            s.easer.len = s.groups.len()
+            s.easer.reset()
+            s.first = false
+        } else {
+            s.complete = true
+        }
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

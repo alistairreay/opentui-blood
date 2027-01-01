@@ -1,16 +1,270 @@
-/// vhstape: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/vhstape.rs`)
+/// vhstape: lines jitter sideways in red, green and blue, a glitch wave wanders up and down and
+/// bursts of noise cover the text; then it is redrawn from the top. (`effects/vhstape.rs`)
 namespace saver.effects
 
-pub const VhsTape.PORTED: bool = false
+const VHSTAPE_STOPS: [u32; 3] = [0x1ab48ff, 0x1e7b2b2, 0x1fffebd]
 
-@derive(Copy)
-pub struct VhsTape {
-    placeholder: Placeholder = .{}
+/// The colours of a line on its way out.
+const VHSTAPE_GLITCH: [u32; 5] = [0x1ffffff, 0x1ff0000, 0x100ff00, 0x10000ff, 0x1ffffff]
+
+/// The same backwards, for the way home.
+const VHSTAPE_GLITCH_BACK: [u32; 5] = [0x1ffffff, 0x10000ff, 0x100ff00, 0x1ff0000, 0x1ffffff]
+
+const VHSTAPE_SNOW_SYMBOLS: [u32; 4] = ['#', '*', '.', ':']
+
+const VHSTAPE_SNOW_COLOURS: [u32; 6] = [0x11e1e1f, 0x13c3b3d, 0x16d6c70, 0x1a2a1a6, 0x1cbc9cf, 0x1ffffff]
+
+/// Chances per tick: a line glitches, noise covers everything.
+const VHSTAPE_LINE_CHANCE: f64 = 0.05
+
+const VHSTAPE_NOISE_CHANCE: f64 = 0.004
+
+/// Ticks of glitching.
+const VHSTAPE_GLITCH_TIME: i64 = 600
+
+/// Paths.
+const VHSTAPE_OUT: u32 = 1000
+
+const VHSTAPE_BACK: u32 = 1001
+
+const VHSTAPE_WAVE_MID: u32 = 1002
+
+const VHSTAPE_WAVE_END: u32 = 1003
+
+/// Scenes.
+const VHSTAPE_BASE: u32 = 1000
+
+const VHSTAPE_RGB: u32 = 1001
+
+const VHSTAPE_RGB_BACK: u32 = 1002
+
+const VHSTAPE_SNOW: u32 = 1003
+
+const VHSTAPE_LAST_SNOW: u32 = 1004
+
+const VHSTAPE_REDRAW: u32 = 1005
+
+pub const VhsTape.PORTED: bool = true
+
+@derive(Copy, Eq)
+enum VhsTapePhase {
+    Glitching
+    Noise
+    Redraw
+    Complete
 }
 
-pub fn VhsTape.new() -> VhsTape { VhsTape {} }
+pub struct VhsTape {
+    /// The rows that hold text, lowest first.
+    lines: Vec<Vec<u64>>
+    /// The top row of the glitch wave, 0 for no wave.
+    wave_top: i64 = 0
+    /// Lines in the wave, and lines glitching on their own.
+    wave: Vec<u64>
+    glitching: Vec<u64>
+    elapsed: i64 = 0
+    phase: VhsTapePhase = .Glitching
+    /// Lines left to redraw; the highest goes first.
+    to_redraw: u64 = 0
+    redrawing: bool = false
+}
 
-pub fn VhsTape.build(mut x: VhsTape, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn VhsTape.new() -> VhsTape { VhsTape { lines: [], wave: [], glitching: [] } }
 
-pub fn VhsTape.next_frame(mut x: VhsTape, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+/// Fills a scene with random noise, two ticks a frame.
+priv fn vhstape_add_snow(mut ctx: saver.engine.Ctx, id: u64, scene: u32, frames: u64) {
+    for _ in 0..frames {
+        let symbol = ctx.rng.choice(VHSTAPE_SNOW_SYMBOLS)
+        let colour = ctx.rng.choice(VHSTAPE_SNOW_COLOURS)
+        ctx.chars[id].add_frame(scene, symbol, 2, colour)
+    }
+}
+
+/// `build_line_effects`: the paths, scenes and events of a line's characters.
+priv fn vhstape_build_line(mut ctx: saver.engine.Ctx, ids: [u64], finals: saver.engine.ColourMap) {
+    let offset = ctx.rng.randint(4, 25)
+    let ways: [i64; 2] = [-1, 1]
+    let way = ctx.rng.choice(ways)
+    let hold = ctx.rng.randint(1, 50)
+    for id in ids {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        let colour = finals.at(home)
+        ctx.chars[id].new_path(id: VHSTAPE_OUT, speed: 2.0, hold: hold)
+        ctx.chars[id].path_to(VHSTAPE_OUT, at(home.column + offset * way, home.row))
+        ctx.chars[id].new_path(id: VHSTAPE_BACK, speed: 2.0)
+        ctx.chars[id].path_to(VHSTAPE_BACK, home)
+        ctx.chars[id].new_path(id: VHSTAPE_WAVE_MID, speed: 2.0)
+        ctx.chars[id].path_to(VHSTAPE_WAVE_MID, at(home.column + 8, home.row))
+        ctx.chars[id].new_path(id: VHSTAPE_WAVE_END, speed: 2.0)
+        ctx.chars[id].path_to(VHSTAPE_WAVE_END, at(home.column + 14, home.row))
+
+        ctx.chars[id].new_scene(id: VHSTAPE_BASE)
+        ctx.chars[id].add_frame(VHSTAPE_BASE, symbol, 1, colour)
+        ctx.chars[id].new_scene(id: VHSTAPE_RGB, sync: .Step)
+        for c in VHSTAPE_GLITCH { ctx.chars[id].add_frame(VHSTAPE_RGB, symbol, 1, c) }
+        ctx.chars[id].new_scene(id: VHSTAPE_RGB_BACK, sync: .Step)
+        for c in VHSTAPE_GLITCH_BACK { ctx.chars[id].add_frame(VHSTAPE_RGB_BACK, symbol, 1, c) }
+        ctx.chars[id].new_scene(id: VHSTAPE_SNOW)
+        vhstape_add_snow(mut ctx, id, VHSTAPE_SNOW, 25)
+        ctx.chars[id].add_frame(VHSTAPE_SNOW, symbol, 1, colour)
+        ctx.chars[id].new_scene(id: VHSTAPE_LAST_SNOW)
+        vhstape_add_snow(mut ctx, id, VHSTAPE_LAST_SNOW, 30)
+        ctx.chars[id].new_scene(id: VHSTAPE_REDRAW)
+        ctx.chars[id].add_frame(VHSTAPE_REDRAW, '█', 6, 0x1ffffff)
+        ctx.chars[id].add_frame(VHSTAPE_REDRAW, symbol, 1, colour)
+
+        ctx.chars[id].on(.PathComplete, VHSTAPE_OUT, .ActivatePath(VHSTAPE_BACK))
+        ctx.chars[id].on(.PathActivated, VHSTAPE_OUT, .ActivateScene(VHSTAPE_RGB))
+        ctx.chars[id].on(.PathActivated, VHSTAPE_BACK, .ActivateScene(VHSTAPE_RGB_BACK))
+        ctx.chars[id].on(.PathActivated, VHSTAPE_WAVE_MID, .ActivateScene(VHSTAPE_RGB))
+        ctx.chars[id].on(.PathActivated, VHSTAPE_WAVE_END, .ActivateScene(VHSTAPE_RGB))
+        ctx.chars[id].on(.SceneComplete, VHSTAPE_RGB_BACK, .ActivateScene(VHSTAPE_BASE))
+    }
+}
+
+pub fn VhsTape.build(mut v: VhsTape, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(VHSTAPE_STOPS, [12]), .Vertical)
+    v.lines = ctx.get_characters_grouped(.RowBottomToTop)
+    for ids in v.lines { vhstape_build_line(mut ctx, ids, finals) }
+    for ids in v.lines {
+        for id in ids {
+            ctx.set_visible(id, true)
+            ctx.activate_scene(id, VHSTAPE_BASE)
+        }
+    }
+    v.to_redraw = v.lines.len()
+}
+
+/// Whether no character of the line is moving.
+priv fn vhstape_still(ctx: saver.engine.Ctx, ids: [u64]) -> bool {
+    for id in ids {
+        if ctx.chars[id].active_path != saver.engine.AUTO { return false }
+    }
+    true
+}
+
+priv fn vhstape_random_speed(mut ctx: saver.engine.Ctx) -> f64 { 40.0 / ctx.rng.randint(20, 40).to_f64() }
+
+/// Sends a line out sideways for `hold` ticks; it comes back by itself.
+priv fn vhstape_glitch(mut ctx: saver.engine.Ctx, ids: [u64], hold: i64) {
+    for id in ids {
+        let out = ctx.chars[id].path_slot(VHSTAPE_OUT)
+        let back = ctx.chars[id].path_slot(VHSTAPE_BACK)
+        ctx.chars[id].paths[out].hold = hold
+        ctx.chars[id].paths[out].speed = vhstape_random_speed(mut ctx)
+        ctx.chars[id].paths[back].speed = vhstape_random_speed(mut ctx)
+        ctx.activate_path(id, VHSTAPE_OUT)
+    }
+    ctx.active.extend(ids)
+}
+
+/// Sends a line home.
+priv fn vhstape_restore(mut ctx: saver.engine.Ctx, ids: [u64]) {
+    for id in ids {
+        let back = ctx.chars[id].path_slot(VHSTAPE_BACK)
+        ctx.chars[id].paths[back].speed = vhstape_random_speed(mut ctx)
+        ctx.activate_path(id, VHSTAPE_BACK)
+    }
+}
+
+/// `glitch_wave`: starts a wave or moves it. Called when the lines in it stand still.
+priv fn VhsTape.move_wave(mut v: VhsTape, mut ctx: saver.engine.Ctx) {
+    let bottom = ctx.canvas.text_bottom
+    let height = ctx.canvas.text_height
+    if v.wave_top == 0 {
+        if height < 3 { return }
+        let lowest = saver.engine.max_of(3, saver.engine.round_half_even(height.to_f64() * 0.5))
+        v.wave_top = bottom + ctx.rng.randint(lowest, height)
+    }
+    if !v.wave.is_empty() {
+        let delta: i64 = 0
+        if ctx.rng.random() < 0.3 { delta = if ctx.rng.random() < 0.3 { 1 } else { -1 } }
+        v.wave_top = saver.engine.max_of(2, saver.engine.min_of(v.wave_top + delta, ctx.canvas.text_top))
+    }
+    // The wave covers three rows. Rows without text are not in `lines`, so above one the original
+    // picks lines that are off by it.
+    let first = v.wave_top - 2 - (bottom - 1)
+    let count = v.lines.len().to_i64()
+    for line in v.wave {
+        let kept = first <= line.to_i64() && line.to_i64() <= first + 2
+        if kept { continue }
+        vhstape_restore(mut ctx, v.lines[line])
+        ctx.active.extend(v.lines[line])
+    }
+    v.wave.clear()
+    for line in saver.engine.max_of(first, 0)..saver.engine.min_of(first + 3, count) { v.wave.push(line.to_u64()) }
+    if v.wave_top < bottom + 2 {
+        for line in v.wave {
+            vhstape_restore(mut ctx, v.lines[line])
+            ctx.active.extend(v.lines[line])
+        }
+        v.wave.clear()
+        v.wave_top = 0
+        return
+    }
+    for i in 0..v.wave.len() {
+        let line = v.wave[i]
+        for id in v.lines[line] { ctx.activate_path(id, if i == 1 { VHSTAPE_WAVE_END } else { VHSTAPE_WAVE_MID }) }
+        ctx.active.extend(v.lines[line])
+    }
+}
+
+/// A tick of the glitching phase.
+priv fn VhsTape.glitch(mut v: VhsTape, mut ctx: saver.engine.Ctx) {
+    if v.wave.all({ line => vhstape_still(ctx, v.lines[line]) }) { v.move_wave(mut ctx) }
+    v.glitching.retain { line => !vhstape_still(ctx, v.lines[line]) }
+    if ctx.rng.random() < VHSTAPE_LINE_CHANCE && v.glitching.len() < 3 {
+        let line = ctx.rng.choice_index(v.lines.len())
+        if !v.wave.contains(line) && !v.glitching.contains(line) {
+            let hold = ctx.rng.randint(20, 75)
+            v.glitching.push(line)
+            vhstape_glitch(mut ctx, v.lines[line], hold)
+        }
+    }
+    if ctx.rng.random() < VHSTAPE_NOISE_CHANCE {
+        for line in 0..v.lines.len() {
+            for id in v.lines[line] { ctx.activate_scene(id, VHSTAPE_SNOW) }
+            if !v.wave.contains(line) && !v.glitching.contains(line) { ctx.active.extend(v.lines[line]) }
+        }
+    }
+    v.elapsed += 1
+    if v.elapsed >= VHSTAPE_GLITCH_TIME {
+        for line in v.wave { vhstape_restore(mut ctx, v.lines[line]) }
+        for line in v.glitching { vhstape_restore(mut ctx, v.lines[line]) }
+        v.phase = .Noise
+    }
+}
+
+pub fn VhsTape.next_frame(mut v: VhsTape, mut ctx: saver.engine.Ctx) -> bool {
+    match v.phase {
+        .Glitching => v.glitch(mut ctx),
+        .Noise => {
+            if ctx.active.is_empty() {
+                for ids in v.lines {
+                    for id in ids { ctx.activate_scene(id, VHSTAPE_LAST_SNOW) }
+                    ctx.active.extend(ids)
+                }
+                v.phase = .Redraw
+            }
+        },
+        .Redraw => {
+            if v.redrawing || ctx.active.is_empty() {
+                v.redrawing = true
+                if v.to_redraw > 0 {
+                    v.to_redraw -= 1
+                    for id in v.lines[v.to_redraw] { ctx.activate_scene(id, VHSTAPE_REDRAW) }
+                    ctx.active.extend(v.lines[v.to_redraw])
+                } else {
+                    v.phase = .Complete
+                }
+            }
+        },
+        .Complete => {
+            if ctx.active.is_empty() { return false }
+        },
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

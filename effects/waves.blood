@@ -1,16 +1,54 @@
-/// waves: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/waves.rs`)
+/// waves: bars rise and fall across the columns from the left, seven times, and settle into the
+/// text. (`effects/waves.rs`)
 namespace saver.effects
 
-pub const Waves.PORTED: bool = false
+const WAVES_SYMBOLS: [u32; 15] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█', '▇', '▆', '▅', '▄', '▃', '▂', '▁']
 
-@derive(Copy)
+const WAVES_STOPS: [u32; 5] = [0x1f0ff65, 0x1ffb102, 0x131a0d4, 0x1ffb102, 0x1f0ff65]
+
+const WAVES_FINAL_STOPS: [u32; 3] = [0x1ffb102, 0x131a0d4, 0x1f0ff65]
+
+const WAVES_COUNT: u64 = 7
+
+pub const Waves.PORTED: bool = true
+
 pub struct Waves {
-    placeholder: Placeholder = .{}
+    columns: Vec<Vec<u64>>
+    /// Columns that have started.
+    started: u64 = 0
 }
 
-pub fn Waves.new() -> Waves { Waves {} }
+pub fn Waves.new() -> Waves { Waves { columns: [] } }
 
-pub fn Waves.build(mut x: Waves, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Waves.build(mut w: Waves, mut ctx: saver.engine.Ctx) {
+    let finals = over_text(ctx, saver.engine.gradient(WAVES_FINAL_STOPS, [12]), .Diagonal)
+    let spectrum = saver.engine.gradient(WAVES_STOPS, [6])
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let symbol = ctx.chars[id].symbol
+        let wave = ctx.chars[id].new_scene(ease: .Some(.InOutSine))
+        for _ in 0..WAVES_COUNT { ctx.chars[id].apply_gradient(wave, WAVES_SYMBOLS, 2, spectrum) }
+        let settle = ctx.chars[id].new_scene()
+        let end = finals.at(ctx.chars[id].home)
+        for colour in saver.engine.gradient([spectrum[spectrum.len() - 1], end], [12]) {
+            ctx.chars[id].add_frame(settle, symbol, 10, colour)
+        }
+        ctx.chars[id].on(.SceneComplete, wave, .ActivateScene(settle))
+        ctx.activate_scene(id, wave)
+    }
+    w.columns = ctx.get_characters_grouped(.ColumnLeftToRight)
+}
 
-pub fn Waves.next_frame(mut x: Waves, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Waves.next_frame(mut w: Waves, mut ctx: saver.engine.Ctx) -> bool {
+    if w.started < w.columns.len() {
+        for id in w.columns[w.started] {
+            ctx.set_visible(id, true)
+            ctx.active.insert(id)
+        }
+        w.started += 1
+    } else if ctx.active.is_empty() {
+        return false
+    }
+    ctx.update()
+    ctx.frame()
+    true
+}

@@ -1,16 +1,43 @@
-/// scattered: NOT PORTED YET. A placeholder that shows the plain text; replace everything below the
-/// namespace line. (`effects/scattered.rs`)
+/// scattered: the characters lie about the canvas for a moment, then move to their places.
+/// (`effects/scattered.rs`)
 namespace saver.effects
 
-pub const Scattered.PORTED: bool = false
+const SCATTERED_STOPS: [u32; 3] = [0x1ff9048, 0x1ab9dff, 0x1bdffea]
+
+pub const Scattered.PORTED: bool = true
 
 @derive(Copy)
 pub struct Scattered {
-    placeholder: Placeholder = .{}
+    /// Ticks left before anything moves.
+    hold: u64 = 25
 }
 
 pub fn Scattered.new() -> Scattered { Scattered {} }
 
-pub fn Scattered.build(mut x: Scattered, mut ctx: saver.engine.Ctx) { x.placeholder.build(mut ctx) }
+pub fn Scattered.build(mut s: Scattered, mut ctx: saver.engine.Ctx) {
+    let spectrum = saver.engine.gradient(SCATTERED_STOPS, [12])
+    let finals = over_text(ctx, spectrum, .Vertical)
+    let tiny = ctx.canvas.right < 2 || ctx.canvas.top < 2
+    for id in ctx.get_characters(.TopToBottomLeftToRight) {
+        let home = ctx.chars[id].home
+        let symbol = ctx.chars[id].symbol
+        ctx.chars[id].coord = if tiny { at(1, 1) } else { ctx.canvas.random_coord(mut ctx.rng) }
+        let path = ctx.chars[id].new_path(speed: 0.5, ease: .Some(.InOutBack))
+        ctx.chars[id].path_to(path, home)
+        ctx.chars[id].on(.PathActivated, path, .SetLayer(1))
+        ctx.chars[id].on(.PathComplete, path, .SetLayer(0))
+        ctx.activate_path(id, path)
+        ctx.set_visible(id, true)
+        let scene = ctx.chars[id].new_scene(sync: .Distance)
+        ctx.chars[id].apply_gradient(scene, [symbol], 9, saver.engine.gradient([spectrum[0], finals.at(home)], [10]))
+        ctx.activate_scene(id, scene)
+        ctx.active.insert(id)
+    }
+}
 
-pub fn Scattered.next_frame(mut x: Scattered, mut ctx: saver.engine.Ctx) -> bool { x.placeholder.next_frame(mut ctx) }
+pub fn Scattered.next_frame(mut s: Scattered, mut ctx: saver.engine.Ctx) -> bool {
+    if ctx.active.is_empty() { return false }
+    if s.hold > 0 { s.hold -= 1 } else { ctx.update() }
+    ctx.frame()
+    true
+}
