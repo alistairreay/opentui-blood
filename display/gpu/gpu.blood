@@ -1,0 +1,275 @@
+/// Drawing with the graphics processor through OpenGL ES 2, into buffers the compositor reads
+/// without a copy.
+///
+/// The buffers come from GBM and go to the compositor as dmabufs. EGL's own Wayland support would
+/// need the C library's connection, and this program speaks the protocol itself.
+///
+/// The processors this is for draw in tiles (PowerVR, Apple). So every frame starts with a clear
+/// and is drawn whole: fetching the last frame back to change a part of it costs them more.
+/// Nothing blends, and black costs nothing.
+namespace saver.gpu
+
+pub struct Gpu {
+    priv calls: Calls = Calls {}
+    /// The render node, or -1 to draw into memory of the driver's own, for tests.
+    priv fd: i32 = -1
+    priv device: u64 = 0
+    priv display: u64 = 0
+    /// What the driver calls itself.
+    pub renderer: str = ""
+    /// The layouts the compositor can read.
+    priv modifiers: Vec<u64> = []
+    /// The compositor cannot tell when this driver is done, so we wait.
+    priv waits: bool = false
+    priv solid: Program = Program {}
+    priv letter: Program = Program {}
+    priv vertices: u32 = 0
+    priv quads: saver.raster.Quads = saver.raster.Quads.new()
+    priv scratch: Vec<u8> = []
+    priv frames: u64 = 0
+}
+
+@derive(Copy)
+priv struct Program {
+    id: u32 = 0
+    /// Where its settings are.
+    size: i32 = -1
+    atlas: i32 = -1
+}
+
+/// A picture to draw into.
+@derive(Copy)
+pub struct Target {
+    priv bo: u64 = 0
+    priv image: u64 = 0
+    priv store: u32 = 0
+    priv frame: u32 = 0
+}
+
+/// A piece of a buffer's memory, as the compositor is told of it.
+@derive(Copy)
+pub struct Plane {
+    pub fd: i32
+    pub offset: u32
+    pub stride: u32
+}
+
+/// What the compositor needs to know of a buffer. The descriptors are the receiver's to close.
+pub struct Export {
+    pub planes: Vec<Plane> = []
+    pub modifier: u64 = NO_MODIFIER
+}
+
+/// XRGB8888, as the kernel names it.
+pub const FORMAT: u32 = 0x34325258
+/// "As the driver chose": the layout has no name.
+pub const NO_MODIFIER: u64 = 0x00ffffffffffffff
+
+priv const GBM_USE_SCANOUT: u32 = 1
+priv const GBM_USE_RENDERING: u32 = 4
+
+priv const EGL_PLATFORM_GBM: u32 = 0x31d7
+priv const EGL_PLATFORM_SURFACELESS: u32 = 0x31dd
+priv const EGL_OPENGL_ES_API: u32 = 0x30a0
+priv const EGL_RENDERABLE_TYPE: i32 = 0x3040
+priv const EGL_OPENGL_ES2_BIT: i32 = 4
+priv const EGL_SURFACE_TYPE: i32 = 0x3033
+priv const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098
+priv const EGL_NONE: i32 = 0x3038
+priv const EGL_LINUX_DMA_BUF: u32 = 0x3270
+
+priv const GL_VENDOR: u32 = 0x1f00
+priv const GL_RENDERER: u32 = 0x1f01
+priv const GL_FRAMEBUFFER: u32 = 0x8d40
+priv const GL_RENDERBUFFER: u32 = 0x8d41
+priv const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0
+priv const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8cd5
+priv const GL_RGBA8: u32 = 0x8058
+
+/// Opens the driver of the render node `fd`, which this takes over, for buffers in one of the
+/// layouts `modifiers`. With -1 it draws into its own memory, and any driver will do.
+pub fn open(fd: i32, modifiers: [u64]) -> Gpu needs { Gl } fails { Unavailable } {
+    let g = Gpu { fd, modifiers: modifiers.to_vec() }
+    try { g.start()? } catch {
+        Unavailable { why } => {
+            g.close()
+            fail Unavailable { why }
+        }
+    }
+    g
+}
+
+priv fn Gpu.start(mut g: Gpu) needs { Gl } fails { Unavailable } {
+    g.calls.load_egl()?
+    g.calls.load_gl()?
+    if g.fd >= 0 {
+        g.calls.load_gbm()?
+        g.device = Gl.device(g.calls.create_device, g.fd).to_u64()
+        if g.device == 0 { fail Unavailable { why: "GBM does not know the device" } }
+    }
+    let platform = if g.fd >= 0 { EGL_PLATFORM_GBM } else { EGL_PLATFORM_SURFACELESS }
+    g.display = Gl.display(g.calls.get_platform_display, platform, size(g.device), size(0)).to_u64()
+    let major: i32 = 0
+    let minor: i32 = 0
+    if g.display == 0 || Gl.initialize(g.calls.initialize, size(g.display), mut major, mut minor) == 0 {
+        g.display = 0
+        fail Unavailable { why: "EGL does not start" }
+    }
+    let _ = Gl.id(g.calls.bind_api, EGL_OPENGL_ES_API)
+    // Any configuration: nothing is drawn to a surface of EGL's.
+    let config = size(0)
+    let found: i32 = 0
+    let _ = Gl.config(g.calls.choose_config, size(g.display), [EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, 0, EGL_NONE], mut config, 1, mut found)
+    if found < 1 { config = size(0) }
+    let context = Gl.context(g.calls.create_context, size(g.display), config, size(0), [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE])
+    if context.to_u64() == 0 { fail Unavailable { why: "the driver has no OpenGL ES 2" } }
+    if Gl.make_current(g.calls.make_current, size(g.display), size(0), size(0), context) == 0 {
+        fail Unavailable { why: "the driver cannot draw without a window of its own" }
+    }
+    g.renderer = text_of(Gl.text(g.calls.get_string, GL_RENDERER))
+    if g.fd >= 0 && is_software(g.renderer) { fail Unavailable { why: "${g.renderer} is not a graphics processor" } }
+    g.waits = text_of(Gl.text(g.calls.get_string, GL_VENDOR)).starts_with("NVIDIA")
+    g.prepare()?
+}
+
+/// Mesa's stand-ins, alone or behind its Vulkan, which would only do our own work again and more slowly.
+pub fn is_software(renderer: str) -> bool {
+    renderer.contains("llvmpipe") || renderer.contains("softpipe")
+}
+
+/// Gives back everything but the libraries: drivers do not like to be unloaded.
+pub fn Gpu.close(mut g: Gpu) needs { Gl } {
+    if g.display != 0 {
+        let _ = Gl.make_current(g.calls.make_current, size(g.display), size(0), size(0), size(0))
+        let _ = Gl.of(g.calls.terminate, size(g.display))
+    }
+    if g.device != 0 { Gl.drop(g.calls.destroy_device, size(g.device)) }
+    if g.fd >= 0 { let _ = Gl.close(g.fd) }
+    g.display = 0
+    g.device = 0
+    g.fd = -1
+}
+
+/// A picture to draw into, and for the compositor what it is made of.
+pub fn Gpu.target(mut g: Gpu, width: i32, height: i32) -> (Target, Export) needs { Gl } fails { Unavailable } {
+    let t = Target {}
+    let export = Export {}
+    try { g.fill_target(mut t, mut export, width, height)? } catch {
+        Unavailable { why } => {
+            close_planes(export.planes)
+            g.drop(t)
+            fail Unavailable { why }
+        }
+    }
+    (t, export)
+}
+
+priv fn Gpu.fill_target(mut g: Gpu, mut t: Target, mut export: Export, width: i32, height: i32) needs { Gl } fails { Unavailable } {
+    Gl.make(g.calls.gen_renderbuffers, 1, mut t.store)
+    Gl.two(g.calls.bind_renderbuffer, GL_RENDERBUFFER, t.store)
+    if g.device == 0 {
+        Gl.four(g.calls.renderbuffer_storage, GL_RENDERBUFFER, GL_RGBA8, width.to_u32(), height.to_u32())
+    } else {
+        t.bo = g.memory(width.to_u32(), height.to_u32())
+        if t.bo == 0 { fail Unavailable { why: "the driver has no buffer the compositor can read" } }
+        g.describe(t.bo, mut export)?
+        let what = image_attributes(export, width, height)
+        t.image = Gl.create_image(g.calls.create_image, size(g.display), size(0), EGL_LINUX_DMA_BUF, size(0), what).to_u64()
+        if t.image == 0 { fail Unavailable { why: "the driver cannot draw into its own buffer" } }
+        Gl.bind_image(g.calls.renderbuffer_image, GL_RENDERBUFFER, size(t.image))
+    }
+    Gl.make(g.calls.gen_framebuffers, 1, mut t.frame)
+    Gl.two(g.calls.bind_framebuffer, GL_FRAMEBUFFER, t.frame)
+    Gl.four(g.calls.framebuffer_renderbuffer, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t.store)
+    if Gl.id(g.calls.check_framebuffer, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+        fail Unavailable { why: "the driver cannot draw into the buffer" }
+    }
+}
+
+/// Memory in a layout the compositor reads, if possible such that the display can show it
+/// directly. On the iPad 3 only that saves the compositor a copy of the whole screen.
+priv fn Gpu.memory(g: Gpu, width: u32, height: u32) -> u64 needs { Gl } {
+    let known: Vec<u64> = []
+    for m in g.modifiers { if m != NO_MODIFIER { known.push(m) } }
+    for flags in [GBM_USE_SCANOUT | GBM_USE_RENDERING, GBM_USE_RENDERING] {
+        if !known.is_empty() {
+            let bo = Gl.bo(g.calls.create_bo, size(g.device), width, height, FORMAT, known, known.len().to_u32(), flags).to_u64()
+            if bo != 0 { return bo }
+        }
+        // A driver without named layouts.
+        if g.modifiers.contains(NO_MODIFIER) {
+            let bo = Gl.plain_bo(g.calls.create_plain_bo, size(g.device), width, height, FORMAT, flags).to_u64()
+            if bo != 0 { return bo }
+        }
+    }
+    0
+}
+
+priv fn Gpu.describe(g: Gpu, bo: u64, mut export: Export) needs { Gl } fails { Unavailable } {
+    let layout = Gl.modifier(g.calls.bo_modifier, size(bo))
+    if g.modifiers.contains(layout) { export.modifier = layout }
+    let count = Gl.of(g.calls.planes, size(bo))
+    if count < 1 || count > 4 { fail Unavailable { why: "the driver's buffer has $count planes" } }
+    for plane in 0..count {
+        let fd = Gl.of_plane(g.calls.plane_fd, size(bo), plane)
+        if fd < 0 { fail Unavailable { why: "the driver does not share its buffers" } }
+        export.planes.push(Plane {
+            fd
+            offset: Gl.of_plane(g.calls.plane_offset, size(bo), plane).to_u32()
+            stride: Gl.of_plane(g.calls.plane_stride, size(bo), plane).to_u32()
+        })
+    }
+}
+
+/// What eglCreateImage wants to know of a dmabuf.
+priv fn image_attributes(export: Export, width: i32, height: i32) -> Vec<i32> {
+    // EGL_WIDTH, EGL_HEIGHT, EGL_LINUX_DRM_FOURCC_EXT
+    let what: Vec<i32> = [0x3057, width, 0x3056, height, 0x3271, FORMAT.to_i32()]
+    for n in 0..export.planes.len() {
+        let plane = export.planes[n]
+        // EGL_DMA_BUF_PLANEn_FD_EXT, then OFFSET and PITCH. The fourth plane came later.
+        let base: i32 = if n < 3 { 0x3272 + n.to_i32() * 3 } else { 0x3440 }
+        what.append_copy([base, plane.fd, base + 1, plane.offset.to_i32(), base + 2, plane.stride.to_i32()])
+        if export.modifier != NO_MODIFIER {
+            // EGL_DMA_BUF_PLANEn_MODIFIER_LO_EXT and HI
+            let half: i32 = 0x3443 + n.to_i32() * 2
+            what.append_copy([half, (export.modifier & 0xffffffff).to_i32(), half + 1, (export.modifier >> 32).to_i32()])
+        }
+    }
+    what.push(EGL_NONE)
+    what
+}
+
+pub fn close_planes(planes: [Plane]) needs { Gl } {
+    for plane in planes { let _ = Gl.close(plane.fd) }
+}
+
+/// Gives a target back. The compositor must be done with it.
+pub fn Gpu.drop(mut g: Gpu, target: Target) needs { Gl } {
+    let t = target
+    if t.frame != 0 { Gl.make(g.calls.delete_framebuffers, 1, mut t.frame) }
+    if t.store != 0 { Gl.make(g.calls.delete_renderbuffers, 1, mut t.store) }
+    if t.image != 0 { let _ = Gl.drop_image(g.calls.destroy_image, size(g.display), size(t.image)) }
+    if t.bo != 0 { Gl.drop(g.calls.destroy_bo, size(t.bo)) }
+}
+
+/// The render node of the device with the number `device` (a `dev_t`), whichever of its nodes
+/// that names, opened. `$SSAVER_GPU_NODE` names another one, for tests and odd machines.
+pub fn open_node(device: u64) -> i32 needs { Gl, std.sys.Fs, std.sys.Env } fails { Unavailable } {
+    if std.sys.Env.var("SSAVER_GPU_NODE") is .Some(path) { return open_path(path)? }
+    let major = device >> 8 & 0xfff | device >> 32 & 0xfffff000
+    let minor = device & 0xff | device >> 12 & 0xffffff00
+    let nodes = std.sys.Fs.list("/sys/dev/char/$major:$minor/device/drm") catch { std.sys.IoError { .. } => [] }
+    for node in nodes {
+        if !node.name.starts_with("renderD") { continue }
+        return open_path("/dev/dri/${node.name}")?
+    }
+    fail Unavailable { why: "device $major:$minor has no render node" }
+}
+
+priv fn open_path(path: str) -> i32 needs { Gl } fails { Unavailable } {
+    let read_write_cloexec: i32 = 0o2000002
+    Gl.open("$path\0", read_write_cloexec, 0) catch {
+        std.os.Errno { code } => fail Unavailable { why: "$path: ${std.os.Errno { code }.name()}" }
+    }
+}

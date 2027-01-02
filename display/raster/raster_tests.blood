@@ -142,25 +142,49 @@ test "redrawing only what changed gives the full picture" {
     let layout = r.layout(first, 131, 120, 1)
     let pixels: Vec<u32> = Vec.filled(131 * 120, OPAQUE)
     paint(mut r, mut pixels, first, layout, whole(first))
-    assert changed(first, first.cells).is_none()
+    let spans: Vec<CellSpan> = []
+    changes(first, first.cells, mut spans)
+    assert spans.is_empty()
     for _ in 0..4 { source.step()? }
     let second = source.grid().to_owned()
-    let .Some(span) = changed(second, first.cells) else {
-        assert false
-        return
-    }
-    paint(mut r, mut pixels, second, layout, span)
+    changes(second, first.cells, mut spans)
+    assert !spans.is_empty()
+    for span in spans { paint(mut r, mut pixels, second, layout, span) }
     let full: Vec<u32> = Vec.filled(131 * 120, OPAQUE)
     paint(mut r, mut full, second, layout, whole(second))
     assert pixels == full
 }
 
-test "the changed span is the bounding box of the differences" {
-    let before = saver.frame.Grid.blank(6, 5)
+test "changes are pieces of rows that leave out longer gaps" {
+    let before = saver.frame.Grid.blank(12, 5)
     let after = before.clone()
-    after.cells[1 * 6 + 4].ch = 'a'
-    after.cells[3 * 6 + 2].fg = 1
-    assert changed(after, before.cells) is .Some(CellSpan { left: 2, top: 1, right: 5, bottom: 4 })
+    after.cells[1 * 12 + 4].ch = 'a'
+    after.cells[3 * 12 + 2].fg = 1
+    // Two unchanged cells between are redrawn, three are not.
+    after.cells[3 * 12 + 5].bg = 1
+    after.cells[3 * 12 + 9].ch = 'b'
+    after.cells[4 * 12 + 11].ch = 'c'
+    let spans: Vec<CellSpan> = []
+    changes(after, before.cells, mut spans)
+    assert spans == [
+        CellSpan { left: 4, top: 1, right: 5, bottom: 2 },
+        CellSpan { left: 2, top: 3, right: 6, bottom: 4 },
+        CellSpan { left: 9, top: 3, right: 10, bottom: 4 },
+        CellSpan { left: 11, top: 4, right: 12, bottom: 5 },
+    ]
+}
+
+test "very many changes can become one piece a row" {
+    let before = saver.frame.Grid.blank(400, 2)
+    let after = before.clone()
+    for i in 0..80 { after.cells[i * 10 + 3].ch = 'x' }
+    let spans: Vec<CellSpan> = []
+    changes(after, before.cells, mut spans)
+    assert spans.len() == 80
+    join_rows(mut spans, 80)
+    assert spans.len() == 80
+    join_rows(mut spans, 79)
+    assert spans == [CellSpan { left: 3, top: 0, right: 394, bottom: 1 }, CellSpan { left: 3, top: 1, right: 394, bottom: 2 }]
 }
 
 test "scale doubles the cell, not the curve splitting" {
@@ -183,4 +207,91 @@ test "blending is exact for every coverage and pair of channel values" {
         }
     }
     assert wrong == 0
+}
+
+/// What a graphics processor makes of `quads`, done slowly.
+priv fn shade(r: Rasterizer, quads: Quads, mut atlas: Vec<u8>, layout: Layout) -> Vec<u32> {
+    for patch in quads.atlas.fresh {
+        let coverage: Vec<u8> = []
+        r.coverage(patch, layout.scale, mut coverage)
+        for y in 0..patch.height {
+            for x in 0..patch.width {
+                atlas[((patch.y + y) * ATLAS_WIDTH + patch.x + x).to_u64()] = coverage[(y * patch.width + x).to_u64()]
+            }
+        }
+    }
+    let pixels: Vec<u32> = Vec.filled((layout.width * layout.height).to_u64(), OPAQUE)
+    for (words, letters) in [(quads.solids.clone(), false), (quads.letters.clone(), true)] {
+        let each = if letters { LETTER_WORDS / 4 } else { SOLID_WORDS / 4 }
+        for quad in 0..words.len() / each / 4 {
+            let at = quad * each * 4
+            let (left, top) = halves(words[at])
+            let (right, bottom) = halves(words[at + each * 3])
+            assert halves(words[at + each]) == (right, top) && halves(words[at + each * 2]) == (left, bottom)
+            for y in std.num.max(top, 0)..std.num.min(bottom, layout.height) {
+                for x in std.num.max(left, 0)..std.num.min(right, layout.width) {
+                    let rgb = if letters {
+                        let (u, v) = halves(words[at + 1])
+                        let c = atlas[((v + y - top) * ATLAS_WIDTH + u + x - left).to_u64()].to_u32()
+                        mix(words[at + 2], words[at + 3], c, 255)
+                    } else {
+                        words[at + 1]
+                    }
+                    pixels[(y * layout.width + x).to_u64()] = OPAQUE | rgb
+                }
+            }
+        }
+    }
+    pixels
+}
+
+priv fn halves(word: u32) -> (i32, i32) { (word.to_i32() << 16 >> 16, word.to_i32() >> 16) }
+
+test "rectangles for the graphics processor give the software's picture" {
+    for (scale, width, height) in [(1i32, 300i32, 140i32), (2i32, 500i32, 250i32), (1i32, 90i32, 40i32)] {
+        let r = Rasterizer.new()?
+        let chars: [u32; 24] = ['j', '|', '@', 'W', ' ', '█', '█', '▄', '▀', '░', '▒', '▓', '▚', '▟', '▏', '╔', 'ﾊ', '⣿', '_', '●', 'Ж', 0, '▛', 'g']
+        let grid = grid_of(12, 4, chars, 0x1c86432, 0)
+        for i in 12..24 { grid.cells[i].bg = 0x1102030 }
+        for i in 24..48 { grid.cells[i] = saver.frame.Cell { ch: chars[i % 24], fg: 0x1000000 | (i * 99991).to_u32() & 0xffffff, bg: if i % 3 == 0 { 0x1445566 } else { 0 } } }
+        let layout = r.layout(grid, width, height, scale)
+        let want: Vec<u32> = Vec.filled((width * height).to_u64(), OPAQUE)
+        paint(mut r, mut want, grid, layout, whole(grid))
+        let quads = Quads.new()
+        let atlas: Vec<u8> = Vec.filled((ATLAS_WIDTH * 4096).to_u64(), 0)
+        r.quads(grid, layout, mut quads)
+        assert shade(r, quads, mut atlas, layout) == want
+        // The second time every glyph has its place.
+        r.quads(grid, layout, mut quads)
+        assert quads.atlas.fresh.is_empty()
+        assert shade(r, quads, mut atlas, layout) == want
+    }
+}
+
+test "blank cells give no rectangles and equal neighbours share one" {
+    let r = Rasterizer.new()?
+    let grid = grid_of(6, 1, ['█', '█', '█', ' ', '▄', '▄'], 0x1ffffff, 0)
+    let quads = Quads.new()
+    r.quads(grid, r.layout(grid, 84, 32, 1), mut quads)
+    assert quads.letters.is_empty()
+    assert quads.solids.len() == 2 * SOLID_WORDS
+    assert halves(quads.solids[0]) == (0, 0) && halves(quads.solids[6]) == (42, 32)
+    assert halves(quads.solids[8]) == (56, 16) && halves(quads.solids[14]) == (84, 32)
+}
+
+test "a full atlas starts over twice as high" {
+    let r = Rasterizer.new()?
+    let quads = Quads.new()
+    let atlas: Vec<u8> = Vec.filled((ATLAS_WIDTH * 4096).to_u64(), 0)
+    // At scale 4 a glyph takes about a twentieth of a row of 128 pixels; 512 hold four rows.
+    let chars: Vec<u32> = []
+    for ch in 0x21..=0x7e { chars.push(ch.to_u32()) }
+    for ch in 0xc0..=0xff { chars.push(ch.to_u32()) }
+    let grid = grid_of(chars.len().to_u32(), 1, chars, 0x1ffffff, 0)
+    let layout = r.layout(grid, chars.len().to_i32() * 56, 128, 4)
+    r.quads(grid, layout, mut quads)
+    assert quads.atlas.cleared && quads.atlas.height == 1024
+    let want: Vec<u32> = Vec.filled((layout.width * layout.height).to_u64(), OPAQUE)
+    paint(mut r, mut want, grid, layout, whole(grid))
+    assert shade(r, quads, mut atlas, layout) == want
 }

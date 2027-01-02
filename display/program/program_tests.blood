@@ -11,11 +11,12 @@ test "options take their value from either side of the equals sign" {
     assert o.cols == 40 && o.rows == -1
     assert o.frames == 30
     assert o.anchor_text == "c"
+    assert o.gpu.is_none()
     assert !o.audio && (saver.options.parse(["--audio"])? ?? saver.options.Options {}).audio
 }
 
 test "a later random flag undoes an effect, lists split on commas and spaces, frames stop at 0" {
-    let args: [str; 8] = ["--effect", "rain", "-R", "--include-effects=rain, ,beams", "--exclude-effects", "a\tb", "--frames=-5", "--no-eol"]
+    let args: [str; 9] = ["--effect", "rain", "-R", "--include-effects=rain, ,beams", "--exclude-effects", "a\tb", "--frames=-5", "--gpu", "--no-gpu"]
     let .Some(o) = saver.options.parse(args)? else {
         assert false
         return
@@ -24,6 +25,7 @@ test "a later random flag undoes an effect, lists split on commas and spaces, fr
     assert o.include_effects == ["rain", "beams"]
     assert o.exclude_effects == ["a", "b"]
     assert o.frames == 0
+    assert o.gpu == .Some(false)
 }
 
 priv fn problem(args: [str]) -> str {

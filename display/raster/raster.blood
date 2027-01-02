@@ -106,30 +106,52 @@ pub fn whole(grid: saver.frame.Grid) -> CellSpan {
     CellSpan { left: 0, top: 0, right: grid.cols.to_i32(), bottom: grid.rows.to_i32() }
 }
 
-/// The smallest span that holds every cell that differs from `drawn`, a frame of the same
-/// size. Glyphs never leave their cell, so redrawing just this gives the full picture.
-pub fn changed(grid: saver.frame.Grid, drawn: [saver.frame.Cell]) -> Option<CellSpan> {
+/// A gap of up to this many unchanged cells is redrawn rather than split around.
+priv const GAP: u64 = 2
+
+/// Lists the cells that differ from `drawn`, a frame of the same size, as pieces of single
+/// rows from the top down. Glyphs never leave their cell, so redrawing just these gives the full
+/// picture. `into` is emptied first.
+pub fn changes(grid: saver.frame.Grid, drawn: [saver.frame.Cell], mut into: Vec<CellSpan>) {
+    into.clear()
     let cells: [saver.frame.Cell] = grid.cells
     let cols = grid.cols.to_u64()
-    let left = cols
-    let right: u64 = 0
-    let top: Option<u64> = .None
-    let bottom: u64 = 0
     for row in 0..grid.rows.to_u64() {
         let now = cells[row * cols..(row + 1) * cols]
         let before = drawn[row * cols..(row + 1) * cols]
-        let first: u64 = 0
-        while first < cols && same(now[first], before[first]) { first += 1 }
-        if first == cols { continue }
-        let last = cols
-        while same(now[last - 1], before[last - 1]) { last -= 1 }
-        left = std.num.min(left, first)
-        right = std.num.max(right, last)
-        if top.is_none() { top = .Some(row) }
-        bottom = row + 1
+        let col: u64 = 0
+        while col < cols {
+            if same(now[col], before[col]) {
+                col += 1
+                continue
+            }
+            let left = col
+            let right = col + 1
+            col += 1
+            while col < cols && col - right <= GAP {
+                if !same(now[col], before[col]) { right = col + 1 }
+                col += 1
+            }
+            into.push(CellSpan { left: left.to_i32(), top: row.to_i32(), right: right.to_i32(), bottom: (row + 1).to_i32() })
+        }
     }
-    let .Some(start) = top else { return .None }
-    .Some(CellSpan { left: left.to_i32(), top: start.to_i32(), right: right.to_i32(), bottom: bottom.to_i32() })
+}
+
+/// Makes the pieces of each row one if there are more than `most`, for who has to work through
+/// them all.
+pub fn join_rows(mut pieces: Vec<CellSpan>, most: u64) {
+    if pieces.len() <= most { return }
+    let kept: u64 = 0
+    for i in 1..pieces.len() {
+        let piece = pieces[i]
+        if piece.top == pieces[kept].top {
+            pieces[kept].right = piece.right
+        } else {
+            kept += 1
+            pieces[kept] = piece
+        }
+    }
+    pieces.truncate(kept + 1)
 }
 
 @inline
@@ -146,35 +168,55 @@ pub fn Rasterizer.draw(
     span: CellSpan,
     put: (i32, i32, [u32]) -> (),
 ) {
-    let .Some(area) = layout.area(span) else { return }
-    let stride = area.width.to_u64()
-    let size = stride * layout.cell_height.to_u64()
-    if r.band.len() < size { r.band = Vec.filled(size, 0) }
     let cells: [saver.frame.Cell] = grid.cells
     let cols = grid.cols.to_u64()
     for row in span.top..span.bottom {
-        let y = layout.y + row * layout.cell_height
-        if y >= layout.height || y + layout.cell_height <= 0 { continue }
-        let canvas = Canvas { width: area.width, height: layout.cell_height }
-        canvas.fill(mut r.band, Area { x: 0, y: 0, width: area.width, height: layout.cell_height }, DEFAULT_BG)
-        for col in span.left..span.right {
+        // Blocks and blanks alone make few different lines, so they are kept apart from letters.
+        let left = span.left
+        while left < span.right {
+            let blocks = is_block(cells[row.to_u64() * cols + left.to_u64()])
+            let right = left + 1
+            while right < span.right && is_block(cells[row.to_u64() * cols + right.to_u64()]) == blocks { right += 1 }
+            let part = CellSpan { left, top: row, right, bottom: row + 1 }
+            r.draw_part(cells[row.to_u64() * cols..(row.to_u64() + 1) * cols], layout, part, blocks, put)
+            left = right
+        }
+    }
+}
+
+@inline
+priv fn is_block(cell: saver.frame.Cell) -> bool { cell.ch == ' ' || cell.ch == 0 || (cell.ch >= 0x2580 && cell.ch <= 0x259f) }
+
+/// Draws neighbouring cells of one row, `line`.
+priv fn Rasterizer.draw_part(mut r: Rasterizer, line: [saver.frame.Cell], layout: Layout, part: CellSpan, blocks: bool, put: (i32, i32, [u32]) -> ()) {
+    let .Some(area) = layout.area(part) else { return }
+    let stride = area.width.to_u64()
+    let size = stride * layout.cell_height.to_u64()
+    if r.band.len() < size { r.band = Vec.filled(size, 0) }
+    // Blocks are in eighths of the cell, and the lines within one are all alike.
+    let pieces: i32 = if blocks { 8 } else { 1 }
+    for piece in 0..pieces {
+        let from = layout.cell_height * piece / pieces
+        let to = layout.cell_height * (piece + 1) / pieces
+        if from == to { continue }
+        let canvas = Canvas { width: area.width, height: if blocks { 1 } else { layout.cell_height } }
+        canvas.fill(mut r.band, Area { x: 0, y: 0, width: area.width, height: canvas.height }, DEFAULT_BG)
+        for col in part.left..part.right {
             let x = layout.x + col * layout.cell_width - area.x
             if x >= area.width || x + layout.cell_width <= 0 { continue }
-            let box = Area { x, y: 0, width: layout.cell_width, height: layout.cell_height }
-            r.draw_cell(canvas, box, cells[row.to_u64() * cols + col.to_u64()], layout.scale)
+            r.draw_cell(canvas, Area { x, y: -from, width: layout.cell_width, height: layout.cell_height }, line[col.to_u64()], layout.scale)
         }
-        for line in 0..layout.cell_height {
-            let target = y + line
+        for y in from..to {
+            let target = layout.y + part.top * layout.cell_height + y
             if target < 0 || target >= layout.height { continue }
-            let at = line.to_u64() * stride
+            let at = if blocks { 0 } else { (y - from).to_u64() * stride }
             put(area.x, target, r.band.view_of()[at..at + stride])
         }
     }
 }
 
 priv fn Rasterizer.draw_cell(mut r: Rasterizer, canvas: Canvas, box: Area, cell: saver.frame.Cell, scale: i32) {
-    let fg = if cell.fg == 0 { DEFAULT_FG } else { cell.fg & 0xffffff }
-    let bg = if cell.bg == 0 { DEFAULT_BG } else { cell.bg & 0xffffff }
+    let (fg, bg) = colours(cell)
     if bg != DEFAULT_BG { canvas.fill(mut r.band, box, bg) }
     if cell.ch == ' ' || cell.ch == 0 { return }
     match block_element(cell.ch) {
@@ -192,8 +234,16 @@ priv fn Rasterizer.draw_cell(mut r: Rasterizer, canvas: Canvas, box: Area, cell:
     }
 }
 
+/// A cell's foreground and background as `0xRRGGBB`.
+@inline
+pub fn colours(cell: saver.frame.Cell) -> (u32, u32) {
+    let fg = if cell.fg == 0 { DEFAULT_FG } else { cell.fg & 0xffffff }
+    let bg = if cell.bg == 0 { DEFAULT_BG } else { cell.bg & 0xffffff }
+    (fg, bg)
+}
+
 /// Where `ch` at `scale` is in `glyphs`, drawn now if this is its first use.
-priv fn Rasterizer.glyph(mut r: Rasterizer, ch: u32, scale: i32) -> u64 {
+pub fn Rasterizer.glyph(mut r: Rasterizer, ch: u32, scale: i32) -> u64 {
     let key = (scale.to_u64() << 32) | ch.to_u64()
     if r.found.get_view(key) is .Some(at) { return at }
     let at = r.glyphs.len()
@@ -203,7 +253,7 @@ priv fn Rasterizer.glyph(mut r: Rasterizer, ch: u32, scale: i32) -> u64 {
 }
 
 /// Edges snap to the same pixels in neighbouring cells, so blocks meet without a seam.
-priv fn Eighths.within(e: Eighths, box: Area) -> Area {
+pub fn Eighths.within(e: Eighths, box: Area) -> Area {
     let x0 = box.width * e.left.to_i32() / 8
     let y0 = box.height * e.top.to_i32() / 8
     let x1 = box.width * e.right.to_i32() / 8
@@ -225,7 +275,7 @@ priv fn Canvas.fill(c: Canvas, mut pixels: [u32], area: Area, rgb: u32) {
     let y1 = clamp(area.y + area.height, c.height).to_u64()
     for y in y0..y1 {
         let line = y * c.width.to_u64()
-        for x in line + x0..line + x1 { pixels[x] = OPAQUE | rgb }
+        std.slice.fill(mut pixels[line + x0..line + x1], OPAQUE | rgb)
     }
 }
 
@@ -271,7 +321,7 @@ priv fn blend(fg: u64, bg: u64, coverage: u64) -> u32 {
 
 /// `part` parts of `fg` to `total - part` of `bg`, per channel, rounded down.
 @inline
-priv fn mix(fg: u32, bg: u32, part: u32, total: u32) -> u32 {
+pub fn mix(fg: u32, bg: u32, part: u32, total: u32) -> u32 {
     let rest = total - part
     let red = ((fg >> 16) * part + (bg >> 16) * rest) / total
     let green = ((fg >> 8 & 0xff) * part + (bg >> 8 & 0xff) * rest) / total

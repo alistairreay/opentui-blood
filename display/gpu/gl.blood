@@ -1,0 +1,246 @@
+/// The system's EGL, OpenGL ES and GBM, opened only when drawing with the graphics processor is
+/// asked for. Nothing links to them, so the program starts on machines without them.
+///
+/// Addresses are kept as `u64` and passed as `CSize`, which is right on 32-bit machines too.
+namespace saver.gpu
+
+pub extern service Gl {
+    fn dlopen(@ptr name: [u8], flags: i32) -> std.ffi.CSize = "dlopen"
+    fn dlsym(library: std.ffi.CSize, @ptr name: [u8]) -> std.ffi.CSize = "dlsym"
+    fn strlen(at: std.ffi.CSize) -> std.ffi.CSize = "strlen"
+    /// A copy whose address we know, until `free`.
+    fn strdup(@ptr text: [u8]) -> std.ffi.CSize = "strdup"
+    fn free(at: std.ffi.CSize) = "free"
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.CSize, bytes: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
+    fn close(fd: i32) -> i32 = "close"
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+
+    // Calls through a looked-up address, one for each form of parameter list.
+    @indirect fn nothing(fp: u64)
+    @indirect fn ask(fp: u64) -> u32
+    @indirect fn id(fp: u64, a: u32) -> u32
+    @indirect fn text(fp: u64, name: u32) -> std.ffi.CSize
+    @indirect fn named(fp: u64, @ptr name: [u8]) -> std.ffi.CSize
+    @indirect fn two(fp: u64, a: u32, b: u32)
+    @indirect fn three(fp: u64, a: u32, b: u32, c: i32)
+    @indirect fn four(fp: u64, a: u32, b: u32, c: u32, d: u32)
+    @indirect fn box(fp: u64, x: i32, y: i32, width: i32, height: i32)
+    @indirect fn make(fp: u64, count: i32, mut name: u32)
+    @indirect fn number(fp: u64, object: u32, what: u32, mut value: i32)
+    @indirect fn source(fp: u64, shader: u32, count: i32, mut text: std.ffi.CSize, lengths: std.ffi.CSize)
+    @indirect fn attribute(fp: u64, program: u32, at: u32, @ptr name: [u8])
+    @indirect fn uniform(fp: u64, program: u32, @ptr name: [u8]) -> i32
+    @indirect fn set_pair(fp: u64, at: i32, x: f32, y: f32)
+    @indirect fn color(fp: u64, red: f32, green: f32, blue: f32, alpha: f32)
+    @indirect fn words(fp: u64, target: u32, bytes: std.ffi.CSize, @ptr data: [u32], usage: u32)
+    @indirect fn shorts(fp: u64, target: u32, bytes: std.ffi.CSize, @ptr data: [u16], usage: u32)
+    @indirect fn pointer(fp: u64, at: u32, count: i32, kind: u32, scaled: u32, stride: i32, offset: std.ffi.CSize)
+    @indirect fn elements(fp: u64, mode: u32, count: i32, kind: u32, offset: std.ffi.CSize)
+    @indirect fn image(fp: u64, target: u32, level: i32, inner: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, data: std.ffi.CSize)
+    @indirect fn part(fp: u64, target: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, @ptr data: [u8])
+    @indirect fn pixels(fp: u64, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, @ptr mut data: [u8])
+    @indirect fn bind_image(fp: u64, target: u32, image: std.ffi.CSize)
+
+    @indirect fn display(fp: u64, platform: u32, native: std.ffi.CSize, attributes: std.ffi.CSize) -> std.ffi.CSize
+    @indirect fn initialize(fp: u64, display: std.ffi.CSize, mut major: i32, mut minor: i32) -> u32
+    @indirect fn config(fp: u64, display: std.ffi.CSize, @ptr attributes: [i32], mut found: std.ffi.CSize, room: i32, mut count: i32) -> u32
+    @indirect fn context(fp: u64, display: std.ffi.CSize, config: std.ffi.CSize, share: std.ffi.CSize, @ptr attributes: [i32]) -> std.ffi.CSize
+    @indirect fn make_current(fp: u64, display: std.ffi.CSize, draw: std.ffi.CSize, read: std.ffi.CSize, context: std.ffi.CSize) -> u32
+    @indirect fn create_image(fp: u64, display: std.ffi.CSize, context: std.ffi.CSize, target: u32, buffer: std.ffi.CSize, @ptr attributes: [i32]) -> std.ffi.CSize
+    @indirect fn drop_image(fp: u64, display: std.ffi.CSize, image: std.ffi.CSize) -> u32
+
+    @indirect fn device(fp: u64, fd: i32) -> std.ffi.CSize
+    @indirect fn bo(fp: u64, device: std.ffi.CSize, width: u32, height: u32, format: u32, @ptr modifiers: [u64], count: u32, flags: u32) -> std.ffi.CSize
+    @indirect fn plain_bo(fp: u64, device: std.ffi.CSize, width: u32, height: u32, format: u32, flags: u32) -> std.ffi.CSize
+    /// Something about an object by its address.
+    @indirect fn of(fp: u64, object: std.ffi.CSize) -> i32
+    @indirect fn of_plane(fp: u64, object: std.ffi.CSize, plane: i32) -> i32
+    @indirect fn modifier(fp: u64, object: std.ffi.CSize) -> u64
+    @indirect fn drop(fp: u64, object: std.ffi.CSize)
+}
+
+/// Why the graphics processor cannot be used, ready to print.
+@derive(Eq, Show)
+pub struct Unavailable {
+    pub why: str
+}
+
+@inline
+pub fn size(v: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(v) }
+
+/// The addresses of everything called, zero until loaded.
+pub struct Calls {
+    get_proc_address: u64 = 0
+    get_platform_display: u64 = 0
+    initialize: u64 = 0
+    terminate: u64 = 0
+    bind_api: u64 = 0
+    choose_config: u64 = 0
+    create_context: u64 = 0
+    make_current: u64 = 0
+    create_image: u64 = 0
+    destroy_image: u64 = 0
+
+    create_device: u64 = 0
+    destroy_device: u64 = 0
+    create_bo: u64 = 0
+    create_plain_bo: u64 = 0
+    destroy_bo: u64 = 0
+    planes: u64 = 0
+    plane_fd: u64 = 0
+    plane_stride: u64 = 0
+    plane_offset: u64 = 0
+    bo_modifier: u64 = 0
+
+    get_string: u64 = 0
+    get_error: u64 = 0
+    create_shader: u64 = 0
+    shader_source: u64 = 0
+    compile_shader: u64 = 0
+    get_shader: u64 = 0
+    delete_shader: u64 = 0
+    create_program: u64 = 0
+    attach_shader: u64 = 0
+    bind_attribute: u64 = 0
+    link_program: u64 = 0
+    get_program: u64 = 0
+    use_program: u64 = 0
+    get_uniform: u64 = 0
+    set_pair: u64 = 0
+    gen_textures: u64 = 0
+    bind_texture: u64 = 0
+    texture_option: u64 = 0
+    texture_image: u64 = 0
+    texture_part: u64 = 0
+    pixel_store: u64 = 0
+    gen_buffers: u64 = 0
+    bind_buffer: u64 = 0
+    buffer_data: u64 = 0
+    attribute_pointer: u64 = 0
+    enable_attribute: u64 = 0
+    disable_attribute: u64 = 0
+    draw_elements: u64 = 0
+    gen_framebuffers: u64 = 0
+    bind_framebuffer: u64 = 0
+    framebuffer_renderbuffer: u64 = 0
+    check_framebuffer: u64 = 0
+    delete_framebuffers: u64 = 0
+    gen_renderbuffers: u64 = 0
+    bind_renderbuffer: u64 = 0
+    renderbuffer_storage: u64 = 0
+    renderbuffer_image: u64 = 0
+    delete_renderbuffers: u64 = 0
+    viewport: u64 = 0
+    disable: u64 = 0
+    clear_color: u64 = 0
+    clear: u64 = 0
+    flush: u64 = 0
+    finish: u64 = 0
+    read_pixels: u64 = 0
+}
+
+priv fn library(name: str) -> u64 needs { Gl } fails { Unavailable } {
+    let now: i32 = 2
+    let at = Gl.dlopen("$name\0", now).to_u64()
+    if at == 0 { fail Unavailable { why: "$name is not there" } }
+    at
+}
+
+priv fn symbol(library: u64, name: str) -> u64 needs { Gl } fails { Unavailable } {
+    let at = Gl.dlsym(size(library), "$name\0").to_u64()
+    if at == 0 { fail Unavailable { why: "$name is missing" } }
+    at
+}
+
+pub fn Calls.load_egl(mut c: Calls) needs { Gl } fails { Unavailable } {
+    let egl = library("libEGL.so.1")?
+    c.get_proc_address = symbol(egl, "eglGetProcAddress")?
+    c.initialize = symbol(egl, "eglInitialize")?
+    c.terminate = symbol(egl, "eglTerminate")?
+    c.bind_api = symbol(egl, "eglBindAPI")?
+    c.choose_config = symbol(egl, "eglChooseConfig")?
+    c.create_context = symbol(egl, "eglCreateContext")?
+    c.make_current = symbol(egl, "eglMakeCurrent")?
+    c.get_platform_display = c.extension("eglGetPlatformDisplayEXT")?
+}
+
+/// A function that may be in no library's own table.
+pub fn Calls.extension(c: Calls, name: str) -> u64 needs { Gl } fails { Unavailable } {
+    let at = Gl.named(c.get_proc_address, "$name\0").to_u64()
+    if at == 0 { fail Unavailable { why: "the driver has no $name" } }
+    at
+}
+
+pub fn Calls.load_gbm(mut c: Calls) needs { Gl } fails { Unavailable } {
+    let gbm = library("libgbm.so.1")?
+    c.create_device = symbol(gbm, "gbm_create_device")?
+    c.destroy_device = symbol(gbm, "gbm_device_destroy")?
+    c.create_bo = symbol(gbm, "gbm_bo_create_with_modifiers2")?
+    c.create_plain_bo = symbol(gbm, "gbm_bo_create")?
+    c.destroy_bo = symbol(gbm, "gbm_bo_destroy")?
+    c.planes = symbol(gbm, "gbm_bo_get_plane_count")?
+    c.plane_fd = symbol(gbm, "gbm_bo_get_fd_for_plane")?
+    c.plane_stride = symbol(gbm, "gbm_bo_get_stride_for_plane")?
+    c.plane_offset = symbol(gbm, "gbm_bo_get_offset")?
+    c.bo_modifier = symbol(gbm, "gbm_bo_get_modifier")?
+    c.create_image = c.extension("eglCreateImageKHR")?
+    c.destroy_image = c.extension("eglDestroyImageKHR")?
+    c.renderbuffer_image = c.extension("glEGLImageTargetRenderbufferStorageOES")?
+}
+
+pub fn Calls.load_gl(mut c: Calls) needs { Gl } fails { Unavailable } {
+    let gl = library("libGLESv2.so.2")?
+    c.get_string = symbol(gl, "glGetString")?
+    c.get_error = symbol(gl, "glGetError")?
+    c.create_shader = symbol(gl, "glCreateShader")?
+    c.shader_source = symbol(gl, "glShaderSource")?
+    c.compile_shader = symbol(gl, "glCompileShader")?
+    c.get_shader = symbol(gl, "glGetShaderiv")?
+    c.delete_shader = symbol(gl, "glDeleteShader")?
+    c.create_program = symbol(gl, "glCreateProgram")?
+    c.attach_shader = symbol(gl, "glAttachShader")?
+    c.bind_attribute = symbol(gl, "glBindAttribLocation")?
+    c.link_program = symbol(gl, "glLinkProgram")?
+    c.get_program = symbol(gl, "glGetProgramiv")?
+    c.use_program = symbol(gl, "glUseProgram")?
+    c.get_uniform = symbol(gl, "glGetUniformLocation")?
+    c.set_pair = symbol(gl, "glUniform2f")?
+    c.gen_textures = symbol(gl, "glGenTextures")?
+    c.bind_texture = symbol(gl, "glBindTexture")?
+    c.texture_option = symbol(gl, "glTexParameteri")?
+    c.texture_image = symbol(gl, "glTexImage2D")?
+    c.texture_part = symbol(gl, "glTexSubImage2D")?
+    c.pixel_store = symbol(gl, "glPixelStorei")?
+    c.gen_buffers = symbol(gl, "glGenBuffers")?
+    c.bind_buffer = symbol(gl, "glBindBuffer")?
+    c.buffer_data = symbol(gl, "glBufferData")?
+    c.attribute_pointer = symbol(gl, "glVertexAttribPointer")?
+    c.enable_attribute = symbol(gl, "glEnableVertexAttribArray")?
+    c.disable_attribute = symbol(gl, "glDisableVertexAttribArray")?
+    c.draw_elements = symbol(gl, "glDrawElements")?
+    c.gen_framebuffers = symbol(gl, "glGenFramebuffers")?
+    c.bind_framebuffer = symbol(gl, "glBindFramebuffer")?
+    c.framebuffer_renderbuffer = symbol(gl, "glFramebufferRenderbuffer")?
+    c.check_framebuffer = symbol(gl, "glCheckFramebufferStatus")?
+    c.delete_framebuffers = symbol(gl, "glDeleteFramebuffers")?
+    c.gen_renderbuffers = symbol(gl, "glGenRenderbuffers")?
+    c.bind_renderbuffer = symbol(gl, "glBindRenderbuffer")?
+    c.renderbuffer_storage = symbol(gl, "glRenderbufferStorage")?
+    c.delete_renderbuffers = symbol(gl, "glDeleteRenderbuffers")?
+    c.viewport = symbol(gl, "glViewport")?
+    c.disable = symbol(gl, "glDisable")?
+    c.clear_color = symbol(gl, "glClearColor")?
+    c.clear = symbol(gl, "glClear")?
+    c.flush = symbol(gl, "glFlush")?
+    c.finish = symbol(gl, "glFinish")?
+    c.read_pixels = symbol(gl, "glReadPixels")?
+}
+
+/// Text the driver keeps; empty for none.
+pub fn text_of(at: std.ffi.CSize) -> str needs { Gl } {
+    if at.to_u64() == 0 { return "" }
+    let length = Gl.strlen(at).to_u64()
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    let _ = Gl.copy_out(mut bytes, at, size(length))
+    std.text.from_utf8_lossy(bytes)
+}

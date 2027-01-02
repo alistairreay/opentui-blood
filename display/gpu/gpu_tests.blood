@@ -1,0 +1,45 @@
+namespace saver.gpu
+
+/// Skipped without a word where there is no OpenGL ES; `tools/gpu_check.sh` is the full comparison.
+test "OpenGL draws the software's picture" {
+    provide { std.Unsafe, Gl } {
+        let gpu = open(-1, []) catch { Unavailable { .. } => return }
+        let raster = saver.raster.Rasterizer.new()?
+        let source = saver.frame.Still.new("omarchy\n▄▀█░▒▓▚\nj|@Wg")
+        saver.frame.Source.resize(mut source, 9, 4)?
+        let grid = saver.frame.Source.grid(mut source).to_owned()
+        for i in 0..9 { grid.cells[i * 4].bg = 0x1204060 }
+        let layout = raster.layout(grid, 131, 120, 1)
+        let (target, export) = gpu.target(131, 120)?
+        assert export.planes.is_empty()
+        assert gpu.paint(mut raster, grid, layout, target)
+        let seen = gpu.pixels(target, 131, 120)
+        let want: Vec<u32> = Vec.filled(131 * 120, saver.raster.OPAQUE)
+        raster.draw(grid, layout, saver.raster.whole(grid)) { x, y, line =>
+            for i in 0..line.len() { want[(y * 131 + x).to_u64() + i] = line[i] }
+        }
+        for i in 0..seen.len() {
+            for shift in [0u32, 8u32, 16u32, 24u32] {
+                let a = (seen[i] >> shift & 0xff).to_i32()
+                let b = (want[i] >> shift & 0xff).to_i32()
+                assert a - b <= 1 && b - a <= 1
+            }
+        }
+        gpu.drop(target)
+        gpu.close()
+    }
+}
+
+test "a dmabuf's layout is left out when it has no name" {
+    let export = Export { planes: [Plane { fd: 7, offset: 64, stride: 8192 }], modifier: NO_MODIFIER }
+    assert image_attributes(export, 2048, 1536) == [0x3057, 2048, 0x3056, 1536, 0x3271, FORMAT.to_i32(), 0x3272, 7, 0x3273, 64, 0x3274, 8192, EGL_NONE]
+    export.modifier = 0x0100000000000002
+    let named = image_attributes(export, 2048, 1536)
+    assert named[12] == 0x3443 && named[13] == 2 && named[14] == 0x3444 && named[15] == 0x01000000
+}
+
+test "Mesa's software drivers are told from hardware" {
+    assert is_software("llvmpipe (LLVM 20.1.2, 256 bits)") && is_software("softpipe")
+    assert is_software("zink Vulkan 1.4(llvmpipe (LLVM 20.1.2, 256 bits) (MESA_LLVMPIPE))")
+    assert !is_software("zink Vulkan 1.3(PowerVR Apple A7)")
+}

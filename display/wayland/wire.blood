@@ -27,6 +27,9 @@ pub enum Kind {
     Surface
     LayerSurface
     Buffer
+    Dmabuf
+    DmabufFeedback
+    DmabufParams
     /// The frame callback of this surface.
     Frame(u32)
 }
@@ -43,6 +46,8 @@ pub struct Connection {
     priv unsent: Vec<u8> = []
     priv attached: Vec<Attachment> = []
     priv received: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Events to hand out before what arrived after them, the last one first.
+    priv postponed: Vec<Event> = []
     priv inbox: Vec<u8>
     priv kinds: Vec<Kind>
     priv free: Vec<u32> = []
@@ -229,6 +234,7 @@ pub fn Connection.receive(mut c: Connection) -> bool needs { Sys } fails { std.o
 
 /// The next complete event, if one has arrived.
 pub fn Connection.next_event(mut c: Connection) -> Option<Event> {
+    if (try c.postponed.pop()).ok() is .Some(event) { return .Some(event) }
     if c.received.len() < 8 { return .None }
     let data = c.received.view_of()
     let object = word_at(data, 0)
@@ -239,6 +245,11 @@ pub fn Connection.next_event(mut c: Connection) -> Option<Event> {
     for i in 2..size / 4 { args.push(word_at(data, i * 4)) }
     c.received.consume(size)
     .Some(Event { object, opcode: second & 0xffff, args })
+}
+
+/// Has `next_event` give `events` again, in their order. All that came before must be read.
+pub fn Connection.put_back(mut c: Connection, move events: Vec<Event>) {
+    while (try events.pop()).ok() is .Some(event) { c.postponed.push(move event) }
 }
 
 priv fn word_at(d: [u8], at: u64) -> u32 {

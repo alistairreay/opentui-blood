@@ -1,0 +1,124 @@
+/// Agreeing with the compositor on buffers that the graphics processor draws and it reads without
+/// a copy: which device, which layouts, and a trial of one.
+namespace saver.wayland
+
+// zwp_linux_dmabuf_v1 requests.
+priv const DMABUF_CREATE_PARAMS: u32 = 1
+priv const DMABUF_DEFAULT_FEEDBACK: u32 = 2
+
+// zwp_linux_buffer_params_v1 requests.
+priv const PARAMS_DESTROY: u32 = 0
+priv const PARAMS_ADD: u32 = 1
+priv const PARAMS_CREATE: u32 = 2
+priv const PARAMS_CREATE_IMMED: u32 = 3
+
+/// What the compositor answered so far.
+priv struct Offer {
+    /// The device it draws with (a `dev_t`); 0 if it did not say.
+    device: u64 = 0
+    modifiers: Vec<u64> = []
+    /// The buffer it made of ours, to give back.
+    accepted: Option<u32> = .None
+}
+
+/// Opens the driver of the compositor's own device and has the compositor accept a small
+/// buffer, because one it refuses later would end the connection.
+///
+/// Version 4 of the protocol names the device, but lists layouts in a file whose descriptor
+/// this program's plain `recv` does not take in. Version 3 lists them in events. Both may be bound.
+pub fn Overlay.start_gpu(mut o: Overlay) needs { Sys, saver.gpu.Gl, std.sys.Fs, std.sys.Env } fails { saver.gpu.Unavailable } {
+    if o.dmabuf.version < 4 { fail saver.gpu.Unavailable { why: "the compositor takes no GPU buffers" } }
+    let offer = Offer {}
+    o.dmabuf_id = o.bind_global(o.dmabuf, "zwp_linux_dmabuf_v1", 3, .Dmabuf)
+    let newer = o.bind_global(o.dmabuf, "zwp_linux_dmabuf_v1", 4, .Silent)
+    let feedback = o.wire.create(.DmabufFeedback)
+    o.wire.request(newer, DMABUF_DEFAULT_FEEDBACK, [feedback])
+    o.settle(mut offer)?
+    for id in [feedback, newer] {
+        o.wire.request(id, 0, [])
+        o.wire.forget(id)
+    }
+    if offer.device == 0 || offer.modifiers.is_empty() {
+        fail saver.gpu.Unavailable { why: "the compositor does not say which buffers it takes" }
+    }
+    let gpu = saver.gpu.open(saver.gpu.open_node(offer.device)?, offer.modifiers)?
+    try {
+        let (target, export) = gpu.target(64, 64)?
+        let params = o.describe(export)
+        o.wire.request(params, PARAMS_CREATE, [64, 64, saver.gpu.FORMAT, 0])
+        o.settle(mut offer)?
+        o.wire.request(params, PARAMS_DESTROY, [])
+        o.wire.forget(params)
+        if offer.accepted is .Some(buffer) { o.wire.request(buffer, 0, []) }
+        gpu.drop(target)
+        if offer.accepted.is_none() { fail saver.gpu.Unavailable { why: "the compositor refuses the driver's buffers" } }
+    } catch {
+        saver.gpu.Unavailable { why } => {
+            gpu.close()
+            fail saver.gpu.Unavailable { why }
+        }
+    }
+    o.gpu.push(gpu)
+}
+
+/// Takes in the answers to everything sent so far. Events that are not about buffers wait for
+/// `dispatch`.
+priv fn Overlay.settle(mut o: Overlay, mut offer: Offer) needs { Sys } fails { saver.gpu.Unavailable } {
+    let synced = o.wire.create(.Sync)
+    o.wire.request(DISPLAY, 0, [synced])
+    let later: Vec<Event> = []
+    let done = false
+    while !done {
+        let open = try {
+            o.wire.flush()?
+            let _ = poll_socket(o.wire, -1, 1_000_000_000)?
+            o.wire.receive()?
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        while o.wire.next_event() is .Some(event) {
+            match o.wire.kind(event.object) {
+                .Sync => {
+                    o.wire.forget(event.object)
+                    done = true
+                }
+                .Dmabuf => if event.opcode == 1 && event.args[0] == saver.gpu.FORMAT {
+                    offer.modifiers.push(event.args[1].to_u64() << 32 | event.args[2].to_u64())
+                }
+                // An array: its size in bytes, then two words.
+                .DmabufFeedback => if event.opcode == 2 && event.args[0] == 8 {
+                    offer.device = event.args[1].to_u64() | event.args[2].to_u64() << 32
+                }
+                .DmabufParams => if event.opcode == 0 { offer.accepted = .Some(event.args[0]) }
+                _ => later.push(event)
+            }
+        }
+        if !open && !done { break }
+    }
+    o.wire.put_back(move later)
+    if !done { fail saver.gpu.Unavailable { why: "the compositor went away" } }
+}
+
+/// Tells the compositor what a buffer is made of, and passes on its descriptors.
+priv fn Overlay.describe(mut o: Overlay, export: saver.gpu.Export) -> u32 {
+    let params = o.wire.create(.DmabufParams)
+    o.wire.request(o.dmabuf_id, DMABUF_CREATE_PARAMS, [params])
+    for n in 0..export.planes.len() {
+        let plane = export.planes[n]
+        o.wire.request_with_fd(params, PARAMS_ADD, [
+            n.to_u32(), plane.offset, plane.stride, (export.modifier >> 32).to_u32(), (export.modifier & 0xffffffff).to_u32(),
+        ], plane.fd)
+    }
+    params
+}
+
+/// A buffer for the graphics processor to draw in.
+pub fn Overlay.create_graphics_buffer(mut o: Overlay, size: Size) -> Buffer needs { saver.gpu.Gl } fails { saver.gpu.Unavailable } {
+    let (target, export) = o.gpu[0].target(size.width, size.height)?
+    let params = o.describe(export)
+    let id = o.wire.create(.Buffer)
+    o.wire.request(params, PARAMS_CREATE_IMMED, [id, size.width.to_u32(), size.height.to_u32(), saver.gpu.FORMAT, 0])
+    o.wire.request(params, PARAMS_DESTROY, [])
+    o.wire.forget(params)
+    Buffer { id, store: .Graphics(target) }
+}
