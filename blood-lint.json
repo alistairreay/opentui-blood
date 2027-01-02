@@ -1,4 +1,4 @@
 {
-    "affine": ["saver.engine.Rng"],
+    "affine": ["saver.engine.Rng", "saver.touchbar.Bridge"],
     "allow": ["large_copy_struct", "unwired_export"]
 }

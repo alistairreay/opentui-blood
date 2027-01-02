@@ -1,0 +1,309 @@
+/// The Touch Bar through T1Bridge, the service that runs it on the 2016 and 2017 Macs.
+///
+/// Follows T1Bridge's "Touch Bar hardware IPC v1" (docs/interfaces.md there): packets on a Unix
+/// socket, and one picture in shared memory that belongs to the service from `SubmitFrame` until
+/// `FrameReleased`. The service takes one client at a time and keeps the others waiting, so its
+/// answer may never come. Nothing here waits for one, except `close`, for a moment.
+///
+/// When the socket closes, also after a crash, the service lets go of everything of ours and
+/// takes its next client.
+namespace saver.touchbar
+
+priv const SOCKET: str = "/run/t1bridge/touchbar.sock"
+
+priv const AF_UNIX: i32 = 1
+priv const SOCK_SEQPACKET: i32 = 5
+priv const MSG_NOSIGNAL: i32 = 0x4000
+
+// Message types.
+priv const HELLO: u32 = 0x0001
+priv const REGISTER_BUFFER: u32 = 0x0002
+priv const SUBMIT_FRAME: u32 = 0x0003
+priv const HELLO_ACK: u32 = 0x8001
+priv const ACK: u32 = 0x8002
+priv const ERROR: u32 = 0x8003
+priv const FRAME_RELEASED: u32 = 0x9001
+priv const INPUT_FRAME: u32 = 0x9002
+
+priv const HEADER_BYTES: u64 = 16
+/// "T1HW"
+priv const MAGIC: u32 = 0x57483154
+priv const MAJOR: u16 = 1
+/// The only feature we need: pictures in a sealed memfd.
+priv const SEALED_FRAMES: u64 = 1
+priv const XRGB8888: u32 = 1
+priv const BUFFER_ID: u32 = 1
+
+/// How long another program may keep us waiting before we leave the queue.
+priv const PATIENCE_NS: u64 = 3_000_000_000
+/// How long `close` waits for the strip to go dark.
+priv const FAREWELL_NS: u64 = 250_000_000
+
+priv const ANSWER_LOST: str = "T1Bridge gave an answer out of turn"
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// `Hello` is sent; the answer comes once the service has no other client.
+    Greeting
+    /// The size is known, but the service does not have our buffer yet.
+    Measured
+    Registering
+    /// The buffer is ours to write.
+    Ready
+    /// A picture is sent: first it is acknowledged, then the buffer comes back.
+    Submitted
+    Showing
+}
+
+pub struct Bridge {
+    priv fd: i32
+    /// The picture's size, lying down; 0 until the service has answered.
+    pub length: u32 = 0
+    pub height: u32 = 0
+    priv stage: Stage = .Greeting
+    priv pixels: Memory = Memory {}
+    /// The last picture sent; the first is 1.
+    priv frame: u64 = 0
+    /// When to stop waiting for a first answer; 0 until the first `poll`.
+    priv give_up: u64 = 0
+}
+
+/// Calls at the service, or answers `.None` if it is not installed. `root` stands before `/run`.
+pub fn Bridge.open(root: str) -> Option<Bridge> needs { Sys } fails { Problem } {
+    let fd = try { dial("$root$SOCKET")? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+            let why = if code == std.os.EACCES {
+                "your user is not in its group, t1bridge (after joining, log in again)"
+            } else if code == std.os.ECONNREFUSED {
+                "it is not running"
+            } else {
+                errno_text(code)
+            }
+            fail Problem { message: "cannot reach T1Bridge: $why" }
+        }
+    }
+    let b = Bridge { fd }
+    // Minor version 0 has all we use.
+    let hello: Vec<u8> = []
+    hello.push_u32_le(0)
+    hello.push_u64_le(SEALED_FRAMES)
+    let sent = b.send(HELLO, hello) catch {
+        Problem { message } => {
+            b.hang_up()
+            fail Problem { message }
+        }
+    }
+    if !sent {
+        b.hang_up()
+        fail Problem { message: "T1Bridge is too busy" }
+    }
+    .Some(b)
+}
+
+priv fn dial(path: str) -> i32 needs { Sys } fails { std.os.Errno } {
+    let address: Vec<u8> = []
+    address.push_u16_le(AF_UNIX.to_u16())
+    for byte in std.bytes.of_str(path) { address.push(byte) }
+    address.push(0)
+    // struct sockaddr_un holds 108 bytes of path.
+    if address.len() > 110 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    let fd = Sys.socket(AF_UNIX, SOCK_SEQPACKET | O_NONBLOCK | O_CLOEXEC, 0)?
+    let _ = Sys.connect(fd, address, address.len().to_u32()) catch {
+        std.os.Errno { code } => {
+            let _ = Sys.close(fd)
+            fail std.os.Errno { code }
+        }
+    }
+    fd
+}
+
+/// A packet. Each kind of request is its own number: at most one of a kind is ever unanswered.
+priv fn packet(kind: u32, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(MAGIC)
+    out.push_u16_le(MAJOR)
+    out.push_u16_le(kind.to_u16())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(kind)
+    for byte in payload { out.push(byte) }
+    out
+}
+
+/// False if the socket is full.
+priv fn Bridge.send(b: Bridge, kind: u32, payload: [u8]) -> bool needs { Sys } fails { Problem } {
+    let data = packet(kind, payload)
+    try { let _ = Sys.send(b.fd, data, MSG_NOSIGNAL)? } catch { std.os.Errno { code } => return b.excuse(code)? }
+    true
+}
+
+/// Whether a failed call is only to be tried again later. If not, it fails in words.
+priv fn Bridge.excuse(b: Bridge, code: i32) -> bool fails { Problem } {
+    if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+    if code == std.os.EPIPE || code == std.os.ECONNRESET { fail b.gone() }
+    fail Problem { message: "T1Bridge failed: ${errno_text(code)}" }
+}
+
+/// The service closes the connection without a word.
+priv fn Bridge.gone(b: Bridge) -> Problem {
+    let message = if b.stage is .Greeting {
+        "T1Bridge turned us away (it serves only the user at the screen, if in its group t1bridge, and never root)"
+    } else {
+        "T1Bridge hung up"
+    }
+    Problem { message }
+}
+
+/// Takes in all answers there are and does what follows from them. Never waits. `now` is in
+/// nanoseconds; call it at least until `length` is known.
+pub fn Bridge.poll(mut b: Bridge, now: u64) needs { Sys } fails { Problem } {
+    // The longest packet from the service, an input frame with 10 fingers, has 148 bytes.
+    let inbox: [u8; 512] = [0; 512]
+    loop {
+        let count = Sys.recv(b.fd, mut inbox, 0) catch {
+            std.os.Errno { code } => {
+                let _ = b.excuse(code)?
+                break
+            }
+        }
+        if count <= 0 { fail b.gone() }
+        b.receive(inbox[0..count.to_u64()])?
+    }
+    if b.stage is .Measured { b.register()? }
+    if b.stage is .Greeting {
+        if b.give_up == 0 { b.give_up = now + PATIENCE_NS }
+        if now >= b.give_up { fail Problem { message: "another program draws on it, most likely T1Bridge's own controls (see touchbar/README.md)" } }
+    }
+}
+
+/// Takes in one packet.
+pub fn Bridge.receive(mut b: Bridge, data: [u8]) fails { Problem } {
+    if data.len() < HEADER_BYTES || get32(data, 0) != MAGIC || get16(data, 4) != MAJOR.to_u32() || get32(data, 8).to_u64() != data.len() - HEADER_BYTES {
+        fail Problem { message: "T1Bridge does not speak version 1 of its protocol" }
+    }
+    let kind = get16(data, 6)
+    let request = get32(data, 12)
+    let body = data[HEADER_BYTES..data.len()]
+    if kind == ERROR && body.len() == 4 { fail Problem { message: "T1Bridge refused: ${refusal(get32(body, 0))}" } }
+    // Fingers and the Fn key are not for us.
+    if kind == INPUT_FRAME && b.stage != .Greeting { return }
+    let next: Option<Stage> = match b.stage {
+        .Greeting => if kind == HELLO_ACK && request == HELLO && body.len() == 20 {
+            b.measure(body)?
+            .Some(.Measured)
+        } else {
+            .None
+        }
+        .Registering => if kind == ACK && request == REGISTER_BUFFER { .Some(.Ready) } else { .None }
+        .Submitted => if kind == ACK && request == SUBMIT_FRAME { .Some(.Showing) } else { .None }
+        .Showing => if kind == FRAME_RELEASED && body.len() == 12 && get32(body, 0) == BUFFER_ID && get64(body, 4) == b.frame {
+            .Some(.Ready)
+        } else {
+            .None
+        }
+        .Measured | .Ready => .None
+    }
+    let .Some(stage) = next else { fail Problem { message: ANSWER_LOST } }
+    b.stage = stage
+}
+
+priv fn refusal(code: u32) -> str {
+    match code {
+        1 => "unsupported message"
+        2 => "unsupported feature"
+        3 => "resource limit"
+        4 => "invalid buffer"
+        5 => "unknown buffer"
+        6 => "buffer busy"
+        7 => "action denied"
+        8 => "device unavailable"
+        9 => "I/O failure"
+        10 => "internal failure"
+        _ => "error $code"
+    }
+}
+
+/// Reads the answer to `Hello`.
+priv fn Bridge.measure(mut b: Bridge, body: [u8]) fails { Problem } {
+    let length = get32(body, 4)
+    let height = get32(body, 8)
+    if get32(body, 0) != 0 || get32(body, 12) != XRGB8888 || get32(body, 16) == 0 || length > 16384 || !is_strip(length, height) {
+        fail Problem { message: "T1Bridge offers a display that does not look like a Touch Bar" }
+    }
+    b.length = length
+    b.height = height
+}
+
+/// Hands over the memory the pictures go through.
+priv fn Bridge.register(mut b: Bridge) needs { Sys } fails { Problem } {
+    let bytes = b.length.to_u64() * b.height.to_u64() * 4
+    let sent = try {
+        let (pixels, file) = Memory.sealed(bytes)?
+        defer { let _ = Sys.close(file) }
+        b.pixels.release()
+        b.pixels = pixels
+        let payload: Vec<u8> = []
+        payload.push_u32_le(BUFFER_ID)
+        payload.push_u32_le(b.length * 4)
+        payload.push_u64_le(bytes)
+        send_with_fd(b.fd, packet(REGISTER_BUFFER, payload), file)?
+        true
+    } catch {
+        std.os.Errno { code } => b.excuse(code)?
+    }
+    if sent { b.stage = .Registering }
+}
+
+/// Whether the service has given the buffer back.
+pub fn Bridge.is_ready(b: Bridge) -> bool { b.stage is .Ready }
+
+/// Sends a picture (`height` lines of `length` pixels, `0xRRGGBB`) on its way without waiting.
+/// Call it only when `is_ready`; false means the socket was full, so try again later.
+pub fn Bridge.show(mut b: Bridge, pixels: [u32]) -> bool needs { Sys } fails { Problem } {
+    b.pixels.write(0, pixels)
+    let payload: Vec<u8> = []
+    payload.push_u32_le(BUFFER_ID)
+    payload.push_u64_le(b.frame + 1)
+    // No list of changed rectangles means everything.
+    payload.push_u32_le(0)
+    if !b.send(SUBMIT_FRAME, payload)? { return false }
+    b.frame += 1
+    b.stage = .Submitted
+    true
+}
+
+/// Clears the strip and hangs up. The service itself would leave the last picture standing, and
+/// it shows nothing of a client that is gone, so this waits for it, up to a quarter of a second.
+pub fn Bridge.close(mut b: Bridge) needs { Sys } {
+    b.darken() ?? ()
+    b.hang_up()
+}
+
+priv fn Bridge.darken(mut b: Bridge) needs { Sys } fails { Problem } {
+    if b.frame == 0 { return }
+    let end = std.perf.now_ns() + FAREWELL_NS
+    if !b.settle(end)? { return }
+    let black: Vec<u32> = Vec.filled(b.length.to_u64() * b.height.to_u64(), 0)
+    if b.show(black)? { let _ = b.settle(end)? }
+}
+
+/// Waits until the buffer is ours again; false if it is not by `end`.
+priv fn Bridge.settle(mut b: Bridge, end: u64) -> bool needs { Sys } fails { Problem } {
+    loop {
+        let now = std.perf.now_ns()
+        b.poll(now)?
+        if b.is_ready() { return true }
+        if now >= end { return false }
+        let fds: [std.os.PollFd; 1] = [std.os.PollFd { fd: b.fd, events: std.os.POLLIN, revents: 0 }]
+        let left = std.os.Timespec { sec: 0, nsec: (end - now).to_i64() }
+        let _ = Sys.ppoll(mut fds, 1, left, 0) catch { std.os.Errno { .. } => 0 }
+    }
+}
+
+/// Lets go at once.
+pub fn Bridge.hang_up(mut b: Bridge) needs { Sys } {
+    if b.fd < 0 { return }
+    b.pixels.release()
+    let _ = Sys.close(b.fd)
+    b.fd = -1
+}

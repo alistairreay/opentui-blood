@@ -9,12 +9,22 @@ pub const CELL_HEIGHT: u64 = 8
 priv const GLYPH_PIXELS: f32 = 6.0
 priv const BASELINE: i32 = 6
 
+/// How a picture lies in memory.
+@derive(Copy, Eq)
+pub enum Layout {
+    /// As the display itself has it: on end, so a line of memory is a column of the strip from
+    /// its bottom up.
+    OnEnd
+    /// As it is seen, line by line from the top. T1Bridge turns it for the display.
+    Flat
+}
+
 /// A picture of `length` by `height` pixels. Points are given as the strip is seen, from its upper
-/// left corner, and kept the way the display wants them: it stands on end, so a line of memory is
-/// a column of the strip from its bottom up.
+/// left corner.
 pub struct Strip {
     pub length: u64
     pub height: u64
+    pub layout: Layout
     pub pixels: Vec<u32>
     priv font: saver.raster.Font
     priv glyphs: Vec<saver.raster.Glyph>
@@ -22,12 +32,14 @@ pub struct Strip {
     priv found: Map<u32, u64>
 }
 
-pub fn Strip.new(length: u64, height: u64, move font: saver.raster.Font) -> Strip {
-    Strip { length, height, pixels: Vec.filled(length * height, 0), font: move font, glyphs: [], found: Map.new() }
+pub fn Strip.new(length: u64, height: u64, layout: Layout, move font: saver.raster.Font) -> Strip {
+    Strip { length, height, layout, pixels: Vec.filled(length * height, 0), font: move font, glyphs: [], found: Map.new() }
 }
 
 @inline
-priv fn Strip.index(s: Strip, x: u64, y: u64) -> u64 { x * s.height + (s.height - 1 - y) }
+priv fn Strip.index(s: Strip, x: u64, y: u64) -> u64 {
+    if s.layout is .Flat { y * s.length + x } else { x * s.height + (s.height - 1 - y) }
+}
 
 pub fn Strip.at(s: Strip, x: u64, y: u64) -> u32 { s.pixels[s.index(x, y)] }
 
@@ -38,8 +50,16 @@ pub fn Strip.clear(mut s: Strip) {
 /// Fills from (`x0`, `y0`) up to, not including, (`x1`, `y1`), as far as it is on the strip.
 pub fn Strip.fill(mut s: Strip, x0: u64, y0: u64, x1: u64, y1: u64, rgb: u32) {
     let bottom = std.num.min(y1, s.height)
-    if y0 >= bottom { return }
-    for x in x0..std.num.min(x1, s.length) {
+    let right = std.num.min(x1, s.length)
+    if y0 >= bottom || x0 >= right { return }
+    if s.layout is .Flat {
+        for y in y0..bottom {
+            let first = s.index(x0, y)
+            for i in first..first + (right - x0) { s.pixels[i] = rgb }
+        }
+        return
+    }
+    for x in x0..right {
         let low = s.index(x, bottom - 1)
         for i in low..low + (bottom - y0) { s.pixels[i] = rgb }
     }

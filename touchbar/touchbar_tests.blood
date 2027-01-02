@@ -1,7 +1,7 @@
 namespace saver.touchbar
 
 priv fn strip_of(length: u64, height: u64) -> Strip fails { std.Malformed } {
-    Strip.new(length, height, saver.raster.Font.embedded()?)
+    Strip.new(length, height, .OnEnd, saver.raster.Font.embedded()?)
 }
 
 test "the strip stands on end: left is the first line, and a line runs from the bottom up" {
@@ -173,4 +173,80 @@ test "the text is the file's first line with something on it" {
         put_file("/h/.config/omarchy/branding/touchbar.txt", "\n  \n  hello there \nmore\n")?
         assert load_text() == "hello there"
     }
+}
+
+test "lying down, a picture is the same one line by line from the top" {
+    let font = saver.raster.Font.embedded()?
+    let grid = saver.frame.Grid.blank(4, 2)
+    grid.cells[0] = .{ ch: '▄', fg: 0x1ff0000, bg: 0 }
+    grid.cells[3] = .{ ch: 'g', fg: 0x1ffffff, bg: 0x1204060 }
+    grid.cells[6] = .{ ch: '▓', fg: 0x10000ff, bg: 0 }
+    let flat = Strip.new(19, 17, .Flat, move font)
+    let standing = strip_of(19, 17)?
+    flat.fill(2, 9, 30, 14, 0x0a0b0c)
+    standing.fill(2, 9, 30, 14, 0x0a0b0c)
+    flat.fill(25, 3, 30, 14, 7)
+    flat.draw(grid)
+    standing.draw(grid)
+    for y in 0..17 {
+        for x in 0..19 {
+            assert flat.pixels[y * 19 + x] == standing.at(x, y) && flat.at(x, y) == standing.at(x, y)
+        }
+    }
+}
+
+test "packets are laid out as T1Bridge's document says" {
+    let want: [u8; 19] = ['T', '1', 'H', 'W', 1, 0, 3, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0xaa, 0xbb, 0xcc]
+    assert packet(SUBMIT_FRAME, [0xaa, 0xbb, 0xcc]) == want
+}
+
+/// A packet from the service, with `words` as its body.
+priv fn answer(kind: u32, request: u32, words: [u32]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for word in words { body.push_u32_le(word) }
+    let out = packet(kind, body)
+    put32(mut out, 12, request)
+    out
+}
+
+priv fn complaint(mut b: Bridge, data: [u8]) -> str {
+    try {
+        b.receive(data)?
+        ""
+    } catch {
+        Problem { message } => message
+    }
+}
+
+test "the buffer is ours only between its release and the next picture" {
+    let b = Bridge { fd: -1 }
+    b.receive(answer(HELLO_ACK, HELLO, [0, 2170, 60, 1, 3]))?
+    assert b.length == 2170 && b.height == 60 && !b.is_ready()
+    b.stage = .Registering
+    b.receive(answer(ACK, REGISTER_BUFFER, []))?
+    assert b.is_ready()
+    b.stage = .Submitted
+    b.frame = 9
+    b.receive(answer(INPUT_FRAME, 0, [1, 0, 0]))?
+    b.receive(answer(ACK, SUBMIT_FRAME, []))?
+    assert !b.is_ready()
+    assert complaint(mut b, answer(FRAME_RELEASED, 0, [BUFFER_ID, 8, 0])) == ANSWER_LOST
+    assert complaint(mut b, answer(ACK, SUBMIT_FRAME, [])) == ANSWER_LOST
+    b.receive(answer(FRAME_RELEASED, 0, [BUFFER_ID, 9, 0]))?
+    assert b.is_ready()
+    assert complaint(mut b, answer(ERROR, SUBMIT_FRAME, [8])).contains("device unavailable")
+}
+
+test "strange answers are turned down" {
+    let odd: [[u32; 5]; 5] = [[1, 2170, 60, 1, 3], [0, 60, 2170, 1, 3], [0, 2170, 60, 2, 3], [0, 2170, 60, 1, 0], [0, 4_000_000_000, 60, 1, 3]]
+    for words in odd {
+        let b = Bridge { fd: -1 }
+        assert complaint(mut b, answer(HELLO_ACK, HELLO, words)).contains("does not look like")
+        assert b.length == 0
+    }
+    let b = Bridge { fd: -1 }
+    assert complaint(mut b, answer(HELLO_ACK, 7, [0, 2170, 60, 1, 3])) == ANSWER_LOST
+    let good = answer(HELLO_ACK, HELLO, [0, 2170, 60, 1, 3])
+    assert complaint(mut b, good[0..35]).contains("version 1")
+    assert complaint(mut b, good[0..10]).contains("version 1")
 }

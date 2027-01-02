@@ -20,9 +20,9 @@ pub struct Show {
 }
 
 /// `effect` may be empty for a random one each time.
-pub fn Show.new(text: str, length: u64, height: u64, entropy: u64, effect: str) -> Show fails { Problem } {
+pub fn Show.new(text: str, length: u64, height: u64, entropy: u64, effect: str, layout: Layout = .OnEnd) -> Show fails { Problem } {
     let font = saver.raster.Font.embedded() catch { _ => fail Problem { message: "cannot parse the embedded font" } }
-    let strip = Strip.new(length, height, move font)
+    let strip = Strip.new(length, height, layout, move font)
     let (cols, rows) = strip.grid_size()
     let art = letter(strip.font, text, cols.to_u64(), rows.to_u64())
     if art.is_empty() { art = letter(strip.font, DEFAULT_TEXT, cols.to_u64(), rows.to_u64()) }

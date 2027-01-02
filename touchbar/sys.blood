@@ -1,4 +1,4 @@
-/// The libc calls behind the Touch Bar's display, and the memory it shares with us.
+/// The libc calls behind the Touch Bar's display and T1Bridge, and the memory they share with us.
 namespace saver.touchbar
 
 pub extern service Sys {
@@ -8,6 +8,16 @@ pub extern service Sys {
     fn read(fd: i32, mut buffer: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn mmap(address: u64, length: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
     fn munmap(address: u64, length: u64) -> i32 = "munmap"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, @ptr address: [u8], length: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn recv(fd: i32, mut buffer: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    /// `message` is the address of a `struct msghdr`.
+    fn sendmsg(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn ppoll(@ptr mut fds: [std.os.PollFd], count: u64, timeout: std.os.Timespec, mask: u64) -> i32 fails { std.os.Errno } = "ppoll"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn ftruncate(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn copy_words(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
     fn copy_in(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy"
     fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
@@ -19,6 +29,10 @@ priv const O_CLOEXEC: i32 = 0o2000000
 priv const PROT_READ_WRITE: i32 = 3
 priv const MAP_SHARED: i32 = 1
 priv const MAP_PRIVATE_ANONYMOUS: i32 = 0x22
+priv const MFD_CLOEXEC_SEALABLE: u32 = 3
+priv const F_ADD_SEALS: i32 = 1033
+/// Neither the size nor the seals can change any more.
+priv const SEAL_SEAL_SHRINK_GROW: i32 = 7
 
 /// Memory mapped until `release`. Every access is checked against its size.
 @derive(Copy)
@@ -33,6 +47,24 @@ pub fn Memory.scratch(bytes: u64) -> Memory needs { Sys } fails { std.os.Errno }
 
 pub fn Memory.of_device(fd: i32, offset: u64, bytes: u64) -> Memory needs { Sys } fails { std.os.Errno } {
     Memory { address: Sys.mmap(0, bytes, PROT_READ_WRITE, MAP_SHARED, fd, offset.to_i64())?.to_u64(), bytes }
+}
+
+/// New zeroed memory in a file of its own, to be shared by its descriptor. Its size is fixed.
+pub fn Memory.sealed(bytes: u64) -> (Memory, i32) needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.memfd_create(c"touchbar", MFD_CLOEXEC_SEALABLE)?
+    let memory = Memory {}
+    try {
+        let _ = Sys.ftruncate(fd, bytes.to_i64())?
+        memory = Memory.of_device(fd, 0, bytes)?
+        let _ = Sys.fcntl(fd, F_ADD_SEALS, SEAL_SEAL_SHRINK_GROW)?
+    } catch {
+        std.os.Errno { code } => {
+            memory.release()
+            let _ = Sys.close(fd)
+            fail std.os.Errno { code }
+        }
+    }
+    (memory, fd)
 }
 
 pub fn Memory.release(m: Memory) needs { Sys } {
@@ -54,4 +86,38 @@ pub fn Memory.read(m: Memory, at: u64, mut into: [u8]) needs { Sys } {
     assert at <= m.bytes && into.len() <= m.bytes - at
     let count = into.len()
     let _ = Sys.copy_out(mut into, m.address + at, count)
+}
+
+/// Sends `data`, at most 3 kilobytes, as one packet with the descriptor `passed` attached.
+pub fn send_with_fd(socket: i32, data: [u8], passed: i32) needs { Sys } fails { std.os.Errno } {
+    let m = Memory.scratch(4096)?
+    defer m.release()
+    let vector: u64 = 64
+    let control: u64 = 128
+    let body: u64 = 256
+    m.write_bytes(body, data)
+    // struct iovec { base, length }
+    let parts: Vec<u8> = []
+    parts.push_u64_le(m.address + body)
+    parts.push_u64_le(data.len())
+    m.write_bytes(vector, parts)
+    // struct cmsghdr { length, SOL_SOCKET, SCM_RIGHTS }, the descriptor, padding to 24 bytes
+    let rights: Vec<u8> = []
+    rights.push_u64_le(20)
+    rights.push_u32_le(1)
+    rights.push_u32_le(1)
+    rights.push_u32_le(passed.to_u32())
+    rights.push_u32_le(0)
+    m.write_bytes(control, rights)
+    // struct msghdr { name, name length + padding, iovec, count, control, length, flags }
+    let message: Vec<u8> = []
+    message.push_u64_le(0)
+    message.push_u64_le(0)
+    message.push_u64_le(m.address + vector)
+    message.push_u64_le(1)
+    message.push_u64_le(m.address + control)
+    message.push_u64_le(rights.len())
+    message.push_u64_le(0)
+    m.write_bytes(0, message)
+    let _ = Sys.sendmsg(socket, m.address, MSG_NOSIGNAL)?
 }
