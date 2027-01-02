@@ -1,0 +1,57 @@
+/// The libc calls behind the Touch Bar's display, and the memory it shares with us.
+namespace saver.touchbar
+
+pub extern service Sys {
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn ioctl(fd: i32, request: u64, @ptr mut data: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn read(fd: i32, mut buffer: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn mmap(address: u64, length: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn munmap(address: u64, length: u64) -> i32 = "munmap"
+    fn copy_words(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+priv const O_RDWR: i32 = 2
+priv const O_NONBLOCK: i32 = 0o4000
+priv const O_CLOEXEC: i32 = 0o2000000
+priv const PROT_READ_WRITE: i32 = 3
+priv const MAP_SHARED: i32 = 1
+priv const MAP_PRIVATE_ANONYMOUS: i32 = 0x22
+
+/// Memory mapped until `release`. Every access is checked against its size.
+@derive(Copy)
+pub struct Memory {
+    address: u64 = 0
+    bytes: u64 = 0
+}
+
+pub fn Memory.scratch(bytes: u64) -> Memory needs { Sys } fails { std.os.Errno } {
+    Memory { address: Sys.mmap(0, bytes, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)?.to_u64(), bytes }
+}
+
+pub fn Memory.of_device(fd: i32, offset: u64, bytes: u64) -> Memory needs { Sys } fails { std.os.Errno } {
+    Memory { address: Sys.mmap(0, bytes, PROT_READ_WRITE, MAP_SHARED, fd, offset.to_i64())?.to_u64(), bytes }
+}
+
+pub fn Memory.release(m: Memory) needs { Sys } {
+    if m.bytes > 0 { let _ = Sys.munmap(m.address, m.bytes) }
+}
+
+/// Copies `words` to byte `at`.
+pub fn Memory.write(m: Memory, at: u64, words: [u32]) needs { Sys } {
+    assert at <= m.bytes && words.len() * 4 <= m.bytes - at
+    let _ = Sys.copy_words(m.address + at, words, words.len() * 4)
+}
+
+pub fn Memory.write_bytes(m: Memory, at: u64, data: [u8]) needs { Sys } {
+    assert at <= m.bytes && data.len() <= m.bytes - at
+    let _ = Sys.copy_in(m.address + at, data, data.len())
+}
+
+pub fn Memory.read(m: Memory, at: u64, mut into: [u8]) needs { Sys } {
+    assert at <= m.bytes && into.len() <= m.bytes - at
+    let count = into.len()
+    let _ = Sys.copy_out(mut into, m.address + at, count)
+}

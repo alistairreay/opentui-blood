@@ -1,0 +1,130 @@
+/// Pictures for a strip: the rasteriser of the main screen with small cells, drawing sideways.
+namespace saver.touchbar
+
+/// The size of a cell: 7 rows fit a strip of 60 pixels, and a half block is a square dot.
+pub const CELL_WIDTH: u64 = 4
+pub const CELL_HEIGHT: u64 = 8
+
+/// The font at the size of the main screen's, scaled from its 32 pixel cells to ours.
+priv const GLYPH_PIXELS: f32 = 6.0
+priv const BASELINE: i32 = 6
+
+/// A picture of `length` by `height` pixels. Points are given as the strip is seen, from its upper
+/// left corner, and kept the way the display wants them: it stands on end, so a line of memory is
+/// a column of the strip from its bottom up.
+pub struct Strip {
+    pub length: u64
+    pub height: u64
+    pub pixels: Vec<u32>
+    priv font: saver.raster.Font
+    priv glyphs: Vec<saver.raster.Glyph>
+    /// Where a character is in `glyphs`.
+    priv found: Map<u32, u64>
+}
+
+pub fn Strip.new(length: u64, height: u64, move font: saver.raster.Font) -> Strip {
+    Strip { length, height, pixels: Vec.filled(length * height, 0), font: move font, glyphs: [], found: Map.new() }
+}
+
+@inline
+priv fn Strip.index(s: Strip, x: u64, y: u64) -> u64 { x * s.height + (s.height - 1 - y) }
+
+pub fn Strip.at(s: Strip, x: u64, y: u64) -> u32 { s.pixels[s.index(x, y)] }
+
+pub fn Strip.clear(mut s: Strip) {
+    for i in 0..s.pixels.len() { s.pixels[i] = 0 }
+}
+
+/// Fills from (`x0`, `y0`) up to, not including, (`x1`, `y1`), as far as it is on the strip.
+pub fn Strip.fill(mut s: Strip, x0: u64, y0: u64, x1: u64, y1: u64, rgb: u32) {
+    let bottom = std.num.min(y1, s.height)
+    if y0 >= bottom { return }
+    for x in x0..std.num.min(x1, s.length) {
+        let low = s.index(x, bottom - 1)
+        for i in low..low + (bottom - y0) { s.pixels[i] = rgb }
+    }
+}
+
+/// The columns and rows of cells that fit.
+pub fn Strip.grid_size(s: Strip) -> (u32, u32) {
+    (std.num.max(s.length / CELL_WIDTH, 1).to_u32(), std.num.max(s.height / CELL_HEIGHT, 1).to_u32())
+}
+
+/// Draws the grid in the middle, over what is there: a cell without a background lets it through.
+pub fn Strip.draw(mut s: Strip, grid: saver.frame.Grid) {
+    let cols = grid.cols.to_u64()
+    let rows = grid.rows.to_u64()
+    if cols * CELL_WIDTH > s.length || rows * CELL_HEIGHT > s.height { return }
+    let left = (s.length - cols * CELL_WIDTH) / 2
+    let top = (s.height - rows * CELL_HEIGHT) / 2
+    for row in 0..rows {
+        for col in 0..cols {
+            let cell = grid.cells[row * cols + col]
+            if cell.bg == 0 && (cell.ch == ' ' || cell.ch == 0) { continue }
+            s.draw_cell(left + col * CELL_WIDTH, top + row * CELL_HEIGHT, cell)
+        }
+    }
+}
+
+priv fn Strip.draw_cell(mut s: Strip, x: u64, y: u64, cell: saver.frame.Cell) {
+    if cell.bg != 0 { s.fill(x, y, x + CELL_WIDTH, y + CELL_HEIGHT, cell.bg & 0xffffff) }
+    if cell.ch == ' ' || cell.ch == 0 { return }
+    let fg = if cell.fg == 0 { saver.raster.DEFAULT_FG } else { cell.fg & 0xffffff }
+    match saver.raster.block_element(cell.ch) {
+        .Some(.Bar(part)) => s.fill_part(x, y, part, fg)
+        .Some(.Quadrants(bits)) => {
+            for i in 0..4 {
+                if bits & (1 << i) != 0 { s.fill_part(x, y, saver.raster.QUADRANTS[i], fg) }
+            }
+        }
+        .Some(.Shade(quarters)) => s.fill(x, y, x + CELL_WIDTH, y + CELL_HEIGHT, mix(fg, cell.bg & 0xffffff, quarters, 4))
+        .None => s.stamp(x, y, cell.ch, fg)
+    }
+}
+
+priv fn Strip.fill_part(mut s: Strip, x: u64, y: u64, part: saver.raster.Eighths, rgb: u32) {
+    s.fill(
+        x + CELL_WIDTH * part.left.to_u64() / 8,
+        y + CELL_HEIGHT * part.top.to_u64() / 8,
+        x + CELL_WIDTH * part.right.to_u64() / 8,
+        y + CELL_HEIGHT * part.bottom.to_u64() / 8,
+        rgb,
+    )
+}
+
+/// Blends a character over what is there, leaving out what falls outside its cell.
+priv fn Strip.stamp(mut s: Strip, x: u64, y: u64, ch: u32, fg: u32) {
+    let at = s.glyph(ch)
+    let width = s.glyphs[at].width.to_i64()
+    let left = s.glyphs[at].left.to_i64()
+    let top = (BASELINE - s.glyphs[at].bottom).to_i64() - s.glyphs[at].height.to_i64()
+    for row in 0..s.glyphs[at].height.to_i64() {
+        let v = top + row
+        if v < 0 || v >= CELL_HEIGHT.to_i64() { continue }
+        for col in 0..width {
+            let h = left + col
+            if h < 0 || h >= CELL_WIDTH.to_i64() { continue }
+            let coverage = s.glyphs[at].coverage[(row * width + col).to_u64()].to_u32()
+            let i = s.index(x + h.to_u64(), y + v.to_u64())
+            s.pixels[i] = mix(fg, s.pixels[i], coverage, 255)
+        }
+    }
+}
+
+priv fn Strip.glyph(mut s: Strip, ch: u32) -> u64 {
+    if s.found.get_view(ch) is .Some(at) { return at }
+    let at = s.glyphs.len()
+    s.glyphs.push(s.font.rasterize(ch, GLYPH_PIXELS, GLYPH_PIXELS))
+    s.found.insert(ch, at)
+    at
+}
+
+/// `part` parts of `over` to `total - part` of `under`, per channel, rounded down.
+@inline
+pub fn mix(over: u32, under: u32, part: u32, total: u32) -> u32 {
+    let rest = total - part
+    let red = ((over >> 16) * part + (under >> 16) * rest) / total
+    let green = ((over >> 8 & 0xff) * part + (under >> 8 & 0xff) * rest) / total
+    let blue = ((over & 0xff) * part + (under & 0xff) * rest) / total
+    red << 16 | green << 8 | blue
+}

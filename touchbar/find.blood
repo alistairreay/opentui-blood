@@ -1,0 +1,54 @@
+/// Which display is the Touch Bar.
+///
+/// The answer comes from sysfs alone. Opening a display node can make the opener its master, so
+/// trying each of them would risk taking the desktop's own screen.
+namespace saver.touchbar
+
+/// The kernel's driver for the Touch Bar as a display (Linux 6.15 and later).
+priv const DRIVER: str = "appletbdrm"
+
+// USB product numbers of Apple's (05ac) bridge chips.
+priv const T2_DISPLAY: str = "8302"
+priv const T1_BRIDGE: str = "8600"
+
+/// The Touch Bar's display node, or why there is none. `root` is put before `/sys` and `/dev`, for tests.
+pub fn find(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let cards = std.sys.Fs.list("$root/sys/class/drm") catch { std.sys.IoError { .. } => [] }
+    for card in cards {
+        if !is_card(card.name) { continue }
+        let about = attribute("$root/sys/class/drm/${card.name}/device/uevent")
+        if about.lines().contains("DRIVER=$DRIVER") { return "$root/dev/dri/${card.name}" }
+    }
+    fail Problem { message: why_none(root) }
+}
+
+/// `card0`, `card1` and so on, but not a connector such as `card0-eDP-1`.
+priv fn is_card(name: str) -> bool {
+    if !name.starts_with("card") || name.len() == 4 { return false }
+    for i in 4..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn why_none(root: str) -> str needs { std.sys.Fs } {
+    let usb = "$root/sys/bus/usb/devices"
+    let devices = std.sys.Fs.list(usb) catch { std.sys.IoError { .. } => [] }
+    for device in devices {
+        if attribute("$usb/${device.name}/idVendor") != "05ac" { continue }
+        let product = attribute("$usb/${device.name}/idProduct")
+        if product != T2_DISPLAY && product != T1_BRIDGE { continue }
+        return if attribute("$usb/${device.name}/bConfigurationValue") == "2" {
+            "no $DRIVER driver runs it"
+        } else {
+            "it is in its built-in key mode, which cannot show pictures"
+        }
+    }
+    "none found"
+}
+
+/// A missing attribute reads as empty.
+priv fn attribute(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    text.trim()
+}

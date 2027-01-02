@@ -1,0 +1,98 @@
+/// Looks at the Touch Bar's show without the screensaver.
+///
+///     blood run --release saver.tools.touchbar.main -- preview OUT [LENGTH HEIGHT SECONDS EFFECT [bands]]
+///     blood run --release saver.tools.touchbar.main -- live [SECONDS [ROOT]]
+///
+/// `preview` needs no hardware: it writes ten pictures of the strip as it is seen, one under the
+/// other, to OUT as a PPM, and prints what painting costs. `live` runs on the real strip with made-up
+/// sound for the second half. ROOT stands before `/sys` and `/dev`, for `tools/touchbar_test.sh`.
+namespace saver.tools.touchbar
+
+priv const SHOTS: u64 = 10
+
+pub fn main() -> u8 fails { saver.touchbar.Problem, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, saver.touchbar.Sys } {
+        let args = std.os.args()
+        if args.len() >= 2 && args[0] == "preview" {
+            let length: u64 = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 2008 }
+            let height: u64 = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 60 }
+            let seconds: u64 = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 10 }
+            let effect = if args.len() > 5 { args[5].clone() } else { "" }
+            preview(args[1], length, height, seconds, effect, args.len() > 6)?
+            return 0
+        }
+        if args.len() >= 1 && args[0] == "live" {
+            let seconds: u64 = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 20 }
+            return live(seconds, if args.len() > 2 { args[2].clone() } else { "" })
+        }
+        std.sys.Stdio.eprintln("usage: touchbar preview OUT [LENGTH HEIGHT SECONDS EFFECT [bands]] | live [SECONDS [ROOT]]")
+        2
+    }
+}
+
+priv fn preview(out: str, length: u64, height: u64, seconds: u64, effect: str, sound: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { saver.touchbar.Problem, std.sys.IoError } {
+    let show = saver.touchbar.Show.new(saver.touchbar.load_text(), length, height, 1, effect)?
+    let picture = std.bytes.Bytes.new()
+    picture.push_str("P6\n$length ${(height + 4) * SHOTS}\n255\n")
+    let steps = seconds * 120
+    let bands: Vec<f32> = []
+    let spent: u64 = 0
+    let worst: u64 = 0
+    for i in 0..steps {
+        if sound { music(i.to_f32() / 120.0, mut bands) }
+        let from = std.perf.now_ns()
+        show.advance(1 + i * 8_333_333, bands)?
+        let _ = show.paint()
+        let took = std.perf.now_ns() - from
+        spent += took
+        worst = std.num.max(worst, took)
+        if (i + 1) % (steps / SHOTS) != 0 || (i + 1) / (steps / SHOTS) > SHOTS { continue }
+        for y in 0..height + 4 {
+            for x in 0..length {
+                let rgb: u32 = if y < height { show.strip.at(x, y) } else { 0x404040 }
+                picture.push_byte((rgb >> 16 & 0xff).to_u8())
+                picture.push_byte((rgb >> 8 & 0xff).to_u8())
+                picture.push_byte((rgb & 0xff).to_u8())
+            }
+        }
+    }
+    std.sys.Fs.write(out, picture.into_vec())?
+    std.sys.Stdio.write_out("$steps steps, each painted: mean ${spent / steps / 1000} us, slowest ${worst / 1000} us\n")?
+}
+
+/// Exits 1 if the strip could not be used to the end.
+priv fn live(seconds: u64, root: str) -> u8 needs { saver.touchbar.Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let bar = saver.touchbar.open_at(root, std.perf.now_ns()) catch {
+        saver.touchbar.Problem { message } => {
+            std.sys.Stdio.eprintln("Touch Bar not used: $message")
+            return 1
+        }
+    }
+    let start = std.sys.Clock.now()
+    let bands: Vec<f32> = []
+    let worst: u64 = 0
+    while bar.is_some() {
+        let now = std.sys.Clock.now()
+        if now - start > seconds * 1_000_000_000 { break }
+        let time = (now - start).to_f32() / 1_000_000_000.0
+        if time > seconds.to_f32() / 2.0 { music(time, mut bands) }
+        saver.touchbar.tick(mut bar, now, bands)
+        worst = std.num.max(worst, std.sys.Clock.now() - now)
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    let lasted = bar.is_some()
+    saver.touchbar.close(move bar)
+    std.sys.Stdio.eprintln("slowest tick ${worst / 1000} us")
+    if lasted { 0 } else { 1 }
+}
+
+/// 32 bands of something like music at 120 beats a minute.
+priv fn music(time: f32, mut bands: Vec<f32>) {
+    bands.clear()
+    let beat = 1.0 - std.f32.fract(time * 2.0)
+    for i in 0..32 {
+        let place = i.to_f32() / 31.0
+        let wave = 0.5 + 0.5 * std.f32.sin(time * (3.0 + place * 9.0) + place * 20.0)
+        bands.push((1.0 - place) * beat * 0.8 + wave * (0.15 + 0.3 * place))
+    }
+}
