@@ -5,10 +5,10 @@ const NAME: str = "omarchy-launch-screensaver"
 /// Exits 0 when dismissed or not wanted, 1 when switched off or something failed, and 2 for a
 /// mistake on the command line.
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { saver.wayland.Sys, saver.audio.Sys } { run(std.os.args()) }
+    provide { saver.wayland.Sys, saver.audio.Sys, saver.touchbar.Sys } { run(std.os.args()) }
 }
 
-fn run(args: [str]) -> u8 needs { std.sys.Host, saver.wayland.Sys, saver.audio.Sys } {
+fn run(args: [str]) -> u8 needs { std.sys.Host, saver.wayland.Sys, saver.audio.Sys, saver.touchbar.Sys } {
     let parsed = saver.options.parse(args) catch {
         saver.options.Problem { message } => return complain(message, 2)
     }
@@ -39,16 +39,16 @@ fn run(args: [str]) -> u8 needs { std.sys.Host, saver.wayland.Sys, saver.audio.S
     }
     let code = if options.audio || saver.launch.audio_wanted() {
         let reactive = saver.audio.Reactive.new(move source)
-        start(options, mut reactive, [saver.audio.Listener.new()])
+        start(options, mut reactive, [saver.audio.Listener.new()], entropy)
     } else {
-        start(options, mut source, [])
+        start(options, mut source, [], entropy)
     }
     claim.release()
     code
 }
 
 /// The checks that `force` skips, then the overlay.
-fn start<S: saver.frame.Source>(options: saver.options.Options, mut source: S, move ears: Vec<saver.audio.Listener>) -> u8 needs { std.sys.Host, saver.wayland.Sys, saver.audio.Sys } {
+fn start<S: saver.frame.Source>(options: saver.options.Options, mut source: S, move ears: Vec<saver.audio.Listener>, entropy: u64) -> u8 needs { std.sys.Host, saver.wayland.Sys, saver.audio.Sys, saver.touchbar.Sys } {
     if saver.launch.toggled_off() && !options.force { return 1 }
     if saver.launch.session_locked() && !options.force { return 0 }
     if std.sys.Env.var_bytes("WAYLAND_DISPLAY").is_none() && std.sys.Env.var_bytes("WAYLAND_SOCKET").is_none() {
@@ -59,11 +59,18 @@ fn start<S: saver.frame.Source>(options: saver.options.Options, mut source: S, m
     let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return complain("installing signal handler", 1)
     }
+    // A Touch Bar that cannot be used says why and is left alone.
+    let bar: Option<saver.touchbar.TouchBar> = if options.touchbar || saver.launch.touchbar_wanted() {
+        saver.touchbar.open(entropy)
+    } else {
+        .None
+    }
     let watcher = saver.launch.watch_cursor()
     saver.launch.set_cursor_hidden(true)
     let cols: u32 = if options.cols > 0 { options.cols.to_u32() } else { 0 }
     let rows: u32 = if options.rows > 0 { options.rows.to_u32() } else { 0 }
-    let result: Result<(), saver.frame.Fault> = try saver.wayland.run(mut source, cols, rows, signals, move ears)
+    let result: Result<(), saver.frame.Fault> = try saver.wayland.run(mut source, cols, rows, signals, move ears, mut bar)
+    saver.touchbar.close(move bar)
     saver.launch.set_cursor_hidden(false)
     saver.launch.stop_watching(watcher)
     // Closing the watcher gives signals their default action back, so take in the ones we

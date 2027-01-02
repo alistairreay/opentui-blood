@@ -9,7 +9,7 @@ OpenTUI is not used. The original draws pixels to Wayland shared memory, not to 
 
 ## Build and try
 
-Needs Blood 0.0.30.
+Built with Blood 0.0.30; 0.0.29 builds it too.
 
 ```sh
 blood build --release saver.main -o omarchy-screensaver
@@ -67,6 +67,12 @@ let levels = ears.levels()    // level, bass, beat and 32 bands from 40 Hz to 16
 
 `blood run --release saver.tools.levels.main -- 10` prints them for ten seconds.
 
+## Touch Bar (experimental)
+
+Off unless asked for, with `--touchbar` or the flag file
+`~/.local/state/omarchy/toggles/screensaver-touchbar`. It has never run on a real Touch Bar, and
+not every Mac setup can be drawn to: see [touchbar/README.md](touchbar/README.md).
+
 ## Tests
 
 ```sh
@@ -102,6 +108,6 @@ at 100x30, 200x50 and 400x100. All 111 matched on 1 January 2027.
 ## Layout
 
 `engine/` the effect engine, `effects/` one file per effect (see `PORTING.md`), `display/`
-Wayland, rasteriser and program behaviour, `audio/` listening and reacting to sound, `frame/` the
-grid between them. Licences and notices
+Wayland, rasteriser and program behaviour, `audio/` listening and reacting to sound, `touchbar/` the
+Touch Bar show, `frame/` the grid between them. Licences and notices
 for the originals and the font are in `licenses/` and `assets/`.

@@ -24,6 +24,8 @@ pub struct Options {
     pub exclude_effects: Vec<str> = []
     /// Experimental: follow the music.
     pub audio: bool = false
+    /// Also animate a MacBook's Touch Bar (experimental).
+    pub touchbar: bool = false
 }
 
 /// A mistake on the command line, or art that cannot be read.
@@ -63,6 +65,7 @@ pub fn parse(args: [str]) -> Option<Options> fails { Problem } {
             "--reuse-canvas" | "--no-eol" | "--no-restore-cursor" => {}
             "--seed" => out.seed = .Some(seed(value(key, inline, args, mut at)?)?)
             "--audio" => out.audio = true
+            "--touchbar" => out.touchbar = true
             "--headless" => out.headless = true
             "--frames" => out.frames = std.num.max(int(key, value(key, inline, args, mut at)?)?, 0).to_u64()
             "--cols" => out.cols = int(key, value(key, inline, args, mut at)?)?
@@ -183,6 +186,8 @@ pub const HELP: str = """
       --audio                 experimental: move with the music being played; also on
                               if ~/.local/state/omarchy/toggles/screensaver-audio exists
                               (never the microphone; no effect when headless)
+      --touchbar              experimental: also animate a MacBook Touch Bar; also on
+                              if ~/.local/state/omarchy/toggles/screensaver-touchbar exists
       --headless              no Wayland; for tests
       --frames N              headless only (default 30)
       --cols N --rows N       headless canvas (default 80x24)

@@ -262,7 +262,8 @@ def check_pointer():
     pointer = Pointer()
     pointer.move(300, 200)
     saver = Saver()
-    until("the pointer to enter", lambda: "wl_pointer" in saver.trace() and ".enter(" in saver.trace())
+    # The pointer's own enter: sway 1.12 sends it well after the keyboard's and the surface's.
+    until("the pointer to enter", lambda: re.search(r"wl_pointer[@#]\d+\.enter\(", saver.trace()))
     assert saver.running(), "entering is not movement"
     pointer.button(0)
     pointer.scroll_stop()

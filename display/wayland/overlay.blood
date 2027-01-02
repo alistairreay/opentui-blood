@@ -153,14 +153,15 @@ priv struct Overlay {
 
 /// Shows `source` on every display until the user does something or a signal arrives.
 /// `cols` and `rows` fix the grid size where they are not 0. `ears` holds a listener for the
-/// source to follow, or nothing.
+/// source to follow, or nothing. `bar` is the Touch Bar's show, if there is one.
 pub fn run<S: saver.frame.Source>(
     mut source: S,
     cols: u32,
     rows: u32,
     signals: std.sys.SignalWatcher,
     move ears: Vec<saver.audio.Listener>,
-) needs { Sys, saver.audio.Sys, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { saver.frame.Fault } {
+    mut bar: Option<saver.touchbar.TouchBar>,
+) needs { Sys, saver.audio.Sys, saver.touchbar.Sys, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { saver.frame.Fault } {
     let wire = connect() catch { saver.frame.Fault { message } => fail fault("connecting to Wayland", message) }
     let o = open_globals(move wire, GridSize { cols, rows }, move ears) catch {
         std.os.Errno { code } => fail fault("reading Wayland globals", errno_text(code))
@@ -173,6 +174,11 @@ pub fn run<S: saver.frame.Source>(
         o.wait(signals) catch { std.os.Errno { code } => fail fault("dispatching Wayland events", errno_text(code)) }
         o.dispatch(mut source)?
         o.tick(mut source)?
+        if bar.is_some() {
+            let bands: Vec<f32> = []
+            for ears in o.ears { for value in ears.levels().bands { bands.push(value) } }
+            saver.touchbar.tick(mut bar, std.sys.Clock.now(), bands)
+        }
     }
 }
 
