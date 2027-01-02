@@ -8,16 +8,23 @@
 ///
 /// Nothing here waits for the strip once it is open, so the main loop has nothing to poll. All of
 /// it is optional: whatever goes wrong is said once on stderr and leaves the strip alone.
+///
+/// Two things can be behind it: the strip as a display (`drm.blood`), or T1Bridge (`bridge.blood`).
 namespace saver.touchbar
 
 /// The strip's own refresh rate. It also takes a picture only when it is done with the last.
 priv const FRAME_NS: u64 = 16_666_666
 
 pub struct TouchBar {
-    priv card: Card
-    priv show: Show
+    /// What we draw on: one of these has one item and the other none.
+    priv cards: Vec<Card> = []
+    priv bridges: Vec<Bridge> = []
+    /// `.None` until the size of the strip is known.
+    priv show: Option<Show> = .None
+    priv text: str
+    priv entropy: u64
     priv next_frame: u64 = 0
-    /// Painted, but the kernel was too busy to take it.
+    /// Painted, but the kernel or T1Bridge was too busy to take it.
     priv waiting: bool = false
 }
 
@@ -31,17 +38,24 @@ pub fn open(entropy: u64) -> Option<TouchBar> needs { Sys, std.sys.Fs, std.sys.E
     }
 }
 
-/// `root` stands before `/sys` and `/dev`, for tests.
+/// `root` stands before `/sys`, `/dev` and `/run`, for tests.
+///
+/// T1Bridge keeps the display to itself where it runs, so its socket comes first.
 pub fn open_at(root: str, entropy: u64) -> Option<TouchBar> needs { Sys, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let path = find(root)?
-    let card = Card.open(path)?
-    let show = Show.new(load_text(), card.length.to_u64(), card.height.to_u64(), entropy, "") catch {
+    let bar = TouchBar { text: load_text(), entropy }
+    if Bridge.open(root)? is .Some(bridge) {
+        bar.bridges.push(move bridge)
+        return .Some(bar)
+    }
+    let card = Card.open(find(root)?)?
+    bar.show = .Some(Show.new(bar.text, card.length.to_u64(), card.height.to_u64(), entropy, "") catch {
         Problem { message } => {
             card.close()
             fail Problem { message }
         }
-    }
-    .Some(TouchBar { card: move card, show: move show })
+    })
+    bar.cards.push(move card)
+    .Some(move bar)
 }
 
 /// Call this often, at best 120 times a second. `now` is `std.sys.Clock.now()`. `bands` are sound
@@ -54,27 +68,57 @@ pub fn tick(mut bar: Option<TouchBar>, now: u64, bands: [f32]) needs { Sys, std.
         .Ok(_) => bar = .Some(move b)
         .Err(problem) => {
             std.sys.Stdio.eprintln("Touch Bar stopped: ${problem.message}")
-            b.card.close()
+            for card in mut b.cards { card.close() }
+            for bridge in mut b.bridges { bridge.hang_up() }
         }
     }
 }
 
 priv fn TouchBar.turn(mut b: TouchBar, now: u64, bands: [f32]) needs { Sys } fails { Problem } {
-    b.show.advance(now, bands)?
-    if now < b.next_frame { return }
-    let sent = try {
-        if !b.card.is_ready()? { return }
-        if !b.show.paint() && !b.waiting { return }
-        b.card.show(b.show.strip.pixels)?
-    } catch {
-        std.os.Errno { code } => fail Problem { message: errno_text(code) }
+    for bridge in mut b.bridges {
+        bridge.poll(now)?
+        if bridge.length == 0 { return }
+        if b.show.is_none() {
+            b.show = .Some(Show.new(b.text, bridge.length.to_u64(), bridge.height.to_u64(), b.entropy, "", .Flat)?)
+        }
     }
-    b.waiting = !sent
-    b.next_frame = now + FRAME_NS
+    let .Some(show) = std.mem.replace(mut b.show, .None) else { return }
+    let went: Result<(), Problem> = try b.present(mut show, now, bands)
+    b.show = .Some(move show)
+    went?
+}
+
+priv fn TouchBar.present(mut b: TouchBar, mut show: Show, now: u64, bands: [f32]) needs { Sys } fails { Problem } {
+    show.advance(now, bands)?
+    if now < b.next_frame || !b.is_ready()? { return }
+    if !show.paint() && !b.waiting { return }
+    b.waiting = !b.send(show.strip.pixels)?
+    // Keeps to the beat, however late the loop comes, unless a whole beat was missed.
+    b.next_frame += FRAME_NS
+    if b.next_frame <= now { b.next_frame = now + FRAME_NS }
+}
+
+/// Whether the strip has taken the last picture. Never waits.
+priv fn TouchBar.is_ready(mut b: TouchBar) -> bool needs { Sys } fails { Problem } {
+    for bridge in b.bridges { return bridge.is_ready() }
+    for card in mut b.cards {
+        return card.is_ready() catch { std.os.Errno { code } => fail Problem { message: errno_text(code) } }
+    }
+    false
+}
+
+/// False if it has to be sent again.
+priv fn TouchBar.send(mut b: TouchBar, pixels: [u32]) -> bool needs { Sys } fails { Problem } {
+    for bridge in mut b.bridges { return bridge.show(pixels)? }
+    for card in mut b.cards {
+        return card.show(pixels) catch { std.os.Errno { code } => fail Problem { message: errno_text(code) } }
+    }
+    false
 }
 
 /// Clears the strip, or puts back what was on it, and lets go of it.
 pub fn close(move bar: Option<TouchBar>) needs { Sys } {
     let .Some(b) = move bar else { return }
-    b.card.close()
+    for card in mut b.cards { card.close() }
+    for bridge in mut b.bridges { bridge.close() }
 }

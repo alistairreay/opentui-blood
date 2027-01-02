@@ -132,7 +132,8 @@ libraries.
 
 Off unless asked for, with `--touchbar` or the flag file
 `~/.local/state/omarchy/toggles/screensaver-touchbar`. It has never run on a real Touch Bar, and
-not every Mac setup can be drawn to: see [touchbar/README.md](touchbar/README.md).
+not every Mac setup can be drawn to: see [touchbar/README.md](touchbar/README.md). With T1Bridge, start it
+as `tools/t1bridge-run ./omarchy-screensaver force --touchbar`.
 
 ## Tests
 

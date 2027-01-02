@@ -1,0 +1,23 @@
+#!/bin/sh
+# Runs a command while T1Bridge's own Touch Bar controls are off, so that the command can draw on
+# the strip; brings them back when it ends, however it ends. Run it as yourself, not as root.
+#
+#     tools/t1bridge-run ./omarchy-screensaver force --touchbar
+#
+# Should this script itself be killed (kill -9): systemctl --user start t1-touchbar.service
+unit=t1-touchbar.service
+if systemctl --user --quiet is-active "$unit"; then
+  trap 'systemctl --user start "$unit"' EXIT
+  systemctl --user stop "$unit"
+fi
+"$@" &
+child=$!
+trap 'kill "$child" 2>/dev/null' HUP INT TERM
+wait "$child"
+code=$?
+# A signal ends a wait early.
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child"
+  code=$?
+done
+exit "$code"
