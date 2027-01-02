@@ -11,6 +11,7 @@ test "options take their value from either side of the equals sign" {
     assert o.cols == 40 && o.rows == -1
     assert o.frames == 30
     assert o.anchor_text == "c"
+    assert !o.audio && (saver.options.parse(["--audio"])? ?? saver.options.Options {}).audio
 }
 
 test "a later random flag undoes an effect, lists split on commas and spaces, frames stop at 0" {

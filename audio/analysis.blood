@@ -1,0 +1,234 @@
+/// From sound to a few numbers worth drawing: loudness, bass, beats and a spectrum.
+///
+/// Values run from 0 to 1 and are relative to how loud the music has been lately, so quiet and
+/// loud music move the picture alike. Below `GATE_DB` everything is exactly 0.
+namespace saver.audio
+
+/// Samples per second, one channel.
+pub const SAMPLE_RATE: u32 = 48_000
+/// How many bands [[Levels]] has, from `BAND_LOW_HZ` to `BAND_HIGH_HZ` in equal ratios.
+pub const BANDS: u64 = 32
+pub const BAND_LOW_HZ: f32 = 40.0
+pub const BAND_HIGH_HZ: f32 = 16_000.0
+/// The shortest time between two beats. At most three fit in a second, which keeps what follows
+/// them inside the usual limit for flashing pictures.
+pub const MIN_BEAT_GAP: f32 = 0.35
+
+/// Samples per spectrum: 43 ms, so bins are 23 Hz apart.
+priv const WINDOW: u64 = 2048
+/// New samples between spectra: 60 a second.
+priv const HOP: u64 = 800
+priv const HOP_SECONDS: f32 = 1.0 / 60.0
+priv const BIN_HZ: f32 = 48_000.0 / 2048.0
+
+/// Silence, in decibels below a full-scale sine.
+priv const GATE_DB: f32 = -66.0
+/// Music quieter than this is shown smaller instead of being turned up.
+priv const LOUDEST_MIN_DB: f32 = -40.0
+/// How fast the memory of a loud passage fades, in decibels a second.
+priv const LOUDEST_FADE: f32 = 1.5
+/// What lies between 0 and 1.
+priv const SPAN_DB: f32 = 40.0
+priv const BASS_SPAN_DB: f32 = 24.0
+priv const BASS_LOW_HZ: f32 = 30.0
+priv const BASS_HIGH_HZ: f32 = 160.0
+/// A beat is bass this much stronger than its average over the last moments.
+priv const BEAT_RATIO: f32 = 1.3
+
+/// What is playing now, each value from 0 to 1.
+pub struct Levels {
+    /// Loudness over all frequencies.
+    pub level: f32 = 0.0
+    /// Loudness below 160 Hz.
+    pub bass: f32 = 0.0
+    /// 1 on a beat, then fading within half a second.
+    pub beat: f32 = 0.0
+    /// `BANDS` values, low to high.
+    pub bands: Vec<f32>
+}
+
+pub struct Analyser {
+    priv levels: Levels
+    /// The last `WINDOW` samples; `next` is the oldest.
+    priv ring: Vec<f32>
+    priv next: u64 = 0
+    priv pending: u64 = 0
+    priv weights: Vec<f32>
+    priv twiddles: Vec<Complex>
+    priv spectrum: Vec<Complex>
+    priv loudest: f32 = LOUDEST_MIN_DB
+    priv loudest_bass: f32 = LOUDEST_MIN_DB
+    /// Mean bass amplitude over about half a second, and the last one.
+    priv usual_bass: f32 = 0.0
+    priv last_bass: f32 = 0.0
+    priv since_beat: f32 = MIN_BEAT_GAP
+}
+
+@derive(Copy)
+priv struct Complex {
+    re: f32
+    im: f32
+}
+
+pub fn Analyser.new() -> Analyser {
+    let size = WINDOW.to_f32()
+    let weights: Vec<f32> = []
+    for i in 0..WINDOW { weights.push(0.5 - 0.5 * std.f32.cos(std.f32.TAU * i.to_f32() / size)) }
+    let twiddles: Vec<Complex> = []
+    for i in 0..WINDOW / 2 {
+        let (sin, cos) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / size)
+        twiddles.push(Complex { re: cos, im: -sin })
+    }
+    Analyser {
+        levels: Levels { bands: Vec.filled(BANDS, 0.0) }
+        ring: Vec.filled(WINDOW, 0.0)
+        weights
+        twiddles
+        spectrum: Vec.filled(WINDOW, Complex { re: 0.0, im: 0.0 })
+    }
+}
+
+pub fn Analyser.levels(a: Analyser) -> view Levels { a.levels }
+
+/// Takes the next sample, from -1 to 1.
+@inline
+pub fn Analyser.push(mut a: Analyser, sample: f32) {
+    a.ring[a.next] = sample
+    a.next = (a.next + 1) % WINDOW
+    a.pending += 1
+    if a.pending == HOP {
+        a.pending = 0
+        a.measure()
+    }
+}
+
+/// Whether every level is exactly 0.
+pub fn Analyser.is_quiet(a: Analyser) -> bool {
+    a.levels.level == 0.0 && a.levels.bass == 0.0 && a.levels.beat == 0.0 && !a.levels.bands.any({ x => x != 0.0 })
+}
+
+priv fn Analyser.fade_out(mut a: Analyser) {
+    a.levels.level = settle(a.levels.level, 0.0)
+    a.levels.bass = settle(a.levels.bass, 0.0)
+    a.levels.beat = settle(a.levels.beat, 0.0)
+    for i in 0..BANDS { a.levels.bands[i] = settle(a.levels.bands[i], 0.0) }
+}
+
+priv fn Analyser.measure(mut a: Analyser) {
+    let loud = false
+    for i in 0..WINDOW {
+        let sample = a.ring[(a.next + i) % WINDOW]
+        if std.f32.abs(sample) > 0.0005 { loud = true }
+        a.spectrum[i] = Complex { re: sample * a.weights[i], im: 0.0 }
+    }
+    a.since_beat += HOP_SECONDS
+    a.loudest = std.f32.max(a.loudest - LOUDEST_FADE * HOP_SECONDS, LOUDEST_MIN_DB)
+    a.loudest_bass = std.f32.max(a.loudest_bass - LOUDEST_FADE * HOP_SECONDS, LOUDEST_MIN_DB)
+    let total: f32 = 0.0
+    if loud {
+        fourier(mut a.spectrum, a.twiddles)
+        total = a.power(20.0, 20_000.0)
+    }
+    let total_db = decibels(total)
+    if total_db < GATE_DB {
+        a.usual_bass = 0.0
+        a.last_bass = 0.0
+        a.fade_out()
+        return
+    }
+    a.loudest = std.f32.max(a.loudest, total_db)
+    a.levels.level = settle(a.levels.level, scale(total_db, a.loudest, SPAN_DB))
+    a.measure_bass()
+    let ratio = std.f32.pow(BAND_HIGH_HZ / BAND_LOW_HZ, 1.0 / BANDS.to_f32())
+    let low = BAND_LOW_HZ
+    for i in 0..BANDS {
+        let high = low * ratio
+        // A band of even music holds about a tenth of the whole.
+        let value = scale(decibels(a.power(low, high)), a.loudest - 6.0, SPAN_DB)
+        a.levels.bands[i] = settle(a.levels.bands[i], value)
+        low = high
+    }
+}
+
+priv fn Analyser.measure_bass(mut a: Analyser) {
+    let power = a.power(BASS_LOW_HZ, BASS_HIGH_HZ)
+    let now_db = decibels(power)
+    // Bass far below the rest is rumble, not rhythm.
+    a.loudest_bass = std.f32.max(std.f32.max(a.loudest_bass, now_db), a.loudest - 20.0)
+    a.levels.bass = settle(a.levels.bass, scale(now_db, a.loudest_bass, BASS_SPAN_DB))
+    let now = std.f32.sqrt(power)
+    let rising = now > a.last_bass * 1.05
+    let strong = now_db > a.loudest_bass - BASS_SPAN_DB / 2.0
+    if rising && strong && now > a.usual_bass * BEAT_RATIO && a.since_beat >= MIN_BEAT_GAP {
+        a.since_beat = 0.0
+        a.levels.beat = 1.0
+    } else {
+        a.levels.beat = settle(a.levels.beat, 0.0)
+    }
+    a.usual_bass += (now - a.usual_bass) * 0.04
+    a.last_bass = now
+}
+
+/// Up at once, down over about a fifth of a second, and all the way to 0.
+priv fn settle(from: f32, to: f32) -> f32 {
+    if to > from { return to }
+    let next = from + (to - from) * 0.12
+    if next < 0.01 { to } else { next }
+}
+
+/// 1 at `top` decibels and 0 at `span` below it.
+priv fn scale(db: f32, top: f32, span: f32) -> f32 { std.f32.clamp((db - top + span) / span, 0.0, 1.0) }
+
+priv fn decibels(power: f32) -> f32 { if power < 1e-12 { -120.0 } else { 10.0 * std.f32.log10(power) } }
+
+/// The power between two frequencies; a full-scale sine has 1. Bins count by how much of them
+/// lies inside, so bands narrower than a bin still work.
+fn Analyser.power(a: Analyser, low: f32, high: f32) -> f32 {
+    let from = low / BIN_HZ + 0.5
+    let to = high / BIN_HZ + 0.5
+    let sum: f32 = 0.0
+    for bin in from.to_u64()..to.to_u64() + 1 {
+        let inside = std.f32.min(to, bin.to_f32() + 1.0) - std.f32.max(from, bin.to_f32())
+        let c = a.spectrum[bin]
+        sum += (c.re * c.re + c.im * c.im) * inside
+    }
+    // A windowed full-scale sine: 3/32 of the window's square.
+    sum / (WINDOW * WINDOW * 3 / 32).to_f32()
+}
+
+/// The discrete Fourier transform, in place; `twiddles` holds the first half of the circle.
+priv fn fourier(mut x: [Complex], twiddles: [Complex]) {
+    let size = x.len()
+    let j: u64 = 0
+    for i in 1..size {
+        let bit = size / 2
+        while j & bit != 0 {
+            j ^= bit
+            bit /= 2
+        }
+        j |= bit
+        if i < j {
+            let held = x[i]
+            x[i] = x[j]
+            x[j] = held
+        }
+    }
+    let half: u64 = 1
+    while half < size {
+        let stride = size / (half * 2)
+        let start: u64 = 0
+        while start < size {
+            for k in 0..half {
+                let w = twiddles[k * stride]
+                let even = x[start + k]
+                let odd = x[start + k + half]
+                let re = odd.re * w.re - odd.im * w.im
+                let im = odd.re * w.im + odd.im * w.re
+                x[start + k] = Complex { re: even.re + re, im: even.im + im }
+                x[start + k + half] = Complex { re: even.re - re, im: even.im - im }
+            }
+            start += half * 2
+        }
+        half *= 2
+    }
+}

@@ -18,6 +18,8 @@ pub trait Source {
     fn resize(mut source: Self, cols: u32, rows: u32) fails { Fault }
     /// Advances one frame (1/120 s), going straight on to the next effect when one ends.
     fn step(mut source: Self) fails { Fault }
+    /// What is playing now. Only called with audio reactivity on, before each round of steps.
+    fn hear(mut source: Self, levels: saver.audio.Levels) {}
     /// The newest frame. Compose it here, not in `step`, if that is expensive.
     fn grid(mut source: Self) -> view Grid from { source }
     /// The running effect's name.

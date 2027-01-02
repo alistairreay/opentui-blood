@@ -22,6 +22,8 @@ pub struct Options {
     pub seed: Option<u64> = .None
     pub include_effects: Vec<str> = []
     pub exclude_effects: Vec<str> = []
+    /// Experimental: follow the music.
+    pub audio: bool = false
 }
 
 /// A mistake on the command line, or art that cannot be read.
@@ -60,6 +62,7 @@ pub fn parse(args: [str]) -> Option<Options> fails { Problem } {
             // Always so here; accepted because the terminal version needed them.
             "--reuse-canvas" | "--no-eol" | "--no-restore-cursor" => {}
             "--seed" => out.seed = .Some(seed(value(key, inline, args, mut at)?)?)
+            "--audio" => out.audio = true
             "--headless" => out.headless = true
             "--frames" => out.frames = std.num.max(int(key, value(key, inline, args, mut at)?)?, 0).to_u64()
             "--cols" => out.cols = int(key, value(key, inline, args, mut at)?)?
@@ -177,6 +180,9 @@ pub const HELP: str = """
       --no-eol                omit trailing newline (default on)
       --no-restore-cursor     leave cursor hidden (default on)
       --seed N                deterministic RNG
+      --audio                 experimental: move with the music being played; also on
+                              if ~/.local/state/omarchy/toggles/screensaver-audio exists
+                              (never the microphone; no effect when headless)
       --headless              no Wayland; for tests
       --frames N              headless only (default 30)
       --cols N --rows N       headless canvas (default 80x24)

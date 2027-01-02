@@ -1,0 +1,233 @@
+/// The PulseAudio native protocol, as far as a listener needs it.
+///
+/// A packet is five big-endian words (length, channel, two for an offset, flags) and its body.
+/// Channel -1 carries commands, whose values each have a type letter; any other channel
+/// carries a stream's samples. Written from the protocol as PulseAudio and pipewire-pulse speak
+/// it, at version 15: later ones only add fields we have no use for.
+namespace saver.audio
+
+priv const VERSION: u32 = 15
+priv const CONTROL: u32 = 0xffffffff
+/// "No index", where one may be given.
+priv const NONE: u32 = 0xffffffff
+priv const HEADER: u64 = 20
+/// Longer packets mean we lost our place; the server cuts samples at 64 KiB.
+priv const MAX_BODY: u64 = 1 << 20
+
+// Commands.
+priv const ERROR: u32 = 0
+priv const REPLY: u32 = 2
+priv const CREATE_RECORD_STREAM: u32 = 5
+priv const DELETE_RECORD_STREAM: u32 = 6
+priv const AUTH: u32 = 8
+priv const SET_CLIENT_NAME: u32 = 9
+priv const GET_SINK_INFO: u32 = 21
+priv const SUBSCRIBE: u32 = 35
+priv const RECORD_STREAM_KILLED: u32 = 65
+priv const SUBSCRIBE_EVENT: u32 = 66
+priv const RECORD_STREAM_MOVED: u32 = 79
+
+/// Word pairs of a subscription: changes to the server itself, such as its default sink.
+priv const SUBSCRIBE_SERVER: u32 = 0x80
+
+/// 16-bit little-endian samples.
+priv const FORMAT_S16LE: u8 = 3
+priv const CHANNEL_MONO: u8 = 0
+
+/// A command being written.
+priv struct Message {
+    bytes: std.bytes.Bytes
+}
+
+fn Message.new(command: u32, tag: u32) -> Message {
+    let m = Message { bytes: std.bytes.Bytes.new() }
+    // The length comes last.
+    m.bytes.push_u32_be(0)
+    m.bytes.push_u32_be(CONTROL)
+    for _ in 0..3 { m.bytes.push_u32_be(0) }
+    m.number(command)
+    m.number(tag)
+    m
+}
+
+fn Message.number(mut m: Message, value: u32) {
+    m.bytes.push_byte('L')
+    m.bytes.push_u32_be(value)
+}
+
+priv fn Message.flag(mut m: Message, value: bool) { m.bytes.push_byte(if value { '1' } else { '0' }) }
+
+fn Message.text(mut m: Message, value: str) {
+    m.bytes.push_byte('t')
+    m.bytes.push_str(value)
+    m.bytes.push_byte(0)
+}
+
+priv fn Message.data(mut m: Message, value: [u8]) {
+    m.bytes.push_byte('x')
+    m.bytes.push_u32_be(value.len().to_u32())
+    m.bytes.push_bytes(value)
+}
+
+/// Names and values by turns.
+priv fn Message.properties(mut m: Message, pairs: [str]) {
+    m.bytes.push_byte('P')
+    for i in 0..pairs.len() / 2 {
+        m.text(pairs[i * 2])
+        let value = std.bytes.of_str(pairs[i * 2 + 1])
+        value.push(0)
+        m.number(value.len().to_u32())
+        m.data(value)
+    }
+    m.bytes.push_byte('N')
+}
+
+/// The finished packet.
+fn Message.packet(mut m: Message) -> [u8] {
+    m.bytes.put_u32_be(0, (m.bytes.len() - HEADER).to_u32())
+    m.bytes.view_of()
+}
+
+priv fn auth(tag: u32, cookie: [u8]) -> Message {
+    let m = Message.new(AUTH, tag)
+    // The high bits would offer shared memory.
+    m.number(VERSION)
+    m.data(cookie)
+    m
+}
+
+priv fn introduce(tag: u32) -> Message {
+    let m = Message.new(SET_CLIENT_NAME, tag)
+    m.properties(["application.name", "Omarchy screensaver"])
+    m
+}
+
+priv fn subscribe(tag: u32) -> Message {
+    let m = Message.new(SUBSCRIBE, tag)
+    m.number(SUBSCRIBE_SERVER)
+    m
+}
+
+priv fn ask_default_sink(tag: u32) -> Message {
+    let m = Message.new(GET_SINK_INFO, tag)
+    m.number(NONE)
+    m.text("@DEFAULT_SINK@")
+    m
+}
+
+/// Asks for what `source` records, and nothing else: the server may not move the stream to
+/// another source.
+priv fn record(tag: u32, source: str) -> Message {
+    let m = Message.new(CREATE_RECORD_STREAM, tag)
+    m.bytes.push_byte('a')
+    m.bytes.push_byte(FORMAT_S16LE)
+    m.bytes.push_byte(1)
+    m.bytes.push_u32_be(SAMPLE_RATE)
+    m.bytes.push_byte('m')
+    m.bytes.push_byte(1)
+    m.bytes.push_byte(CHANNEL_MONO)
+    m.number(NONE)
+    m.text(source)
+    // Buffer: a quarter of a second at most, handed on every 1/60 s.
+    m.number(SAMPLE_RATE / 2)
+    m.flag(false)
+    m.number(HOP.to_u32() * 2)
+    // No remap, no remix, fix format, rate and channels, do not move, variable rate.
+    for keep in [false, false, false, false, false, true, false] { m.flag(keep) }
+    // Peak detect, adjust latency.
+    m.flag(false)
+    m.flag(true)
+    m.properties(["media.name", "Audio reactivity", "stream.monitor", "true"])
+    m.number(NONE)
+    // Early requests, do not keep an idle sink awake, fail on suspend.
+    m.flag(false)
+    m.flag(true)
+    m.flag(false)
+    m
+}
+
+priv fn stop_recording(tag: u32, stream: u32) -> Message {
+    let m = Message.new(DELETE_RECORD_STREAM, tag)
+    m.number(stream)
+    m
+}
+
+/// Reads a command's values in order.
+priv struct Reader {
+    body: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn Reader.take(mut r: Reader, count: u64) -> u64 fails { std.Malformed } {
+    if count > r.body.len() - r.at { fail std.Malformed { at: r.at } }
+    r.at += count
+    r.at - count
+}
+
+priv fn Reader.tag(mut r: Reader, wanted: u8) fails { std.Malformed } {
+    let at = r.take(1)?
+    if r.body[at] != wanted { fail std.Malformed { at } }
+}
+
+fn Reader.number(mut r: Reader) -> u32 fails { std.Malformed } {
+    r.tag('L')?
+    let at = r.take(4)?
+    u32_at(r.body, at)
+}
+
+/// A string; "" also for one that is not there.
+fn Reader.text(mut r: Reader) -> str fails { std.Malformed } {
+    let kind = r.take(1)?
+    if r.body[kind] == 'N' { return "" }
+    if r.body[kind] != 't' { fail std.Malformed { at: kind } }
+    let start = r.at
+    while r.body[r.take(1)?] != 0 {}
+    std.text.from_utf8_lossy(r.body.view_of()[start..r.at - 1])
+}
+
+priv fn Reader.sample_spec(mut r: Reader) fails { std.Malformed } {
+    r.tag('a')?
+    let _ = r.take(6)?
+}
+
+priv fn Reader.channel_map(mut r: Reader) fails { std.Malformed } {
+    r.tag('m')?
+    let count = r.take(1)?
+    let _ = r.take(r.body[count].to_u64())?
+}
+
+priv fn Reader.volume(mut r: Reader) fails { std.Malformed } {
+    r.tag('v')?
+    let count = r.take(1)?
+    let _ = r.take(r.body[count].to_u64() * 4)?
+}
+
+/// The name of the source that hears a sink, from the sink's description.
+fn Reader.monitor_of_sink(mut r: Reader) -> str fails { std.Malformed } {
+    let _ = r.number()?
+    let _ = r.text()?
+    let _ = r.text()?
+    r.sample_spec()?
+    r.channel_map()?
+    let _ = r.number()?
+    r.volume()?
+    // Muted or not.
+    let _ = r.take(1)?
+    let _ = r.number()?
+    r.text()?
+}
+
+/// A new stream's channel, and the source it really records.
+fn Reader.new_stream(mut r: Reader) -> (u32, str) fails { std.Malformed } {
+    let channel = r.number()?
+    // Its index as a source output, and the buffer's two sizes.
+    for _ in 0..3 { let _ = r.number()? }
+    r.sample_spec()?
+    r.channel_map()?
+    let _ = r.number()?
+    (channel, r.text()?)
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32()
+}

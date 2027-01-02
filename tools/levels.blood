@@ -1,0 +1,35 @@
+/// Prints what audio reactivity hears, 20 lines a second: loudness, bass, beat, bands.
+///
+///     blood run --release saver.tools.levels.main -- 10
+///
+/// The argument is how many seconds to listen. Uses the public side of `audio/` only.
+namespace saver.tools.levels
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, saver.audio.Sys } {
+        let args = std.os.args()
+        let seconds: u64 = if args.len() > 0 { std.num.parse_u64(args[0])? } else { 10 }
+        let ears = saver.audio.Listener.new()
+        // The most of each value since the last line, so that no beat falls between two.
+        let beat: f32 = 0.0
+        for turn in 0..seconds * 120 {
+            ears.poll()
+            let levels = ears.levels()
+            beat = std.f32.max(beat, levels.beat)
+            if turn % 6 == 5 {
+                let line = if ears.is_listening() { "on " } else { "off" }
+                for value in [levels.level, levels.bass, beat] { line.push(" ${percent(value)}") }
+                line.push(" |")
+                for value in levels.bands { line.push(" ${percent(value)}") }
+                line.push("\n")
+                std.sys.Stdio.write_out(line)?
+                beat = 0.0
+            }
+            std.time.sleep(std.time.nanos(8_333_333))
+        }
+        ears.close()
+        0
+    }
+}
+
+priv fn percent(value: f32) -> u32 { std.f32.round(value * 100.0).to_u32() }

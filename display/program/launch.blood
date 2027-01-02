@@ -70,6 +70,13 @@ pub fn toggled_off() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } 
     std.sys.Fs.exists("$home/.local/state/omarchy/toggles/screensaver-off") ?? false
 }
 
+/// Whether the user switched audio reactivity on for every start, as Omarchy's idle service
+/// passes no arguments.
+pub fn audio_wanted() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    std.sys.Fs.exists("$home/.local/state/omarchy/toggles/screensaver-audio") ?? false
+}
+
 /// Whether Omarchy's lock screen is up. A shell that does not answer within 2 s counts as no.
 pub fn session_locked() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !command_exists("omarchy-shell") { return false }

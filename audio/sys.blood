@@ -1,0 +1,16 @@
+/// The libc calls behind the connection to the sound server.
+namespace saver.audio
+
+pub extern service Sys {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, @ptr address: [u8], length: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn close(fd: i32) -> i32 = "close"
+    fn recv(fd: i32, mut buffer: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+}
+
+priv const AF_UNIX: i32 = 1
+priv const SOCK_STREAM: i32 = 1
+priv const SOCK_NONBLOCK: i32 = 0o4000
+priv const SOCK_CLOEXEC: i32 = 0o2000000
+priv const MSG_NOSIGNAL: i32 = 0x4000

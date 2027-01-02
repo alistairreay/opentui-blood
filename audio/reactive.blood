@@ -1,0 +1,119 @@
+/// Makes any animation move with the music.
+///
+/// It runs up to twice as fast, and its colours dim a little while music plays and come back
+/// to full on each beat. The brightness never jumps: a beat takes at least a fifteenth of a
+/// second to light up and a third of one to fade, and there are at most three a second. In
+/// silence every frame is exactly the source's own.
+namespace saver.audio
+
+/// How much darker the picture is between beats.
+priv const DEPTH: f32 = 0.35
+priv const STEP_SECONDS: f32 = 1.0 / 120.0
+/// Most change in one step: music starting or stopping, a beat rising, a beat falling.
+priv const PRESENCE_STEP: f32 = STEP_SECONDS
+priv const RISE_STEP: f32 = STEP_SECONDS * 15.0
+priv const FALL_STEP: f32 = STEP_SECONDS * 3.0
+/// Shades between dark and full. Each new one redraws the whole picture.
+priv const SHADES: f32 = 24.0
+/// Extra steps per step from steady bass, and from a beat at its peak.
+priv const BASS_SPEED: f32 = 0.35
+priv const BEAT_SPEED: f32 = 0.65
+
+pub struct Reactive<S> {
+    priv source: S
+    /// The last levels heard.
+    priv level: f32 = 0.0
+    priv bass: f32 = 0.0
+    priv beat: f32 = 0.0
+    priv mood: Mood = Mood {}
+    /// Steps since the last `hear`; more than one means the display is behind.
+    priv steps: u32 = 0
+    priv tinted: saver.frame.Grid
+}
+
+/// The smoothed levels that the picture follows.
+@derive(Copy)
+priv struct Mood {
+    /// 1 while music plays, 0 in silence.
+    presence: f32 = 0.0
+    pulse: f32 = 0.0
+    bass: f32 = 0.0
+    /// The part of an extra step saved up.
+    extra: f32 = 0.0
+}
+
+pub fn Reactive.new<S: saver.frame.Source>(move source: S) -> Reactive<S> {
+    Reactive { source: move source, tinted: saver.frame.Grid.blank(1, 1) }
+}
+
+/// Follows the levels for one step. True if the animation is to take an extra one.
+fn Mood.advance(mut m: Mood, level: f32, bass: f32, beat: f32) -> bool {
+    m.presence = toward(m.presence, if level > 0.0 { 1.0 } else { 0.0 }, PRESENCE_STEP, PRESENCE_STEP)
+    // A beat stays above a half for a tenth of a second: long enough to reach the top.
+    m.pulse = toward(m.pulse, if beat > 0.5 { 1.0 } else { 0.0 }, RISE_STEP, FALL_STEP)
+    m.bass = toward(m.bass, bass, FALL_STEP, FALL_STEP)
+    m.extra += m.presence * (BASS_SPEED * m.bass + BEAT_SPEED * m.pulse)
+    if m.extra < 1.0 { return false }
+    m.extra -= 1.0
+    true
+}
+
+priv fn toward(from: f32, to: f32, up: f32, down: f32) -> f32 {
+    if to > from { std.f32.min(from + up, to) } else { std.f32.max(from - down, to) }
+}
+
+/// Brightness in 256ths; 256 leaves colours as they are.
+fn Mood.brightness(m: Mood) -> u32 {
+    let dim = std.f32.round(m.presence * (1.0 - m.pulse) * SHADES) / SHADES
+    256 - std.f32.round(dim * DEPTH * 256.0).to_u32()
+}
+
+@inline
+priv fn shade(rgb: u32, brightness: u32) -> u32 {
+    // Red and blue together, 16 bits apart, then green.
+    let sides = (rgb & 0xff00ff) * brightness >> 8 & 0xff00ff
+    let green = (rgb & 0x00ff00) * brightness >> 8 & 0x00ff00
+    saver.frame.COLOUR_SET | sides | green
+}
+
+/// `cells` with every colour but the black surround at `brightness`.
+priv fn tint(cells: [saver.frame.Cell], mut out: [saver.frame.Cell], brightness: u32) {
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        if cell.ch != ' ' { cell.fg = shade(if cell.fg == 0 { saver.raster.DEFAULT_FG } else { cell.fg }, brightness) }
+        if cell.bg != 0 { cell.bg = shade(cell.bg, brightness) }
+        out[i] = cell
+    }
+}
+
+impl<S: saver.frame.Source> saver.frame.Source for Reactive<S> {
+    fn resize(mut source: Reactive<S>, cols: u32, rows: u32) fails { saver.frame.Fault } {
+        source.source.resize(cols, rows)?
+        source.tinted = saver.frame.Grid.blank(cols, rows)
+    }
+
+    fn hear(mut source: Reactive<S>, levels: Levels) {
+        source.level = levels.level
+        source.bass = levels.bass
+        source.beat = levels.beat
+        source.steps = 0
+    }
+
+    fn step(mut source: Reactive<S>) fails { saver.frame.Fault } {
+        source.source.step()?
+        let hurry = source.mood.advance(source.level, source.bass, source.beat)
+        source.steps += 1
+        // A display that is behind gets no extra work.
+        if hurry && source.steps == 1 { source.source.step()? }
+    }
+
+    fn grid(mut source: Reactive<S>) -> view saver.frame.Grid {
+        let brightness = source.mood.brightness()
+        if brightness == 256 { return source.source.grid() }
+        let plain = source.source.grid()
+        tint(plain.cells, mut source.tinted.cells, brightness)
+        source.tinted
+    }
+
+    fn effect(source: Reactive<S>) -> str { source.source.effect() }
+}

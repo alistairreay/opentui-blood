@@ -1,0 +1,311 @@
+/// Listens to what the default sink plays, through PulseAudio or pipewire-pulse.
+///
+///     let ears = saver.audio.Listener.new()
+///     // many times a second:
+///     ears.poll()
+///     draw(ears.levels().bands)
+///
+/// It records the sink's monitor and never a microphone. Sound is measured as it arrives and
+/// forgotten. Nothing here waits: without a server, or if it refuses us or goes away, the
+/// levels are 0 and another attempt follows now and then.
+namespace saver.audio
+
+priv const RETRY_NS: u64 = 5_000_000_000
+/// No samples for this long is silence: an idle sink sends none.
+priv const STALL_NS: u64 = 150_000_000
+/// Reads per poll, of at most `INBOX` bytes. A poll is due every 8 ms, in which 800 bytes come.
+priv const MAX_READS: u64 = 8
+priv const INBOX: u64 = 16384
+priv const COOKIE: u64 = 256
+
+@derive(Copy, Eq, Show)
+priv enum State {
+    Closed
+    /// Sent our cookie, no answer yet.
+    Greeting
+    /// Let in.
+    Open
+    /// Turned away; asking again would only fill the server's log.
+    Refused
+}
+
+/// What a command we sent was for; 0 when none is on its way.
+@derive(Copy)
+priv struct Waiting {
+    auth: u32 = 0
+    sink: u32 = 0
+    stream: u32 = 0
+}
+
+pub struct Listener {
+    priv analyser: Analyser
+    /// Empty if there is no local server to speak to.
+    priv path: str
+    priv cookie: Vec<u8>
+    priv state: State = .Closed
+    priv fd: i32 = -1
+    priv received: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv inbox: Vec<u8>
+    priv last_tag: u32 = 0
+    priv waiting: Waiting = Waiting {}
+    /// The stream's channel, while there is one.
+    priv stream: Option<u32> = .None
+    /// The monitor it records, or was asked to.
+    priv source: str = ""
+    /// The default sink changed while a stream was being made.
+    priv ask_again: bool = false
+    priv retry_at: u64 = 0
+    /// Until when the levels are up to date.
+    priv heard_at: u64 = 0
+}
+
+/// Finds the server's socket and cookie; the first `poll` connects.
+pub fn Listener.new() -> Listener needs { std.sys.Env, std.sys.Fs } {
+    Listener.at(server_path(std.sys.Env.var("PULSE_SERVER"), std.sys.Env.var("PULSE_RUNTIME_PATH"), std.sys.Env.var("XDG_RUNTIME_DIR")), cookie())
+}
+
+/// For a server's socket at `path`.
+pub fn Listener.at(move path: str, move cookie: Vec<u8>) -> Listener {
+    Listener { analyser: Analyser.new(), path: move path, cookie: move cookie, inbox: Vec.filled(INBOX, 0) }
+}
+
+/// The levels as of the last `poll`.
+pub fn Listener.levels(l: Listener) -> view Levels { l.analyser.levels() }
+
+/// Whether sound would be heard if there were any.
+pub fn Listener.is_listening(l: Listener) -> bool { l.stream.is_some() }
+
+/// Takes in what has arrived. Call it at least 30 times a second; it returns at once.
+pub fn Listener.poll(mut l: Listener) needs { Sys, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= l.retry_at {
+        l.retry_at = now + RETRY_NS
+        match l.state {
+            .Closed => l.open()
+            .Greeting => l.hang_up()
+            // There was no sink, or its stream ended.
+            .Open => if l.stream.is_none() && l.waiting.stream == 0 { l.ask_sink() }
+            .Refused => {}
+        }
+    }
+    if l.fd >= 0 && !l.receive(now) { l.hang_up() }
+    if now > l.heard_at + STALL_NS {
+        // Time passes in silence, but after a long pause only the last moment of it matters.
+        let missed = std.num.min((now - l.heard_at) * SAMPLE_RATE.to_u64() / 1_000_000_000, WINDOW * 2)
+        if !l.analyser.is_quiet() {
+            for _ in 0..missed { l.analyser.push(0.0) }
+        }
+        l.heard_at = now - STALL_NS
+    }
+}
+
+/// Ends the connection for good.
+pub fn Listener.close(mut l: Listener) needs { Sys } {
+    l.hang_up()
+    l.state = .Refused
+}
+
+/// `$PULSE_SERVER` may list several; only sockets on this machine count, so nothing ever goes
+/// over the network. "" if there is none.
+pub fn server_path(server: Option<str>, runtime: Option<str>, user: Option<str>) -> str {
+    if server is .Some(list) && !list.trim().is_empty() {
+        for entry in list.split(" ") {
+            // An entry may start with the {id} of the machine it is for.
+            let end = entry.find("}") catch { NotFound { .. } => entry.len() }
+            let address = if entry.starts_with("{") && end < entry.len() { entry[end + 1..entry.len()].clone() } else { entry.clone() }
+            if address.starts_with("unix:") { return address[5..address.len()].clone() }
+            if address.starts_with("/") { return address }
+        }
+        return ""
+    }
+    if runtime is .Some(directory) { return "$directory/native" }
+    if user is .Some(directory) { return "$directory/pulse/native" }
+    ""
+}
+
+/// The user's key to the server. It also lets in processes of the same user without one.
+priv fn cookie() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("PULSE_COOKIE") is .Some(path) { paths.push(path) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    paths.push("$config/pulse/cookie")
+    paths.push("$home/.pulse-cookie")
+    for path in paths {
+        let bytes = std.sys.Fs.read(path) ?? []
+        if bytes.len() == COOKIE { return bytes }
+    }
+    Vec.filled(COOKIE, 0)
+}
+
+priv fn Listener.next_tag(mut l: Listener) -> u32 {
+    l.last_tag = l.last_tag % 0x7fffffff + 1
+    l.last_tag
+}
+
+priv fn Listener.open(mut l: Listener) needs { Sys } {
+    // struct sockaddr_un holds 108 bytes of path, the last a NUL.
+    if l.path.is_empty() || l.path.len() > 107 { return }
+    let address: Vec<u8> = []
+    address.push_u16_le(AF_UNIX.to_u16())
+    for byte in std.bytes.of_str(l.path) { address.push(byte) }
+    address.push(0)
+    // Does not wait: a local connection is there at once or not at all.
+    l.fd = Sys.socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) catch { std.os.Errno { .. } => return }
+    let _ = Sys.connect(l.fd, address, address.len().to_u32()) catch {
+        std.os.Errno { .. } => {
+            l.hang_up()
+            return
+        }
+    }
+    l.state = .Greeting
+    l.waiting.auth = l.next_tag()
+    l.send(auth(l.waiting.auth, l.cookie))
+}
+
+priv fn Listener.hang_up(mut l: Listener) needs { Sys } {
+    if l.fd >= 0 { let _ = Sys.close(l.fd) }
+    l.fd = -1
+    if l.state != State.Refused { l.state = .Closed }
+    l.received.clear()
+    l.waiting = Waiting {}
+    l.ask_again = false
+    l.stream = .None
+    l.source = ""
+}
+
+/// Our few short commands always fit the socket's empty buffer; if one does not, the server
+/// has stopped reading and there is no use in going on.
+priv fn Listener.send(mut l: Listener, move message: Message) needs { Sys } {
+    if l.fd < 0 { return }
+    let packet = message.packet()
+    let sent = Sys.send(l.fd, packet, MSG_NOSIGNAL) catch { std.os.Errno { .. } => 0 }
+    if sent != packet.len().to_i64() { l.hang_up() }
+}
+
+/// False once the connection is over.
+priv fn Listener.receive(mut l: Listener, now: u64) -> bool needs { Sys } {
+    for _ in 0..MAX_READS {
+        let count = Sys.recv(l.fd, mut l.inbox, 0) catch {
+            std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+        }
+        if count <= 0 { return false }
+        let count = count.to_u64()
+        l.received.push_bytes(l.inbox.view_of()[0..count])
+        l.take_packets(now) catch { std.Malformed { .. } => return false }
+        if l.fd < 0 { return false }
+        if count < INBOX { break }
+    }
+    true
+}
+
+priv fn Listener.take_packets(mut l: Listener, now: u64) needs { Sys } fails { std.Malformed } {
+    while l.received.len() >= HEADER {
+        let size = u32_at(l.received.view_of(), 0).to_u64()
+        let channel = u32_at(l.received.view_of(), 4)
+        if size > MAX_BODY { fail std.Malformed { at: 0 } }
+        if l.received.len() < HEADER + size { return }
+        if channel == CONTROL {
+            let reader = Reader { body: l.received.view_range(HEADER, HEADER + size).to_vec() }
+            l.command(mut reader)?
+            // The command may have ended the connection, and with it what was received.
+            if l.fd < 0 { return }
+        } else if l.stream == .Some(channel) {
+            l.hear(HEADER, HEADER + size)
+            l.heard_at = now
+        }
+        l.received.consume(HEADER + size)
+    }
+}
+
+/// Measures the samples in these received bytes.
+priv fn Listener.hear(mut l: Listener, from: u64, to: u64) {
+    let bytes: [u8] = l.received.view_range(from, to)
+    for i in 0..bytes.len() / 2 {
+        let word = bytes[i * 2].to_i32() | bytes[i * 2 + 1].to_i32() << 8
+        let sample = if word >= 0x8000 { word - 0x10000 } else { word }
+        l.analyser.push(sample.to_f32() / 32768.0)
+    }
+}
+
+priv fn Listener.command(mut l: Listener, mut r: Reader) needs { Sys } fails { std.Malformed } {
+    let command = r.number()?
+    let tag = r.number()?
+    match command {
+        REPLY => l.reply(tag, mut r)?
+        ERROR => l.failed(tag)
+        SUBSCRIBE_EVENT => if l.waiting.stream != 0 { l.ask_again = true } else { l.ask_sink() }
+        RECORD_STREAM_KILLED => if l.stream == .Some(r.number()?) { l.forget_stream() }
+        RECORD_STREAM_MOVED => {
+            let channel = r.number()?
+            let _ = r.number()?
+            let source = r.text()?
+            if l.stream == .Some(channel) && source != l.source { l.drop_stream() }
+        }
+        _ => {}
+    }
+}
+
+priv fn Listener.reply(mut l: Listener, tag: u32, mut r: Reader) needs { Sys } fails { std.Malformed } {
+    if tag == l.waiting.auth {
+        l.waiting.auth = 0
+        l.state = .Open
+        l.send(introduce(l.next_tag()))
+        l.send(subscribe(l.next_tag()))
+        l.ask_sink()
+    } else if tag == l.waiting.sink {
+        l.waiting.sink = 0
+        let source = r.monitor_of_sink()?
+        if source == l.source && l.stream.is_some() { return }
+        l.drop_stream()
+        if source.is_empty() { return }
+        l.waiting.stream = l.next_tag()
+        l.send(record(l.waiting.stream, source))
+        l.source = source
+    } else if tag == l.waiting.stream {
+        l.waiting.stream = 0
+        let (channel, source) = r.new_stream()?
+        l.stream = .Some(channel)
+        // Anything else could be a microphone. pipewire-pulse names no source until the
+        // stream is connected, and then says where it moved.
+        if source != l.source && !source.is_empty() { l.drop_stream() }
+        l.catch_up()
+    }
+}
+
+priv fn Listener.failed(mut l: Listener, tag: u32) needs { Sys } {
+    if tag == l.waiting.auth {
+        l.state = .Refused
+        l.hang_up()
+    } else if tag == l.waiting.sink {
+        l.waiting.sink = 0
+        l.drop_stream()
+    } else if tag == l.waiting.stream {
+        l.waiting.stream = 0
+        l.source = ""
+        l.catch_up()
+    }
+}
+
+/// Asks for the default sink if it changed while we could not.
+priv fn Listener.catch_up(mut l: Listener) needs { Sys } {
+    if l.ask_again {
+        l.ask_again = false
+        l.ask_sink()
+    }
+}
+
+priv fn Listener.ask_sink(mut l: Listener) needs { Sys } {
+    l.waiting.sink = l.next_tag()
+    l.send(ask_default_sink(l.waiting.sink))
+}
+
+priv fn Listener.drop_stream(mut l: Listener) needs { Sys } {
+    if l.stream is .Some(channel) { l.send(stop_recording(l.next_tag(), channel)) }
+    l.forget_stream()
+}
+
+priv fn Listener.forget_stream(mut l: Listener) {
+    l.stream = .None
+    l.source = ""
+}

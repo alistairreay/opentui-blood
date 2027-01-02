@@ -291,7 +291,8 @@ def check_displays():
     # A third, smaller display arrives while it runs.
     sway("create_output")
     sway("output", "HEADLESS-3", "resolution", "400x300")
-    until("the overlay on the new display", lambda: saver.trace().count("3, \"org.omarchy.screensaver") == 3)
+    # Not the whole line: swaybg logs to the same file and can split it.
+    until("the overlay on the new display", lambda: len(re.findall(r', wl_output[@#]\d+, 3, "', saver.trace())) == 3)
     time.sleep(0.3)
     assert is_overlay(shot("small", "HEADLESS-3"))
     assert saver.running()

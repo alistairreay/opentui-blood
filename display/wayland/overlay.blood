@@ -147,18 +147,22 @@ priv struct Overlay {
     next_step: u64 = 0
     next_present: u64 = 0
     exit: bool = false
+    /// One with audio reactivity on, else none.
+    ears: Vec<saver.audio.Listener>
 }
 
 /// Shows `source` on every display until the user does something or a signal arrives.
-/// `cols` and `rows` fix the grid size where they are not 0.
+/// `cols` and `rows` fix the grid size where they are not 0. `ears` holds a listener for the
+/// source to follow, or nothing.
 pub fn run<S: saver.frame.Source>(
     mut source: S,
     cols: u32,
     rows: u32,
     signals: std.sys.SignalWatcher,
-) needs { Sys, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { saver.frame.Fault } {
+    move ears: Vec<saver.audio.Listener>,
+) needs { Sys, saver.audio.Sys, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { saver.frame.Fault } {
     let wire = connect() catch { saver.frame.Fault { message } => fail fault("connecting to Wayland", message) }
-    let o = open_globals(move wire, GridSize { cols, rows }) catch {
+    let o = open_globals(move wire, GridSize { cols, rows }, move ears) catch {
         std.os.Errno { code } => fail fault("reading Wayland globals", errno_text(code))
         saver.frame.Fault { message } => fail saver.frame.Fault { message }
     }
@@ -199,14 +203,14 @@ priv fn connect() -> Connection needs { Sys, std.sys.Env } fails { saver.frame.F
 }
 
 /// Lists the compositor's globals, waits for the list to be complete and binds what we need.
-priv fn open_globals(move wire: Connection, fixed_grid: GridSize) -> Overlay needs { Sys } fails { std.os.Errno, saver.frame.Fault } {
+priv fn open_globals(move wire: Connection, fixed_grid: GridSize, move ears: Vec<saver.audio.Listener>) -> Overlay needs { Sys } fails { std.os.Errno, saver.frame.Fault } {
     let registry = wire.create(.Registry)
     wire.request(DISPLAY, 1, [registry])
     let synced = wire.create(.Sync)
     wire.request(DISPLAY, 0, [synced])
     let raster = saver.raster.Rasterizer.new() catch { _ => fail fault("cannot parse the embedded font", "malformed") }
     let none = Global { name: 0, version: 0 }
-    let o = Overlay { wire: move wire, registry, compositor: none, layer_shell: none, shm: none, raster: move raster, fixed_grid }
+    let o = Overlay { wire: move wire, registry, compositor: none, layer_shell: none, shm: none, raster: move raster, fixed_grid, ears: move ears }
     errdefer o.wire.close()
     let done = false
     while !done {
@@ -572,8 +576,12 @@ priv fn Connection.destroy_buffer(mut c: Connection, buffer: Buffer) needs { Sys
 }
 
 /// Advances the animation to now and shows it where a display is ready for it.
-priv fn Overlay.tick<S: saver.frame.Source>(mut o: Overlay, mut source: S) needs { Sys, std.sys.Clock } fails { saver.frame.Fault } {
+priv fn Overlay.tick<S: saver.frame.Source>(mut o: Overlay, mut source: S) needs { Sys, saver.audio.Sys, std.sys.Clock } fails { saver.frame.Fault } {
     if o.exit { return }
+    for ears in mut o.ears {
+        ears.poll()
+        source.hear(ears.levels())
+    }
     let now = std.sys.Clock.now()
     o.fit_source(mut source)?
     let (steps, next) = due(now, o.next_step)
