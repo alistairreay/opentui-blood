@@ -206,7 +206,9 @@ priv fn Gpu.memory(g: Gpu, width: u32, height: u32) -> u64 needs { Gl } {
 }
 
 priv fn Gpu.describe(g: Gpu, bo: u64, mut export: Export) needs { Gl } fails { Unavailable } {
-    let layout = Gl.modifier(g.calls.bo_modifier, size(bo))
+    let read = Gl.modifier(g.calls.bo_modifier, size(bo)).to_u64()
+    // All ones in a 32-bit answer is the low half of "unmarked".
+    let layout = if std.mem.align_of<fn() -> u64>() == 4 && read == 0xffffffff { NO_MODIFIER } else { read }
     if g.modifiers.contains(layout) { export.modifier = layout }
     let count = Gl.of(g.calls.planes, size(bo))
     if count < 1 || count > 4 { fail Unavailable { why: "the driver's buffer has $count planes" } }

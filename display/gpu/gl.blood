@@ -55,7 +55,10 @@ pub extern service Gl {
     /// Something about an object by its address.
     @indirect fn of(fp: u64, object: std.ffi.CSize) -> i32
     @indirect fn of_plane(fp: u64, object: std.ffi.CSize, plane: i32) -> i32
-    @indirect fn modifier(fp: u64, object: std.ffi.CSize) -> u64
+    /// The answer is 64 bits wide. A 32-bit system hands back only its low half this way, which
+    /// is all an iPad 3 needs: its buffers are linear (0) or unmarked. Declaring the full type
+    /// would need `std.ffi.CU64`, which only the ARMv7 fork of Blood has.
+    @indirect fn modifier(fp: u64, object: std.ffi.CSize) -> std.ffi.CSize
     @indirect fn drop(fp: u64, object: std.ffi.CSize)
 }
 
