@@ -179,7 +179,7 @@ priv fn Listener.hang_up(mut l: Listener) needs { Sys } {
 priv fn Listener.send(mut l: Listener, move message: Message) needs { Sys } {
     if l.fd < 0 { return }
     let packet = message.packet()
-    let sent = Sys.send(l.fd, packet, MSG_NOSIGNAL) catch { std.os.Errno { .. } => 0 }
+    let sent = try { Sys.send(l.fd, packet, MSG_NOSIGNAL)?.to_i64() } catch { std.os.Errno { .. } => 0 }
     if sent != packet.len().to_i64() { l.hang_up() }
 }
 
@@ -189,8 +189,8 @@ priv fn Listener.receive(mut l: Listener, now: u64) -> bool needs { Sys } {
         let count = Sys.recv(l.fd, mut l.inbox, 0) catch {
             std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
         }
-        if count <= 0 { return false }
-        let count = count.to_u64()
+        let count = count.to_i64().to_u64()
+        if count == 0 { return false }
         l.received.push_bytes(l.inbox.view_of()[0..count])
         l.take_packets(now) catch { std.Malformed { .. } => return false }
         if l.fd < 0 { return false }

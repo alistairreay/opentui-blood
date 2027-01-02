@@ -18,8 +18,42 @@ blood build --release saver.main -o omarchy-screensaver
 ./omarchy-screensaver --help
 ```
 
-The build targets x86-64-v3 (AVX2: Intel Haswell, AMD Zen or newer). For an older CPU, build
-with `BLOOD_CPU=generic`.
+That builds for the machine you are on, and a recent one: AVX2 on x86-64, ARMv8.2 on 64-bit ARM. The
+next section has the flags for others.
+
+## iPads and Macs
+
+`tools/build-targets.sh` builds `build/omarchy-screensaver-TARGET` for each of these, or only for those
+you name:
+
+| Target | For | Built with |
+|---|---|---|
+| `ipad3` | iPad 3 (A5X) | `--target linux-armv7 --cpu cortex-a9`, NEON |
+| `ipad-mini-2` | iPad mini 2 (A7), any other 64-bit ARM | `--target linux-arm64`, `BLOOD_CPU=generic` |
+| `mac-arm` | Apple silicon Macs | `--target linux-arm64` |
+| `mac-intel` | Intel Macs with AVX2, most from 2013 on | `--target linux-x64` |
+| `mac-intel-old` | older Intel Macs | `--target linux-x64`, `BLOOD_CPU=generic` |
+
+`BLOOD_CPU=generic` matters on the A7: by default Blood uses ARMv8.1 atomics, which it does not have.
+
+Blood itself has no 32-bit ARM. For the iPad 3 use the port at
+[alistairreay/blood](https://github.com/alistairreay/blood), tag `v0.0.29-linux-armv7-neon`,
+whose release has a built compiler for x86-64 Linux:
+
+```sh
+BLOOD_ARMV7=/path/to/that/blood tools/build-targets.sh ipad3
+tools/build-targets.sh ipad-mini-2 mac-arm
+BLOOD_ARMV7=/path/to/that/blood tools/build-targets.sh --check     # all, and test them under qemu
+```
+
+`--check` looks for instructions the processor lacks, then runs the program, `golden` and `speed`. On
+2 January 2027 all 37 effects matched ttfx's hashes at 100x30 and 200x50 on all five, so 32-bit ARM
+computes the same picture. `tools/overlay_test.py` takes a wrapper script that starts qemu in place
+of the binary, and passed for both iPads that way. None of this says how fast it is, and nothing has
+run on the devices themselves.
+
+In calls to C, use `CSize`, `CSsize`, `COff` and `CULong` for what is a word in C; the 32-bit compiler
+refuses most plain `u64` and `i64`. Structures in `display/wayland/sys.blood` are laid out for both sizes.
 
 ## Use it as Omarchy's screensaver
 

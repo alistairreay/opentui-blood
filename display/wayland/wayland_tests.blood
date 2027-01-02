@@ -18,3 +18,10 @@ test "strings are their length, their bytes, a NUL and padding" {
     let (second, end) = text_at(words, next)
     assert second == "xyz" && end == 5
 }
+
+test "C structures take the word size of the machine" {
+    assert timespec(3_000_000_007, 8) == [3, 7]
+    assert timespec(3_000_000_007, 4) == [3 | 7 << 32, 0]
+    assert rights_of(9, 8) == [20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]
+    assert rights_of(9, 4) == [16, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0]
+}

@@ -4,6 +4,7 @@ Package {
     src: "."
     ffi: Ffi {
         symbols: [
+            "__errno_location",
             "close",
             "connect",
             "fcntl",

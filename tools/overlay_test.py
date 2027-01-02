@@ -368,9 +368,8 @@ def check_failures():
     ours.connect(str(run_dir / env["WAYLAND_DISPLAY"]))
     saver = subprocess.Popen([BINARY], env={**bare, "WAYLAND_SOCKET": str(ours.fileno())}, pass_fds=[ours.fileno()])
     ours.close()
-    time.sleep(0.5)
+    until("the overlay", lambda: saver.poll() is not None or is_overlay(shot("socket", "HEADLESS-1")))
     assert saver.poll() is None
-    assert is_overlay(shot("socket", "HEADLESS-1"))
     saver.terminate()
     assert saver.wait(2) == 0
 

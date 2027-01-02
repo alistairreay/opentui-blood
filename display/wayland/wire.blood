@@ -178,7 +178,7 @@ pub fn Connection.flush(mut c: Connection) needs { Sys } fails { std.os.Errno } 
                 .Some(went)
             } else {
                 let end = if attached < count { c.attached[attached].at } else { size }
-                .Some(Sys.send(c.fd, c.unsent.view_of()[sent..end], MSG_NOSIGNAL)?.to_u64())
+                .Some(Sys.send(c.fd, c.unsent.view_of()[sent..end], MSG_NOSIGNAL)?.to_i64().to_u64())
             }
         } catch {
             std.os.Errno { code } => if code == std.os.EINTR {
@@ -212,7 +212,7 @@ pub fn Connection.flush(mut c: Connection) needs { Sys } fails { std.os.Errno } 
 /// because plain `recv` leaves no room for it.
 pub fn Connection.receive(mut c: Connection) -> bool needs { Sys } fails { std.os.Errno } {
     loop {
-        let got: Option<u64> = try { .Some(Sys.recv(c.fd, mut c.inbox, 0)?.to_u64()) } catch {
+        let got: Option<u64> = try { .Some(Sys.recv(c.fd, mut c.inbox, 0)?.to_i64().to_u64()) } catch {
             std.os.Errno { code } => if code == std.os.EINTR {
                 continue
             } else if code == std.os.EAGAIN {

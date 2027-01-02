@@ -49,7 +49,7 @@ priv fn get64(data: [u8], at: u64) -> u64 { get32(data, at).to_u64() | get32(dat
 /// An ioctl, again if a signal cut it short.
 priv fn call(fd: i32, request: u64, mut data: [u8]) needs { Sys } fails { std.os.Errno } {
     loop {
-        try { let _ = Sys.ioctl(fd, request, mut data)? } catch {
+        try { let _ = Sys.ioctl(fd, std.ffi.CULong.from_u64(request), mut data)? } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 fail std.os.Errno { code }
@@ -246,8 +246,9 @@ pub fn Card.is_ready(mut c: Card) -> bool needs { Sys } fails { std.os.Errno } {
                 fail std.os.Errno { code }
             }
         }
-        if count <= 0 { return false }
-        if has_flip(events[0..count.to_u64()]) { c.flipping = false }
+        let got = count.to_i64().to_u64()
+        if got == 0 { return false }
+        if has_flip(events[0..got]) { c.flipping = false }
     }
     true
 }

@@ -1,4 +1,6 @@
 /// The libc calls behind the Wayland connection and its shared memory.
+///
+/// Sizes and addresses cross as `CSize`, because a C word is 32 bits on an iPad 3.
 namespace saver.wayland
 
 pub extern service Sys {
@@ -6,19 +8,22 @@ pub extern service Sys {
     fn connect(fd: i32, @ptr address: [u8], length: u32) -> i32 fails { std.os.Errno } = "connect"
     fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn close(fd: i32) -> i32 = "close"
-    fn recv(fd: i32, mut buffer: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
-    fn send(fd: i32, data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn recv(fd: i32, mut buffer: [u8], flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "send"
     /// `message` is the address of a `struct msghdr`.
-    fn sendmsg(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn sendmsg(fd: i32, message: std.ffi.CSize, flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "sendmsg"
     fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
-    fn ftruncate(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate"
-    fn mmap(address: u64, length: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
-    fn munmap(address: u64, length: u64) -> i32 = "munmap"
-    fn ppoll(@ptr mut fds: [std.os.PollFd], count: u64, timeout: std.os.Timespec, mask: u64) -> i32 fails { std.os.Errno } = "ppoll"
-    fn copy_bytes(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy"
-    fn copy_words(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
+    fn ftruncate(fd: i32, length: std.ffi.COff) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn mmap(address: std.ffi.CSize, length: std.ffi.CSize, protection: i32, flags: i32, fd: i32, offset: std.ffi.COff) -> std.ffi.CSize = "mmap"
+    fn munmap(address: std.ffi.CSize, length: std.ffi.CSize) -> i32 = "munmap"
+    /// `timeout` is a `struct timespec`, from `timespec`.
+    fn ppoll(@ptr mut fds: [std.os.PollFd], count: std.ffi.CNfds, @ptr timeout: [u64], mask: std.ffi.CSize) -> i32 fails { std.os.Errno } = "ppoll"
+    fn errno_at() -> Option<std.ffi.Ptr<i32>> = "__errno_location"
+    fn copy_bytes(to: std.ffi.CSize, @ptr from: [u8], bytes: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
+    fn copy_words(to: std.ffi.CSize, @ptr from: [u32], bytes: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.CSize, bytes: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
     /// `wchar_t` is 32 bits on Linux, so this fills memory with one word.
-    fn fill_words(at: u64, word: i32, count: u64) -> u64 = "wmemset"
+    fn fill_words(at: std.ffi.CSize, word: i32, count: std.ffi.CSize) -> std.ffi.CSize = "wmemset"
 }
 
 priv const AF_UNIX: i32 = 1
@@ -35,6 +40,33 @@ priv const PROT_READ_WRITE: i32 = 3
 priv const MAP_SHARED: i32 = 1
 priv const MAP_PRIVATE_ANONYMOUS: i32 = 0x22
 
+priv fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+/// Bytes in a C `long`, `size_t` or pointer: 4 on 32-bit ARM, 8 elsewhere.
+priv fn word_bytes() -> u64 { std.mem.align_of<fn() -> u64>() }
+
+/// Appends a C word.
+priv fn push_word(mut out: Vec<u8>, value: u64, width: u64) {
+    if width == 4 { out.push_u32_le(value.to_u32()) } else { out.push_u64_le(value) }
+}
+
+/// A `struct timespec`, which is two C words.
+pub fn timespec(ns: u64, width: u64) -> [u64; 2] {
+    let seconds = ns / 1_000_000_000
+    let rest = ns % 1_000_000_000
+    if width == 4 { [seconds | rest << 32, 0] } else { [seconds, rest] }
+}
+
+/// Maps memory. An address can have any bit set on a 32-bit system, so a failure shows only in
+/// that it is no multiple of a page.
+priv fn map(bytes: u64, flags: i32, fd: i32) -> u64 needs { Sys } fails { std.os.Errno } {
+    let address = Sys.mmap(size(0), size(bytes), PROT_READ_WRITE, flags, fd, std.ffi.COff.from_i64(0)).to_u64()
+    if address % 4096 == 0 { return address }
+    let code: [u8; 4] = [0; 4]
+    if Sys.errno_at() is .Some(at) { let _ = Sys.copy_out(mut code, size(at.raw()), size(4)) }
+    fail std.os.Errno { code: code[0].to_i32() | code[1].to_i32() << 8 }
+}
+
 /// Memory mapped until `release`. Every write is checked against its size.
 @derive(Copy)
 pub struct Mapping {
@@ -46,40 +78,39 @@ pub struct Mapping {
 pub fn Mapping.shared(bytes: u64) -> (Mapping, i32) needs { Sys } fails { std.os.Errno } {
     let fd = Sys.memfd_create(c"omarchy-screensaver", MFD_CLOEXEC)?
     let address = try {
-        let _ = Sys.ftruncate(fd, bytes.to_i64())?
-        Sys.mmap(0, bytes, PROT_READ_WRITE, MAP_SHARED, fd, 0)?
+        let _ = Sys.ftruncate(fd, std.ffi.COff.from_i64(bytes.to_i64()))?
+        map(bytes, MAP_SHARED, fd)?
     } catch {
         std.os.Errno { code } => {
             let _ = Sys.close(fd)
             fail std.os.Errno { code }
         }
     }
-    (Mapping { address: address.to_u64(), bytes }, fd)
+    (Mapping { address, bytes }, fd)
 }
 
 /// New zeroed memory of this process alone.
 pub fn Mapping.scratch(bytes: u64) -> Mapping needs { Sys } fails { std.os.Errno } {
-    let address = Sys.mmap(0, bytes, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)?
-    Mapping { address: address.to_u64(), bytes }
+    Mapping { address: map(bytes, MAP_PRIVATE_ANONYMOUS, -1)?, bytes }
 }
 
 /// Gives the memory back. `m` and its copies must not be used again.
-pub fn Mapping.release(m: Mapping) needs { Sys } { let _ = Sys.munmap(m.address, m.bytes) }
+pub fn Mapping.release(m: Mapping) needs { Sys } { let _ = Sys.munmap(size(m.address), size(m.bytes)) }
 
 /// Copies `words` to word `at`.
 pub fn Mapping.write_words(m: Mapping, at: u64, words: [u32]) needs { Sys } {
     assert at <= m.bytes / 4 && words.len() <= m.bytes / 4 - at
-    let _ = Sys.copy_words(m.address + at * 4, words, words.len() * 4)
+    let _ = Sys.copy_words(size(m.address + at * 4), words, size(words.len() * 4))
 }
 
 /// Copies `data` to byte `at`.
 pub fn Mapping.write_bytes(m: Mapping, at: u64, data: [u8]) needs { Sys } {
     assert at <= m.bytes && data.len() <= m.bytes - at
-    let _ = Sys.copy_bytes(m.address + at, data, data.len())
+    let _ = Sys.copy_bytes(size(m.address + at), data, size(data.len()))
 }
 
 pub fn Mapping.fill(m: Mapping, word: u32) needs { Sys } {
-    let _ = Sys.fill_words(m.address, word.to_i32(), m.bytes / 4)
+    let _ = Sys.fill_words(size(m.address), word.to_i32(), size(m.bytes / 4))
 }
 
 /// Sends `data` with `passed` as its one attached descriptor, using `m` to lay out the C
@@ -90,28 +121,29 @@ pub fn Mapping.send_with_fd(m: Mapping, socket: i32, data: [u8], passed: i32) ->
     let control: u64 = 128
     let body: u64 = 256
     m.write_bytes(body, data)
+    let width = word_bytes()
     // struct iovec { base, length }
     let parts: Vec<u8> = []
-    parts.push_u64_le(m.address + body)
-    parts.push_u64_le(data.len())
+    push_word(mut parts, m.address + body, width)
+    push_word(mut parts, data.len(), width)
     m.write_bytes(vector, parts)
-    // struct cmsghdr { length, SOL_SOCKET, SCM_RIGHTS }, the descriptor, padding to 24 bytes
+    let rights = rights_of(passed, width)
+    m.write_bytes(control, rights)
+    // struct msghdr { name, name length, iovec, count, control, length, flags }. The name's
+    // length and the flags are ints, each padded to a word.
+    let message: Vec<u8> = []
+    for word in [0u64, 0, m.address + vector, 1, m.address + control, rights.len(), 0] { push_word(mut message, word, width) }
+    m.write_bytes(header, message)
+    Sys.sendmsg(socket, size(m.address + header), MSG_NOSIGNAL)?.to_i64().to_u64()
+}
+
+/// struct cmsghdr { length, SOL_SOCKET, SCM_RIGHTS } and the descriptor, padded to whole words.
+priv fn rights_of(passed: i32, width: u64) -> Vec<u8> {
     let rights: Vec<u8> = []
-    rights.push_u64_le(20)
+    push_word(mut rights, width + 12, width)
     rights.push_u32_le(1)
     rights.push_u32_le(1)
     rights.push_u32_le(passed.to_u32())
-    rights.push_u32_le(0)
-    m.write_bytes(control, rights)
-    // struct msghdr { name, name length + padding, iovec, count, control, length, flags }
-    let message: Vec<u8> = []
-    message.push_u64_le(0)
-    message.push_u64_le(0)
-    message.push_u64_le(m.address + vector)
-    message.push_u64_le(1)
-    message.push_u64_le(m.address + control)
-    message.push_u64_le(rights.len())
-    message.push_u64_le(0)
-    m.write_bytes(header, message)
-    Sys.sendmsg(socket, m.address + header, MSG_NOSIGNAL)?.to_u64()
+    while rights.len() % width != 0 { rights.push(0) }
+    rights
 }
