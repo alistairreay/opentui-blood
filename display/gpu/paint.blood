@@ -1,0 +1,236 @@
+/// One frame: the grid as rectangles, in at most a few draw calls.
+namespace saver.gpu
+
+priv const GL_TEXTURE_2D: u32 = 0x0de1
+priv const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+priv const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+priv const GL_TEXTURE_WRAP_S: u32 = 0x2802
+priv const GL_TEXTURE_WRAP_T: u32 = 0x2803
+priv const GL_NEAREST: i32 = 0x2600
+priv const GL_CLAMP_TO_EDGE: i32 = 0x812f
+priv const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5
+priv const GL_ALPHA: u32 = 0x1906
+priv const GL_RGBA: u32 = 0x1908
+priv const GL_ARRAY_BUFFER: u32 = 0x8892
+priv const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893
+priv const GL_STREAM_DRAW: u32 = 0x88e0
+priv const GL_STATIC_DRAW: u32 = 0x88e4
+priv const GL_UNSIGNED_BYTE: u32 = 0x1401
+priv const GL_SHORT: u32 = 0x1402
+priv const GL_UNSIGNED_SHORT: u32 = 0x1403
+priv const GL_TRIANGLES: u32 = 4
+priv const GL_COLOR_BUFFER_BIT: u32 = 0x4000
+priv const GL_VERTEX_SHADER: u32 = 0x8b31
+priv const GL_FRAGMENT_SHADER: u32 = 0x8b30
+priv const GL_COMPILE_STATUS: u32 = 0x8b81
+priv const GL_LINK_STATUS: u32 = 0x8b82
+priv const GL_DITHER: u32 = 0x0bd0
+priv const GL_BLEND: u32 = 0x0be2
+
+/// As many rectangles as 16 bits number the corners of.
+priv const MOST: u64 = 16384
+
+// Row 0 of a buffer is its top, and where OpenGL puts y = -1, so nothing is turned over. Colours
+// arrive as bytes blue, green, red, nothing.
+priv const SOLID_VERTEX: str = """
+    attribute vec2 at;
+    attribute vec4 color;
+    uniform vec2 size;
+    varying mediump vec4 v_color;
+    void main() {
+        v_color = vec4(color.bgr, 1.0);
+        gl_Position = vec4(at * size - 1.0, 0.0, 1.0);
+    }
+    """
+
+priv const SOLID_FRAGMENT: str = """
+    varying mediump vec4 v_color;
+    void main() { gl_FragColor = v_color; }
+    """
+
+/// The place in the atlas comes straight from the corners: a tablet's processor then reads the
+/// texture ahead of the program.
+priv const LETTER_VERTEX: str = """
+    attribute vec2 at;
+    attribute vec2 place;
+    attribute vec4 fg;
+    attribute vec4 bg;
+    uniform vec2 size;
+    uniform vec2 atlas_size;
+    varying vec2 v_place;
+    varying vec4 v_fg;
+    varying vec4 v_bg;
+    void main() {
+        v_place = place * atlas_size;
+        v_fg = vec4(fg.bgr, 1.0);
+        v_bg = vec4(bg.bgr, 1.0);
+        gl_Position = vec4(at * size - 1.0, 0.0, 1.0);
+    }
+    """
+
+/// The software rounds a blend down to a whole 255th, the hardware to the nearest. Taking off
+/// 127/255 of one first makes them agree but for the processor's own rounding, which can leave a
+/// letter's edge a 255th off. Being exact would take several times the work for each pixel.
+priv const LETTER_FRAGMENT: str = """
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+    precision highp float;
+    #else
+    precision mediump float;
+    #endif
+    varying vec2 v_place;
+    varying vec4 v_fg;
+    varying vec4 v_bg;
+    uniform sampler2D atlas;
+    void main() {
+        gl_FragColor = vec4(mix(v_bg.rgb, v_fg.rgb, texture2D(atlas, v_place).a) - 0.00195309, 1.0);
+    }
+    """
+
+/// Makes what stays the same for every frame.
+pub fn Gpu.prepare(mut g: Gpu) needs { Gl } fails { Unavailable } {
+    g.solid = g.program(SOLID_VERTEX, SOLID_FRAGMENT, ["at", "color"])?
+    g.letter = g.program(LETTER_VERTEX, LETTER_FRAGMENT, ["at", "place", "fg", "bg"])?
+    // The corners of each rectangle as two triangles.
+    let order: Vec<u16> = Vec.with_capacity(MOST * 6)
+    for n in 0..MOST {
+        for corner in [0u64, 1u64, 2u64, 2u64, 1u64, 3u64] { order.push((n * 4 + corner).to_u16()) }
+    }
+    let elements: u32 = 0
+    Gl.make(g.calls.gen_buffers, 1, mut elements)
+    Gl.two(g.calls.bind_buffer, GL_ELEMENT_ARRAY_BUFFER, elements)
+    Gl.shorts(g.calls.buffer_data, GL_ELEMENT_ARRAY_BUFFER, size(order.len() * 2), order, GL_STATIC_DRAW)
+    Gl.make(g.calls.gen_buffers, 1, mut g.vertices)
+    Gl.two(g.calls.bind_buffer, GL_ARRAY_BUFFER, g.vertices)
+    let atlas: u32 = 0
+    Gl.make(g.calls.gen_textures, 1, mut atlas)
+    Gl.two(g.calls.bind_texture, GL_TEXTURE_2D, atlas)
+    Gl.three(g.calls.texture_option, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+    Gl.three(g.calls.texture_option, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+    Gl.three(g.calls.texture_option, GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+    Gl.three(g.calls.texture_option, GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    Gl.two(g.calls.pixel_store, GL_UNPACK_ALIGNMENT, 1)
+    let _ = Gl.id(g.calls.disable, GL_DITHER)
+    let _ = Gl.id(g.calls.disable, GL_BLEND)
+    let _ = Gl.id(g.calls.enable_attribute, 0)
+    let _ = Gl.id(g.calls.enable_attribute, 1)
+    Gl.color(g.calls.clear_color, 0.0, 0.0, 0.0, 1.0)
+    if g.has_failed() { fail Unavailable { why: "the driver failed to set up" } }
+}
+
+priv fn Gpu.program(mut g: Gpu, vertex: str, fragment: str, inputs: [str]) -> Program needs { Gl } fails { Unavailable } {
+    let program = Gl.ask(g.calls.create_program)
+    let ok: i32 = 0
+    for (kind, text) in [(GL_VERTEX_SHADER, vertex.clone()), (GL_FRAGMENT_SHADER, fragment.clone())] {
+        let shader = Gl.id(g.calls.create_shader, kind)
+        let copy = Gl.strdup("$text\0")
+        Gl.source(g.calls.shader_source, shader, 1, mut copy, size(0))
+        Gl.free(copy)
+        let _ = Gl.id(g.calls.compile_shader, shader)
+        Gl.number(g.calls.get_shader, shader, GL_COMPILE_STATUS, mut ok)
+        if ok == 0 { fail Unavailable { why: "the driver refuses a shader" } }
+        Gl.two(g.calls.attach_shader, program, shader)
+        let _ = Gl.id(g.calls.delete_shader, shader)
+    }
+    for at in 0..inputs.len() { Gl.attribute(g.calls.bind_attribute, program, at.to_u32(), "${inputs[at]}\0") }
+    let _ = Gl.id(g.calls.link_program, program)
+    Gl.number(g.calls.get_program, program, GL_LINK_STATUS, mut ok)
+    if ok == 0 { fail Unavailable { why: "the driver refuses a program" } }
+    Program {
+        id: program
+        size: Gl.uniform(g.calls.get_uniform, program, "size\0")
+        atlas: Gl.uniform(g.calls.get_uniform, program, "atlas_size\0")
+    }
+}
+
+/// Draws all of `grid`. False if the driver reports trouble. `raster` must be the same one every
+/// time: the atlas knows glyphs by their place in it.
+pub fn Gpu.paint(mut g: Gpu, mut raster: saver.raster.Rasterizer, grid: saver.frame.Grid, layout: saver.raster.Layout, target: Target) -> bool needs { Gl } {
+    raster.quads(grid, layout, mut g.quads)
+    g.update_atlas(raster, layout.scale)
+    Gl.two(g.calls.bind_framebuffer, GL_FRAMEBUFFER, target.frame)
+    Gl.box(g.calls.viewport, 0, 0, layout.width, layout.height)
+    let _ = Gl.id(g.calls.clear, GL_COLOR_BUFFER_BIT)
+    let across = 2.0f32 / layout.width.to_f32()
+    let down = 2.0f32 / layout.height.to_f32()
+    let solids = g.quads.solids.len() / saver.raster.SOLID_WORDS
+    if solids > 0 {
+        let _ = Gl.id(g.calls.use_program, g.solid.id)
+        Gl.set_pair(g.calls.set_pair, g.solid.size, across, down)
+        g.upload(g.quads.solids)
+        let from: u64 = 0
+        while from < solids {
+            let base = from * saver.raster.SOLID_WORDS * 4
+            Gl.pointer(g.calls.attribute_pointer, 0, 2, GL_SHORT, 0, 8, size(base))
+            Gl.pointer(g.calls.attribute_pointer, 1, 4, GL_UNSIGNED_BYTE, 1, 8, size(base + 4))
+            g.draw(solids - from)
+            from += MOST
+        }
+    }
+    let letters = g.quads.letters.len() / saver.raster.LETTER_WORDS
+    if letters > 0 {
+        let _ = Gl.id(g.calls.use_program, g.letter.id)
+        Gl.set_pair(g.calls.set_pair, g.letter.size, across, down)
+        Gl.set_pair(g.calls.set_pair, g.letter.atlas, 1.0f32 / saver.raster.ATLAS_WIDTH.to_f32(), 1.0f32 / g.quads.atlas.height.to_f32())
+        g.upload(g.quads.letters)
+        let _ = Gl.id(g.calls.enable_attribute, 2)
+        let _ = Gl.id(g.calls.enable_attribute, 3)
+        let from: u64 = 0
+        while from < letters {
+            let base = from * saver.raster.LETTER_WORDS * 4
+            Gl.pointer(g.calls.attribute_pointer, 0, 2, GL_SHORT, 0, 16, size(base))
+            Gl.pointer(g.calls.attribute_pointer, 1, 2, GL_SHORT, 0, 16, size(base + 4))
+            Gl.pointer(g.calls.attribute_pointer, 2, 4, GL_UNSIGNED_BYTE, 1, 16, size(base + 8))
+            Gl.pointer(g.calls.attribute_pointer, 3, 4, GL_UNSIGNED_BYTE, 1, 16, size(base + 12))
+            g.draw(letters - from)
+            from += MOST
+        }
+        let _ = Gl.id(g.calls.disable_attribute, 2)
+        let _ = Gl.id(g.calls.disable_attribute, 3)
+    }
+    // The compositor waits for the drawing itself, through the buffer.
+    Gl.nothing(if g.waits { g.calls.finish } else { g.calls.flush })
+    g.frames += 1
+    // Asking makes some drivers wait, so after the first frames only now and then.
+    (g.frames > 8 && g.frames % 128 != 0) || !g.has_failed()
+}
+
+/// Draws up to `MOST` of the rectangles left, from where the pointers were set.
+priv fn Gpu.draw(g: Gpu, left: u64) needs { Gl } {
+    Gl.elements(g.calls.draw_elements, GL_TRIANGLES, (std.num.min(left, MOST) * 6).to_i32(), GL_UNSIGNED_SHORT, size(0))
+}
+
+/// Replaces the vertices. The driver gives the old ones to frames still being drawn.
+priv fn Gpu.upload(g: Gpu, words: [u32]) needs { Gl } {
+    Gl.words(g.calls.buffer_data, GL_ARRAY_BUFFER, size(words.len() * 4), words, GL_STREAM_DRAW)
+}
+
+priv fn Gpu.update_atlas(mut g: Gpu, raster: saver.raster.Rasterizer, scale: i32) needs { Gl } {
+    if g.quads.atlas.cleared {
+        g.quads.atlas.cleared = false
+        Gl.image(g.calls.texture_image, GL_TEXTURE_2D, 0, GL_ALPHA.to_i32(), saver.raster.ATLAS_WIDTH, g.quads.atlas.height, 0, GL_ALPHA, GL_UNSIGNED_BYTE, size(0))
+    }
+    for patch in g.quads.atlas.fresh {
+        g.scratch.clear()
+        raster.coverage(patch, scale, mut g.scratch)
+        Gl.part(g.calls.texture_part, GL_TEXTURE_2D, 0, patch.x, patch.y, patch.width, patch.height, GL_ALPHA, GL_UNSIGNED_BYTE, g.scratch)
+    }
+}
+
+priv fn Gpu.has_failed(g: Gpu) -> bool needs { Gl } { Gl.ask(g.calls.get_error) != 0 }
+
+/// Waits until everything asked for is drawn, for measuring.
+pub fn Gpu.finish(g: Gpu) needs { Gl } { Gl.nothing(g.calls.finish) }
+
+/// What a target holds as `0xAARRGGBB` words, for tests.
+pub fn Gpu.pixels(mut g: Gpu, target: Target, width: i32, height: i32) -> Vec<u32> needs { Gl } {
+    let count = width.to_u64() * height.to_u64()
+    let bytes: Vec<u8> = Vec.filled(count * 4, 0)
+    Gl.two(g.calls.bind_framebuffer, GL_FRAMEBUFFER, target.frame)
+    Gl.pixels(g.calls.read_pixels, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, mut bytes)
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * 4
+        out.push(bytes[at + 3].to_u32() << 24 | bytes[at].to_u32() << 16 | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32())
+    }
+    out
+}

@@ -26,6 +26,8 @@ pub struct Options {
     pub audio: bool = false
     /// Also animate a MacBook's Touch Bar (experimental).
     pub touchbar: bool = false
+    /// Draw with the graphics processor, or not; `.None` leaves it to the flag file.
+    pub gpu: Option<bool> = .None
 }
 
 /// A mistake on the command line, or art that cannot be read.
@@ -66,6 +68,8 @@ pub fn parse(args: [str]) -> Option<Options> fails { Problem } {
             "--seed" => out.seed = .Some(seed(value(key, inline, args, mut at)?)?)
             "--audio" => out.audio = true
             "--touchbar" => out.touchbar = true
+            "--gpu" => out.gpu = .Some(true)
+            "--no-gpu" => out.gpu = .Some(false)
             "--headless" => out.headless = true
             "--frames" => out.frames = std.num.max(int(key, value(key, inline, args, mut at)?)?, 0).to_u64()
             "--cols" => out.cols = int(key, value(key, inline, args, mut at)?)?
@@ -188,6 +192,9 @@ pub const HELP: str = """
                               (never the microphone; no effect when headless)
       --touchbar              experimental: also animate a MacBook Touch Bar; also on
                               if ~/.local/state/omarchy/toggles/screensaver-touchbar exists
+      --gpu, --no-gpu         experimental: draw with the GPU, or not; without either, on
+                              if ~/.local/state/omarchy/toggles/screensaver-gpu exists
+                              (falls back to the CPU by itself)
       --headless              no Wayland; for tests
       --frames N              headless only (default 30)
       --cols N --rows N       headless canvas (default 80x24)

@@ -101,6 +101,33 @@ let levels = ears.levels()    // level, bass, beat and 32 bands from 40 Hz to 16
 
 `blood run --release saver.tools.levels.main -- 10` prints them for ten seconds.
 
+## Drawing with the GPU (experimental)
+
+Off unless asked for, because it has not run on a real GPU yet:
+
+```sh
+./omarchy-screensaver force --gpu        # --no-gpu overrides the file below
+touch ~/.local/state/omarchy/toggles/screensaver-gpu    # for the one Omarchy starts
+```
+
+It draws with OpenGL ES 2 into buffers from GBM and hands them to the compositor as dmabufs, without
+a copy. `libEGL.so.1`, `libGLESv2.so.2` and `libgbm.so.1` are opened at run time and only then, so
+the program needs none of them. If anything is missing or fails, at the start or later, one line on
+stderr says what and the CPU draws. The static (musl) build always draws on the CPU: it cannot open
+libraries.
+
+- The compositor has to offer `linux-dmabuf` version 4 and draw with a GPU itself (wlroots, labwc,
+  Sway, Hyprland). One that draws in software, as Omarchy A does on iPads without the GPU desktop,
+  offers none.
+- Each frame is a clear and two draw calls at most: plain rectangles, then letters from one texture.
+  Nothing blends and black is never drawn, which suits PowerVR and Apple GPUs. On the CPU that is
+  about 0.1 ms a frame at 2048x1536 on the test machine, Mesa's share included and the kernel
+  driver's not. Drawing on the CPU takes 0.1 to 0.6 ms on average there.
+- Buffers are asked for as ones the display can show directly. On an iPad 3 the compositor then need
+  not copy the screen, if the picture is not turned.
+- Pixels are those of the CPU, except that edges of letters can be 1/255 off.
+- `SSAVER_GPU_NODE=/dev/dri/renderD129` picks another device than the compositor's.
+
 ## Touch Bar (experimental)
 
 Off unless asked for, with `--touchbar` or the flag file
@@ -114,6 +141,8 @@ blood check . && blood lint && blood test
 blood run --release saver.tools.golden.main -- 200x50      # whole output against ttfx's hashes
 blood build --release saver.main -o /tmp/ss
 tools/overlay_test.py /tmp/ss                              # needs sway, grim and wtype
+tools/gpu_check.sh 2048 1536 2 200                         # GPU pixels against the CPU's; needs Mesa
+tools/gpu_test.py /tmp/ss                                  # GPU buffers and fallbacks; needs Mesa and cc
 blood build --release saver.tools.levels.main -o /tmp/levels
 tools/audio_test.py /tmp/ss /tmp/levels                    # needs sway, grim, pulseaudio; pipewire too if there
 ```
@@ -125,6 +154,8 @@ at 100x30, 200x50 and 400x100. All 111 matched on 1 January 2027.
 
 - Nothing has run on a real Hyprland desktop: focus moving between displays, the real `hyprctl`,
   120 Hz screens, fractional scaling and touch are untested.
+- GPU drawing was checked with Mesa's software OpenGL and a stand-in for the driver's buffers. Real
+  drivers, waiting for the GPU between programs, direct display and speed are untested.
 - Audio reactivity has only heard generated tones and drum beats through null sinks, not real music
   or sound cards.
 - ttfx's hashes are for text filling the canvas at 60 fps. Centred text on a larger canvas at
@@ -136,6 +167,9 @@ at 100x30, 200x50 and 400x100. All 111 matched on 1 January 2027.
 
 - A second buffer per display is allocated if the compositor is slow to return the first.
 - A small `sh` process restores the cursor if the program crashes.
+- Only changed cells are redrawn, and the compositor is told of them in up to 64 pieces; the
+  original redraws one rectangle around them all.
+- Optional drawing with the GPU, which the original does not have.
 - Optional audio reactivity, which the original does not have.
 - `--help` and headless output name Blood as the backend; some error wording differs.
 

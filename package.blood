@@ -4,10 +4,14 @@ Package {
     src: "."
     ffi: Ffi {
         symbols: [
+            "@indirect",
             "__errno_location",
             "close",
             "connect",
+            "dlopen",
+            "dlsym",
             "fcntl",
+            "free",
             "ftruncate",
             "ioctl",
             "memcpy",
@@ -21,6 +25,8 @@ Package {
             "send",
             "sendmsg",
             "socket",
+            "strdup",
+            "strlen",
             "wmemset",
         ]
     }

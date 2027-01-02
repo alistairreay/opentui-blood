@@ -1,0 +1,216 @@
+/// The same picture as `Rasterizer.draw` as rectangles, for a graphics processor: plain ones, and
+/// letters cut from one shared texture. Blank cells give nothing, so a mostly black screen is
+/// little work for both processors.
+namespace saver.raster
+
+/// Words of one plain rectangle: four corners of position and colour.
+pub const SOLID_WORDS: u64 = 8
+/// Words of one letter: four corners of position, place in the atlas, foreground and background.
+pub const LETTER_WORDS: u64 = 16
+
+/// Every letter is drawn over its whole rectangle and hides what is below, so nothing needs
+/// blending. Plain rectangles come first.
+pub struct Quads {
+    pub solids: Vec<u32> = []
+    pub letters: Vec<u32> = []
+    pub atlas: Atlas = Atlas {}
+    /// The last plain rectangle, to lengthen it where the next one continues it.
+    priv last: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+}
+
+pub fn Quads.new() -> Quads { Quads {} }
+
+/// Where each glyph lies in the texture that holds them all, one byte a pixel.
+pub struct Atlas {
+    pub height: i32 = 512
+    /// The texture has to be made anew at `height`, without content, before `fresh` goes in.
+    pub cleared: bool = true
+    /// Glyphs to add to the texture before this frame is drawn.
+    pub fresh: Vec<Patch> = []
+    /// By glyph; `NOWHERE` while it has no place.
+    priv places: Vec<u32> = []
+    priv shelves: Vec<Shelf> = []
+}
+
+/// A glyph's pixels inside its cell, and where they go.
+@derive(Copy)
+pub struct Patch {
+    pub glyph: u64
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// A row of the texture with equally high slots, filled from the left.
+@derive(Copy)
+priv struct Shelf {
+    top: i32
+    height: i32
+    used: i32
+}
+
+pub const ATLAS_WIDTH: i32 = 1024
+/// What OpenGL ES 2 drivers for old tablets take.
+priv const ATLAS_MOST: i32 = 4096
+priv const NOWHERE: u32 = 0xffffffff
+
+/// Lists what shows of `grid`. `quads` only ever works with one rasteriser. The glyphs new to the atlas are in `quads.atlas.fresh`.
+pub fn Rasterizer.quads(mut r: Rasterizer, grid: saver.frame.Grid, layout: Layout, mut quads: Quads) {
+    quads.atlas.fresh.clear()
+    if r.try_quads(grid, layout, mut quads) { return }
+    // Full: start over with a texture twice as high, holding what this frame needs.
+    quads.atlas.height = std.num.min(quads.atlas.height * 2, ATLAS_MOST)
+    quads.atlas.empty()
+    while !r.try_quads(grid, layout, mut quads) {
+        if quads.atlas.height == ATLAS_MOST { return }
+        quads.atlas.height *= 2
+        quads.atlas.empty()
+    }
+}
+
+priv fn Atlas.empty(mut a: Atlas) {
+    a.cleared = true
+    a.fresh.clear()
+    a.places.clear()
+    a.shelves.clear()
+}
+
+/// False if the atlas had no room for a glyph, which is then left out.
+priv fn Rasterizer.try_quads(mut r: Rasterizer, grid: saver.frame.Grid, layout: Layout, mut quads: Quads) -> bool {
+    quads.solids.clear()
+    quads.letters.clear()
+    quads.last.width = 0
+    let cells: [saver.frame.Cell] = grid.cells
+    let cols = grid.cols.to_u64()
+    let fits = true
+    for row in 0..grid.rows.to_i32() {
+        let y = layout.y + row * layout.cell_height
+        if y >= layout.height || y + layout.cell_height <= 0 { continue }
+        let line = cells[row.to_u64() * cols..(row.to_u64() + 1) * cols]
+        for col in 0..grid.cols.to_i32() {
+            let cell = line[col.to_u64()]
+            let blank = cell.ch == ' ' || cell.ch == 0
+            let (fg, bg) = colours(cell)
+            if blank && bg == DEFAULT_BG { continue }
+            let x = layout.x + col * layout.cell_width
+            if x >= layout.width || x + layout.cell_width <= 0 { continue }
+            let box = Area { x, y, width: layout.cell_width, height: layout.cell_height }
+            if bg != DEFAULT_BG { quads.solid(box, bg) }
+            if blank { continue }
+            match block_element(cell.ch) {
+                .Some(.Bar(bar)) => quads.solid(bar.within(box), fg)
+                .Some(.Quadrants(bits)) => {
+                    for i in 0..4 {
+                        if bits & (1 << i) != 0 { quads.solid(QUADRANTS[i].within(box), fg) }
+                    }
+                }
+                .Some(.Shade(quarters)) => quads.solid(box, mix(fg, bg, quarters, 4))
+                .None => {
+                    let glyph = r.glyph(cell.ch, layout.scale)
+                    let shown = r.cut(glyph, layout)
+                    if shown.width <= 0 || shown.height <= 0 { continue }
+                    let place = quads.atlas.place(glyph, shown, layout)
+                    if place == NOWHERE {
+                        fits = false
+                        continue
+                    }
+                    quads.letter(Area { x: x + shown.x, y: y + shown.y, width: shown.width, height: shown.height }, place, fg, bg)
+                }
+            }
+        }
+    }
+    fits
+}
+
+/// What of a glyph lies inside its cell, from the cell's corner.
+priv fn Rasterizer.cut(r: Rasterizer, glyph: u64, layout: Layout) -> Area {
+    let g: view Glyph = r.glyphs[glyph]
+    let top = r.baseline * layout.scale - g.bottom - g.height.to_i32()
+    let x0 = std.num.max(g.left, 0)
+    let y0 = std.num.max(top, 0)
+    let x1 = std.num.min(g.left + g.width.to_i32(), layout.cell_width)
+    let y1 = std.num.min(top + g.height.to_i32(), layout.cell_height)
+    Area { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+/// The coverage of a patch, row by row without gaps, added to `into`.
+pub fn Rasterizer.coverage(r: Rasterizer, patch: Patch, scale: i32, mut into: Vec<u8>) {
+    let g: view Glyph = r.glyphs[patch.glyph]
+    let top = r.baseline * scale - g.bottom - g.height.to_i32()
+    let across = (std.num.max(g.left, 0) - g.left).to_u64()
+    let down = (std.num.max(top, 0) - top).to_u64()
+    for line in 0..patch.height.to_u64() {
+        let at = (down + line) * g.width.to_u64() + across
+        into.push_bytes(g.coverage.view_of()[at..at + patch.width.to_u64()])
+    }
+}
+
+/// Finds or makes room for a glyph: x, and y in the upper half.
+priv fn Atlas.place(mut a: Atlas, glyph: u64, shown: Area, layout: Layout) -> u32 {
+    if a.places.len() <= glyph {
+        a.places.reserve(glyph + 1 - a.places.len())
+        while a.places.len() <= glyph { a.places.push(NOWHERE) }
+    }
+    if a.places[glyph] != NOWHERE { return a.places[glyph] }
+    let slot: Option<(i32, i32)> = .None
+    for shelf in mut a.shelves {
+        if shelf.height == layout.cell_height && shelf.used + shown.width <= ATLAS_WIDTH {
+            slot = .Some((shelf.used, shelf.top))
+            shelf.used += shown.width
+            break
+        }
+    }
+    if slot.is_none() {
+        let top: i32 = 0
+        for shelf in a.shelves { top = shelf.top + shelf.height }
+        if top + layout.cell_height > a.height || shown.width > ATLAS_WIDTH { return NOWHERE }
+        a.shelves.push(Shelf { top, height: layout.cell_height, used: shown.width })
+        slot = .Some((0, top))
+    }
+    let .Some((x, y)) = slot else { return NOWHERE }
+    a.fresh.push(Patch { glyph, x, y, width: shown.width, height: shown.height })
+    a.places[glyph] = pair(x, y)
+    a.places[glyph]
+}
+
+/// Two numbers as the signed 16-bit halves of a word, the first one lower.
+@inline
+priv fn pair(a: i32, b: i32) -> u32 { a.to_u32() & 0xffff | (b.to_u32() & 0xffff) << 16 }
+
+priv fn Quads.solid(mut q: Quads, area: Area, rgb: u32) {
+    if area.width <= 0 || area.height <= 0 { return }
+    let right = area.x + area.width
+    let bottom = area.y + area.height
+    let size = q.solids.len()
+    let last = q.last
+    if last.width > 0 && last.x + last.width == area.x && last.y == area.y && last.height == area.height && q.solids[size - 1] == rgb {
+        q.last.width += area.width
+        q.solids[size - 6] = pair(right, area.y)
+        q.solids[size - 2] = pair(right, bottom)
+        return
+    }
+    q.last = area
+    for corner in [pair(area.x, area.y), pair(right, area.y), pair(area.x, bottom), pair(right, bottom)] {
+        q.solids.push(corner)
+        q.solids.push(rgb)
+    }
+}
+
+priv fn Quads.letter(mut q: Quads, area: Area, place: u32, fg: u32, bg: u32) {
+    let right = area.x + area.width
+    let bottom = area.y + area.height
+    let wide = area.width.to_u32()
+    let high = area.height.to_u32() << 16
+    for (corner, from) in [
+        (pair(area.x, area.y), place),
+        (pair(right, area.y), place + wide),
+        (pair(area.x, bottom), place + high),
+        (pair(right, bottom), place + wide + high),
+    ] {
+        q.letters.push(corner)
+        q.letters.push(from)
+        q.letters.push(fg)
+        q.letters.push(bg)
+    }
+}
