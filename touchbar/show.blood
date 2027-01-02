@@ -1,0 +1,79 @@
+/// What the strip shows: the text in the screensaver's effects, in front of the sound.
+namespace saver.touchbar
+
+/// The same pace as the main screen.
+priv const STEP_NS: u64 = 8_333_333
+priv const MAX_CATCH_UP: u32 = 8
+priv const DEFAULT_TEXT: str = "omarchy"
+
+pub struct Show {
+    pub strip: Strip
+    priv animator: saver.effects.Animator
+    priv spectrum: Spectrum
+    priv grid: saver.frame.Grid
+    /// 0 until the first `advance`.
+    priv next_step: u64 = 0
+    /// What `strip` holds.
+    priv drawn: Vec<saver.frame.Cell> = []
+    priv drawn_bars: Vec<u64> = []
+    priv bars: Vec<u64> = []
+}
+
+/// `effect` may be empty for a random one each time.
+pub fn Show.new(text: str, length: u64, height: u64, entropy: u64, effect: str) -> Show fails { Problem } {
+    let font = saver.raster.Font.embedded() catch { _ => fail Problem { message: "cannot parse the embedded font" } }
+    let strip = Strip.new(length, height, move font)
+    let (cols, rows) = strip.grid_size()
+    let art = letter(strip.font, text, cols.to_u64(), rows.to_u64())
+    if art.is_empty() { art = letter(strip.font, DEFAULT_TEXT, cols.to_u64(), rows.to_u64()) }
+    let animator = saver.effects.Animator.new(move art, cols, rows, entropy: entropy, effect: effect.clone()) catch {
+        error => fail Problem { message: saver.effects.AnimatorError.message(error) },
+    }
+    Show {
+        strip: move strip
+        animator: move animator
+        spectrum: Spectrum.new(length)
+        grid: saver.frame.Grid.blank(cols, rows)
+    }
+}
+
+/// Runs the steps due by `now`, at most 8 at once.
+pub fn Show.advance(mut s: Show, now: u64, bands: [f32]) fails { Problem } {
+    if s.next_step == 0 { s.next_step = now }
+    let steps: u32 = 0
+    while s.next_step <= now && steps < MAX_CATCH_UP {
+        s.animator.advance() catch {
+            error => fail Problem { message: saver.effects.AnimatorError.message(error) },
+        }
+        s.spectrum.step(bands)
+        s.next_step += STEP_NS
+        steps += 1
+    }
+    if s.next_step <= now { s.next_step = now + STEP_NS }
+}
+
+/// Brings `strip` up to date. False if it already was.
+pub fn Show.paint(mut s: Show) -> bool {
+    let _ = s.animator.draw(mut s.grid)
+    s.spectrum.measure(s.strip.height, mut s.bars)
+    if s.drawn == s.grid.cells && s.drawn_bars == s.bars { return false }
+    s.strip.clear()
+    s.spectrum.draw(mut s.strip)
+    s.strip.draw(s.grid)
+    s.drawn.clear()
+    for cell in s.grid.cells { s.drawn.push(cell) }
+    std.mem.swap(mut s.drawn_bars, mut s.bars)
+    true
+}
+
+/// The first line with anything on it in `~/.config/omarchy/branding/touchbar.txt`, or "omarchy".
+pub fn load_text() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let text = std.sys.Fs.read_text("$home/.config/omarchy/branding/touchbar.txt") ?? ""
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() { return trimmed }
+        }
+    }
+    DEFAULT_TEXT.clone()
+}

@@ -1,0 +1,80 @@
+/// A second, small show on a MacBook's Touch Bar.
+///
+///     let bar = saver.touchbar.open(entropy)         // .None if there is none to use
+///     ...
+///     if bar.is_some() { .. tick(mut bar, now, bands) }   // on every turn of the main loop
+///     ...
+///     saver.touchbar.close(move bar)
+///
+/// Nothing here waits for the strip once it is open, so the main loop has nothing to poll. All of
+/// it is optional: whatever goes wrong is said once on stderr and leaves the strip alone.
+namespace saver.touchbar
+
+/// The strip's own refresh rate. It also takes a picture only when it is done with the last.
+priv const FRAME_NS: u64 = 16_666_666
+
+pub struct TouchBar {
+    priv card: Card
+    priv show: Show
+    priv next_frame: u64 = 0
+    /// Painted, but the kernel was too busy to take it.
+    priv waiting: bool = false
+}
+
+/// Takes the Touch Bar if there is one this program can draw on and nobody else does.
+pub fn open(entropy: u64) -> Option<TouchBar> needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    open_at("", entropy) catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("Touch Bar not used: $message")
+            .None
+        }
+    }
+}
+
+/// `root` stands before `/sys` and `/dev`, for tests.
+pub fn open_at(root: str, entropy: u64) -> Option<TouchBar> needs { Sys, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let path = find(root)?
+    let card = Card.open(path)?
+    let show = Show.new(load_text(), card.length.to_u64(), card.height.to_u64(), entropy, "") catch {
+        Problem { message } => {
+            card.close()
+            fail Problem { message }
+        }
+    }
+    .Some(TouchBar { card: move card, show: move show })
+}
+
+/// Call this often, at best 120 times a second. `now` is `std.sys.Clock.now()`. `bands` are sound
+/// levels from 0 to 1, lowest frequency first, as many as there are; empty without sound.
+/// Once the strip fails, `bar` becomes `.None`.
+pub fn tick(mut bar: Option<TouchBar>, now: u64, bands: [f32]) needs { Sys, std.sys.Stdio } {
+    let .Some(b) = std.mem.replace(mut bar, .None) else { return }
+    let went: Result<(), Problem> = try b.turn(now, bands)
+    match went {
+        .Ok(_) => bar = .Some(move b)
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("Touch Bar stopped: ${problem.message}")
+            b.card.close()
+        }
+    }
+}
+
+priv fn TouchBar.turn(mut b: TouchBar, now: u64, bands: [f32]) needs { Sys } fails { Problem } {
+    b.show.advance(now, bands)?
+    if now < b.next_frame { return }
+    let sent = try {
+        if !b.card.is_ready()? { return }
+        if !b.show.paint() && !b.waiting { return }
+        b.card.show(b.show.strip.pixels)?
+    } catch {
+        std.os.Errno { code } => fail Problem { message: errno_text(code) }
+    }
+    b.waiting = !sent
+    b.next_frame = now + FRAME_NS
+}
+
+/// Clears the strip, or puts back what was on it, and lets go of it.
+pub fn close(move bar: Option<TouchBar>) needs { Sys } {
+    let .Some(b) = move bar else { return }
+    b.card.close()
+}

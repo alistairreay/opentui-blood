@@ -1,0 +1,67 @@
+/// Bars that follow the sound: the lowest band in the middle, the highest at both ends.
+namespace saver.touchbar
+
+priv const PITCH: u64 = 16
+priv const BAR: u64 = 10
+/// How much of the way up a bar goes in a step (1/120 s), and how far down.
+priv const RISE: f32 = 0.35
+priv const FALL: f32 = 0.014
+/// Bars stay darker than the text in front of them.
+priv const MIDDLE: u32 = 0x006f88
+priv const ENDS: u32 = 0x60005f
+
+pub struct Spectrum {
+    /// From the middle outwards, 0 to 1.
+    priv bars: Vec<f32>
+    /// Bars on the whole strip, an odd number.
+    priv count: u64
+}
+
+pub fn Spectrum.new(length: u64) -> Spectrum {
+    let side = std.num.max(length / PITCH, 1) - 1
+    let count = side / 2 * 2 + 1
+    Spectrum { bars: Vec.filled(count / 2 + 1, 0.0), count }
+}
+
+/// One step towards `bands`, each 0 to 1 and the lowest first. None at all counts as silence.
+pub fn Spectrum.step(mut s: Spectrum, bands: [f32]) {
+    for i in 0..s.bars.len() {
+        let want = band_at(bands, i.to_f32() / std.num.max(s.bars.len() - 1, 1).to_f32())
+        let now = s.bars[i]
+        s.bars[i] = if want > now { now + (want - now) * RISE } else { std.f32.max(want, now - FALL) }
+    }
+}
+
+/// The level at `where`, 0 to 1 over all bands, between its two neighbours.
+priv fn band_at(bands: [f32], where: f32) -> f32 {
+    if bands.is_empty() { return 0.0 }
+    let at = where * (bands.len() - 1).to_f32()
+    let low = std.num.min(at.to_u64(), bands.len() - 1)
+    let high = std.num.min(low + 1, bands.len() - 1)
+    std.f32.lerp(level(bands[low]), level(bands[high]), at - low.to_f32())
+}
+
+priv fn level(x: f32) -> f32 { if std.f32.is_finite(x) { std.f32.clamp(x, 0.0, 1.0) } else { 0.0 } }
+
+/// Half a bar's height in pixels, so that bars grow up and down from the middle.
+priv fn reach(level: f32, height: u64) -> u64 { std.f32.round(level * (height / 2).to_f32()).to_u64() }
+
+/// Writes each bar's `reach` to `into`, to tell whether the picture would change.
+pub fn Spectrum.measure(s: Spectrum, height: u64, mut into: Vec<u64>) {
+    into.clear()
+    for bar in s.bars { into.push(reach(bar, height)) }
+}
+
+pub fn Spectrum.draw(s: Spectrum, mut strip: Strip) {
+    let middle = s.count / 2
+    let left = (strip.length - std.num.min(s.count * PITCH - (PITCH - BAR), strip.length)) / 2
+    for i in 0..s.count {
+        let away = if i < middle { middle - i } else { i - middle }
+        let half = reach(s.bars[away], strip.height)
+        if half == 0 { continue }
+        let x = left + i * PITCH
+        let centre = strip.height / 2
+        let rgb = mix(ENDS, MIDDLE, away.to_u32(), std.num.max(middle, 1).to_u32())
+        strip.fill(x, centre - half, x + BAR, centre + half, rgb)
+    }
+}
